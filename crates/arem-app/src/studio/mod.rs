@@ -180,6 +180,7 @@ pub(crate) fn describe_activation(activation: &MenuActivation, context: &MenuCon
         }),
         MenuActivation::Custom { title, action, .. } => {
             let detail = match action {
+                ItemAction::BrowseFolder { path } => path.clone().into(),
                 ItemAction::CreateFile { name, .. } | ItemAction::CreateFolder { name } => {
                     Message::bilingual(|locale| {
                         format!(

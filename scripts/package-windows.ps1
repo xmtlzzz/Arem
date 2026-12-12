@@ -13,6 +13,9 @@ try {
     if ($LASTEXITCODE) { throw 'Cannot read workspace metadata' }
     $version = ($metadata.packages | Where-Object name -eq 'arem-app').version
     if (!$version) { throw 'Cannot determine Arem version' }
+    if (($metadata.packages | Where-Object name -eq 'arem-hook').version -ne $version) {
+        throw 'The app and hook must use the same version'
+    }
     cargo build --workspace --profile dist @options
     if ($LASTEXITCODE) { throw 'Distribution build failed' }
 
@@ -22,11 +25,12 @@ try {
     $staging = Join-Path $out ("staging-" + [guid]::NewGuid().ToString('N'))
     $null = New-Item -ItemType Directory -Path $staging
     # Only ship a matching pair from this build. Never package a working folder.
-    $files = @('arem-app.exe', 'arem_hook.dll', 'LICENSE', 'PORTABLE.md')
+    $files = @('arem-app.exe', 'arem_hook.dll', 'LICENSE', 'PORTABLE.md', 'Update-Arem.ps1')
     foreach ($file in $files) {
         $source = switch ($file) {
             'LICENSE' { Join-Path $root 'LICENSE' }
             'PORTABLE.md' { Join-Path $root 'docs\PORTABLE.md' }
+            'Update-Arem.ps1' { Join-Path $PSScriptRoot $file }
             default { Join-Path $out $file }
         }
         if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing $file" }
@@ -39,6 +43,8 @@ try {
         }
         Copy-Item -LiteralPath $source -Destination $staging
     }
+    Set-Content -LiteralPath (Join-Path $staging 'AREM-VERSION.txt') -Value $version -Encoding ascii
+    $files += 'AREM-VERSION.txt'
     $manifest = foreach ($file in $files) {
         $digest = (Get-FileHash -LiteralPath (Join-Path $staging $file) -Algorithm SHA256).Hash
         "$digest  $file"
@@ -73,6 +79,7 @@ try {
     [IO.Directory]::Delete($imports)
     $checksum = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
     Set-Content -LiteralPath "$archive.sha256" -Value "$checksum  $name.zip" -Encoding ascii
+    & (Join-Path $PSScriptRoot 'Update-Arem.ps1') -InstallDir $verify -Package $archive -VerifyOnly | Out-Null
     Write-Output "$checksum  $archive"
     # Delete only the known verified staging files and their now-empty folders.
     foreach ($entry in $entries) {

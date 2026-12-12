@@ -561,6 +561,7 @@ pub fn execute_action_windows(
         ItemAction::OpenUrl { url } => url.contains("@clipboard"),
         ItemAction::ShellCommand { script, .. } => script.contains("@clipboard"),
         ItemAction::Builtin { .. }
+        | ItemAction::BrowseFolder { .. }
         | ItemAction::CreateFile { .. }
         | ItemAction::CreateFolder { .. } => false,
     };
@@ -586,6 +587,13 @@ pub fn execute_action_windows(
     )?;
 
     match &outcome {
+        ExecutionOutcome::FolderRequested(path) => {
+            let dir = std::path::Path::new(path);
+            if !dir.is_absolute() || !dir.is_dir() {
+                return Err(WinError::InvalidInput("Folder is unavailable"));
+            }
+            shell_execute(path, "", None, false, false)?;
+        }
         ExecutionOutcome::CreateRequested(request) => {
             crate::create::create(request)?;
         }

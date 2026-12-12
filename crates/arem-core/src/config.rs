@@ -345,6 +345,9 @@ pub enum SelectionMode {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ItemAction {
+    BrowseFolder {
+        path: String,
+    },
     CreateFile {
         name: String,
         #[serde(default)]

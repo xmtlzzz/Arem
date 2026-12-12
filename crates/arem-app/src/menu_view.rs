@@ -232,8 +232,10 @@ impl MenuModel {
         collect_shortcuts(&context.native_items, &mut shortcuts);
         let mut custom_submenus = BTreeSet::new();
         collect_submenus(&settings.core.items, &mut custom_submenus);
+        let mut menu = MenuEngine::resolve(&settings.core, context, clipboard);
+        crate::folders::populate(&mut menu.entries, settings, &mut custom_submenus);
         Self {
-            menu: MenuEngine::resolve(&settings.core, context, clipboard),
+            menu,
             branches: None,
             work_size: None,
             theme: ParsedTheme::new(&settings.core.theme, &settings.appearance),

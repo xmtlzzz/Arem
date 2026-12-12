@@ -1,12 +1,14 @@
 //! Lexical Windows path handling shared by menu evaluation, launch plans and Explorer capture.
 //! Never resolve a drive mapping or touch the file system while evaluating a selection.
 
+use std::collections::HashSet;
+
 use crate::MenuContext;
 
 const SEPS: [char; 2] = ['\\', '/'];
 
-/// The server and share prefix, including any extended UNC marker, without a trailing slash.
-pub fn unc_root(path: &str) -> Option<&str> {
+/// Return the root and the path without its UNC marker.
+fn unc_parts(path: &str) -> Option<(&str, &str)> {
     let tail = path.strip_prefix(SEPS)?.strip_prefix(SEPS)?;
     let tail = if let Some(tail) = tail.strip_prefix('?') {
         let tail = tail.strip_prefix(SEPS)?;
@@ -25,7 +27,12 @@ pub fn unc_root(path: &str) -> Option<&str> {
     {
         return None;
     }
-    Some(&path[..path.len() - rest.len() + share.len()])
+    Some((&path[..path.len() - rest.len() + share.len()], tail))
+}
+
+/// The server and share prefix, including any extended UNC marker, without a trailing slash.
+pub fn unc_root(path: &str) -> Option<&str> {
+    unc_parts(path).map(|(root, _)| root)
 }
 
 /// Drive-letter root including the separator, preserving any extended path prefix.
@@ -96,6 +103,51 @@ pub(super) fn selected_root(ctx: &MenuContext) -> &str {
         .next()
         .and_then(path_root)
         .unwrap_or_default()
+}
+
+/// Use the actual item path even when Explorer supplied a search or library folder.
+pub(super) fn selected_parent(ctx: &MenuContext) -> &str {
+    locations(ctx)
+        .next()
+        .and_then(path_directory)
+        .unwrap_or_default()
+}
+
+pub(super) fn directory_lines(ctx: &MenuContext) -> String {
+    let mut seen = HashSet::new();
+    ctx.paths
+        .iter()
+        .filter_map(|path| path_directory(path))
+        .filter(|dir| seen.insert(dir.replace('/', "\\").to_lowercase()))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Encode absolute Windows paths only. A UNC server goes in the authority,
+/// while the colon in a drive prefix stays literal. Strip extended prefixes.
+pub(super) fn file_uri(path: &str) -> String {
+    let (mut uri, tail) = if let Some(root) = drive_root(path) {
+        let drive = &root[root.len() - 3..root.len() - 1];
+        (format!("file:///{drive}/"), &path[root.len()..])
+    } else if let Some((_, tail)) = unc_parts(path) {
+        ("file://".to_owned(), tail)
+    } else {
+        return String::new();
+    };
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    for byte in tail.bytes() {
+        match byte {
+            b'/' | b'\\' => uri.push('/'),
+            b'-' | b'.' | b'_' | b'~' => uri.push(byte as char),
+            b if b.is_ascii_alphanumeric() => uri.push(b as char),
+            b => {
+                uri.push('%');
+                uri.push(HEX[usize::from(b >> 4)] as char);
+                uri.push(HEX[usize::from(b & 15)] as char);
+            }
+        }
+    }
+    uri
 }
 
 /// Fallback for views without a folder PIDL. Never infer a working directory from

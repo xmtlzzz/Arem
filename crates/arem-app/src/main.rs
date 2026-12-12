@@ -2,6 +2,7 @@
 
 mod branches;
 mod diagnostics;
+mod folders;
 mod i18n;
 mod icon_cache;
 mod inspection;
@@ -88,6 +89,8 @@ impl MenuPolicy {
 }
 
 struct AppState {
+    folder_refresh: Option<Task<()>>,
+    folder_due: Option<Instant>,
     config_load_failed: bool,
     draft: Settings,
     applied: Settings,
@@ -112,6 +115,8 @@ impl AppState {
     fn new(settings: Settings) -> Self {
         let policy = Arc::new(Mutex::new(MenuPolicy::new(&settings)));
         Self {
+            folder_refresh: None,
+            folder_due: None,
             config_load_failed: false,
             runtime_enabled: settings.core.enabled,
             applied: settings.clone(),
@@ -221,6 +226,7 @@ impl AppState {
             Ok(()) => {
                 self.applied = self.draft.clone();
                 self.runtime_enabled = self.applied.core.enabled;
+                self.refresh_folders(false, cx);
                 self.publish_policy();
                 self.set_status(Text::Saved, Text::Applied, false, cx);
             }
@@ -245,6 +251,7 @@ impl AppState {
         if !dirty {
             self.replace_draft(loaded, cx);
         }
+        self.refresh_folders(false, cx);
         self.set_status(
             Text::Reloaded,
             if dirty {
@@ -505,6 +512,7 @@ fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool 
                     tracing::debug!(total_items, with_icons, "Showing Explorer context menu");
                 }
                 popup::open_live(state, &settings, context, reply, cx);
+                folders::refresh_if_due(state, cx);
             }
         }
         UiEvent::MenuClosed(ticket) => {
@@ -521,6 +529,7 @@ fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool 
                 let mut settings = current.applied.expanded().into_owned();
                 settings.core.enabled = true;
                 popup::open_taskbar(state, &settings, context, cx);
+                folders::refresh_if_due(state, cx);
             }
         }
         UiEvent::Tray(TrayEvent::PreviewMenu) => sample_popup(state, cx),
@@ -780,6 +789,7 @@ fn main() {
                 AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
             }
             start_services(&state, listener, cx);
+            state.update(cx, |state, cx| state.refresh_folders(false, cx));
             let quitting = state.clone();
             cx.on_app_quit(move |cx| {
                 stop_services(&quitting, cx);

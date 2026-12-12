@@ -208,6 +208,8 @@ impl Settings {
                     return Err(format!("{}: missing action for {}", module.file, i.id));
                 }
                 if let Some(action) = &i.action {
+                    crate::folders::validate(action)
+                        .map_err(|e| format!("{} / {}: {e}", module.file, i.id))?;
                     action
                         .validate_creation()
                         .map_err(|e| format!("{} / {}: {e}", module.file, i.id))?;

@@ -38,6 +38,7 @@ impl CommandPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionOutcome {
+    FolderRequested(String),
     CreateRequested(crate::create::Creation),
     Launched(String),
     CopyRequested(String),
@@ -343,6 +344,8 @@ pub fn execute_custom_action_with<E: From<ExecutionError>>(
 ) -> Result<ExecutionOutcome, E> {
     let expand = |text: &str| expand_template(text, ctx, clipboard);
     match action {
+        // A folder path is literal data. Names can contain @sel or @env tokens.
+        ItemAction::BrowseFolder { path } => Ok(ExecutionOutcome::FolderRequested(path.clone())),
         ItemAction::CreateFile { name, content } => Ok(ExecutionOutcome::CreateRequested(
             crate::create::Creation::new(ctx, name, Some(content))?,
         )),

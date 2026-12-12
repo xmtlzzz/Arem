@@ -15,6 +15,7 @@ pub(crate) use modules::MenuModule;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Settings {
+    pub folders: std::sync::Arc<crate::folders::Index>,
     pub imports: Vec<MenuModule>,
     pub core: AremConfig,
     pub appearance: Appearance,
@@ -72,6 +73,7 @@ impl Settings {
         set_app_icons(&mut core.items);
         Self {
             core,
+            folders: Default::default(),
             imports: Vec::new(),
             appearance: Appearance::default(),
             subtitles: BTreeMap::new(),
@@ -122,6 +124,7 @@ impl Settings {
         }
         let mut settings = Self {
             core,
+            folders: Default::default(),
             imports: fields.imports,
             appearance,
             subtitles: fields.subtitles,
@@ -186,6 +189,8 @@ impl Settings {
 fn validate_rules(core: &AremConfig) -> Result<(), String> {
     modules::items_in(&core.items, &mut |item| {
         if let Some(action) = &item.action {
+            crate::folders::validate(action)
+                .map_err(|e| format!("{} / {}: {e}", item.id, item.title))?;
             action
                 .validate_creation()
                 .map_err(|e| format!("{} / {}: {e}", item.id, item.title))?;
@@ -194,6 +199,7 @@ fn validate_rules(core: &AremConfig) -> Result<(), String> {
     })?;
     for quick in &core.quick_actions {
         if let arem_core::QuickActionTarget::Custom(action) = &quick.target {
+            crate::folders::validate(action).map_err(|e| format!("{}: {e}", quick.id))?;
             action
                 .validate_creation()
                 .map_err(|e| format!("{}: {e}", quick.id))?;

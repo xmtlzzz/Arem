@@ -10,12 +10,15 @@ use crate::exec::quote_windows_argument;
 
 mod paths;
 pub use paths::{common_directory, drive_root, unc_root};
+use paths::{directory_lines, file_uri, locations, selected_parent, selected_root};
 pub(crate) use paths::{file_name, path_directory, selected_directory};
-use paths::{locations, selected_root};
 
 /// Expands each variable once. Unknown variables are left intact for editing in the studio.
 /// `@sel.paths` is a Windows-quoted argument list, and `@sel.paths_lines` uses newlines.
 /// `@sel.root` uses the first selection's drive or share root, or the background folder's.
+/// `@sel.parent` follows that same item, independently of Explorer's `@sel.dir`.
+/// Apart from the distinct folders in `@sel.dirs_lines`, line templates keep one line
+/// per selected path, including empty lines for unsupported URIs or missing extensions.
 pub fn expand_template(template: &str, ctx: &MenuContext, clipboard: Option<&str>) -> String {
     let mut output = String::with_capacity(template.len());
     let mut rest = template;
@@ -40,7 +43,9 @@ pub fn expand_template(template: &str, ctx: &MenuContext, clipboard: Option<&str
                     .join(" "),
             ),
             "sel.paths_lines" => output.push_str(&ctx.paths.join("\n")),
-            "sel.names_lines" | "sel.stems_lines" | "sel.posix_lines" => {
+            "sel.dirs_lines" => output.push_str(&directory_lines(ctx)),
+            "sel.names_lines" | "sel.stems_lines" | "sel.posix_lines" | "sel.exts_lines"
+            | "sel.uris_lines" | "sel.markdown_lines" => {
                 for (index, path) in ctx.paths.iter().enumerate() {
                     if index > 0 {
                         output.push('\n');
@@ -48,12 +53,17 @@ pub fn expand_template(template: &str, ctx: &MenuContext, clipboard: Option<&str
                     match name {
                         "sel.names_lines" => output.push_str(file_name(path)),
                         "sel.stems_lines" => output.push_str(stem(path)),
+                        "sel.exts_lines" => output.push_str(extension(path)),
+                        "sel.uris_lines" => output.push_str(&file_uri(path)),
+                        "sel.markdown_lines" => push_markdown_link(&mut output, path),
                         _ => output.push_str(&path.replace('\\', "/")),
                     }
                 }
             }
             "sel.posix" => output.push_str(&selected_path(ctx).replace('\\', "/")),
             "sel.dir" => output.push_str(selected_directory(ctx)),
+            "sel.parent" => output.push_str(selected_parent(ctx)),
+            "sel.uri" => output.push_str(&file_uri(selected_path(ctx))),
             "sel.root" => output.push_str(selected_root(ctx)),
             "sel.name" => output.push_str(file_name(selected_path(ctx))),
             "sel.stem" => output.push_str(stem(selected_path(ctx))),
@@ -82,6 +92,25 @@ fn identifier_len(text: &str) -> usize {
 
 fn selected_path(ctx: &MenuContext) -> &str {
     ctx.paths.first().map_or("", String::as_str)
+}
+
+fn push_markdown_link(output: &mut String, path: &str) {
+    let uri = file_uri(path);
+    if uri.is_empty() {
+        return;
+    }
+    let name = file_name(path);
+    let label = if name.is_empty() { path } else { name };
+    output.push('[');
+    for ch in label.chars() {
+        if matches!(ch, '\\' | '[' | ']' | '*' | '_' | '`' | '&' | '~') {
+            output.push('\\');
+        }
+        output.push(ch);
+    }
+    output.push_str("](");
+    output.push_str(&uri);
+    output.push(')');
 }
 
 fn stem(path: &str) -> &str {
@@ -421,9 +450,11 @@ impl<'a> Parser<'a, '_> {
         let path = selected_path(ctx);
         let value = match name {
             "sel.ext" => Value::Text(extension(path).into()),
+            "sel.has_ext" => Value::Bool(ctx.paths.iter().any(|p| !extension(p).is_empty())),
             "sel.name" => Value::Text(file_name(path).into()),
             "sel.path" => Value::Text(path.into()),
             "sel.dir" => Value::Text(selected_directory(ctx).into()),
+            "sel.parent" => Value::Text(selected_parent(ctx).into()),
             "sel.root" => Value::Text(selected_root(ctx).into()),
             "sel.is_unc" => Value::Bool(locations(ctx).all(|path| unc_root(path).is_some())),
             "sel.has_unc" => Value::Bool(locations(ctx).any(|path| unc_root(path).is_some())),
@@ -488,6 +519,70 @@ fn compare(left: Value, right: Value, op: Spanned<'_>) -> Result<bool, EvalError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn actual_parents_are_independent_of_the_explorer_view() {
+        let mut ctx = MenuContext {
+            directory: Some(r"Z:\Search".into()),
+            paths: vec![
+                r"C:\Docs\.env".into(),
+                r"\\host\share\file.TXT".into(),
+                "c:/docs/archive.tar.gz".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            expand_template("@sel.dir|@sel.parent|@sel.dirs_lines", &ctx, None),
+            "Z:\\Search|C:\\Docs|C:\\Docs\n\\\\host\\share"
+        );
+        assert_eq!(expand_template("@sel.exts_lines", &ctx, None), "\nTXT\ngz");
+        assert_eq!(
+            eval_where("sel.parent != sel.dir && sel.has_ext", &ctx),
+            Ok(true)
+        );
+        ctx.paths.clear();
+        assert_eq!(eval_where("sel.has_ext", &ctx), Ok(false));
+        assert_eq!(
+            expand_template(
+                "@sel.parent|@sel.dirs_lines|@sel.uri|@sel.uris_lines|@sel.markdown_lines",
+                &ctx,
+                None
+            ),
+            r"Z:\||||"
+        );
+        ctx.directory = Some(r"\\host\share\".into());
+        assert_eq!(expand_template("@sel.parent", &ctx, None), r"\\host\share");
+    }
+
+    #[test]
+    fn file_links_encode_utf8_and_escape_markdown_without_probing_the_file_system() {
+        let ctx = MenuContext {
+            paths: vec![
+                r"\\?\C:\图\a [1]#%.txt".into(),
+                r"\\?\unc\s\dir\(@sel.name)".into(),
+            ],
+            ..Default::default()
+        };
+        let first = "file:///C:/%E5%9B%BE/a%20%5B1%5D%23%25.txt";
+        let second = "file://s/dir/%28%40sel.name%29";
+        assert_eq!(expand_template("@sel.uri", &ctx, None), first);
+        assert_eq!(
+            expand_template("@sel.uris_lines", &ctx, None),
+            format!("{first}\n{second}")
+        );
+        assert_eq!(
+            expand_template("@sel.markdown_lines", &ctx, None),
+            format!("[a \\[1\\]#%.txt]({first})\n[(@sel.name)]({second})")
+        );
+        assert_eq!(file_uri("D:/"), "file:///D:/");
+        assert_eq!(
+            file_uri(r"\\srv\team files\x&y"),
+            "file://srv/team%20files/x%26y"
+        );
+        for path in ["relative", r"C:file", r"\\host", r"\\.\pipe\name"] {
+            assert!(file_uri(path).is_empty());
+        }
+    }
 
     #[test]
     fn selection_lines_preserve_order_unicode_and_literal_variables() {

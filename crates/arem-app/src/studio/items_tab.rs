@@ -11,6 +11,7 @@ use crate::icon_cache::{ExecutableIcon, automatic_icon, executable_icon, menu_ic
 use crate::theme::semantic_icon;
 
 mod create;
+mod locations;
 
 const POSITIONS: [(MenuPosition, Text); 3] = [
     (MenuPosition::Top, Text::Top),
@@ -53,11 +54,17 @@ const VARIABLES: [(&str, Text); 6] = [
     ("@sel.posix", Text::SelectedPosixTip),
     ("@sel.paths", Text::SelectedPathsTip),
 ];
-const COPY_VARIABLES: [(&str, Text); 4] = [
+const COPY_VARIABLES: [(&str, Text); 10] = [
     ("@sel.paths_lines", Text::PathLines),
     ("@sel.names_lines", Text::NameLines),
     ("@sel.stems_lines", Text::StemLines),
     ("@sel.posix_lines", Text::PosixLines),
+    ("@sel.parent", Text::ParentTip),
+    ("@sel.dirs_lines", Text::DirsTip),
+    ("@sel.exts_lines", Text::ExtsTip),
+    ("@sel.uri", Text::UriTip),
+    ("@sel.uris_lines", Text::UrisTip),
+    ("@sel.markdown_lines", Text::MarkdownTip),
 ];
 const ICONS: [(&str, Text); 18] = [
     ("terminal", Text::TerminalIcon),
@@ -90,6 +97,7 @@ fn rule_label(kind: RuleKind) -> Text {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActionKind {
+    BrowseFolder,
     CreateFile,
     CreateFolder,
     Launch,
@@ -100,7 +108,8 @@ enum ActionKind {
 }
 
 impl ActionKind {
-    const OPTIONS: [(Option<Self>, Text); 7] = [
+    const OPTIONS: [(Option<Self>, Text); 8] = [
+        (Some(Self::BrowseFolder), Text::FolderMenu),
         (Some(Self::Launch), Text::Launch),
         (Some(Self::Shell), Text::ShellCommand),
         (Some(Self::Copy), Text::CopyToClipboard),
@@ -112,6 +121,7 @@ impl ActionKind {
 
     fn of(action: &ItemAction) -> Self {
         match action {
+            ItemAction::BrowseFolder { .. } => Self::BrowseFolder,
             ItemAction::CreateFile { .. } => Self::CreateFile,
             ItemAction::CreateFolder { .. } => Self::CreateFolder,
             ItemAction::Launch { .. } => Self::Launch,
@@ -124,6 +134,9 @@ impl ActionKind {
 
     fn empty(self) -> ItemAction {
         match self {
+            Self::BrowseFolder => ItemAction::BrowseFolder {
+                path: String::new(),
+            },
             Self::CreateFile => ItemAction::CreateFile {
                 name: "{date}-{time}.txt".into(),
                 content: String::new(),
@@ -151,6 +164,9 @@ impl ActionKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuickTemplate {
+    FolderMenu,
+    CopyTools,
+    Places,
     Create,
     OpenWith,
     Terminal,
@@ -163,7 +179,7 @@ enum QuickTemplate {
 }
 
 impl QuickTemplate {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 12] = [
         Self::OpenWith,
         Self::Terminal,
         Self::Script,
@@ -171,6 +187,9 @@ impl QuickTemplate {
         Self::Jump,
         Self::Search,
         Self::Create,
+        Self::CopyTools,
+        Self::Places,
+        Self::FolderMenu,
         Self::Submenu,
         Self::Separator,
     ];
@@ -184,6 +203,9 @@ impl QuickTemplate {
             Self::Jump => (Text::JumpToFolder, IconName::Folder),
             Self::Search => (Text::WebSearch, IconName::Search),
             Self::Create => (Text::QuickCreate, IconName::Plus),
+            Self::CopyTools => (Text::CopyTools, IconName::Copy),
+            Self::Places => (Text::Places, IconName::FolderOpen),
+            Self::FolderMenu => (Text::FolderMenu, IconName::Folder),
             Self::Submenu => (Text::Submenu, IconName::ListTree),
             Self::Separator => (Text::Separator, IconName::Minus),
         }
@@ -195,6 +217,9 @@ impl QuickTemplate {
         let title = self.label_and_icon().0.get(locale);
         let (icon, targets, action) = match self {
             Self::Create => return create::preset(locale),
+            Self::CopyTools => return locations::copy_tools(locale),
+            Self::Places => return locations::places(locale),
+            Self::FolderMenu => ("folder", vec![Any], ActionKind::BrowseFolder.empty()),
             Self::OpenWith => ("auto", vec![File], launch("", &["@sel.path"])),
             Self::Terminal => ("auto", vec![Any], launch("wt.exe", &["-d", "@sel.dir"])),
             Self::Script => (
@@ -390,8 +415,17 @@ impl StudioView {
                             .secondary()
                             .icon(icon)
                             .label(label.get(locale))
-                            .disabled(template == QuickTemplate::OpenWith && self.item_browsing)
+                            .disabled(
+                                matches!(
+                                    template,
+                                    QuickTemplate::OpenWith | QuickTemplate::FolderMenu
+                                ) && self.item_browsing,
+                            )
                             .on_click(cx.listener(move |studio, _, window, cx| {
+                                if matches!(template, QuickTemplate::FolderMenu) {
+                                    studio.add_folder_menu(window, cx);
+                                    return;
+                                }
                                 let rule = template.rule(studio.locale(cx));
                                 if studio.insert_item(&studio.item_level.clone(), rule, cx) {
                                     match template {
@@ -1152,6 +1186,30 @@ impl StudioView {
             return card.child(note(t(Text::ChooseAction), cx));
         };
         match action {
+            ItemAction::BrowseFolder { path } => {
+                let input = self.action_text(
+                    FieldSpec::new("action-folder", t(Text::FolderMenuRoot), path),
+                    false,
+                    window,
+                    cx,
+                );
+                card.child(browse_row(
+                    input,
+                    self.browse_button(BrowseTarget::FolderMenu, cx),
+                ))
+                .child(note(t(Text::FolderMenuHint), cx))
+                .child(
+                    Button::new("refresh-folders")
+                        .small()
+                        .secondary()
+                        .label(t(Text::FolderMenuRefresh))
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio
+                                .state
+                                .update(cx, |state, cx| state.refresh_folders(true, cx))
+                        })),
+                )
+            }
             ItemAction::CreateFile { name, .. } | ItemAction::CreateFolder { name } => {
                 let mut card = card
                     .child(self.action_text(
@@ -1343,6 +1401,7 @@ impl StudioView {
             ("action-script", Some(ItemAction::ShellCommand { script, .. })) => *script = value,
             ("action-copy", Some(ItemAction::CopyText { template })) => *template = value,
             ("action-url", Some(ItemAction::OpenUrl { url })) => *url = value,
+            ("action-folder", Some(ItemAction::BrowseFolder { path })) => *path = value,
             (
                 "action-name",
                 Some(ItemAction::CreateFile { name, .. } | ItemAction::CreateFolder { name }),
@@ -1433,14 +1492,53 @@ impl StudioView {
             )
     }
 
-    fn browse_item(&mut self, target: BrowseTarget, window: &mut Window, cx: &mut Context<Self>) {
-        if self.item_browsing {
-            return;
+    fn folder_parent_id<'a>(&self, cx: &'a App) -> Option<&'a str> {
+        let (&last, parents) = self.item_level.split_last()?;
+        let mut items = self.state.read(cx).draft.core.items.as_slice();
+        for &index in parents {
+            items = &items.get(index)?.children;
         }
+        Some(&items.get(last)?.id)
+    }
+
+    fn add_folder_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Keep the draft untouched until the picker succeeds. A different draft
+        // or a reordered tree may no longer have the same parent at this index.
+        let generation = self.state.read(cx).generation;
+        let parent = self.folder_parent_id(cx).map(str::to_owned);
+        let level = self.item_level.clone();
+        self.pick_path(
+            BrowseTarget::FolderMenu,
+            window,
+            cx,
+            move |studio, path, _, cx| {
+                if studio.item_level != level
+                    || generation != studio.state.read(cx).generation
+                    || parent.as_deref() != studio.folder_parent_id(cx)
+                {
+                    return;
+                }
+                let mut rule = QuickTemplate::FolderMenu.rule(studio.locale(cx));
+                if let Some(name) = folder_title(&path) {
+                    rule.title = name.into();
+                }
+                rule.action = Some(ItemAction::BrowseFolder { path });
+                if studio.insert_item(&level, rule, cx) {
+                    studio
+                        .state
+                        .update(cx, |state, cx| state.refresh_folders(true, cx));
+                }
+            },
+        );
+    }
+
+    fn browse_item(&mut self, target: BrowseTarget, window: &mut Window, cx: &mut Context<Self>) {
         let Some(rule) = self.selected_rule(cx) else {
             return;
         };
-        let Some(action @ ItemAction::Launch { .. }) = rule.action.clone() else {
+        let Some(action @ (ItemAction::Launch { .. } | ItemAction::BrowseFolder { .. })) =
+            rule.action.clone()
+        else {
             return;
         };
         let request = BrowseRequest {
@@ -1449,6 +1547,21 @@ impl StudioView {
             generation: self.state.read(cx).generation,
             action,
         };
+        self.pick_path(target, window, cx, move |studio, path, window, cx| {
+            studio.apply_browse_result(request, path, window, cx)
+        });
+    }
+
+    fn pick_path(
+        &mut self,
+        target: BrowseTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        apply: impl FnOnce(&mut Self, String, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if self.item_browsing {
+            return;
+        }
         let title = target.title().get(self.locale(cx));
         self.item_browsing = true;
         cx.notify();
@@ -1463,7 +1576,7 @@ impl StudioView {
             let _ = studio.update_in(cx, |studio, window, cx| {
                 studio.item_browsing = false;
                 match result {
-                    Ok(Some(path)) => studio.apply_browse_result(request, path, window, cx),
+                    Ok(Some(path)) => apply(studio, path, window, cx),
                     Ok(None) => {}
                     Err(err) => {
                         AppState::report(&studio.state, target.error(), err.to_string(), true, cx)
@@ -1494,6 +1607,17 @@ impl StudioView {
             else {
                 return;
             };
+            if let Some(ItemAction::BrowseFolder { path: root }) = &mut rule.action {
+                *root = path.clone();
+                changed = Some(path.clone());
+                if rule.title == Text::FolderMenu.get(locale)
+                    && let Some(name) = folder_title(&path)
+                {
+                    rule.title = name.to_owned();
+                    title = Some(rule.title.clone());
+                }
+                return;
+            }
             let Some(ItemAction::Launch {
                 program,
                 args,
@@ -1504,6 +1628,7 @@ impl StudioView {
                 return;
             };
             changed = Some(match request.target {
+                BrowseTarget::FolderMenu => return,
                 BrowseTarget::Program => {
                     *program = path.clone();
                     if is_generic_title(&rule.title)
@@ -1527,6 +1652,10 @@ impl StudioView {
         });
 
         let Some(value) = changed else { return };
+        if request.target == BrowseTarget::FolderMenu {
+            self.state
+                .update(cx, |state, cx| state.refresh_folders(true, cx));
+        }
         if request.target == BrowseTarget::Program {
             cx.fetch_asset::<ExecutableIcon>(&path);
         }
@@ -1550,6 +1679,7 @@ impl StudioView {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BrowseTarget {
+    FolderMenu,
     Program,
     WorkingDirectory,
     FolderArgument,
@@ -1558,6 +1688,7 @@ enum BrowseTarget {
 impl BrowseTarget {
     fn field(self) -> &'static str {
         match self {
+            Self::FolderMenu => "action-folder",
             Self::Program => "launch-program",
             Self::WorkingDirectory => "launch-directory",
             Self::FolderArgument => "launch-args",
@@ -1566,6 +1697,7 @@ impl BrowseTarget {
 
     fn label(self) -> Text {
         match self {
+            Self::FolderMenu => Text::BrowseFolder,
             Self::Program => Text::BrowseProgram,
             Self::WorkingDirectory => Text::BrowseFolder,
             Self::FolderArgument => Text::BrowseDestination,
@@ -1585,6 +1717,13 @@ impl BrowseTarget {
             _ => Text::BrowseFolderFailed,
         }
     }
+}
+
+fn folder_title(path: &str) -> Option<&str> {
+    Path::new(path)
+        .file_name()?
+        .to_str()
+        .filter(|name| !name.contains('@'))
 }
 
 struct BrowseRequest {
