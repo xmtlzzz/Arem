@@ -225,36 +225,37 @@ impl StudioView {
             status_badge(t(Text::InspectorStatusIdle), StatusTone::Muted, cx)
         };
 
-        let header_controls = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.))
-            .child(status)
-            .child(
-                Button::new("capture-menu")
-                    .small()
-                    .primary()
-                    .label(t(if armed {
-                        Text::CancelCapture
-                    } else {
-                        Text::CaptureNext
-                    }))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.reset_capture(!armed, window, cx)
-                    })),
-            )
-            .when(has_menu, |row| {
-                row.child(
-                    Button::new("clear-snapshot")
+        let header_controls =
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(status)
+                .child(
+                    Button::new("capture-menu")
                         .small()
-                        .ghost()
-                        .label(t(Text::ClearCapture))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.reset_capture(false, window, cx)
+                        .primary()
+                        .label(t(if armed {
+                            Text::CancelCapture
+                        } else {
+                            Text::CaptureNext
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.reset_capture(!armed, window, cx)
                         })),
                 )
-            });
+                .when(has_menu, |row| {
+                    row.child(
+                        Button::new("clear-snapshot")
+                            .small()
+                            .ghost()
+                            .label(t(Text::ClearCapture))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reset_capture(false, window, cx)
+                            })),
+                    )
+                });
 
         if !has_menu {
             let empty_body = setting_block(
@@ -583,22 +584,20 @@ impl StudioView {
             .find(|(_, r)| self.inspector.editing.as_ref() == Some(&r.id))
             .map(|(i, r)| (i, r.clone()))
         {
-            content = content
-                .child(self.native_detail(&rule, window, cx))
-                .child(
-                    div().flex().justify_end().child(
-                        Button::new("inspect-remove-rule")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Trash)
-                            .label(t(Text::DeleteRule))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                view.delete_native(index, cx);
-                                view.inspector.editing = None;
-                                cx.notify();
-                            })),
-                    ),
-                );
+            content = content.child(self.native_detail(&rule, window, cx)).child(
+                div().flex().justify_end().child(
+                    Button::new("inspect-remove-rule")
+                        .small()
+                        .ghost()
+                        .icon(IconName::Trash)
+                        .label(t(Text::DeleteRule))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            view.delete_native(index, cx);
+                            view.inspector.editing = None;
+                            cx.notify();
+                        })),
+                ),
+            );
         }
         content
     }

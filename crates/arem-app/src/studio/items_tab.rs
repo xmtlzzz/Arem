@@ -405,8 +405,8 @@ impl StudioView {
             .flex()
             .flex_col()
             .gap_5()
-            .child(self.quick_templates(cx))
-            .child(list);
+            .child(self.search_section(SearchTarget::ItemsTemplates, self.quick_templates(cx)))
+            .child(self.search_section(SearchTarget::ItemsStructure, list));
         if let Some(rule) = active {
             content = content.child(self.item_detail(&rule, subtitle, window, cx));
         }
@@ -418,53 +418,57 @@ impl StudioView {
         let open = self.quick_templates_open;
         let body = if open {
             Some(
-                setting_block(div().flex().flex_wrap().gap(px(6.)).children(
-                    QuickTemplate::ALL
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, template)| {
-                            let (label, icon) = template.label_and_icon();
-                            Button::new(("quick-template", index))
-                                .small()
-                                .secondary()
-                                .icon(icon)
-                                .label(label.get(locale))
-                                .disabled(
-                                    matches!(
-                                        template,
-                                        QuickTemplate::OpenWith | QuickTemplate::FolderMenu
-                                    ) && self.item_browsing,
-                                )
-                                .on_click(cx.listener(move |studio, _, window, cx| {
-                                    if matches!(template, QuickTemplate::FolderMenu) {
-                                        studio.add_folder_menu(window, cx);
-                                        return;
-                                    }
-                                    let rule = template.rule(studio.locale(cx));
-                                    if studio.insert_item(&studio.item_level.clone(), rule, cx) {
-                                        match template {
-                                            QuickTemplate::OpenWith => studio.browse_item(
-                                                BrowseTarget::Program,
-                                                window,
-                                                cx,
-                                            ),
-                                            QuickTemplate::Create => studio.select_preview_context(
-                                                PreviewContext::Background,
-                                                window,
-                                                cx,
-                                            ),
-                                            QuickTemplate::FileTools => studio
-                                                .select_preview_context(
-                                                    PreviewContext::Multiple,
+                setting_block(
+                    div().flex().flex_wrap().gap(px(6.)).children(
+                        QuickTemplate::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, template)| {
+                                let (label, icon) = template.label_and_icon();
+                                Button::new(("quick-template", index))
+                                    .small()
+                                    .secondary()
+                                    .icon(icon)
+                                    .label(label.get(locale))
+                                    .disabled(
+                                        matches!(
+                                            template,
+                                            QuickTemplate::OpenWith | QuickTemplate::FolderMenu
+                                        ) && self.item_browsing,
+                                    )
+                                    .on_click(cx.listener(move |studio, _, window, cx| {
+                                        if matches!(template, QuickTemplate::FolderMenu) {
+                                            studio.add_folder_menu(window, cx);
+                                            return;
+                                        }
+                                        let rule = template.rule(studio.locale(cx));
+                                        if studio.insert_item(&studio.item_level.clone(), rule, cx)
+                                        {
+                                            match template {
+                                                QuickTemplate::OpenWith => studio.browse_item(
+                                                    BrowseTarget::Program,
                                                     window,
                                                     cx,
                                                 ),
-                                            _ => {}
+                                                QuickTemplate::Create => studio
+                                                    .select_preview_context(
+                                                        PreviewContext::Background,
+                                                        window,
+                                                        cx,
+                                                    ),
+                                                QuickTemplate::FileTools => studio
+                                                    .select_preview_context(
+                                                        PreviewContext::Multiple,
+                                                        window,
+                                                        cx,
+                                                    ),
+                                                _ => {}
+                                            }
                                         }
-                                    }
-                                }))
-                        }),
-                ))
+                                    }))
+                            }),
+                    ),
+                )
                 .into_any_element(),
             )
         } else {
@@ -475,7 +479,6 @@ impl StudioView {
             Text::QuickTemplates.get(locale),
             Some(Text::QuickTemplatesDesc.get(locale).into()),
             Some(QuickTemplate::ALL.len().to_string().into()),
-            open,
             |studio, _, _, cx| {
                 studio.quick_templates_open = !studio.quick_templates_open;
                 cx.notify();
@@ -492,24 +495,11 @@ impl StudioView {
         selected: Option<usize>,
         inline: bool,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> impl IntoElement + use<> {
         let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
-        let mut rows = div()
-            .id(if inline {
-                "inline-children"
-            } else {
-                "custom-rule-list"
-            })
-            .max_h(px(if inline { 188. } else { 252. }))
-            .overflow_y_scroll()
-            .when(!inline, |rows| rows.track_scroll(&self.item_list_scroll))
-            .flex()
-            .flex_col();
+        let mut rows = div().flex().flex_col();
         for (index, rule) in items.iter().enumerate() {
-            if index > 0 {
-                rows = rows.child(div().w_full().h(px(1.)).bg(palette.divider));
-            }
             let kind = rule_label(rule.kind).get(locale);
             let title: SharedString = if rule.kind == RuleKind::Separator {
                 kind.into()
@@ -587,6 +577,10 @@ impl StudioView {
                 .flex()
                 .items_center()
                 .h(px(40.))
+                .flex_shrink_0()
+                .when(index > 0, |row| {
+                    row.border_t_1().border_color(palette.divider)
+                })
                 .gap_1()
                 .pl(px(8.))
                 .pr(px(12.))
@@ -667,7 +661,11 @@ impl StudioView {
         if items.is_empty() {
             rows = rows.child(setting_block(note(Text::EmptyLevel.get(locale), cx)));
         }
-        div().w_full().child(rows)
+        if inline {
+            rule_list_viewport("inline-children", rows, &self.child_list_scroll, px(200.))
+        } else {
+            rule_list_viewport("custom-rule-list", rows, &self.item_list_scroll, px(240.))
+        }
     }
 
     fn select_item(
@@ -881,19 +879,19 @@ impl StudioView {
         } else {
             None
         };
-        content.child(disclosure_group(
+        let section = disclosure_group(
             "item-advanced",
             t(Text::AdvancedSettings),
             Some(t(Text::AdvancedSettingsDesc).into()),
             None,
-            advanced,
             |studio, _, _, cx| {
                 studio.item_advanced = !studio.item_advanced;
                 cx.notify();
             },
             adv_body,
             cx,
-        ))
+        );
+        content.child(self.search_section(SearchTarget::ItemsAdvanced, section))
     }
 
     fn submenu_editor(&self, rule: &MenuItemRule, cx: &Context<Self>) -> Div {
@@ -906,22 +904,27 @@ impl StudioView {
             (RuleKind::SubMenu, Text::AddChildSubmenu),
             (RuleKind::Separator, Text::AddChildSeparator),
         ];
-        let buttons = div().flex().flex_wrap().gap(px(4.)).children(
-            additions
-                .into_iter()
-                .enumerate()
-                .map(|(index, (kind, label))| {
-                    let path = path.clone();
-                    Button::new(("add-menu-child", index))
-                        .small()
-                        .ghost()
-                        .icon(IconName::Plus)
-                        .label(label.get(locale))
-                        .on_click(cx.listener(move |studio, _, _, cx| {
-                            studio.add_item(&path, kind, cx)
-                        }))
-                }),
-        );
+        let buttons =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(
+                    additions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (kind, label))| {
+                            let path = path.clone();
+                            Button::new(("add-menu-child", index))
+                                .small()
+                                .ghost()
+                                .icon(IconName::Plus)
+                                .label(label.get(locale))
+                                .on_click(cx.listener(move |studio, _, _, cx| {
+                                    studio.add_item(&path, kind, cx)
+                                }))
+                        }),
+                );
         setting_group_with_header(
             Text::SubmenuContents.get(locale),
             None,
@@ -1027,41 +1030,47 @@ impl StudioView {
                     div()
                         .flex()
                         .gap_3()
-                        .child(div().flex_1().min_w_0().child(self.form_input(
-                            FieldSpec::new("item-subtitle", t(Text::Subtitle), subtitle)
-                                .placeholder(t(Text::SubtitleExample)),
-                            window,
-                            cx,
-                            move |studio, subtitle, cx| {
-                                studio.edit(cx, |settings| {
-                                    if let Some(subtitle) = optional(subtitle) {
-                                        settings.subtitles.insert(id.clone(), subtitle);
-                                    } else {
-                                        settings.subtitles.remove(&id);
-                                    }
-                                })
-                            },
-                        )))
-                        .child(div().flex_1().min_w_0().child(self.form_input(
-                            FieldSpec::new(
-                                "item-icon-key",
-                                t(Text::IconKey),
-                                rule.icon.as_deref().unwrap_or_default(),
-                            )
-                            .placeholder(t(Text::IconKeyExample)),
-                            window,
-                            cx,
-                            |studio, icon, cx| {
-                                studio.change_item(cx, |rule| rule.icon = optional(icon))
-                            },
-                        ))),
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                self.form_input(
+                                    FieldSpec::new("item-subtitle", t(Text::Subtitle), subtitle)
+                                        .placeholder(t(Text::SubtitleExample)),
+                                    window,
+                                    cx,
+                                    move |studio, subtitle, cx| {
+                                        studio.edit(cx, |settings| {
+                                            if let Some(subtitle) = optional(subtitle) {
+                                                settings.subtitles.insert(id.clone(), subtitle);
+                                            } else {
+                                                settings.subtitles.remove(&id);
+                                            }
+                                        })
+                                    },
+                                ),
+                            ),
+                        )
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                self.form_input(
+                                    FieldSpec::new(
+                                        "item-icon-key",
+                                        t(Text::IconKey),
+                                        rule.icon.as_deref().unwrap_or_default(),
+                                    )
+                                    .placeholder(t(Text::IconKeyExample)),
+                                    window,
+                                    cx,
+                                    |studio, icon, cx| {
+                                        studio.change_item(cx, |rule| rule.icon = optional(icon))
+                                    },
+                                ),
+                            ),
+                        ),
                 )
                 .into_any_element(),
             );
         }
-        rows.push(
-            setting_block(self.match_editor(&rule.condition, window, cx)).into_any_element(),
-        );
+        rows.push(setting_block(self.match_editor(&rule.condition, window, cx)).into_any_element());
         if let Some(ItemAction::Launch {
             working_dir,
             hidden,
@@ -1202,37 +1211,46 @@ impl StudioView {
                 div()
                     .flex()
                     .gap_3()
-                    .child(div().flex_1().min_w_0().child(self.form_input(
-                        FieldSpec::new(
-                            "item-extensions",
-                            t(Text::Extensions),
-                            condition.extensions.join(", "),
-                        )
-                        .placeholder("rs, toml, txt"),
-                        window,
-                        cx,
-                        |studio, value, cx| {
-                            studio.change_condition(cx, |condition| {
-                                condition.extensions = value
-                                    .split([',', '，', ' ', '\t'])
-                                    .filter(|ext| !ext.is_empty())
-                                    .map(str::to_owned)
-                                    .collect();
-                            })
-                        },
-                    )))
-                    .child(div().flex_1().min_w_0().child(self.form_input(
-                        FieldSpec::new("item-where", t(Text::WhereExpression), expression)
-                            .placeholder("sel.count > 0 && !key.ctrl"),
-                        window,
-                        cx,
-                        |studio, expression, cx| {
-                            studio.change_condition(cx, |condition| {
-                                let (shift, _) = split_shift(condition.where_expr.as_deref());
-                                condition.where_expr = join_shift(shift, &expression);
-                            })
-                        },
-                    ))),
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            self.form_input(
+                                FieldSpec::new(
+                                    "item-extensions",
+                                    t(Text::Extensions),
+                                    condition.extensions.join(", "),
+                                )
+                                .placeholder("rs, toml, txt"),
+                                window,
+                                cx,
+                                |studio, value, cx| {
+                                    studio.change_condition(cx, |condition| {
+                                        condition.extensions = value
+                                            .split([',', '，', ' ', '\t'])
+                                            .filter(|ext| !ext.is_empty())
+                                            .map(str::to_owned)
+                                            .collect();
+                                    })
+                                },
+                            ),
+                        ),
+                    )
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            self.form_input(
+                                FieldSpec::new("item-where", t(Text::WhereExpression), expression)
+                                    .placeholder("sel.count > 0 && !key.ctrl"),
+                                window,
+                                cx,
+                                |studio, expression, cx| {
+                                    studio.change_condition(cx, |condition| {
+                                        let (shift, _) =
+                                            split_shift(condition.where_expr.as_deref());
+                                        condition.where_expr = join_shift(shift, &expression);
+                                    })
+                                },
+                            ),
+                        ),
+                    ),
             )
             .child(
                 div()
@@ -1443,13 +1461,15 @@ impl StudioView {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(self.action_text(
-                                FieldSpec::new("action-script", t(Text::Script), script)
-                                    .placeholder(t(Text::ScriptPlaceholder)),
-                                true,
-                                window,
-                                cx,
-                            ))
+                            .child(
+                                self.action_text(
+                                    FieldSpec::new("action-script", t(Text::Script), script)
+                                        .placeholder(t(Text::ScriptPlaceholder)),
+                                    true,
+                                    window,
+                                    cx,
+                                ),
+                            )
                             .child(self.variable_chips("action-script", cx)),
                     )
                     .into_any_element(),
@@ -1482,17 +1502,19 @@ impl StudioView {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(self.action_text(
-                                FieldSpec::new(
-                                    "action-copy",
-                                    t(Text::ClipboardTemplate),
-                                    template,
-                                )
-                                .placeholder(t(Text::ClipboardTemplateExample)),
-                                true,
-                                window,
-                                cx,
-                            ))
+                            .child(
+                                self.action_text(
+                                    FieldSpec::new(
+                                        "action-copy",
+                                        t(Text::ClipboardTemplate),
+                                        template,
+                                    )
+                                    .placeholder(t(Text::ClipboardTemplateExample)),
+                                    true,
+                                    window,
+                                    cx,
+                                ),
+                            )
                             .child(self.variable_chips("action-copy", cx)),
                     )
                     .into_any_element(),
@@ -1505,13 +1527,15 @@ impl StudioView {
                             .flex()
                             .flex_col()
                             .gap_3()
-                            .child(self.action_text(
-                                FieldSpec::new("action-url", t(Text::Url), url)
-                                    .placeholder("https://…"),
-                                false,
-                                window,
-                                cx,
-                            ))
+                            .child(
+                                self.action_text(
+                                    FieldSpec::new("action-url", t(Text::Url), url)
+                                        .placeholder("https://…"),
+                                    false,
+                                    window,
+                                    cx,
+                                ),
+                            )
                             .child(self.variable_chips("action-url", cx)),
                     )
                     .into_any_element(),

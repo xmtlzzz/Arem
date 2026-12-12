@@ -157,181 +157,182 @@ impl StudioView {
         let palette = StudioPalette::new(cx);
 
         // 1. Visual Theme Preset Gallery
-        let preset_cards = div()
-            .flex()
-            .flex_wrap()
-            .gap(px(10.))
-            .children(
-                PRESETS
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, (preset, label))| {
-                        let active = theme.preset == preset;
-                        let sample = if preset == ThemePreset::Custom {
-                            parsed
-                        } else {
-                            ParsedTheme::new(
-                                &ThemeConfig::from_preset(preset),
-                                &Appearance::default(),
-                            )
-                        };
-                        div()
-                            .id(("theme-preset", index))
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.))
-                            .w(px(150.))
-                            .p(px(9.))
-                            .rounded(px(9.))
-                            .border_1()
-                            .border_color(if active {
-                                palette.accent
+        let preset_cards =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(10.))
+                .children(
+                    PRESETS
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (preset, label))| {
+                            let active = theme.preset == preset;
+                            let sample = if preset == ThemePreset::Custom {
+                                parsed
                             } else {
-                                palette.border
-                            })
-                            .bg(if active {
-                                palette.accent_soft
-                            } else {
-                                palette.surface_subtle
-                            })
-                            .cursor_pointer()
-                            .hover(move |style| style.border_color(palette.accent))
-                            .child(
-                                // Miniature Windows 11 context menu thumbnail
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(5.))
-                                    .p(px(7.))
-                                    .rounded(px(6.))
-                                    .bg(sample.surface)
-                                    .border_1()
-                                    .border_color(sample.border)
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .pb(px(4.))
-                                            .border_b_1()
-                                            .border_color(sample.border)
-                                            .child(
-                                                div()
-                                                    .size(px(6.))
-                                                    .rounded(px(2.))
-                                                    .bg(sample.muted.opacity(0.6)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .size(px(6.))
-                                                    .rounded(px(2.))
-                                                    .bg(sample.muted.opacity(0.45)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .size(px(6.))
-                                                    .rounded(px(2.))
-                                                    .bg(sample.muted.opacity(0.35)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .px(px(5.))
-                                            .py(px(3.))
-                                            .rounded(px(4.))
-                                            .bg(sample.hover)
-                                            .child(
-                                                div()
-                                                    .w(px(2.))
-                                                    .h(px(10.))
-                                                    .rounded_full()
-                                                    .bg(sample.accent),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(10.))
-                                                    .font_medium()
-                                                    .text_color(sample.text)
-                                                    .child("Aa"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .h(px(3.))
-                                                    .rounded_full()
-                                                    .bg(sample.text.opacity(0.35)),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(5.))
-                                            .px(px(5.))
-                                            .child(
-                                                div()
-                                                    .w(px(44.))
-                                                    .h(px(3.))
-                                                    .rounded_full()
-                                                    .bg(sample.muted.opacity(0.45)),
-                                            ),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_1()
-                                    .px(px(2.))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_semibold()
-                                            .text_color(if active {
-                                                palette.text
-                                            } else {
-                                                palette.muted
-                                            })
-                                            .truncate()
-                                            .child(t(label)),
-                                    )
-                                    .when(active, |row| {
-                                        row.child(
+                                ParsedTheme::new(
+                                    &ThemeConfig::from_preset(preset),
+                                    &Appearance::default(),
+                                )
+                            };
+                            div()
+                                .id(("theme-preset", index))
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.))
+                                .w(px(150.))
+                                .p(px(9.))
+                                .rounded(px(9.))
+                                .border_1()
+                                .border_color(if active {
+                                    palette.accent
+                                } else {
+                                    palette.border
+                                })
+                                .bg(if active {
+                                    palette.accent_soft
+                                } else {
+                                    palette.surface_subtle
+                                })
+                                .cursor_pointer()
+                                .hover(move |style| style.border_color(palette.accent))
+                                .child(
+                                    // Miniature Windows 11 context menu thumbnail
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.))
+                                        .p(px(7.))
+                                        .rounded(px(6.))
+                                        .bg(sample.surface)
+                                        .border_1()
+                                        .border_color(sample.border)
+                                        .child(
                                             div()
-                                                .size(px(15.))
-                                                .rounded_full()
-                                                .bg(palette.accent)
                                                 .flex()
                                                 .items_center()
-                                                .justify_center()
-                                                .flex_shrink_0()
+                                                .gap(px(5.))
+                                                .pb(px(4.))
+                                                .border_b_1()
+                                                .border_color(sample.border)
                                                 .child(
-                                                    Icon::new(IconName::Check)
-                                                        .size(px(10.))
-                                                        .text_color(white()),
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded(px(2.))
+                                                        .bg(sample.muted.opacity(0.6)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded(px(2.))
+                                                        .bg(sample.muted.opacity(0.45)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .size(px(6.))
+                                                        .rounded(px(2.))
+                                                        .bg(sample.muted.opacity(0.35)),
                                                 ),
                                         )
-                                    }),
-                            )
-                            .on_click(cx.listener(move |studio, _, _, cx| {
-                                studio.edit(cx, |settings| {
-                                    if preset == ThemePreset::Custom {
-                                        settings.core.theme.preset = preset;
-                                    } else {
-                                        settings.core.theme = ThemeConfig::from_preset(preset);
-                                        settings.appearance = Appearance::default();
-                                    }
-                                });
-                                studio.clear_fields();
-                                studio.theme_controls = ThemeControls::default();
-                            }))
-                    }),
-            );
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .px(px(5.))
+                                                .py(px(3.))
+                                                .rounded(px(4.))
+                                                .bg(sample.hover)
+                                                .child(
+                                                    div()
+                                                        .w(px(2.))
+                                                        .h(px(10.))
+                                                        .rounded_full()
+                                                        .bg(sample.accent),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.))
+                                                        .font_medium()
+                                                        .text_color(sample.text)
+                                                        .child("Aa"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .h(px(3.))
+                                                        .rounded_full()
+                                                        .bg(sample.text.opacity(0.35)),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap(px(5.))
+                                                .px(px(5.))
+                                                .child(
+                                                    div()
+                                                        .w(px(44.))
+                                                        .h(px(3.))
+                                                        .rounded_full()
+                                                        .bg(sample.muted.opacity(0.45)),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .gap_1()
+                                        .px(px(2.))
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(if active {
+                                                    palette.text
+                                                } else {
+                                                    palette.muted
+                                                })
+                                                .truncate()
+                                                .child(t(label)),
+                                        )
+                                        .when(active, |row| {
+                                            row.child(
+                                                div()
+                                                    .size(px(15.))
+                                                    .rounded_full()
+                                                    .bg(palette.accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .flex_shrink_0()
+                                                    .child(
+                                                        Icon::new(IconName::Check)
+                                                            .size(px(10.))
+                                                            .text_color(white()),
+                                                    ),
+                                            )
+                                        }),
+                                )
+                                .on_click(cx.listener(move |studio, _, _, cx| {
+                                    studio.edit(cx, |settings| {
+                                        if preset == ThemePreset::Custom {
+                                            settings.core.theme.preset = preset;
+                                        } else {
+                                            settings.core.theme = ThemeConfig::from_preset(preset);
+                                            settings.appearance = Appearance::default();
+                                        }
+                                    });
+                                    studio.clear_fields();
+                                    studio.theme_controls = ThemeControls::default();
+                                }))
+                        }),
+                );
 
         let presets = setting_group(
             t(Text::ThemePresets),
@@ -402,34 +403,33 @@ impl StudioView {
         );
 
         // 3. Menu Colors with live preview swatches
-        let swatches =
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(8.))
-                .children(ACCENTS.into_iter().enumerate().map(|(index, (hex, name))| {
-                    let active = theme.accent.eq_ignore_ascii_case(hex);
-                    let name = t(name);
-                    div()
-                        .id(("accent-swatch", index))
-                        .size(px(22.))
-                        .rounded_full()
-                        .cursor_pointer()
-                        .border_2()
-                        .border_color(if active { palette.text } else { palette.border })
-                        .bg(parse_hex(hex).unwrap_or(palette.accent))
-                        .hover(move |style| style.border_color(palette.text))
-                        .tooltip(move |window, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx)
-                        })
-                        .on_click(cx.listener(move |studio, _, _, cx| {
-                            studio.edit(cx, |settings| {
-                                Color::Accent.write(&mut settings.core.theme, hex.into())
-                            });
-                            studio.fields.remove("color-accent");
-                        }))
-                }));
+        let swatches = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(8.))
+            .children(ACCENTS.into_iter().enumerate().map(|(index, (hex, name))| {
+                let active = theme.accent.eq_ignore_ascii_case(hex);
+                let name = t(name);
+                div()
+                    .id(("accent-swatch", index))
+                    .size(px(22.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .border_2()
+                    .border_color(if active { palette.text } else { palette.border })
+                    .bg(parse_hex(hex).unwrap_or(palette.accent))
+                    .hover(move |style| style.border_color(palette.text))
+                    .tooltip(move |window, cx| {
+                        gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx)
+                    })
+                    .on_click(cx.listener(move |studio, _, _, cx| {
+                        studio.edit(cx, |settings| {
+                            Color::Accent.write(&mut settings.core.theme, hex.into())
+                        });
+                        studio.fields.remove("color-accent");
+                    }))
+            }));
 
         let accent_row = setting_row(t(Text::QuickAccents), None, swatches, cx);
 
@@ -452,9 +452,7 @@ impl StudioView {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when_some(parsed_color, |box_el, swatch_color| {
-                        box_el.bg(swatch_color)
-                    })
+                    .when_some(parsed_color, |box_el, swatch_color| box_el.bg(swatch_color))
                     .when(parsed_color.is_none(), |box_el| {
                         box_el
                             .bg(palette.surface_subtle)
@@ -468,24 +466,18 @@ impl StudioView {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap_2()
-                            .child(swatch)
-                            .child(div().flex_1().min_w_0().child(self.form_input(
-                                FieldSpec::new(key, t(label), value)
-                                    .placeholder("#RRGGBB / #RRGGBBAA"),
-                                window,
-                                cx,
-                                move |studio, value, cx| {
-                                    studio.edit(cx, |settings| {
-                                        color.write(&mut settings.core.theme, value)
-                                    })
-                                },
-                            ))),
-                    )
+                    .child(div().flex().items_end().gap_2().child(swatch).child(
+                        div().flex_1().min_w_0().child(self.form_input(
+                            FieldSpec::new(key, t(label), value).placeholder("#RRGGBB / #RRGGBBAA"),
+                            window,
+                            cx,
+                            move |studio, value, cx| {
+                                studio.edit(cx, |settings| {
+                                    color.write(&mut settings.core.theme, value)
+                                })
+                            },
+                        )),
+                    ))
                     .when(parsed_color.is_none(), |field| {
                         field.child(
                             div()
@@ -552,10 +544,10 @@ impl StudioView {
             .flex()
             .flex_col()
             .gap_5()
-            .child(presets)
-            .child(material)
-            .child(colors)
-            .child(behavior)
+            .child(self.search_section(SearchTarget::ThemePresets, presets))
+            .child(self.search_section(SearchTarget::ThemeMaterial, material))
+            .child(self.search_section(SearchTarget::ThemeColors, colors))
+            .child(self.search_section(SearchTarget::ThemeBehavior, behavior))
     }
 
     fn theme_metric(

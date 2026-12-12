@@ -19,7 +19,7 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, ScrollableMask};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -250,6 +250,7 @@ pub(crate) struct StudioView {
     tab: Tab,
     search_input: Entity<InputState>,
     search_query: String,
+    search_jump: Option<(SearchTarget, ScrollAnchor)>,
     _search_sub: Subscription,
     preview_override: Option<bool>,
     quick_templates_open: bool,
@@ -263,6 +264,8 @@ pub(crate) struct StudioView {
     item_advanced: bool,
     item_browsing: bool,
     item_list_scroll: ScrollHandle,
+    child_list_scroll: ScrollHandle,
+    native_list_scroll: ScrollHandle,
     editor_scroll: ScrollHandle,
     preview_context: PreviewContext,
     preview: Entity<ContextMenuSurface>,
@@ -300,16 +303,14 @@ impl StudioView {
             )
         });
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(Text::SearchSettingsPlaceholder.get(locale))
+            InputState::new(window, cx).placeholder(Text::SearchSettingsPlaceholder.get(locale))
         });
-        let search_sub =
-            cx.subscribe_in(&search_input, window, |studio, input, event, _, cx| {
-                if let InputEvent::Change = event {
-                    studio.search_query = input.read(cx).value().to_string();
-                    cx.notify();
-                }
-            });
+        let search_sub = cx.subscribe_in(&search_input, window, |studio, input, event, _, cx| {
+            if let InputEvent::Change = event {
+                studio.search_query = input.read(cx).value().to_string();
+                cx.notify();
+            }
+        });
         let observer = cx.observe_in(&state, window, |view, state, window, cx| {
             let data = state.read(cx);
             let generation = data.generation;
@@ -323,6 +324,8 @@ impl StudioView {
                 view.clear_fields();
                 view.item_advanced = false;
                 view.item_list_scroll.scroll_to_item(0);
+                view.child_list_scroll.scroll_to_item(0);
+                view.native_list_scroll.scroll_to_item(0);
                 view.theme_controls = ThemeControls::default();
             }
             let captured = view.inspector.receive();
@@ -348,6 +351,7 @@ impl StudioView {
             tab: Tab::Items,
             search_input,
             search_query: String::new(),
+            search_jump: None,
             _search_sub: search_sub,
             preview_override: None,
             quick_templates_open: false,
@@ -361,6 +365,8 @@ impl StudioView {
             item_advanced: false,
             item_browsing: false,
             item_list_scroll: ScrollHandle::new(),
+            child_list_scroll: ScrollHandle::new(),
+            native_list_scroll: ScrollHandle::new(),
             editor_scroll: ScrollHandle::new(),
             preview_context: PreviewContext::File,
             preview,
@@ -395,15 +401,18 @@ impl StudioView {
         }
     }
 
-    fn preview_visible(&self) -> bool {
-        self.inspecting() || self.preview_override.unwrap_or(self.tab != Tab::System)
+    fn preview_visible(&self, window: &Window) -> bool {
+        self.inspecting()
+            || self
+                .preview_override
+                .unwrap_or(self.tab != Tab::System && window.viewport_size().width >= px(1100.))
     }
 
-    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+    fn toggle_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
         if self.inspecting() {
             return;
         }
-        let next = !self.preview_visible();
+        let next = !self.preview_visible(window);
         self.preview_override = Some(next);
         cx.notify();
     }
@@ -430,7 +439,12 @@ impl StudioView {
         cx.notify();
     }
 
-    fn jump_to_search(&mut self, target: SearchTarget, window: &mut Window, cx: &mut Context<Self>) {
+    fn jump_to_search(
+        &mut self,
+        target: SearchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.switch_tab(target.tab(), window, cx);
         match target {
             SearchTarget::ItemsTemplates => self.quick_templates_open = true,
@@ -440,9 +454,30 @@ impl StudioView {
             SearchTarget::SystemImportToml => self.system.show_import = true,
             _ => {}
         }
+        self.editor_scroll.set_offset(point(px(0.), px(0.)));
+        let section = if target == SearchTarget::SystemBypass {
+            SearchTarget::SystemTaskbar
+        } else {
+            target
+        };
+        self.search_jump = Some((
+            section,
+            ScrollAnchor::for_handle(self.editor_scroll.clone()),
+        ));
         self.clear_search(window, cx);
         self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    fn search_section(&self, target: SearchTarget, section: Div) -> impl IntoElement + use<> {
+        let anchor = self
+            .search_jump
+            .as_ref()
+            .filter(|(pending, _)| *pending == target)
+            .map(|(_, anchor)| anchor.clone());
+        section
+            .id(("settings-section", target as usize))
+            .anchor_scroll(anchor)
     }
 
     fn clear_fields(&mut self) {
@@ -611,12 +646,11 @@ impl StudioView {
         form_field(key, label, Textarea::new(&field.input).aria_label(label))
     }
 
-    fn heading(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn heading(&self, preview_open: bool, cx: &Context<Self>) -> impl IntoElement {
         let palette = StudioPalette::new(cx);
         let data = self.state.read(cx);
         let locale = self.locale(cx);
         let dirty = data.draft != data.applied;
-        let preview_open = self.preview_visible();
         let preview_btn_style = ButtonCustomVariant::new(cx)
             .color(if preview_open {
                 palette.accent_soft
@@ -638,7 +672,11 @@ impl StudioView {
                 .icon(IconName::Save)
                 .label(Text::SaveConfig.get(locale))
                 .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, AppState::save)));
-            if dirty { btn.primary() } else { btn.secondary() }
+            if dirty {
+                btn.primary()
+            } else {
+                btn.secondary()
+            }
         };
 
         TitleBar::new()
@@ -693,7 +731,9 @@ impl StudioView {
                             .custom(preview_btn_style)
                             .icon(IconName::Columns2)
                             .tooltip(Text::TogglePreview.get(locale))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_preview(cx))),
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_preview(window, cx)),
+                            ),
                     )
                     .child(
                         chip("studio-locale", "中文 / EN", locale == UiLocale::EnUs, cx)
@@ -784,6 +824,7 @@ impl StudioView {
                     results = results.child(
                         div()
                             .id(entry.id)
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap(px(9.))
@@ -850,9 +891,9 @@ impl StudioView {
                     let (id, label, _, icon) = tab.metadata();
                     let active = self.tab == tab;
                     let trailing: Option<AnyElement> = match tab {
-                        Tab::Items => Some(
-                            count_pill(items_count.to_string(), active, cx).into_any_element(),
-                        ),
+                        Tab::Items => {
+                            Some(count_pill(items_count.to_string(), active, cx).into_any_element())
+                        }
                         Tab::Native => Some(
                             count_pill(native_count.to_string(), active, cx).into_any_element(),
                         ),
@@ -925,16 +966,13 @@ impl StudioView {
                                         gpui_kit::transparent_black()
                                     }),
                             )
-                            .child(
-                                Icon::new(icon)
-                                    .size(px(15.))
-                                    .flex_shrink_0()
-                                    .text_color(if active {
-                                        palette.accent
-                                    } else {
-                                        palette.muted
-                                    }),
-                            )
+                            .child(Icon::new(icon).size(px(15.)).flex_shrink_0().text_color(
+                                if active {
+                                    palette.accent
+                                } else {
+                                    palette.muted
+                                },
+                            ))
                             .child(
                                 div()
                                     .flex_1()
@@ -1195,7 +1233,7 @@ impl Render for StudioView {
         let viewport = window.viewport_size().width.as_f32();
         let rail_width = if viewport < 1120. { 202. } else { 228. };
         let preview_width = if viewport < 1160. { 348. } else { 392. };
-        let show_preview = self.preview_visible();
+        let show_preview = self.preview_visible(window);
         let (_, title, subtitle, _) = self.tab.metadata();
         let content = match self.tab {
             Tab::Items => self.items_tab(window, cx),
@@ -1204,6 +1242,11 @@ impl Render for StudioView {
             Tab::Theme => self.theme_tab(window, cx),
             Tab::System => self.system_tab(window, cx),
         };
+        // Wait for the newly opened section to be laid out before scrolling.
+        if let Some((_, anchor)) = self.search_jump.take() {
+            anchor.scroll_to(window, cx);
+            window.request_animation_frame();
+        }
         let status = self.state.read(cx).status.as_ref().map(|status| {
             let alert = if status.error {
                 Alert::error("studio-status", status.text.get(locale))
@@ -1248,7 +1291,7 @@ impl Render for StudioView {
             .font_family("Segoe UI")
             .text_color(palette.text)
             .bg(palette.base)
-            .child(self.heading(cx))
+            .child(self.heading(show_preview, cx))
             .child(div().h(px(1.)).bg(palette.border))
             .when_some(status, |root, alert| {
                 root.child(
@@ -1271,50 +1314,79 @@ impl Render for StudioView {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.editor_scroll)
-                            .vertical_scrollbar(&self.editor_scroll)
+                            .relative()
                             .child(
                                 div()
-                                    .w_full()
-                                    .max_w(px(900.))
-                                    .mx_auto()
-                                    .px_7()
-                                    .pt_6()
-                                    .pb_8()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_5()
+                                    .id("editor-content")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.editor_scroll)
                                     .child(
                                         div()
+                                            .w_full()
+                                            .max_w(px(900.))
+                                            .mx_auto()
+                                            .px(px(if viewport < 1160. { 16. } else { 28. }))
+                                            .pt_6()
+                                            .pb_8()
                                             .flex()
                                             .flex_col()
-                                            .gap(px(4.))
-                                            .pb_3()
-                                            .border_b_1()
-                                            .border_color(palette.divider)
+                                            .gap_5()
                                             .child(
                                                 div()
-                                                    .text_size(px(22.))
-                                                    .font_semibold()
-                                                    .text_color(palette.text)
-                                                    .child(title.get(locale)),
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.))
+                                                    .pb_3()
+                                                    .border_b_1()
+                                                    .border_color(palette.divider)
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(22.))
+                                                            .font_semibold()
+                                                            .text_color(palette.text)
+                                                            .child(title.get(locale)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(palette.muted)
+                                                            .child(subtitle.get(locale)),
+                                                    ),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(palette.muted)
-                                                    .child(subtitle.get(locale)),
-                                            ),
-                                    )
-                                    .child(content),
-                            ),
+                                            .child(content),
+                                    ),
+                            )
+                            .vertical_scrollbar(&self.editor_scroll),
                     )
                     .when(show_preview, |row| {
                         row.child(self.preview_panel(preview_width, cx))
                     }),
             )
     }
+}
+
+// Keep the mask and thumb stationary while rows move. The mask consumes the
+// wheel only when this list can scroll, leaving the editor to handle its edges.
+fn rule_list_viewport(
+    id: &'static str,
+    rows: Div,
+    handle: &ScrollHandle,
+    height: Pixels,
+) -> impl IntoElement + use<> {
+    div()
+        .id(id)
+        .relative()
+        .flex_shrink_0()
+        .child(
+            rows.id("rows")
+                .max_h(height)
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .pr_2(),
+        )
+        .child(ScrollableMask::new(Axis::Vertical, handle))
+        .vertical_scrollbar(handle)
 }
 
 struct FieldSpec<'a> {

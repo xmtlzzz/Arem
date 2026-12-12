@@ -217,10 +217,11 @@ impl StudioView {
                         .label(t(Text::RestoreQuickActions))
                         .on_click(cx.listener(|studio, _, _, cx| {
                             studio.edit(cx, |settings| {
-                                settings.core.quick_actions = arem_core::default_nilesoft_config_for(
-                                    settings.core.behavior.locale,
-                                )
-                                .quick_actions;
+                                settings.core.quick_actions =
+                                    arem_core::default_nilesoft_config_for(
+                                        settings.core.behavior.locale,
+                                    )
+                                    .quick_actions;
                             })
                         })),
                 )
@@ -241,16 +242,8 @@ impl StudioView {
             .and_then(|index| config.native_rules.get(index))
             .cloned();
         let count = config.native_rules.len();
-        let mut list = div()
-            .id("native-rule-list")
-            .max_h(px(252.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col();
+        let mut list = div().flex().flex_col();
         for (index, rule) in config.native_rules.iter().enumerate() {
-            if index > 0 {
-                list = list.child(div().w_full().h(px(1.)).bg(palette.divider));
-            }
             let active = self.selected_native == Some(index);
             let mut title = rule
                 .title
@@ -278,6 +271,10 @@ impl StudioView {
                     .pl(px(8.))
                     .pr(px(12.))
                     .h(px(40.))
+                    .flex_shrink_0()
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(palette.divider)
+                    })
                     .bg(if active {
                         palette.accent_soft.opacity(0.6)
                     } else {
@@ -300,9 +297,11 @@ impl StudioView {
                             .items_center()
                             .gap(px(10.))
                             .cursor_pointer()
-                            .on_click(cx.listener(move |studio, _, _, cx| {
-                                studio.select_native(index, cx)
-                            }))
+                            .on_click(
+                                cx.listener(move |studio, _, _, cx| {
+                                    studio.select_native(index, cx)
+                                }),
+                            )
                             .child(
                                 div()
                                     .w(px(3.))
@@ -400,7 +399,8 @@ impl StudioView {
                     cx,
                 )
                 .into_any_element(),
-                list.into_any_element(),
+                rule_list_viewport("native-rule-list", list, &self.native_list_scroll, px(240.))
+                    .into_any_element(),
             ],
             cx,
         );
@@ -484,7 +484,12 @@ impl StudioView {
             cx,
         );
 
-        let mut content = div().flex().flex_col().gap_5().child(quick).child(rules);
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(self.search_section(SearchTarget::NativeQuickActions, quick))
+            .child(self.search_section(SearchTarget::NativeRules, rules));
         if let Some(rule) = selected {
             content = content.child(self.native_detail(&rule, window, cx));
         }

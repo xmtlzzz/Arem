@@ -1,12 +1,12 @@
 use arem_core::UiLocale;
 use gpui_kit::assets::IconName;
 
-use crate::i18n::Text;
 use super::Tab;
+use crate::i18n::Text;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SearchTarget {
-    Tab(Tab),
+    ItemsStructure,
     ItemsTemplates,
     ItemsAdvanced,
     NativeQuickActions,
@@ -28,14 +28,13 @@ pub(super) enum SearchTarget {
 impl SearchTarget {
     pub(super) fn tab(self) -> Tab {
         match self {
-            Self::Tab(tab) => tab,
+            Self::ItemsStructure => Tab::Items,
             Self::ItemsTemplates | Self::ItemsAdvanced => Tab::Items,
             Self::NativeQuickActions | Self::NativeRules => Tab::Native,
             Self::InspectorCapture => Tab::Inspect,
-            Self::ThemePresets
-            | Self::ThemeMaterial
-            | Self::ThemeColors
-            | Self::ThemeBehavior => Tab::Theme,
+            Self::ThemePresets | Self::ThemeMaterial | Self::ThemeColors | Self::ThemeBehavior => {
+                Tab::Theme
+            }
             Self::SystemIntegration
             | Self::SystemTaskbar
             | Self::SystemBypass
@@ -69,7 +68,7 @@ const ENTRIES: &[SearchEntry] = &[
     },
     SearchEntry {
         id: "search-items-structure",
-        target: SearchTarget::Tab(Tab::Items),
+        target: SearchTarget::ItemsStructure,
         title: Text::MenuStructure,
         tab_label: Text::ItemsTab,
         icon: IconName::ListTree,
@@ -256,7 +255,11 @@ mod tests {
     #[test]
     fn matches_bilingual_keywords_and_multi_token_queries() {
         let acrylic = search_settings("acrylic");
-        assert!(acrylic.iter().any(|e| e.target == SearchTarget::ThemeMaterial));
+        assert!(
+            acrylic
+                .iter()
+                .any(|e| e.target == SearchTarget::ThemeMaterial)
+        );
 
         let zh_acrylic = search_settings("亚克力 圆角");
         assert!(
@@ -266,7 +269,11 @@ mod tests {
         );
 
         let taskbar = search_settings("任务栏");
-        assert!(taskbar.iter().any(|e| e.target == SearchTarget::SystemTaskbar));
+        assert!(
+            taskbar
+                .iter()
+                .any(|e| e.target == SearchTarget::SystemTaskbar)
+        );
 
         let toml = search_settings("import toml");
         assert!(

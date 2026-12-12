@@ -9,8 +9,8 @@ use gpui_kit::component::{Icon, Sizable, StyledExt, Theme};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use crate::i18n::Text;
 use super::StudioView;
+use crate::i18n::Text;
 
 #[derive(Clone, Copy)]
 pub(super) struct StudioPalette {
@@ -54,7 +54,7 @@ impl StudioPalette {
                 divider: rgb(0x232328).into(),
                 text: rgb(0xf4f4f6).into(),
                 muted: rgb(0x9c9ca8).into(),
-                subtle: rgb(0x71717d).into(),
+                subtle: rgb(0x93939f).into(),
                 accent,
                 accent_soft: accent.opacity(0.14),
                 success: rgb(0x34d399).into(),
@@ -77,11 +77,11 @@ impl StudioPalette {
                 divider: rgb(0xecedf2).into(),
                 text: rgb(0x18181b).into(),
                 muted: rgb(0x5c606d).into(),
-                subtle: rgb(0x888d9b).into(),
+                subtle: rgb(0x686e7d).into(),
                 accent,
                 accent_soft: accent.opacity(0.10),
-                success: rgb(0x059669).into(),
-                warning: rgb(0xd97706).into(),
+                success: rgb(0x047857).into(),
+                warning: rgb(0x995208).into(),
                 danger: rgb(0xdc2626).into(),
             }
         }
@@ -140,7 +140,11 @@ pub(super) fn count_pill(label: impl Into<SharedString>, active: bool, cx: &App)
         } else {
             palette.surface_subtle
         })
-        .text_color(if active { palette.accent } else { palette.subtle })
+        .text_color(if active {
+            palette.accent
+        } else {
+            palette.subtle
+        })
         .child(label.into())
 }
 
@@ -194,13 +198,14 @@ fn setting_group_inner(
     let mut header = div()
         .flex()
         .items_end()
+        .flex_wrap()
         .justify_between()
         .gap_3()
         .px(px(2.))
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(120.))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -216,7 +221,14 @@ fn setting_group_inner(
                 }),
         );
     if let Some(right) = header_right {
-        header = header.child(div().flex_shrink_0().flex().items_center().gap_2().child(right));
+        header = header.child(
+            div()
+                .max_w_full()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(right),
+        );
     }
 
     let mut container = div()
@@ -262,11 +274,13 @@ pub(super) fn setting_row(
         .flex()
         .items_center()
         .justify_between()
-        .gap_4()
+        .flex_wrap()
+        .gap_x_4()
+        .gap_y_2()
         .child(
             div()
                 .flex_1()
-                .min_w_0()
+                .min_w(px(120.))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -283,7 +297,7 @@ pub(super) fn setting_row(
         )
         .child(
             div()
-                .flex_shrink_0()
+                .max_w_full()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -334,11 +348,7 @@ pub(super) fn segmented_control<T: Copy + PartialEq + 'static>(
                         palette.raised
                     })
                     .border_1()
-                    .border_color(if palette.is_dark {
-                        palette.border
-                    } else {
-                        palette.border
-                    })
+                    .border_color(palette.border)
                     .text_color(palette.text)
                     .font_semibold()
                 })
@@ -346,14 +356,11 @@ pub(super) fn segmented_control<T: Copy + PartialEq + 'static>(
                     pill.border_1()
                         .border_color(gpui_kit::transparent_black())
                         .text_color(palette.muted)
-                        .hover(move |s| {
-                            s.text_color(palette.text)
-                                .bg(palette.hover.opacity(0.65))
-                        })
+                        .hover(move |s| s.text_color(palette.text).bg(palette.hover.opacity(0.65)))
                 })
-                .on_click(cx.listener(move |studio, _, window, cx| {
-                    change(studio, value, window, cx)
-                }))
+                .on_click(
+                    cx.listener(move |studio, _, window, cx| change(studio, value, window, cx)),
+                )
                 .child(label)
         }))
 }
@@ -364,12 +371,12 @@ pub(super) fn disclosure_group(
     title: impl Into<SharedString>,
     description: Option<SharedString>,
     summary: Option<SharedString>,
-    open: bool,
     on_toggle: impl Fn(&mut StudioView, &ClickEvent, &mut Window, &mut Context<StudioView>) + 'static,
     body: Option<AnyElement>,
     cx: &Context<StudioView>,
 ) -> Div {
     let palette = StudioPalette::new(cx);
+    let open = body.is_some();
     let chevron = if open {
         IconName::ChevronDown
     } else {
@@ -419,9 +426,7 @@ pub(super) fn disclosure_group(
                         }),
                 ),
         )
-        .when_some(summary, |row, text| {
-            row.child(count_pill(text, open, cx))
-        });
+        .when_some(summary, |row, text| row.child(count_pill(text, open, cx)));
 
     div()
         .w_full()
@@ -433,11 +438,9 @@ pub(super) fn disclosure_group(
         .border_color(palette.border)
         .overflow_hidden()
         .child(header)
-        .when(open, |card| {
-            card.when_some(body, |card, content| {
-                card.child(div().w_full().h(px(1.)).bg(palette.divider))
-                    .child(content)
-            })
+        .when_some(body, |card, content| {
+            card.child(div().w_full().h(px(1.)).bg(palette.divider))
+                .child(content)
         })
 }
 

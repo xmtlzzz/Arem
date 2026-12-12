@@ -556,7 +556,6 @@ impl StudioView {
             t(Text::AdvancedDiagnostics),
             Some(t(Text::AdvancedDiagnosticsDesc).into()),
             Some(excluded_count.to_string().into()),
-            diag_open,
             |studio, _, _, cx| {
                 studio.system.show_diagnostics = !studio.system.show_diagnostics;
                 cx.notify();
@@ -576,7 +575,6 @@ impl StudioView {
             t(Text::Modules),
             Some(t(Text::ModuleHint).into()),
             Some(format!("{enabled_modules}/{total_modules}").into()),
-            modules_open,
             |studio, _, _, cx| {
                 studio.system.show_modules = !studio.system.show_modules;
                 cx.notify();
@@ -638,9 +636,9 @@ impl StudioView {
                                         .small()
                                         .primary()
                                         .label(t(Text::ApplyToDraft))
-                                        .on_click(cx.listener(|studio, _, _, cx| {
-                                            studio.import_toml(cx)
-                                        })),
+                                        .on_click(
+                                            cx.listener(|studio, _, _, cx| studio.import_toml(cx)),
+                                        ),
                                 ),
                         ),
                 )
@@ -654,7 +652,6 @@ impl StudioView {
             t(Text::ImportToml),
             Some(t(Text::ImportTomlDesc).into()),
             None,
-            import_open,
             move |studio, _, _, cx| {
                 studio.system.show_import = !import_open;
                 if !studio.system.show_import {
@@ -670,12 +667,12 @@ impl StudioView {
             .flex()
             .flex_col()
             .gap_5()
-            .child(integration)
-            .child(taskbar_and_bypass)
-            .child(config)
-            .child(diagnostics_disclosure)
-            .child(modules_disclosure)
-            .child(import_disclosure)
+            .child(self.search_section(SearchTarget::SystemIntegration, integration))
+            .child(self.search_section(SearchTarget::SystemTaskbar, taskbar_and_bypass))
+            .child(self.search_section(SearchTarget::SystemConfig, config))
+            .child(self.search_section(SearchTarget::SystemDiagnostics, diagnostics_disclosure))
+            .child(self.search_section(SearchTarget::SystemModules, modules_disclosure))
+            .child(self.search_section(SearchTarget::SystemImportToml, import_disclosure))
     }
 
     fn module_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -790,8 +787,8 @@ impl StudioView {
                                 .small()
                                 .secondary()
                                 .label(t(Text::CreateBatchExample))
-                                .on_click(cx.listener(
-                                    |view, _, _, cx| match MenuModule::create_example(
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    match MenuModule::create_example(
                                         default_config_path().parent().unwrap(),
                                     ) {
                                         Ok(module) => {
@@ -804,8 +801,8 @@ impl StudioView {
                                             true,
                                             cx,
                                         ),
-                                    },
-                                )),
+                                    }
+                                })),
                         )
                         .child(
                             Button::new("refresh-modules")
