@@ -582,7 +582,10 @@ fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Opti
     if !matches {
         return None;
     }
-    let modifiers = modifier_key_state();
+    // Explorer may spend hundreds of milliseconds building the menu after
+    // Shift+F10 or Shift+right-click. Preserve its original extended request.
+    let mut modifiers = modifier_key_state();
+    modifiers.shift |= snapshot.extended_verbs;
     if modifiers.win || (modifiers.ctrl && modifiers.shift) {
         return None;
     }
@@ -593,11 +596,21 @@ fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Opti
     // Avoid initializing third-party submenus or reading icons when the
     // resident app is paused, unreachable or saturated.
     let probe = Instant::now();
+    let window_class = owner_class(owner);
+    let ping = IpcRequest::Ping {
+        popup: Some(arem_core::ipc::PopupProbe {
+            window_class: window_class.clone(),
+            shift_down: modifiers.shift,
+            ctrl_down: modifiers.ctrl,
+            alt_down: modifiers.alt,
+            win_down: modifiers.win,
+        }),
+    };
     let Ok(IpcResponse::Pong {
         enabled: true,
         lazy_submenus,
         ..
-    }) = PipeClient::request(PIPE_NAME, &IpcRequest::Ping, 60)
+    }) = PipeClient::request(PIPE_NAME, &ping, 60)
     else {
         return None;
     };
@@ -608,7 +621,6 @@ fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Opti
         return None;
     }
     let request_id = next_request_id();
-    let window_class = owner_class(owner);
     capture.explorer_view = source_view(owner, x, y);
     capture.probe_us = probe_us;
     capture.nilesoft_loaded = nilesoft_loaded();

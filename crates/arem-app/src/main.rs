@@ -316,6 +316,7 @@ impl Drop for AppState {
 }
 
 enum UiEvent {
+    PrepareGraphics,
     OpenStudio,
     Reload(mpsc::SyncSender<IpcResponse>),
     Show(MenuContext, PopupReply),
@@ -326,6 +327,7 @@ enum UiEvent {
 
 #[derive(Clone)]
 struct UiSender {
+    graphics: Arc<std::sync::Once>,
     sender: mpsc::Sender<UiEvent>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
@@ -353,6 +355,7 @@ fn start_services(
 ) -> (mpsc::Receiver<UiEvent>, Vec<(Text, String)>) {
     let (sender, receiver) = mpsc::channel();
     let bridge = UiSender {
+        graphics: Arc::default(),
         sender,
         waker: Arc::default(),
     };
@@ -449,12 +452,44 @@ fn handle_ipc(
     // A waiting popup must never hold the policy lock across UI dispatch.
     let policy = || policy.lock().unwrap_or_else(PoisonError::into_inner);
     match request {
-        IpcRequest::Ping => {
+        IpcRequest::MenuTimings => {
+            let locale = policy().behavior.locale;
+            IpcResponse::MenuTimings {
+                rows: diagnostics::summary(locale),
+            }
+        }
+        IpcRequest::Ping { popup } => {
             let active = policy();
+            let lazy_submenus = active.lazy_submenus;
+            let enabled =
+                active.enabled && !stopping.load(Ordering::Acquire) && !diagnostics::cooling_down();
+            let popup = popup.filter(|_| enabled);
+            let prepare = popup.is_some();
+            let reason = popup.and_then(|probe| {
+                active.fallback(&MenuContext {
+                    window_class: probe.window_class,
+                    source_process: "explorer.exe".into(),
+                    shift_down: probe.shift_down,
+                    ctrl_down: probe.ctrl_down,
+                    alt_down: probe.alt_down,
+                    win_down: probe.win_down,
+                    ..Default::default()
+                })
+            });
+            drop(active);
+            if let Some(reason) = reason {
+                diagnostics::record_bypass(reason);
+            } else if prepare {
+                // Let the main thread start GPUI while Explorer collects menu
+                // rows. Never wait for the GPU or create a window on a probe.
+                bridge.graphics.call_once(|| {
+                    bridge.send(UiEvent::PrepareGraphics);
+                });
+            }
             IpcResponse::Pong {
-                lazy_submenus: active.lazy_submenus,
+                lazy_submenus,
                 version: env!("CARGO_PKG_VERSION").into(),
-                enabled: active.enabled && !diagnostics::cooling_down(),
+                enabled: enabled && reason.is_none(),
             }
         }
         IpcRequest::OpenStudio => {
@@ -529,6 +564,7 @@ fn wait_for_ui(
 
 fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool {
     match event {
+        UiEvent::PrepareGraphics => {}
         UiEvent::OpenStudio | UiEvent::Tray(TrayEvent::OpenStudio) => open_studio(state, false, cx),
         UiEvent::Reload(sender) => {
             reload_config(state, cx);
@@ -724,6 +760,24 @@ fn main() {
     // Keep validation independent of the resident instance, tray and Explorer.
     let mut args = std::env::args_os().skip(1);
     let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--menu-timings")) {
+        if args.next().is_some() {
+            eprintln!("Usage: arem-app.exe --menu-timings");
+            std::process::exit(2);
+        }
+        match arem_win::PipeClient::request(PIPE_NAME, &IpcRequest::MenuTimings, 1_500) {
+            Ok(IpcResponse::MenuTimings { rows }) => {
+                for row in rows {
+                    println!("{row}");
+                }
+                return;
+            }
+            _ => {
+                eprintln!("Menu timings unavailable. Check that an updated Arem is running.");
+                std::process::exit(1);
+            }
+        }
+    }
     if first.as_deref() == Some(std::ffi::OsStr::new("--check-integration")) {
         if args.next().is_some() {
             eprintln!("Usage: arem-app.exe --check-integration");
@@ -807,12 +861,18 @@ fn main() {
         default_hook(info);
     }));
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "warn,arem_app=info".into()),
-        )
-        .with_target(false)
+    use tracing_subscriber::{filter::Targets, prelude::*};
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|value| value.parse::<Targets>().ok())
+        .unwrap_or_else(|| {
+            Targets::new()
+                .with_default(tracing::Level::WARN)
+                .with_target("arem_app", tracing::Level::INFO)
+        });
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_target(false))
         .try_init();
 
     let (settings, load_error) = match Settings::load() {
@@ -913,6 +973,7 @@ mod tests {
         let name = format!(r"\\.\pipe\arem-app-stall-{}", std::process::id());
         let (sender, events) = mpsc::channel();
         let bridge = UiSender {
+            graphics: Arc::default(),
             sender,
             waker: Arc::new(Mutex::new(None)),
         };
@@ -963,10 +1024,58 @@ mod tests {
     }
 
     #[test]
+    fn probe_only_prepares_graphics_once_for_an_eligible_popup() {
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let mut settings = Settings::default();
+        settings
+            .core
+            .behavior
+            .excluded_window_classes
+            .push("WorkerW".to_owned());
+        settings.core.behavior.escape_key = EscapeKey::Alt;
+        let policy = Mutex::new(MenuPolicy::new(&settings));
+        let stopping = AtomicBool::new(false);
+        let request = |msg| handle_ipc(msg, &bridge, &policy, &stopping, &mut |_| vec![]);
+        let check = |class: &str, alt_down| {
+            let popup = Some(arem_core::ipc::PopupProbe {
+                window_class: class.into(),
+                alt_down,
+                shift_down: true,
+                ..Default::default()
+            });
+            let IpcResponse::Pong { enabled, .. } = request(IpcRequest::Ping { popup }) else {
+                panic!("missing reply")
+            };
+            enabled
+        };
+        assert!(
+            matches!(request(IpcRequest::MenuTimings), IpcResponse::MenuTimings { rows } if !rows.is_empty())
+        );
+        assert!(!check("WorkerW", false));
+        assert!(!check("CabinetWClass", true));
+        policy.lock().unwrap().enabled = false;
+        assert!(!check("CabinetWClass", false));
+        policy.lock().unwrap().enabled = true;
+        assert!(events.try_recv().is_err());
+        assert!(check("CabinetWClass", false));
+        assert!(check("CabinetWClass", false));
+        assert!(matches!(events.try_recv(), Ok(UiEvent::PrepareGraphics)));
+        assert!(events.try_recv().is_err());
+        stopping.store(true, std::sync::atomic::Ordering::Release);
+        assert!(!check("CabinetWClass", false));
+    }
+
+    #[test]
     fn named_pipe_replies_to_ping_bypass_and_popup_dismissal() {
         let name = format!(r"\\.\pipe\arem-app-test-{}", std::process::id());
         let (sender, events) = mpsc::channel();
         let bridge = UiSender {
+            graphics: Arc::default(),
             sender,
             waker: Arc::new(Mutex::new(None)),
         };
@@ -984,7 +1093,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            PipeClient::request(&name, &IpcRequest::Ping, 2_000).unwrap(),
+            PipeClient::request(&name, &IpcRequest::Ping { popup: None }, 2_000).unwrap(),
             IpcResponse::Pong {
                 lazy_submenus: true,
                 version: env!("CARGO_PKG_VERSION").into(),

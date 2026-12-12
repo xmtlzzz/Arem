@@ -19,6 +19,7 @@ pub(crate) const MAX_PATH_UNITS: usize = 32_768;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct CapturedShellContext {
+    pub extended_verbs: bool,
     pub paths: Vec<String>,
     pub directory: Option<String>,
     pub targets: Vec<TargetKind>,
@@ -48,13 +49,14 @@ pub(crate) fn save_shell_context(extension_id: usize, snapshot: Option<CapturedS
     });
 }
 
-pub(crate) fn bind_shell_menu(extension_id: usize, menu: HMENU) {
+pub(crate) fn bind_shell_menu(extension_id: usize, menu: HMENU, extended_verbs: bool) {
     let _ = LAST_SHELL_CONTEXT.try_with(|last| {
         if let Ok(mut last) = last.try_borrow_mut()
             && let Some(last) = last.as_mut()
             && last.extension_id == extension_id
         {
             last.menu = menu;
+            last.snapshot.extended_verbs = !menu.is_invalid() && extended_verbs;
         }
     });
 }
@@ -126,6 +128,7 @@ mod tests {
 
     fn snapshot(captured_at: Instant) -> CapturedShellContext {
         CapturedShellContext {
+            extended_verbs: false,
             paths: vec![r"C:\Example\file.txt".into()],
             directory: Some(r"C:\Example".into()),
             targets: vec![TargetKind::File],
@@ -150,13 +153,34 @@ mod tests {
         let shell_menu = HMENU(std::ptr::without_provenance_mut(1));
         let unrelated = HMENU(std::ptr::without_provenance_mut(2));
         save_shell_context(2, Some(snapshot(Instant::now())));
-        bind_shell_menu(1, unrelated);
+        bind_shell_menu(1, unrelated, true);
         assert!(!matches_shell_menu(unrelated));
-        bind_shell_menu(2, shell_menu);
+        bind_shell_menu(2, shell_menu, false);
         assert!(matches_shell_menu(shell_menu));
         assert!(!matches_shell_menu(unrelated));
-        assert!(take_fresh_shell_context(MAX_AGE).is_some());
+        assert!(!take_fresh_shell_context(MAX_AGE).unwrap().extended_verbs);
         assert!(!matches_shell_menu(shell_menu));
+    }
+
+    #[test]
+    fn extended_verbs_follow_only_the_current_menu_binding() {
+        let menu = HMENU(std::ptr::without_provenance_mut(1));
+        for (rebind, expected) in [
+            (None, true),
+            (Some(menu), false),
+            (Some(HMENU::default()), false),
+        ] {
+            save_shell_context(2, Some(snapshot(Instant::now())));
+            bind_shell_menu(2, menu, true);
+            bind_shell_menu(1, menu, false);
+            if let Some(other) = rebind {
+                bind_shell_menu(2, other, other.is_invalid());
+            }
+            assert_eq!(
+                take_fresh_shell_context(MAX_AGE).unwrap().extended_verbs,
+                expected
+            );
+        }
     }
 
     #[test]

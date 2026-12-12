@@ -129,18 +129,29 @@ impl Request {
     }
 }
 
+pub fn record_bypass(reason: &str) {
+    HISTORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .fallback = Some(reason_code(reason));
+}
+
+fn reason_code(reason: &str) -> &'static str {
+    match reason {
+        "Arem menu did not appear in time" => "timeout",
+        "The source process or window is excluded" => "excluded",
+        "Arem resolved an empty menu" => "empty",
+        "Arem is disabled" => "paused",
+        "The native menu bypass key is pressed" => "key",
+        COOLDOWN_REASON => "cooldown",
+        _ => "unavailable",
+    }
+}
+
 impl History {
     fn record(&mut self, request: Request, visible: Option<Instant>, response: &IpcResponse) {
         let reason = if let IpcResponse::FallbackNative { reason, .. } = response {
-            Some(match reason.as_str() {
-                "Arem menu did not appear in time" => "timeout",
-                "The source process or window is excluded" => "excluded",
-                "Arem resolved an empty menu" => "empty",
-                "Arem is disabled" => "paused",
-                "The native menu bypass key is pressed" => "key",
-                COOLDOWN_REASON => "cooldown",
-                _ => "unavailable",
-            })
+            Some(reason_code(reason))
         } else {
             None
         };
@@ -250,6 +261,19 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
     if history.samples.is_empty() {
         rows.push(if zh { "使用新版组件在文件夹里打开右键菜单，关闭后点刷新查看耗时。" } else { "Open and close a folder menu with the updated extension, then refresh to see timings." }.into());
         return rows;
+    }
+    if let Some(latest) = history.samples.back() {
+        let ms = |i: usize| {
+            latest.values[i]
+                .map(|us| format!("{:.2}", us as f64 / 1000.))
+                .unwrap_or_else(|| "—".into())
+        };
+        let (capture, queue, model, window, total) = (ms(1), ms(6), ms(7), ms(8), ms(9));
+        rows.push(if zh {
+            format!("上次显示（毫秒）· 采集 {capture} · 排队 {queue} · 构建 {model} · 显示 {window} · 总计约 {total}")
+        } else {
+            format!("Last display (ms) · capture {capture} · queue {queue} · model {model} · display {window} · estimated total {total}")
+        });
     }
     let n = history.samples.len();
     rows.push(if zh {

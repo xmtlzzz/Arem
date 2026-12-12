@@ -76,6 +76,8 @@ cargo build --locked --workspace
 
 首次预览使用示例文件，不会自动注册 Shell 扩展。去掉 `--preview-popup` 可打开 Studio，使用 `--daemon` 可仅在托盘运行。已有常驻实例时，预览和打开 Studio 的请求会交给该实例。
 
+在 PowerShell 中运行 `.\target\debug\arem-app.exe --menu-timings | Out-String` 可直接读取常驻实例的[菜单耗时](docs/phase-18-review.md)，无需打开 Studio。关闭菜单后再查看，输出包含最近一次显示的分段耗时和最近 128 次有效样本的中位数与 P95。
+
 ## 接入资源管理器
 
 > **重启资源管理器前请先完成文件操作。** 重启会让任务栏短暂消失，也可能关闭已打开的文件夹窗口。

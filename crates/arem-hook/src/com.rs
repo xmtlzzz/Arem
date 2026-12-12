@@ -21,10 +21,10 @@ use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Registry::HKEY;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CFSTR_FILE_ATTRIBUTES_ARRAY, CMF_DEFAULTONLY, CMF_OPTIMIZEFORINVOKE, CMINVOKECOMMANDINFO,
-    CSIDL_DESKTOP, CSIDL_DESKTOPDIRECTORY, DragQueryFileW, GPFIDL_DEFAULT, HDROP, IContextMenu,
-    IContextMenu_Impl, ILFree, ILIsEqual, IShellExtInit, IShellExtInit_Impl, SHGetFolderPathW,
-    SHGetPathFromIDListEx, SHGetPathFromIDListW, SHGetSpecialFolderLocation,
+    CFSTR_FILE_ATTRIBUTES_ARRAY, CMF_DEFAULTONLY, CMF_EXTENDEDVERBS, CMF_OPTIMIZEFORINVOKE,
+    CMINVOKECOMMANDINFO, CSIDL_DESKTOP, CSIDL_DESKTOPDIRECTORY, DragQueryFileW, GPFIDL_DEFAULT,
+    HDROP, IContextMenu, IContextMenu_Impl, ILFree, ILIsEqual, IShellExtInit, IShellExtInit_Impl,
+    SHGetFolderPathW, SHGetPathFromIDListEx, SHGetPathFromIDListW, SHGetSpecialFolderLocation,
 };
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
 use windows_core::{
@@ -103,7 +103,7 @@ impl IContextMenu_Impl for ShellExtension_Impl {
         } else {
             HMENU::default()
         };
-        bind_shell_menu(self.id, menu);
+        bind_shell_menu(self.id, menu, flags & CMF_EXTENDEDVERBS != 0);
         S_OK
     }
 
@@ -376,6 +376,7 @@ unsafe fn capture_shell_context(
         (Vec::new(), vec![TargetKind::Background])
     };
     Some(CapturedShellContext {
+        extended_verbs: false,
         paths,
         directory,
         targets,

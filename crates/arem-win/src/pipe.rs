@@ -908,7 +908,7 @@ mod tests {
                 let _ = unsafe { WaitForSingleObject(raw_handle(&cancel.cancel), 3000) };
                 IpcResponse::Dismissed { request_id }
             }
-            IpcRequest::Ping => IpcResponse::Pong {
+            IpcRequest::Ping { .. } => IpcResponse::Pong {
                 lazy_submenus: false,
                 version: "test".into(),
                 enabled: true,
@@ -931,7 +931,7 @@ mod tests {
                 })
             ));
             assert!(matches!(
-                PipeClient::request(&name, &IpcRequest::Ping, 500),
+                PipeClient::request(&name, &IpcRequest::Ping { popup: None }, 500),
                 Ok(IpcResponse::Pong { .. })
             ));
             assert_eq!(
@@ -996,7 +996,12 @@ mod tests {
         }
         assert!(PipeServer::try_bind(&name).unwrap().is_none());
         let start = Instant::now();
-        let result = PipeClient::request_with_timeouts(&name, &IpcRequest::Ping, 3000, Some(50));
+        let result = PipeClient::request_with_timeouts(
+            &name,
+            &IpcRequest::Ping { popup: None },
+            3000,
+            Some(50),
+        );
         assert!(matches!(result, Err(WinError::Io(err)) if err.kind() == io::ErrorKind::TimedOut));
         assert!(start.elapsed() < Duration::from_secs(2));
         server.shutdown();
@@ -1006,7 +1011,7 @@ mod tests {
         }
         let _replacement = PipeServer::start(&name, |_| IpcResponse::Ack).unwrap();
         assert_eq!(
-            PipeClient::request(&name, &IpcRequest::Ping, 1000).unwrap(),
+            PipeClient::request(&name, &IpcRequest::Ping { popup: None }, 1000).unwrap(),
             IpcResponse::Ack
         );
     }
@@ -1075,7 +1080,7 @@ mod tests {
     fn named_pipe_round_trip() {
         let name = format!(r"\\.\pipe\arem-test-{}", std::process::id());
         let mut server = PipeServer::start(&name, |request| match request {
-            IpcRequest::Ping => IpcResponse::Pong {
+            IpcRequest::Ping { .. } => IpcResponse::Pong {
                 lazy_submenus: false,
                 version: "test".into(),
                 enabled: true,
@@ -1094,7 +1099,7 @@ mod tests {
         })
         .unwrap();
         assert_eq!(
-            PipeClient::request(&name, &IpcRequest::Ping, 2_000).unwrap(),
+            PipeClient::request(&name, &IpcRequest::Ping { popup: None }, 2_000).unwrap(),
             IpcResponse::Pong {
                 lazy_submenus: false,
                 version: "test".into(),
@@ -1118,7 +1123,7 @@ mod tests {
         );
         server.shutdown();
         assert!(
-            matches!(PipeClient::request(&name, &IpcRequest::Ping, 20), Err(WinError::Io(err)) if err.kind() == io::ErrorKind::TimedOut)
+            matches!(PipeClient::request(&name, &IpcRequest::Ping { popup: None }, 20), Err(WinError::Io(err)) if err.kind() == io::ErrorKind::TimedOut)
         );
     }
 
@@ -1240,7 +1245,7 @@ mod tests {
             IpcResponse::Ack
         })
         .unwrap();
-        let response = PipeClient::request(&name, &IpcRequest::Ping, 100);
+        let response = PipeClient::request(&name, &IpcRequest::Ping { popup: None }, 100);
         release.send(()).unwrap();
         assert!(
             matches!(response, Err(WinError::Io(err)) if err.kind() == io::ErrorKind::TimedOut)

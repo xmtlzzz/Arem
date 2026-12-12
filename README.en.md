@@ -90,6 +90,8 @@ cargo build --locked --workspace
 
 The preview uses a sample file and leaves the Shell extension unregistered on a fresh installation. Omit `--preview-popup` to open Studio or use `--daemon` for tray-only mode. If Arem is already running, the existing instance handles Studio and preview requests.
 
+After dismissing a menu, run `.\target\debug\arem-app.exe --menu-timings | Out-String` in PowerShell to read [menu timings](docs/phase-18-review.md) from the resident app without opening Studio. The output includes the last display and median and P95 times over up to 128 valid samples.
+
 ## Enable File Explorer integration
 
 > **Finish file operations before restarting Explorer.** The taskbar briefly disappears and folder windows may close.

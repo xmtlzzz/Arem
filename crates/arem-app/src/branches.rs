@@ -246,6 +246,61 @@ mod tests {
     }
 
     #[test]
+    fn automatic_scene_survives_loading_a_third_party_submenu_and_shift_restores_layout() {
+        for (extension, shift, developer) in [
+            ("txt", false, false),
+            ("rs", false, true),
+            ("txt", true, true),
+            ("rs", true, true),
+        ] {
+            let mut settings = Settings::default();
+            settings.core.behavior.menu_scene = arem_core::MenuScene::Auto;
+            let mut ctx = MenuContext::sample_file();
+            ctx.paths = vec![format!(r"C:\test\sample.{extension}")];
+            ctx.shift_down = shift;
+            ctx.native_items = vec![NativeMenuItem {
+                title: "Cloud".into(),
+                deferred: true,
+                ..Default::default()
+            }];
+            let (send, _receive) = mpsc::channel();
+            let initial = MenuModel::from_shell(&settings, &ctx);
+            let branches = Branches::new(settings, ctx, send, None);
+            assert!(branches.plan(vec![0]));
+            let (index, _pending) = branches.next().unwrap();
+            assert!(branches.merge(
+                index,
+                vec![NativeMenuItem {
+                    title: "Send to device".into(),
+                    command_id: 88,
+                    ..Default::default()
+                }]
+            ));
+            let updated = branches.resolve_changes().unwrap();
+            let commands = updated.menu.filter_flat("Send to device");
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].breadcrumb, ["Cloud"]);
+            assert!(matches!(
+                commands[0].origin,
+                arem_core::ResolvedOrigin::Native { command_id: 88, .. }
+            ));
+            for model in [initial, updated] {
+                let root = |id| {
+                    model.menu.entries.iter().any(|row| match row {
+                        ResolvedEntry::Action(a) => a.id == id,
+                        ResolvedEntry::SubMenu(sub) => sub.id == id,
+                        _ => false,
+                    })
+                };
+                assert_eq!(root("arem.scene.more"), !shift);
+                assert_eq!(root("terminal-here"), developer);
+                assert_eq!(root("goto"), !developer || shift);
+            }
+            assert!(!branches.can_search());
+        }
+    }
+
+    #[test]
     fn grouped_submenu_is_loaded_once_and_reuses_the_original_parent_for_search_rules() {
         let mut settings = Settings::default();
         settings.core.native_rules = vec![

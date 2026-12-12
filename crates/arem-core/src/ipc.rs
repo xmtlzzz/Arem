@@ -9,6 +9,16 @@ use crate::context::MenuContext;
 pub const PIPE_NAME: &str = r"\\.\pipe\arem-menu-v1";
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
+/// Only the input needed for bypass policy. No selection or menu data.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PopupProbe {
+    pub window_class: String,
+    pub shift_down: bool,
+    pub ctrl_down: bool,
+    pub alt_down: bool,
+    pub win_down: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -16,7 +26,11 @@ pub enum IpcRequest {
         request_id: u64,
         context: MenuContext,
     },
-    Ping,
+    Ping {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        popup: Option<PopupProbe>,
+    },
+    MenuTimings,
     OpenStudio,
     PreviewPopup,
     ReloadConfig,
@@ -25,6 +39,9 @@ pub enum IpcRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcResponse {
+    MenuTimings {
+        rows: Vec<String>,
+    },
     Dismissed {
         request_id: u64,
     },
@@ -111,6 +128,29 @@ impl Write for BoundedPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popup_hint_keeps_the_v1_ping_wire_format() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Legacy {
+            Ping,
+        }
+        let plain = IpcRequest::Ping { popup: None };
+        let old = r#"{"type":"ping"}"#;
+        assert_eq!(serde_json::from_str::<IpcRequest>(old).unwrap(), plain);
+        assert_eq!(serde_json::to_string(&plain).unwrap(), old);
+        let hinted = IpcRequest::Ping {
+            popup: Some(PopupProbe {
+                window_class: "WorkerW".into(),
+                shift_down: true,
+                ..Default::default()
+            }),
+        };
+        let data = serde_json::to_string(&hinted).unwrap();
+        assert_eq!(serde_json::from_str::<Legacy>(&data).unwrap(), Legacy::Ping);
+        assert_eq!(serde_json::from_str::<IpcRequest>(&data).unwrap(), hinted);
+    }
 
     #[test]
     fn frame_header_and_payload_use_one_write_and_preserve_the_payload_limit() {
