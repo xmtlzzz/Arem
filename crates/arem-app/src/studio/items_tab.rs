@@ -343,6 +343,7 @@ impl StudioView {
                     .label(t(Text::UpOneLevel))
                     .on_click(cx.listener(|studio, _, _, cx| {
                         studio.selected_item = studio.item_level.pop();
+                        studio.child_list_scroll.scroll_to_item(0);
                         studio.clear_fields();
                         studio.item_advanced = false;
                         if let Some(index) = studio.selected_item {
@@ -466,21 +467,10 @@ impl StudioView {
         selected: Option<usize>,
         inline: bool,
         cx: &Context<Self>,
-    ) -> Div {
+    ) -> impl IntoElement + use<> {
         let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
-        let mut rows = div()
-            .id(if inline {
-                "inline-children"
-            } else {
-                "custom-rule-list"
-            })
-            .max_h(px(if inline { 176. } else { 220. }))
-            .overflow_y_scroll()
-            .when(!inline, |rows| rows.track_scroll(&self.item_list_scroll))
-            .flex()
-            .flex_col()
-            .gap(px(3.));
+        let mut rows = div().flex().flex_col().gap(px(3.));
         for (index, rule) in items.iter().enumerate() {
             let kind = rule_label(rule.kind).get(locale);
             let title: SharedString = if rule.kind == RuleKind::Separator {
@@ -526,6 +516,7 @@ impl StudioView {
                 .flex()
                 .items_center()
                 .h(px(34.))
+                .flex_shrink_0()
                 .gap_1()
                 .px_2()
                 .rounded(px(6.))
@@ -599,7 +590,11 @@ impl StudioView {
         if items.is_empty() {
             rows = rows.child(note(Text::EmptyLevel.get(locale), cx));
         }
-        div().child(rows)
+        if inline {
+            rule_list_viewport("inline-children", rows, &self.child_list_scroll, px(176.))
+        } else {
+            rule_list_viewport("custom-rule-list", rows, &self.item_list_scroll, px(220.))
+        }
     }
 
     fn select_item(
@@ -615,6 +610,7 @@ impl StudioView {
             self.clear_fields();
             self.item_advanced = false;
             self.item_list_scroll.scroll_to_item(index);
+            self.child_list_scroll.scroll_to_item(0);
             if scroll_top {
                 self.editor_scroll.set_offset(point(px(0.), px(0.)));
             }
@@ -677,6 +673,10 @@ impl StudioView {
             });
             self.clear_fields();
             self.item_advanced = false;
+            self.child_list_scroll.scroll_to_item(0);
+            if let Some(index) = self.selected_item {
+                self.item_list_scroll.scroll_to_item(index);
+            }
         }
     }
 
@@ -692,9 +692,12 @@ impl StudioView {
             next = list_at_mut(&mut settings.core.items, level)
                 .and_then(|rows| move_row(rows, index, delta));
         });
-        if let Some(next) = next
-            && self.item_level == level
-        {
+        if let Some(next) = next {
+            if self.item_level != level {
+                self.child_list_scroll.scroll_to_item(next);
+                return;
+            }
+            self.item_list_scroll.scroll_to_item(next);
             self.selected_item = self.selected_item.map(|selected| {
                 if selected == index {
                     next

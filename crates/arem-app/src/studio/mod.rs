@@ -2,6 +2,8 @@ mod diagnostics;
 mod inspector;
 mod items_tab;
 mod native_tab;
+#[cfg(test)]
+mod scroll_tests;
 mod system_tab;
 mod theme_tab;
 
@@ -18,7 +20,7 @@ use gpui_kit::component::alert::Alert;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::scroll::ScrollableElement;
+use gpui_kit::component::scroll::{ScrollableElement, ScrollableMask};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, Theme, TitleBar};
@@ -259,6 +261,8 @@ pub(crate) struct StudioView {
     item_advanced: bool,
     item_browsing: bool,
     item_list_scroll: ScrollHandle,
+    child_list_scroll: ScrollHandle,
+    native_list_scroll: ScrollHandle,
     editor_scroll: ScrollHandle,
     preview_context: PreviewContext,
     preview: Entity<ContextMenuSurface>,
@@ -310,6 +314,8 @@ impl StudioView {
                 view.clear_fields();
                 view.item_advanced = false;
                 view.item_list_scroll.scroll_to_item(0);
+                view.child_list_scroll.scroll_to_item(0);
+                view.native_list_scroll.scroll_to_item(0);
                 view.theme_controls = ThemeControls::default();
             }
             let captured = view.inspector.receive();
@@ -342,6 +348,8 @@ impl StudioView {
             item_advanced: false,
             item_browsing: false,
             item_list_scroll: ScrollHandle::new(),
+            child_list_scroll: ScrollHandle::new(),
+            native_list_scroll: ScrollHandle::new(),
             editor_scroll: ScrollHandle::new(),
             preview_context: PreviewContext::File,
             preview,
@@ -1042,6 +1050,29 @@ fn form_field(id: &str, label: &'static str, content: impl IntoElement) -> Div {
                 .text_sm(),
         )
         .child(content)
+}
+
+// Keep the mask and thumb stationary while rows move. The mask consumes the
+// wheel only when this list can scroll, leaving the editor to handle its edges.
+fn rule_list_viewport(
+    id: &'static str,
+    rows: Div,
+    handle: &ScrollHandle,
+    height: Pixels,
+) -> impl IntoElement + use<> {
+    div()
+        .id(id)
+        .relative()
+        .flex_shrink_0()
+        .child(
+            rows.id("rows")
+                .max_h(height)
+                .overflow_y_scroll()
+                .track_scroll(handle)
+                .pr_2(),
+        )
+        .child(ScrollableMask::new(Axis::Vertical, handle))
+        .vertical_scrollbar(handle)
 }
 
 fn card(title: impl Into<SharedString>, cx: &App) -> Div {

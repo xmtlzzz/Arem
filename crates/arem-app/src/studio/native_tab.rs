@@ -196,13 +196,7 @@ impl StudioView {
             .and_then(|index| config.native_rules.get(index))
             .cloned();
         let count = config.native_rules.len();
-        let mut list = div()
-            .id("native-rule-list")
-            .max_h(px(237.))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap_1();
+        let mut list = div().flex().flex_col().gap_1();
         for (index, rule) in config.native_rules.iter().enumerate() {
             let active = self.selected_native == Some(index);
             let mut title = rule
@@ -230,6 +224,7 @@ impl StudioView {
                     .gap_2()
                     .px_2()
                     .h(px(34.))
+                    .flex_shrink_0()
                     .rounded(px(6.))
                     .bg(if active {
                         palette.accent.opacity(0.12)
@@ -317,7 +312,12 @@ impl StudioView {
                             })),
                     ),
             )
-            .child(list);
+            .child(rule_list_viewport(
+                "native-rule-list",
+                list,
+                &self.native_list_scroll,
+                px(237.),
+            ));
         let presets = card(t(Text::RulePresets), cx).child(
             div()
                 .flex()
@@ -396,6 +396,7 @@ impl StudioView {
     }
 
     pub(super) fn select_native(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.native_list_scroll.scroll_to_item(index);
         if self.selected_native != Some(index) {
             self.selected_native = Some(index);
             self.clear_fields();
@@ -424,6 +425,9 @@ impl StudioView {
             settings.core.native_rules.remove(index);
         });
         self.selected_native = (count > 1).then(|| index.min(count - 2));
+        if let Some(index) = self.selected_native {
+            self.native_list_scroll.scroll_to_item(index);
+        }
         self.clear_fields();
     }
 
