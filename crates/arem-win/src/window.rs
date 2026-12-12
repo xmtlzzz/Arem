@@ -616,6 +616,15 @@ pub fn execute_action_windows(
         ExecutionOutcome::BuiltinRequested(BuiltinCommand::ToggleFileExtensions) => {
             toggle_file_extensions()?;
         }
+        ExecutionOutcome::BuiltinRequested(BuiltinCommand::ChangeExtension) => {
+            crate::file_tools::rename(ctx, crate::file_tools::Edit::Extension)?;
+        }
+        ExecutionOutcome::BuiltinRequested(BuiltinCommand::AddFilePrefix) => {
+            crate::file_tools::rename(ctx, crate::file_tools::Edit::Prefix)?;
+        }
+        ExecutionOutcome::BuiltinRequested(BuiltinCommand::InvertSelection) => {
+            crate::file_tools::invert_selection(ctx)?;
+        }
         ExecutionOutcome::BuiltinRequested(BuiltinCommand::RestartExplorer) => restart_explorer()?,
         ExecutionOutcome::BuiltinRequested(BuiltinCommand::OpenConfigDir) => {
             let config = default_config_path();

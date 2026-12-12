@@ -1,5 +1,6 @@
 //! Template interpolation and a bounded, typed predicate language.
 
+use std::cell::OnceCell;
 use std::path::Path;
 
 use thiserror::Error;
@@ -8,10 +9,48 @@ use crate::config::{MatchCondition, SelectionMode, TargetKind};
 use crate::context::MenuContext;
 use crate::exec::quote_windows_argument;
 
+#[cfg(test)]
+mod expression_tests;
+mod functions;
+mod metadata;
 mod paths;
 pub use paths::{common_directory, drive_root, unc_root};
 use paths::{directory_lines, file_uri, locations, selected_parent, selected_root};
 pub(crate) use paths::{file_name, path_directory, selected_directory};
+
+/// A single menu resolution or command plan. Never share a snapshot across clicks.
+pub struct Evaluation<'a> {
+    pub(crate) ctx: &'a MenuContext,
+    metadata: OnceCell<Option<std::fs::Metadata>>,
+    now: OnceCell<i64>,
+}
+
+impl<'a> Evaluation<'a> {
+    pub fn new(ctx: &'a MenuContext) -> Self {
+        Self {
+            ctx,
+            metadata: OnceCell::new(),
+            now: OnceCell::new(),
+        }
+    }
+
+    pub(crate) fn matches_condition(&self, cond: &MatchCondition) -> bool {
+        matches_selection(cond, self.ctx) && self.expression_matches(cond).unwrap_or(false)
+    }
+
+    fn expression_matches(&self, cond: &MatchCondition) -> Result<bool, EvalError> {
+        match cond.where_expr.as_deref() {
+            Some(expr) if !expr.trim().is_empty() => {
+                self.evaluate(expr)?.boolean(0).map(|v| v.unwrap_or(false))
+            }
+            _ => Ok(true),
+        }
+    }
+
+    pub fn expand_template(&self, template: &str, clipboard: Option<&str>) -> String {
+        expand(template, self, clipboard)
+    }
+}
 
 /// Expands each variable once. Unknown variables are left intact for editing in the studio.
 /// `@sel.paths` is a Windows-quoted argument list, and `@sel.paths_lines` uses newlines.
@@ -20,15 +59,38 @@ pub(crate) use paths::{file_name, path_directory, selected_directory};
 /// Apart from the distinct folders in `@sel.dirs_lines`, line templates keep one line
 /// per selected path, including empty lines for unsupported URIs or missing extensions.
 pub fn expand_template(template: &str, ctx: &MenuContext, clipboard: Option<&str>) -> String {
+    Evaluation::new(ctx).expand_template(template, clipboard)
+}
+
+fn expand(template: &str, evaluation: &Evaluation<'_>, clipboard: Option<&str>) -> String {
+    let ctx = evaluation.ctx;
     let mut output = String::with_capacity(template.len());
     let mut rest = template;
     while let Some((before, variable)) = rest.split_once('@') {
         output.push_str(before);
+        if let Some(input) = variable.strip_prefix("expr(") {
+            let Some((expression, after)) = functions::split_expression(input) else {
+                output.push('@');
+                output.push_str(variable);
+                return output;
+            };
+            match evaluation.evaluate(expression) {
+                Ok(value) => value.append_to(&mut output),
+                Err(_) => {
+                    output.push('@');
+                    output.push_str(&variable[..variable.len() - after.len()]);
+                }
+            }
+            rest = after;
+            continue;
+        }
         let end = if let Some(name) = variable
             .strip_prefix("sel.")
             .or_else(|| variable.strip_prefix("env."))
         {
             4 + identifier_len(name)
+        } else if let Some(name) = variable.strip_prefix("time.") {
+            5 + identifier_len(name)
         } else {
             identifier_len(variable)
         };
@@ -74,8 +136,12 @@ pub fn expand_template(template: &str, ctx: &MenuContext, clipboard: Option<&str
                 output.push_str(&std::env::var(&name[4..]).unwrap_or_default());
             }
             _ => {
-                output.push('@');
-                output.push_str(name);
+                if let Some(value) = evaluation.property(name, true) {
+                    value.append_to(&mut output);
+                } else {
+                    output.push('@');
+                    output.push_str(name);
+                }
             }
         }
         rest = after;
@@ -151,19 +217,12 @@ fn same_extension(ctx: &MenuContext) -> bool {
 }
 
 pub fn matches_condition(cond: &MatchCondition, ctx: &MenuContext) -> bool {
-    matches_selection(cond, ctx) && expression_matches(cond, ctx).unwrap_or(false)
+    Evaluation::new(ctx).matches_condition(cond)
 }
 
 /// Studio needs expression errors even when the current selection does not match.
 pub fn preview_condition(cond: &MatchCondition, ctx: &MenuContext) -> Result<bool, EvalError> {
-    Ok(expression_matches(cond, ctx)? && matches_selection(cond, ctx))
-}
-
-fn expression_matches(cond: &MatchCondition, ctx: &MenuContext) -> Result<bool, EvalError> {
-    match cond.where_expr.as_deref() {
-        Some(expr) if !expr.trim().is_empty() => eval_where(expr, ctx),
-        _ => Ok(true),
-    }
+    Ok(Evaluation::new(ctx).expression_matches(cond)? && matches_selection(cond, ctx))
 }
 
 fn matches_selection(cond: &MatchCondition, ctx: &MenuContext) -> bool {
@@ -214,17 +273,38 @@ impl EvalError {
 /// sel.is_unc requires all selected paths to be UNC, while sel.has_unc accepts any.
 /// Both test the current folder on background clicks and never resolve mapped drives.
 pub fn eval_where(expr: &str, ctx: &MenuContext) -> Result<bool, EvalError> {
-    let mut lexer = Lexer {
-        input: expr,
-        offset: 0,
-    };
-    let next = lexer.next()?;
-    let mut parser = Parser { lexer, next, ctx };
-    let result = parser.parse_or(0)?;
-    if parser.next.kind != Token::End {
-        return Err(EvalError::new(parser.next.offset, "unexpected token"));
+    Ok(Evaluation::new(ctx)
+        .evaluate(expr)?
+        .boolean(0)?
+        .unwrap_or(false))
+}
+
+impl Evaluation<'_> {
+    fn evaluate(&self, expr: &str) -> Result<Value, EvalError> {
+        let mut lexer = Lexer {
+            input: expr,
+            offset: 0,
+        };
+        let next = lexer.next()?;
+        let mut parser = Parser {
+            lexer,
+            next,
+            evaluation: self,
+            active: true,
+        };
+        let result = parser.parse_or(0)?;
+        if parser.next.kind != Token::End {
+            return Err(EvalError::new(parser.next.offset, "unexpected token"));
+        }
+        Ok(result)
     }
-    result.boolean(0)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Text,
+    Integer,
+    Bool,
 }
 
 #[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -232,12 +312,32 @@ enum Value {
     Text(String),
     Integer(i64),
     Bool(bool),
+    Missing(Kind),
 }
 
 impl Value {
-    fn boolean(self, offset: usize) -> Result<bool, EvalError> {
+    fn kind(&self) -> Kind {
         match self {
-            Self::Bool(value) => Ok(value),
+            Self::Text(_) => Kind::Text,
+            Self::Integer(_) => Kind::Integer,
+            Self::Bool(_) => Kind::Bool,
+            Self::Missing(kind) => *kind,
+        }
+    }
+
+    fn append_to(self, output: &mut String) {
+        match self {
+            Self::Text(s) => output.push_str(&s),
+            Self::Integer(i) => output.push_str(&i.to_string()),
+            Self::Bool(b) => output.push_str(if b { "true" } else { "false" }),
+            Self::Missing(_) => {}
+        }
+    }
+
+    fn boolean(self, offset: usize) -> Result<Option<bool>, EvalError> {
+        match self {
+            Self::Bool(value) => Ok(Some(value)),
+            Self::Missing(Kind::Bool) => Ok(None),
             _ => Err(EvalError::new(offset, "expected a boolean")),
         }
     }
@@ -250,6 +350,7 @@ enum Token<'a> {
     End,
     Open,
     Close,
+    Comma,
     Or,
     And,
     Not,
@@ -296,6 +397,7 @@ impl<'a> Lexer<'a> {
             (">", Token::Greater),
             ("(", Token::Open),
             (")", Token::Close),
+            (",", Token::Comma),
         ] {
             if rest.starts_with(operator) {
                 self.offset = offset + operator.len();
@@ -370,7 +472,9 @@ const MAX_NESTING: usize = 64;
 struct Parser<'a, 'ctx> {
     lexer: Lexer<'a>,
     next: Spanned<'a>,
-    ctx: &'ctx MenuContext,
+    evaluation: &'ctx Evaluation<'ctx>,
+    // Parse and type-check skipped branches, but never query the filesystem there.
+    active: bool,
 }
 
 impl<'a> Parser<'a, '_> {
@@ -382,8 +486,16 @@ impl<'a> Parser<'a, '_> {
         let mut left = self.parse_and(depth)?;
         while self.next.kind == Token::Or {
             let op = self.advance()?;
-            let right = self.parse_and(depth)?;
-            left = Value::Bool(left.boolean(op.offset)? | right.boolean(op.offset)?);
+            let first = left.boolean(op.offset)?;
+            let active = self.active;
+            self.active &= first != Some(true);
+            let second = self.parse_and(depth)?.boolean(op.offset)?;
+            self.active = active;
+            left = match (first, second) {
+                (Some(true), _) | (_, Some(true)) => Value::Bool(true),
+                (Some(false), Some(false)) => Value::Bool(false),
+                _ => Value::Missing(Kind::Bool),
+            };
         }
         Ok(left)
     }
@@ -392,8 +504,16 @@ impl<'a> Parser<'a, '_> {
         let mut left = self.parse_comparison(depth)?;
         while self.next.kind == Token::And {
             let op = self.advance()?;
-            let right = self.parse_comparison(depth)?;
-            left = Value::Bool(left.boolean(op.offset)? & right.boolean(op.offset)?);
+            let first = left.boolean(op.offset)?;
+            let active = self.active;
+            self.active &= first != Some(false);
+            let second = self.parse_comparison(depth)?.boolean(op.offset)?;
+            self.active = active;
+            left = match (first, second) {
+                (Some(false), _) | (_, Some(false)) => Value::Bool(false),
+                (Some(true), Some(true)) => Value::Bool(true),
+                _ => Value::Missing(Kind::Bool),
+            };
         }
         Ok(left)
     }
@@ -416,7 +536,7 @@ impl<'a> Parser<'a, '_> {
         }
         let op = self.advance()?;
         let right = self.parse_unary(depth)?;
-        compare(left, right, op).map(Value::Bool)
+        compare(left, right, op)
     }
 
     fn parse_unary(&mut self, depth: usize) -> Result<Value, EvalError> {
@@ -428,9 +548,10 @@ impl<'a> Parser<'a, '_> {
         }
         let next = self.advance()?;
         match next.kind {
-            Token::Not => Ok(Value::Bool(
-                !self.parse_unary(depth + 1)?.boolean(next.offset)?,
-            )),
+            Token::Not => Ok(self
+                .parse_unary(depth + 1)?
+                .boolean(next.offset)?
+                .map_or(Value::Missing(Kind::Bool), |value| Value::Bool(!value))),
             Token::Open => {
                 let value = self.parse_or(depth + 1)?;
                 if self.next.kind != Token::Close {
@@ -440,16 +561,23 @@ impl<'a> Parser<'a, '_> {
                 Ok(value)
             }
             Token::Literal(value) => Ok(value),
+            Token::Identifier(name) if self.next.kind == Token::Open => {
+                self.call(name, next.offset, depth + 1)
+            }
+            Token::Contains => self.call("contains", next.offset, depth + 1),
+            Token::StartsWith => self.call("starts_with", next.offset, depth + 1),
+            Token::EndsWith => self.call("ends_with", next.offset, depth + 1),
             Token::Identifier(name) => self.resolve(name, next.offset),
             _ => Err(EvalError::new(next.offset, "expected a value")),
         }
     }
 
     fn resolve(&self, name: &str, offset: usize) -> Result<Value, EvalError> {
-        let ctx = self.ctx;
+        let ctx = self.evaluation.ctx;
         let path = selected_path(ctx);
         let value = match name {
             "sel.ext" => Value::Text(extension(path).into()),
+            "sel.stem" => Value::Text(stem(path).into()),
             "sel.has_ext" => Value::Bool(ctx.paths.iter().any(|p| !extension(p).is_empty())),
             "sel.name" => Value::Text(file_name(path).into()),
             "sel.path" => Value::Text(path.into()),
@@ -466,54 +594,63 @@ impl<'a> Parser<'a, '_> {
             "sel.is_taskbar" => Value::Bool(has_target(ctx, TargetKind::Taskbar)),
             "sel.is_drive" => Value::Bool(has_target(ctx, TargetKind::Drive)),
             "sel.is_multi" => Value::Bool(has_target(ctx, TargetKind::Multiple)),
+            "sel.has_view" => Value::Bool(
+                ctx.capture
+                    .as_deref()
+                    .is_some_and(|stats| stats.explorer_view != 0),
+            ),
             "key.shift" => Value::Bool(ctx.shift_down),
             "key.ctrl" => Value::Bool(ctx.ctrl_down),
             "key.alt" => Value::Bool(ctx.alt_down),
             "key.win" => Value::Bool(ctx.win_down),
             _ => {
-                return Err(EvalError::new(
-                    offset,
-                    format!("unknown identifier {name:?}"),
-                ));
+                return self
+                    .evaluation
+                    .property(name, self.active)
+                    .ok_or_else(|| EvalError::new(offset, format!("unknown identifier {name:?}")));
             }
         };
         Ok(value)
     }
 }
 
-fn compare(left: Value, right: Value, op: Spanned<'_>) -> Result<bool, EvalError> {
-    if std::mem::discriminant(&left) != std::mem::discriminant(&right) {
+fn compare(left: Value, right: Value, op: Spanned<'_>) -> Result<Value, EvalError> {
+    if left.kind() != right.kind() {
         return Err(EvalError::new(
             op.offset,
             "comparison operands must have the same type",
         ));
     }
-    match op.kind {
-        Token::Equal => return Ok(left == right),
-        Token::NotEqual => return Ok(left != right),
-        _ => {}
-    }
-    if let (Value::Text(left), Value::Text(right)) = (&left, &right) {
-        match op.kind {
-            Token::Contains => return Ok(left.contains(right)),
-            Token::StartsWith => return Ok(left.starts_with(right)),
-            Token::EndsWith => return Ok(left.ends_with(right)),
-            _ => {}
+    let ordering = left.kind() != Kind::Bool;
+    let result = match op.kind {
+        Token::Equal => left == right,
+        Token::NotEqual => left != right,
+        Token::Less if ordering => left < right,
+        Token::LessEqual if ordering => left <= right,
+        Token::Greater if ordering => left > right,
+        Token::GreaterEqual if ordering => left >= right,
+        Token::Contains | Token::StartsWith | Token::EndsWith if left.kind() == Kind::Text => {
+            let (Value::Text(a), Value::Text(b)) = (&left, &right) else {
+                return Ok(Value::Missing(Kind::Bool));
+            };
+            match op.kind {
+                Token::Contains => a.contains(b),
+                Token::StartsWith => a.starts_with(b),
+                _ => a.ends_with(b),
+            }
         }
-    }
-    if !matches!(left, Value::Bool(_)) {
-        match op.kind {
-            Token::Less => return Ok(left < right),
-            Token::LessEqual => return Ok(left <= right),
-            Token::Greater => return Ok(left > right),
-            Token::GreaterEqual => return Ok(left >= right),
-            _ => {}
+        _ => {
+            return Err(EvalError::new(
+                op.offset,
+                "operator is unsupported for these operands",
+            ));
         }
+    };
+    if matches!(left, Value::Missing(_)) || matches!(right, Value::Missing(_)) {
+        Ok(Value::Missing(Kind::Bool))
+    } else {
+        Ok(Value::Bool(result))
     }
-    Err(EvalError::new(
-        op.offset,
-        "operator is unsupported for these operands",
-    ))
 }
 
 #[cfg(test)]

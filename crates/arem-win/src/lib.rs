@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 mod create;
 pub mod dialog;
+mod file_tools;
 pub mod icon;
 pub mod pipe;
 pub mod registry;

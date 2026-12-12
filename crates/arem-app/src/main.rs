@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod assets;
 mod branches;
 mod diagnostics;
 mod folders;
@@ -771,7 +772,7 @@ fn main() {
         .try_init();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(assets::AppAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
@@ -799,7 +800,6 @@ fn main() {
             if !daemon || preview {
                 open_studio(&state, preview, cx);
             }
-            popup::prewarm(&state, cx);
         });
 }
 

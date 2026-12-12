@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::config::{BuiltinCommand, ItemAction, ShellKind};
 use crate::context::MenuContext;
-use crate::eval::{expand_template, file_name, path_directory, selected_directory};
+use crate::eval::{Evaluation, expand_template, file_name, path_directory, selected_directory};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandPlan {
@@ -79,7 +79,8 @@ pub fn build_command_plan(
             for_each,
         } => {
             let plan = |ctx: &MenuContext| {
-                let program = expand_template(program, ctx, clipboard);
+                let eval = Evaluation::new(ctx);
+                let program = eval.expand_template(program, clipboard);
                 if program.trim().is_empty() {
                     return Err(ExecutionError::EmptyProgram);
                 }
@@ -88,7 +89,7 @@ pub fn build_command_plan(
                     if arg == "@sel.paths" {
                         expanded_args.extend(ctx.paths.iter().cloned());
                     } else {
-                        expanded_args.push(expand_template(arg, ctx, clipboard));
+                        expanded_args.push(eval.expand_template(arg, clipboard));
                     }
                 }
                 Ok(CommandPlan {
@@ -96,7 +97,7 @@ pub fn build_command_plan(
                     args: expanded_args,
                     working_dir: working_dir
                         .as_ref()
-                        .map(|dir| expand_template(dir, ctx, clipboard))
+                        .map(|dir| eval.expand_template(dir, clipboard))
                         .filter(|dir| !dir.is_empty()),
                     admin: *admin,
                     hidden: *hidden,
@@ -576,6 +577,16 @@ mod tests {
     #[test]
     fn returns_copy_and_builtin_requests_without_spawning() {
         let ctx = MenuContext::sample_multi_select();
+        for command in [
+            BuiltinCommand::ChangeExtension,
+            BuiltinCommand::AddFilePrefix,
+            BuiltinCommand::InvertSelection,
+        ] {
+            assert_eq!(
+                execute_custom_action(&ItemAction::Builtin { command }, &ctx, None).unwrap(),
+                ExecutionOutcome::BuiltinRequested(command)
+            );
+        }
         let copy = ItemAction::Builtin {
             command: BuiltinCommand::CopyFileNames,
         };

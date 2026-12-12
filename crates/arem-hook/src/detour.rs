@@ -544,6 +544,38 @@ fn next_request_id() -> u64 {
     (u64::from(std::process::id()) << 32) | u64::from(sequence)
 }
 
+fn source_view(owner: HWND, x: i32, y: i32) -> u64 {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_PARENT, WindowFromPoint};
+
+    let root = unsafe { GetAncestor(owner, GA_ROOT) };
+    if root.is_invalid() {
+        return 0;
+    }
+    // Never fall back to a global foreground view or another Explorer tab.
+    for mut child in [owner, unsafe { WindowFromPoint(POINT { x, y }) }] {
+        if child.is_invalid() || unsafe { GetAncestor(child, GA_ROOT) } != root {
+            continue;
+        }
+        for _ in 0..24 {
+            if child == root || child.is_invalid() {
+                break;
+            }
+            let mut name = [0u16; 32];
+            let n = unsafe { GetClassNameW(child, &mut name) };
+            if name[..n as usize]
+                .iter()
+                .copied()
+                .eq("SHELLDLL_DefView".encode_utf16())
+            {
+                return child.0 as usize as u64;
+            }
+            child = unsafe { GetAncestor(child, GA_PARENT) };
+        }
+    }
+    0
+}
+
 fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Option<BOOL> {
     let matches = matches_shell_menu(menu);
     let snapshot = take_fresh_shell_context(SNAPSHOT_MAX_AGE)?;
@@ -577,6 +609,7 @@ fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Opti
     }
     let request_id = next_request_id();
     let window_class = owner_class(owner);
+    capture.explorer_view = source_view(owner, x, y);
     capture.probe_us = probe_us;
     capture.nilesoft_loaded = nilesoft_loaded();
     capture.sent_unix_us = SystemTime::now()

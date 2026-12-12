@@ -11,6 +11,7 @@ use crate::icon_cache::{ExecutableIcon, automatic_icon, executable_icon, menu_ic
 use crate::theme::semantic_icon;
 
 mod create;
+mod file_tools;
 mod locations;
 
 const POSITIONS: [(MenuPosition, Text); 3] = [
@@ -29,7 +30,7 @@ const SHELLS: [(ShellKind, &str); 3] = [
     (ShellKind::Cmd, "CMD"),
     (ShellKind::WindowsTerminal, "Windows Terminal"),
 ];
-const BUILTINS: [BuiltinCommand; 15] = [
+const BUILTINS: [BuiltinCommand; 18] = [
     BuiltinCommand::ToggleDesktop,
     BuiltinCommand::MinimizeAll,
     BuiltinCommand::UndoMinimizeAll,
@@ -41,6 +42,9 @@ const BUILTINS: [BuiltinCommand; 15] = [
     BuiltinCommand::CopyPaths,
     BuiltinCommand::CopyPosixPaths,
     BuiltinCommand::CopyFileNames,
+    BuiltinCommand::ChangeExtension,
+    BuiltinCommand::AddFilePrefix,
+    BuiltinCommand::InvertSelection,
     BuiltinCommand::OpenConfigDir,
     BuiltinCommand::ToggleHiddenFiles,
     BuiltinCommand::ToggleFileExtensions,
@@ -165,6 +169,7 @@ impl ActionKind {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuickTemplate {
     FolderMenu,
+    FileTools,
     CopyTools,
     Places,
     Create,
@@ -179,7 +184,7 @@ enum QuickTemplate {
 }
 
 impl QuickTemplate {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 13] = [
         Self::OpenWith,
         Self::Terminal,
         Self::Script,
@@ -187,6 +192,7 @@ impl QuickTemplate {
         Self::Jump,
         Self::Search,
         Self::Create,
+        Self::FileTools,
         Self::CopyTools,
         Self::Places,
         Self::FolderMenu,
@@ -203,6 +209,7 @@ impl QuickTemplate {
             Self::Jump => (Text::JumpToFolder, IconName::Folder),
             Self::Search => (Text::WebSearch, IconName::Search),
             Self::Create => (Text::QuickCreate, IconName::Plus),
+            Self::FileTools => (Text::FileTools, IconName::Folder),
             Self::CopyTools => (Text::CopyTools, IconName::Copy),
             Self::Places => (Text::Places, IconName::FolderOpen),
             Self::FolderMenu => (Text::FolderMenu, IconName::Folder),
@@ -217,6 +224,7 @@ impl QuickTemplate {
         let title = self.label_and_icon().0.get(locale);
         let (icon, targets, action) = match self {
             Self::Create => return create::preset(locale),
+            Self::FileTools => return file_tools::preset(locale),
             Self::CopyTools => return locations::copy_tools(locale),
             Self::Places => return locations::places(locale),
             Self::FolderMenu => ("folder", vec![Any], ActionKind::BrowseFolder.empty()),
@@ -434,6 +442,11 @@ impl StudioView {
                                         }
                                         QuickTemplate::Create => studio.select_preview_context(
                                             PreviewContext::Background,
+                                            window,
+                                            cx,
+                                        ),
+                                        QuickTemplate::FileTools => studio.select_preview_context(
+                                            PreviewContext::Multiple,
                                             window,
                                             cx,
                                         ),

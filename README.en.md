@@ -27,6 +27,14 @@ Add these optional presets in **Custom Menu → Quick Templates** and save. Exis
 
 See the [comparison and test results](docs/phase-11-13-review.md), [core benchmarks](docs/bench.md) and [portable update and rollback guide](docs/PORTABLE.md).
 
+## File tools and expressions
+
+Choose **Custom Menu → Quick Templates → File Tools** for extension changes, batch filename prefixes and selection inversion. Both rename operations show a preview before committing. Inversion requires the updated Explorer extension and a live source view. See [file tools and rollback limits](docs/file-tools.md).
+
+Use file size, attributes, timestamps and conditional functions in rules or labels. For example, `has_ext('txt') && defined(sel.size) && sel.size < 1024` checks the first selected item for a TXT file smaller than 1 KiB. See [expression reference](docs/expressions.md).
+
+Long menus choose the fewest columns that fit the work area, with wheel and edge scrolling as a fallback. Tray startup defers popup creation until first use. See [measurements and comparison](docs/phase-14-review.md).
+
 ## Menu Inspector
 
 With Explorer integration enabled, choose **Menu Inspector → Capture next menu**. Within 60 seconds, right-click a file, folder or background in Explorer. Expand any submenus you need and dismiss the menu. Select a captured command to review its original path and matching rules. Drag it onto a sibling in the same section to place it before that item. The original stays on the left. The preview shows the draft without running commands.

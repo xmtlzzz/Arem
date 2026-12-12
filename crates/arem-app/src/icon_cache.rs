@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -11,17 +11,46 @@ use gpui_kit::{
 type PixelKey = (u32, u32, u64);
 
 #[derive(Default)]
-struct NativeIcons(HashMap<PixelKey, Option<Arc<Image>>>);
+struct NativeIcons {
+    images: HashMap<PixelKey, Option<Arc<Image>>>,
+    order: VecDeque<PixelKey>,
+}
+
+const ICON_LIMIT: usize = 128;
+
+impl NativeIcons {
+    // At most 64 source icons per native menu. Keep two full sets, with no
+    // allocation or reordering on the usual (per redraw) cache-hit path.
+    fn insert(&mut self, key: PixelKey, image: Option<Arc<Image>>) -> Option<Arc<Image>> {
+        self.order.push_back(key);
+        self.images.insert(key, image);
+        if self.order.len() > ICON_LIMIT {
+            return self.images.remove(&self.order.pop_front()?).flatten();
+        }
+        None
+    }
+}
+
+pub(crate) fn release_native_icons(cx: &mut App) {
+    let cache = std::mem::take(cx.default_global::<NativeIcons>());
+    for image in cache.images.into_values().flatten() {
+        image.remove_asset(cx);
+    }
+}
 
 impl Global for NativeIcons {}
 
 pub(crate) fn native_icon(data: &MenuIconData, cx: &mut App) -> Option<Arc<Image>> {
     let key = (data.width, data.height, hash(&data.rgba_base64));
-    cx.default_global::<NativeIcons>()
-        .0
-        .entry(key)
-        .or_insert_with(|| image_from_rgba(data))
-        .clone()
+    let cache = cx.default_global::<NativeIcons>();
+    if let Some(image) = cache.images.get(&key) {
+        return image.clone();
+    }
+    let image = image_from_rgba(data);
+    if let Some(old) = cache.insert(key, image.clone()) {
+        cx.defer(move |cx| old.remove_asset(cx));
+    }
+    image
 }
 
 pub(crate) fn automatic_icon(icon: Option<&str>) -> bool {
@@ -150,6 +179,18 @@ fn encode_bmp(data: &MenuIconData) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_native_icons_have_a_fixed_retention_limit() {
+        let mut cache = NativeIcons::default();
+        for n in 0..ICON_LIMIT * 4 {
+            cache.insert((16, 16, n as u64), None);
+        }
+        assert_eq!(cache.images.len(), ICON_LIMIT);
+        assert_eq!(cache.order.len(), ICON_LIMIT);
+        assert!(!cache.images.contains_key(&(16, 16, 0)));
+        assert!(cache.order.iter().all(|key| cache.images.contains_key(key)));
+    }
 
     #[test]
     fn encodes_top_down_bgra_and_preserves_alpha_in_gpui() {

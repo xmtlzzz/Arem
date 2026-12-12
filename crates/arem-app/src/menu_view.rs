@@ -5,7 +5,7 @@ use std::time::Duration;
 use arem_core::{
     ItemAction, MenuContext, MenuEngine, MenuItemRule, NativeMenuItem, NativeOperation,
     ResolvedAction, ResolvedEntry, ResolvedMenu, ResolvedOrigin, ResolvedSubMenu, UiLocale,
-    expand_template,
+    eval::Evaluation,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
@@ -56,6 +56,7 @@ pub(crate) struct SubmenuRequest {
     pub model: Rc<MenuModel>,
     pub index: usize,
     pub row_y: f32,
+    pub column: Option<(f32, f32)>,
     pub focus: bool,
 }
 
@@ -71,7 +72,7 @@ type SubmenuHandler = dyn Fn(SubmenuEvent, &mut App);
 pub(crate) enum SurfaceMode {
     Preview,
     Popup(Rc<CascadeHandler>),
-    Submenu(Rc<SubmenuHandler>),
+    Submenu(Rc<SubmenuHandler>, f32),
 }
 
 impl SurfaceMode {
@@ -232,7 +233,8 @@ impl MenuModel {
         collect_shortcuts(&context.native_items, &mut shortcuts);
         let mut custom_submenus = BTreeSet::new();
         collect_submenus(&settings.core.items, &mut custom_submenus);
-        let mut menu = MenuEngine::resolve(&settings.core, context, clipboard);
+        let evaluation = Evaluation::new(context);
+        let mut menu = MenuEngine::resolve_with(&settings.core, &evaluation, clipboard);
         crate::folders::populate(&mut menu.entries, settings, &mut custom_submenus);
         Self {
             menu,
@@ -243,7 +245,7 @@ impl MenuModel {
             subtitles: settings
                 .subtitles
                 .iter()
-                .map(|(id, text)| (id.clone(), expand_template(text, context, clipboard)))
+                .map(|(id, text)| (id.clone(), evaluation.expand_template(text, clipboard)))
                 .collect(),
             shortcuts,
             custom_submenus,
@@ -396,7 +398,7 @@ pub(crate) struct ContextMenuSurface {
     waiting: Option<(usize, bool)>,
     cursor: Option<Cursor>,
     root_scroll: ScrollHandle,
-    column_bounds: [ScrollHandle; 2],
+    column_bounds: Vec<ScrollHandle>,
     child_scroll: ScrollHandle,
     on_activation: Rc<ActivationHandler>,
     _search_subscription: Subscription,
@@ -528,7 +530,7 @@ impl ContextMenuSurface {
         self.edge_scroll = None;
         self.waiting = None;
         self.branch.clear();
-        self.column_bounds = Default::default();
+        self.column_bounds.clear();
         self.child_scroll = ScrollHandle::new();
         self.mode = mode;
         self.on_activation = Rc::new(on_activation);
@@ -539,6 +541,7 @@ impl ContextMenuSurface {
     pub fn reset_submenu(
         &mut self,
         request: SubmenuRequest,
+        side_width: f32,
         on_submenu: Rc<SubmenuHandler>,
         on_activation: impl Fn(MenuActivation, &mut Window, &mut App) + 'static,
         window: &mut Window,
@@ -547,7 +550,7 @@ impl ContextMenuSurface {
         self.model = request.model;
         self.edge_scroll = None;
         self.pending_hover = None;
-        self.mode = SurfaceMode::Submenu(on_submenu);
+        self.mode = SurfaceMode::Submenu(on_submenu, side_width);
         self.branch = vec![request.index];
         self.on_activation = Rc::new(on_activation);
         self.child_scroll = ScrollHandle::new();
@@ -562,7 +565,7 @@ impl ContextMenuSurface {
     }
 
     fn search_enabled(&self) -> bool {
-        !matches!(self.mode, SurfaceMode::Submenu(_)) && self.model.menu.search_enabled
+        !matches!(self.mode, SurfaceMode::Submenu(..)) && self.model.menu.search_enabled
     }
 
     fn filtering(&self) -> bool {
@@ -648,12 +651,12 @@ impl ContextMenuSurface {
     fn set_branch(&mut self, branch: Vec<usize>, cx: &mut Context<Self>) {
         self.cancel_waiting();
         self.pending_hover = None;
-        if matches!(self.mode, SurfaceMode::Submenu(_)) {
+        if matches!(self.mode, SurfaceMode::Submenu(..)) {
             self.edge_scroll = None;
         }
         self.branch = branch;
         self.child_scroll = ScrollHandle::new();
-        if let SurfaceMode::Submenu(on_submenu) = &self.mode {
+        if let SurfaceMode::Submenu(on_submenu, _) = &self.mode {
             on_submenu(SubmenuEvent::Resize(self.submenu_size()), cx);
         }
         cx.notify();
@@ -694,6 +697,11 @@ impl ContextMenuSurface {
 
     fn submenu_layout(&self) -> MenuLayout {
         let theme = self.model.theme;
+        // Don't add columns that would cover the row opening this cascade.
+        let work = self.model.work_size.map(|(width, height)| match self.mode {
+            SurfaceMode::Submenu(_, side_width) => (width.min(side_width), height),
+            _ => (width, height),
+        });
         let entries = self.entries(Pane::Child);
         let breadcrumb = Text::ParentMenu.get(self.model.locale);
         let header_width = 54.0
@@ -712,7 +720,7 @@ impl ContextMenuSurface {
             0.,
             theme.item_height,
             theme.font_size,
-            self.model.work_size,
+            work,
         )
     }
 
@@ -735,7 +743,7 @@ impl ContextMenuSurface {
     }
 
     fn visible_pane(&self) -> Pane {
-        if matches!(self.mode, SurfaceMode::Submenu(_)) {
+        if matches!(self.mode, SurfaceMode::Submenu(..)) {
             Pane::Child
         } else {
             Pane::Root
@@ -934,15 +942,7 @@ impl ContextMenuSurface {
                     && this.branch.first() == Some(&index)
                     && let SurfaceMode::Popup(on_cascade) = &this.mode
                 {
-                    on_cascade(
-                        Some(SubmenuRequest {
-                            model: this.model.clone(),
-                            index,
-                            row_y: this.trigger_row_y(index),
-                            focus,
-                        }),
-                        cx,
-                    );
+                    on_cascade(Some(this.submenu_request(index, focus)), cx);
                 }
             });
         })
@@ -985,15 +985,7 @@ impl ContextMenuSurface {
                     return;
                 }
                 if changed || select_child {
-                    on_cascade(
-                        Some(SubmenuRequest {
-                            model: self.model.clone(),
-                            index: cursor.index,
-                            row_y: self.trigger_row_y(cursor.index),
-                            focus: select_child,
-                        }),
-                        cx,
-                    );
+                    on_cascade(Some(self.submenu_request(cursor.index, select_child)), cx);
                 }
                 return;
             }
@@ -1007,32 +999,48 @@ impl ContextMenuSurface {
         }
     }
 
-    fn trigger_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
-        let layout = self.pane_layout(Pane::Root);
-        if let Some(column) = layout
-            .columns
-            .iter()
-            .position(|range| range.contains(&index))
-        {
+    fn trigger_bounds(&self, layout: &MenuLayout, index: usize) -> Option<Bounds<Pixels>> {
+        if let Some(column) = layout.column_index(index) {
             let local_index = index - layout.columns[column].start;
-            return self.column_bounds[column].bounds_for_item(local_index);
+            return self.column_bounds.get(column)?.bounds_for_item(local_index);
         }
         let mut row = self.root_scroll.bounds_for_item(index)?;
         row.origin += self.root_scroll.offset();
         Some(row.intersect(&self.root_scroll.bounds()))
     }
 
-    fn trigger_row_y(&self, index: usize) -> f32 {
-        self.trigger_bounds(index).map_or_else(
+    fn submenu_request(&self, index: usize, focus: bool) -> SubmenuRequest {
+        let layout = self.pane_layout(Pane::Root);
+        let bounds = self.trigger_bounds(&layout, index);
+        let row_y = bounds.map_or_else(
             || {
                 PANEL_INSET
                     + self.model.quick_bar_height()
-                    + self
-                        .pane_layout(Pane::Root)
-                        .item_y(&self.model.menu.entries, index)
+                    + layout.item_y(&self.model.menu.entries, index)
             },
             |row| row.top().as_f32(),
-        )
+        );
+        let column = layout.column_index(index).map(|column| {
+            if let Some(row) = bounds {
+                (
+                    row.left().as_f32() - PANEL_INSET,
+                    row.right().as_f32() + PANEL_INSET,
+                )
+            } else {
+                // Keyboard activation can arrive before the first layout pass.
+                let stride =
+                    (layout.size.0 - 2. * PANEL_INSET + COLUMN_GAP) / layout.columns.len() as f32;
+                let left = column as f32 * stride;
+                (left, left + stride - COLUMN_GAP + 2. * PANEL_INSET)
+            }
+        });
+        SubmenuRequest {
+            model: self.model.clone(),
+            index,
+            row_y,
+            column,
+            focus,
+        }
     }
 
     fn hover_target(
@@ -1085,7 +1093,7 @@ impl ContextMenuSurface {
                             if (this.edge_scroll.is_none()
                                 || this.next_edge_offset(Pane::Root, window).is_none())
                                 && this
-                                    .trigger_bounds(index)
+                                    .trigger_bounds(&this.pane_layout(Pane::Root), index)
                                     .is_some_and(|bounds| bounds.contains(&window.mouse_position()))
                             {
                                 this.enter_submenu(
@@ -1111,7 +1119,7 @@ impl ContextMenuSurface {
         let mut branch = self.branch.clone();
         if let Some(index) = branch.pop() {
             let pane = if branch.is_empty() {
-                if let SurfaceMode::Submenu(on_submenu) = &self.mode {
+                if let SurfaceMode::Submenu(on_submenu, _) = &self.mode {
                     on_submenu(SubmenuEvent::Back, cx);
                     return;
                 }
@@ -1351,16 +1359,20 @@ impl ContextMenuSurface {
             )
     }
 
-    fn pane(&self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    fn pane(&mut self, pane: Pane, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let theme = self.model.theme;
         let preview = self.mode.is_preview();
+        let layout = self.pane_layout(pane);
+        if pane == Pane::Root {
+            self.column_bounds
+                .resize_with(layout.columns.len(), ScrollHandle::new);
+        }
         let entries = self.entries(pane);
         let pane_id = if pane == Pane::Root {
             "menu-root-list"
         } else {
             "menu-child-list"
         };
-        let layout = self.pane_layout(pane);
         let mut list = div()
             .id(pane_id)
             .flex_1()
@@ -1462,7 +1474,7 @@ impl ContextMenuSurface {
             .min_h_0()
             .gap(px((COLUMN_GAP - 1.) / 2.));
         for (column_index, range) in layout.columns.iter().enumerate() {
-            if range.start != 0 {
+            if column_index != 0 {
                 columns = columns.child(div().w(px(1.)).bg(theme.border));
             }
             let mut column = div().id(("menu-column", column_index)).flex_1().min_w_0();

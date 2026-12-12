@@ -129,6 +129,9 @@ pub struct MenuContext {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuCaptureStats {
+    /// Source SHELLDLL_DefView handle, valid only for this live selection.
+    /// An older extension or a click outside the file view supplies zero.
+    pub explorer_view: u64,
     pub probe_us: u64,
     pub total_us: u64,
     pub icons_us: u64,

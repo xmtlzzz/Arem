@@ -253,6 +253,7 @@ pub(crate) struct PopupWindows {
     warm: Option<WarmPopup>,
     pending: Option<PopupRequest>,
     opening: bool,
+    cleanup: Option<Task<()>>,
 }
 
 #[derive(Clone)]
@@ -559,9 +560,8 @@ impl WarmPopup {
                 session.hide_submenu();
                 return;
             };
-            let row_y = request.row_y;
             let focus = request.focus;
-            let anchor = SubmenuAnchor { layout, row_y };
+            let anchor = SubmenuAnchor::new(layout, request.row_y, request.column);
             let on_event = Rc::new({
                 let session = session.clone();
                 let root = popup.root.clone();
@@ -594,6 +594,7 @@ impl WarmPopup {
                 popup.submenu.update(cx, |surface, window, cx| {
                     surface.reset_submenu(
                         request,
+                        anchor.side_width(),
                         on_event,
                         {
                             let session = session.clone();
@@ -634,31 +635,47 @@ fn close_submenu(root: &WarmWindow, cx: &mut App) {
     });
 }
 
-pub(crate) fn prewarm(state: &Entity<AppState>, cx: &mut App) {
+// Create GPU surfaces only on demand. One cancellable timer per popup pair
+// keeps consecutive opens fast and releases both windows after inactivity.
+const IDLE_TIME: Duration = Duration::from_secs(30);
+
+fn schedule_cleanup(state: &Entity<AppState>, cx: &mut App) {
     let weak = state.downgrade();
-    let timer = cx.background_executor().timer(Duration::from_millis(250));
-    cx.spawn(async move |cx| {
-        timer.await;
-        let Some(state) = weak.upgrade() else { return };
-        cx.update(|cx| {
-            let data = state.read(cx);
-            if data.stopping.load(Ordering::Acquire)
-                || data.popup.warm.is_some()
-                || data.popup.opening
-            {
-                return;
+    let executor = cx.background_executor().clone();
+    let cleanup = cx.spawn(async move |cx| {
+        loop {
+            executor.timer(IDLE_TIME).await;
+            let Some(state) = weak.upgrade() else { return };
+            let done = cx.update(|cx| {
+                let popup = &state.read(cx).popup;
+                let Some(warm) = popup.warm.as_ref() else {
+                    return !popup.opening;
+                };
+                if popup.opening
+                    || popup.pending.is_some()
+                    || warm.root.native.visibility.get() != Visibility::Hidden
+                    || warm.submenu.native.visibility.get() != Visibility::Hidden
+                    || warm.session.borrow().as_ref().is_some_and(|s| s.is_open())
+                {
+                    return false;
+                }
+                if let Some(pair) = state.update(cx, |s, _| s.popup.warm.take()) {
+                    pair.destroy(cx);
+                }
+                crate::icon_cache::release_native_icons(cx);
+                true
+            });
+            if done {
+                break;
             }
-            let settings = &data.applied;
-            let theme = ParsedTheme::new(&settings.core.theme, &settings.appearance);
-            let model = MenuModel::empty(theme, settings.core.behavior.locale);
-            create_warm_windows(&state, &model, arem_win::cursor_pos(), cx);
-        });
-    })
-    .detach();
+        }
+    });
+    state.update(cx, |s, _| s.popup.cleanup = Some(cleanup));
 }
 
 pub(crate) fn shutdown(state: &Entity<AppState>, cx: &mut App) {
     let warm = state.update(cx, |state, _| {
+        state.popup.cleanup = None;
         drop(state.popup.pending.take());
         state.popup.warm.take()
     });
@@ -818,6 +835,7 @@ fn open(
             deadline,
         });
     });
+    schedule_cleanup(state, cx);
     present_pending(state, cx);
 }
 
@@ -1054,6 +1072,27 @@ struct SubmenuAnchor {
 }
 
 impl SubmenuAnchor {
+    fn new(mut layout: PopupLayout, row_y: f32, column: Option<(f32, f32)>) -> Self {
+        // A submenu at the outer edge of the whole window would require
+        // crossing other hover targets. Anchor to the active column instead.
+        if let Some((left, right)) = column {
+            let base = &mut layout.base;
+            let physical = |x: f32| (x * base.scale_factor).round() as i32;
+            let left = physical(left).clamp(0, base.width - 1);
+            let right = physical(right).clamp(left + 1, base.width);
+            base.x += left;
+            base.width = right - left;
+        }
+        Self { layout, row_y }
+    }
+
+    fn side_width(self) -> f32 {
+        let root = self.layout.base;
+        let work = self.layout.work_area;
+        let side = (root.x - work.left).max(work.right - root.x - root.width);
+        (side - SUBMENU_GAP).max(0) as f32 / root.scale_factor
+    }
+
     fn placement(self, size: (f32, f32)) -> PopupPlacement {
         submenu_placement(self.layout.base, self.layout.work_area, self.row_y, size)
     }
@@ -1354,8 +1393,8 @@ fn background(backdrop: BackdropStyle) -> WindowBackgroundAppearance {
 #[cfg(test)]
 mod tests {
     use super::{
-        NativePopup, PopupCompletion, PopupReply, PopupSession, Visibility, logical_bounds,
-        submenu_placement,
+        NativePopup, PopupCompletion, PopupLayout, PopupReply, PopupSession, SubmenuAnchor,
+        Visibility, logical_bounds, submenu_placement,
     };
     use arem_core::{BackdropStyle, IpcResponse};
     use arem_win::{PopupPlacement, PopupWindowAppearance};
@@ -1410,6 +1449,30 @@ mod tests {
         let bounds = logical_bounds(physical);
         assert_eq!(bounds.origin, point(px(-1200.0), px(200.0)));
         assert_eq!(bounds.size, size(px(300.0), px(400.0)));
+    }
+
+    #[test]
+    fn middle_column_is_a_scaled_anchor_on_a_negative_monitor() {
+        let layout = PopupLayout {
+            base: PopupPlacement {
+                x: -1800,
+                y: 200,
+                width: 1200,
+                height: 600,
+                scale_factor: 1.5,
+            },
+            work_area: RECT {
+                left: -1920,
+                top: 0,
+                right: 0,
+                bottom: 1040,
+            },
+            work_size: (1280., 693.),
+            display_id: None,
+        };
+        let anchor = SubmenuAnchor::new(layout, 54., Some((270., 530.)));
+        let child = anchor.placement((220., 194.));
+        assert_eq!((child.x, child.y), (-1001, 281));
     }
 
     #[test]

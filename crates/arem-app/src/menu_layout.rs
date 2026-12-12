@@ -87,21 +87,39 @@ impl MenuLayout {
                 .min(max_height);
             return layout;
         }
-        // Preserve the user's row size if a second column fits. Prefer a
-        // separator near the middle and never split a command across columns.
-        let double = width * 2. + COLUMN_GAP;
-        if double <= max_width {
-            for candidate in [row, smallest] {
-                if let Some((split, taller)) = split_at(entries, candidate, available) {
-                    let skip = usize::from(matches!(entries[split], ResolvedEntry::Separator));
-                    layout.columns = vec![0..split, split + skip..entries.len()];
-                    layout.row = candidate;
-                    layout.size = (double, (taller + chrome + 2.).ceil().min(max_height));
-                    return layout;
-                }
-            }
+        // Keep the narrowest popup that can show every command. If even
+        // compact rows don't fit, leave the original scrolling list intact.
+        let limit = ((max_width + COLUMN_GAP) / (width + COLUMN_GAP)).floor() as usize;
+        if limit < 2 || rows < 2 || available < smallest {
+            return layout;
         }
+        let Some(compact) = pack_columns(entries, smallest, available, limit) else {
+            return layout;
+        };
+        if compact.len() < 2 {
+            return layout;
+        }
+        let (row, mut columns) = match pack_columns(entries, row, available, compact.len()) {
+            Some(natural) => (row, natural),
+            None => (smallest, compact),
+        };
+        balance_columns(entries, row, available, &mut columns);
+        let tallest = columns
+            .iter()
+            .map(|range| measure(&entries[range.clone()], row))
+            .fold(0., f32::max);
+        let count = columns.len() as f32;
+        layout.size = (
+            count * width + (count - 1.) * COLUMN_GAP,
+            (tallest + chrome + 2.).ceil().max(minimum).min(max_height),
+        );
+        layout.row = row;
+        layout.columns = columns;
         layout
+    }
+
+    pub fn column_index(&self, index: usize) -> Option<usize> {
+        self.columns.iter().position(|range| range.contains(&index))
     }
 
     pub fn item_y(&self, entries: &[ResolvedEntry], index: usize) -> f32 {
@@ -149,10 +167,18 @@ impl MenuLayout {
                 .or_else(last),
             Navigation::Column(right) => {
                 let from = current?;
-                let target = self.columns.get(usize::from(right))?.clone();
-                if target.contains(&from) {
-                    return None;
-                }
+                let mut column = self.column_index(from)?;
+                let target = loop {
+                    column = if right {
+                        column + 1
+                    } else {
+                        column.checked_sub(1)?
+                    };
+                    let range = self.columns.get(column)?;
+                    if entries[range.clone()].iter().any(entry_enabled) {
+                        break range.clone();
+                    }
+                };
                 let y = self.item_y(entries, from);
                 let mut top = 0.;
                 target
@@ -165,7 +191,7 @@ impl MenuLayout {
                     .map(|(_, i)| i)
             }
             Navigation::Page(down) => {
-                // Both columns fit on one page. No list scroll handle is mounted.
+                // All columns fit on one page. No list scroll handle is mounted.
                 if !self.columns.is_empty() {
                     return if down { last() } else { first() };
                 }
@@ -193,23 +219,78 @@ impl MenuLayout {
     }
 }
 
-fn split_at(entries: &[ResolvedEntry], row: f32, available: f32) -> Option<(usize, f32)> {
-    let total = measure(entries, row);
-    let mut before = 0.;
-    let mut best = None;
-    let mut best_cost = f32::INFINITY;
-    for (index, item) in entries.iter().enumerate() {
-        let separator = matches!(item, ResolvedEntry::Separator);
-        let after = total - before - if separator { SEPARATOR } else { 0. };
-        let taller = before.max(after);
-        let cost = taller + if separator { 0. } else { row * 2. };
-        if before > 0. && after > 0. && taller <= available && cost < best_cost {
-            best_cost = cost;
-            best = Some((index, taller));
+// Pack from the end. Each start is the earliest feasible start of the
+// remaining columns, so a later balancing pass can safely move it forward.
+fn pack_columns(
+    entries: &[ResolvedEntry],
+    row: f32,
+    available: f32,
+    limit: usize,
+) -> Option<Vec<Range<usize>>> {
+    let mut columns = Vec::new();
+    let mut end = entries.len();
+    while end > 0 {
+        if matches!(entries[end - 1], ResolvedEntry::Separator) {
+            end -= 1;
+            continue;
         }
-        before += if separator { SEPARATOR } else { row };
+        if columns.len() == limit || row > available {
+            return None;
+        }
+        let mut start = end;
+        let mut used = 0.;
+        while start > 0 {
+            let next = used + height(&entries[start - 1], row);
+            if next > available {
+                break;
+            }
+            used = next;
+            start -= 1;
+        }
+        while matches!(entries[start], ResolvedEntry::Separator) {
+            start += 1;
+        }
+        columns.push(start..end);
+        end = start;
     }
-    best
+    columns.reverse();
+    Some(columns)
+}
+
+fn balance_columns(
+    entries: &[ResolvedEntry],
+    row: f32,
+    available: f32,
+    columns: &mut [Range<usize>],
+) {
+    let mut remaining = measure(entries, row);
+    for i in 1..columns.len() {
+        let target = remaining / (columns.len() + 1 - i) as f32;
+        let start = columns[i - 1].start;
+        let mut used = measure(&entries[start..columns[i - 1].end], row);
+        let mut end = columns[i - 1].end;
+        let mut best = f32::INFINITY;
+        let range = columns[i].clone();
+        for (at, entry) in entries[range.clone()].iter().enumerate() {
+            let split = range.start + at;
+            if matches!(entry, ResolvedEntry::Separator) {
+                continue;
+            }
+            // Prefer a group boundary within two rows of the ideal break.
+            let cost = (used - target).abs() + if split == end { row * 2. } else { 0. };
+            if cost < best {
+                best = cost;
+                columns[i - 1].end = end;
+                columns[i].start = split;
+            }
+            used += row + (split - end) as f32 * SEPARATOR;
+            if used > available {
+                break;
+            }
+            end = split + 1;
+        }
+        remaining -= measure(&entries[start..columns[i].start], row);
+    }
 }
 
 // Positive offsets mean distance scrolled from the top.
@@ -365,6 +446,54 @@ mod tests {
         assert_eq!(fit(&entries, Some((400., 660.))).size, (260., 660.));
         assert!(fit(&rows(120), Some((1250., 710.))).columns.is_empty());
     }
+    #[test]
+    fn wide_screens_fit_three_or_more_columns_without_losing_groups() {
+        for count in [60, 84, 99] {
+            let mut entries = rows(count);
+            for i in (3..count).step_by(7).rev() {
+                entries.insert(i, ResolvedEntry::Separator);
+            }
+            let layout = fit(&entries, Some((1440., 655.)));
+            assert!(layout.columns.len() >= 3);
+            assert!(layout.size.0 <= 1440. && layout.size.1 <= 655.);
+            let commands = |i: &usize| !matches!(entries[*i], ResolvedEntry::Separator);
+            assert!(layout.columns.iter().all(|r| commands(&r.start)
+                && commands(&(r.end - 1))
+                && measure(&entries[r.clone()], layout.row) <= 655. - 47.));
+            let actual: Vec<_> = layout
+                .columns
+                .iter()
+                .cloned()
+                .flatten()
+                .filter(commands)
+                .collect();
+            assert_eq!(
+                actual,
+                (0..entries.len()).filter(commands).collect::<Vec<_>>()
+            );
+            assert!(fit(&entries, Some((535., 655.))).columns.is_empty());
+        }
+    }
+
+    #[test]
+    fn horizontal_navigation_skips_disabled_middle_column() {
+        let mut entries = rows(60);
+        let layout = fit(&entries, Some((900., 660.)));
+        assert_eq!(layout.columns.len(), 3);
+        for i in layout.columns[1].clone() {
+            disable(&mut entries, i);
+        }
+        let third = layout.columns[2].start + 1;
+        assert_eq!(
+            layout.navigate(&entries, Some(1), Navigation::Column(true), 0.),
+            Some(third)
+        );
+        assert_eq!(
+            layout.navigate(&entries, Some(third), Navigation::Column(false), 0.),
+            Some(1)
+        );
+    }
+
     #[test]
     fn extreme_lists_reach_both_edges_at_fractional_dpi() {
         let entries = rows(300);

@@ -14,7 +14,7 @@ use crate::context::{
     MenuContext, MenuIconData, NativeMenuItem, infer_verb, native_display_title, native_title_key,
     verb_name,
 };
-use crate::eval::{expand_template, matches_condition};
+use crate::eval::Evaluation;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResolvedMenu {
@@ -99,13 +99,23 @@ impl MenuEngine {
         ctx: &MenuContext,
         clipboard: Option<&str>,
     ) -> ResolvedMenu {
-        let fill = |text: &str| expand_template(text, ctx, clipboard);
+        Self::resolve_with(config, &Evaluation::new(ctx), clipboard)
+    }
+
+    /// Share one metadata snapshot and clock with related menu text such as subtitles.
+    pub fn resolve_with(
+        config: &AremConfig,
+        evaluation: &Evaluation<'_>,
+        clipboard: Option<&str>,
+    ) -> ResolvedMenu {
+        let ctx = evaluation.ctx;
+        let fill = |text: &str| evaluation.expand_template(text, clipboard);
         let quick_actions = if config.enabled && config.behavior.show_quick_actions {
             let commands = LazyCell::new(|| QuickCommands::new(&ctx.native_items));
             config
                 .quick_actions
                 .iter()
-                .filter(|quick| quick.enabled && matches_condition(&quick.condition, ctx))
+                .filter(|quick| quick.enabled && evaluation.matches_condition(&quick.condition))
                 .filter(|quick| {
                     !matches!(&quick.target, QuickActionTarget::Custom(action)
                     if action.is_creation() && crate::create::destination(ctx).is_none())
@@ -141,11 +151,11 @@ impl MenuEngine {
         let mut native = Sections::default();
         let mut custom = Sections::default();
         if config.enabled {
-            custom = resolve_custom(&config.items, ctx, &fill);
+            custom = resolve_custom(&config.items, evaluation, &fill);
             if config.behavior.show_native_items {
                 native = resolve_native(
                     &ctx.native_items,
-                    &active_native_rules(config, ctx),
+                    &active_native_rules(config, evaluation),
                     &mut Vec::new(),
                     true,
                     if config.behavior.compact_quick_actions {
@@ -270,19 +280,19 @@ fn join_sections<const N: usize>(sections: [Vec<ResolvedEntry>; N]) -> Vec<Resol
 
 fn resolve_custom(
     rules: &[MenuItemRule],
-    ctx: &MenuContext,
+    evaluation: &Evaluation<'_>,
     fill: &impl Fn(&str) -> String,
 ) -> Sections {
     let mut resolved = Sections::default();
     for rule in rules
         .iter()
-        .filter(|rule| rule.enabled && matches_condition(&rule.condition, ctx))
+        .filter(|rule| rule.enabled && evaluation.matches_condition(&rule.condition))
     {
         let entry = match rule.kind {
             RuleKind::Separator => ResolvedEntry::Separator,
             RuleKind::Item => {
                 let Some(action) = &rule.action else { continue };
-                if action.is_creation() && crate::create::destination(ctx).is_none() {
+                if action.is_creation() && crate::create::destination(evaluation.ctx).is_none() {
                     continue;
                 }
                 ResolvedEntry::Action(ResolvedAction {
@@ -300,7 +310,7 @@ fn resolve_custom(
                 })
             }
             RuleKind::SubMenu => {
-                let children = resolve_custom(&rule.children, ctx, fill).into_entries();
+                let children = resolve_custom(&rule.children, evaluation, fill).into_entries();
                 if children.is_empty() {
                     continue;
                 }
@@ -333,11 +343,14 @@ struct ActiveRule<'a> {
     find: find::TitleFilter,
 }
 
-fn active_native_rules<'a>(config: &'a AremConfig, ctx: &MenuContext) -> Vec<ActiveRule<'a>> {
+fn active_native_rules<'a>(
+    config: &'a AremConfig,
+    evaluation: &Evaluation<'_>,
+) -> Vec<ActiveRule<'a>> {
     config
         .native_rules
         .iter()
-        .filter(|rule| rule.enabled && matches_condition(&rule.condition, ctx))
+        .filter(|rule| rule.enabled && evaluation.matches_condition(&rule.condition))
         .filter_map(|rule| {
             Some(ActiveRule {
                 rule,
@@ -394,7 +407,7 @@ pub fn matching_native_rules<'a>(
     if !config.enabled || !config.behavior.show_native_items || path.is_empty() {
         return Vec::new();
     }
-    let rules = active_native_rules(config, ctx);
+    let rules = active_native_rules(config, &Evaluation::new(ctx));
     let mut parents = Vec::new();
     let mut items = ctx.native_items.as_slice();
     for (depth, &index) in path.iter().enumerate() {
