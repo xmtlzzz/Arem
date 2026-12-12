@@ -274,6 +274,7 @@ impl StudioView {
         }
         let active = self.selected_native.filter(|index| *index < count);
         let rules = card(t(Text::NativeMenus), cx)
+            .child(self.check_panel(cx))
             .child(switch(
                 "show-native-items",
                 t(Text::ShowNativeItems),

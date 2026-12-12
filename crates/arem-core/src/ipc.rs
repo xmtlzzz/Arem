@@ -63,10 +63,14 @@ pub struct SubmenuReply {
 
 /// Writes a little-endian `u32` byte length followed by one UTF-8 JSON value.
 pub fn write_frame<W: Write, T: Serialize + ?Sized>(mut writer: W, value: &T) -> io::Result<()> {
-    let mut payload = BoundedPayload(Vec::new());
+    // Reserve the header in the serialization buffer. A byte-mode pipe can
+    // send both parts in one overlapped write without an extra allocation.
+    let mut payload = BoundedPayload(Vec::with_capacity(256));
+    payload.0.extend_from_slice(&[0; 4]);
     serde_json::to_writer(&mut payload, value)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
-    writer.write_all(&(payload.0.len() as u32).to_le_bytes())?;
+    let length = (payload.0.len() - 4) as u32;
+    payload.0[..4].copy_from_slice(&length.to_le_bytes());
     writer.write_all(&payload.0)
 }
 
@@ -89,7 +93,7 @@ struct BoundedPayload(Vec<u8>);
 
 impl Write for BoundedPayload {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > MAX_IPC_FRAME_BYTES - self.0.len() {
+        if bytes.len() > MAX_IPC_FRAME_BYTES + 4 - self.0.len() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "IPC frame is too large",
@@ -107,6 +111,26 @@ impl Write for BoundedPayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn frame_header_and_payload_use_one_write_and_preserve_the_payload_limit() {
+        #[derive(Default)]
+        struct Sink(usize);
+        impl Write for Sink {
+            fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                assert_eq!(bytes.len(), MAX_IPC_FRAME_BYTES + 4);
+                assert_eq!(&bytes[..4], &(MAX_IPC_FRAME_BYTES as u32).to_le_bytes());
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut sink = Sink::default();
+        write_frame(&mut sink, &"x".repeat(MAX_IPC_FRAME_BYTES - 2)).unwrap();
+        assert_eq!(sink.0, 1);
+    }
 
     #[test]
     fn framed_requests_and_responses_round_trip_in_order() {

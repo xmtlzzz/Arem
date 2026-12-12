@@ -27,6 +27,12 @@ Add these optional presets in **Custom Menu → Quick Templates** and save. Exis
 
 See the [comparison and test results](docs/phase-11-13-review.md), [core benchmarks](docs/bench.md) and [portable update and rollback guide](docs/PORTABLE.md).
 
+## Scenes, checks and recovery
+
+- **Custom Menu** can group secondary commands by scene. Auto uses file extensions. Shift restores the ungrouped layout unless a native bypass takes precedence. Scenes default to off. [Scene behavior](docs/scenes.md)
+- **Native rules** can check for duplicates, conflicts, overrides and missing local programs. Capture a menu first to check matches in that sample.
+- **System integration** includes undo, redo, a draft summary, recovery, export and timing percentiles. Three consecutive presentation failures temporarily return Explorer menus to Windows. Arem retries after 30 seconds. [Behavior and measurements](docs/phase-15-17-review.md)
+
 ## File tools and expressions
 
 Choose **Custom Menu → Quick Templates → File Tools** for extension changes, batch filename prefixes and selection inversion. Both rename operations show a preview before committing. Inversion requires the updated Explorer extension and a live source view. See [file tools and rollback limits](docs/file-tools.md).

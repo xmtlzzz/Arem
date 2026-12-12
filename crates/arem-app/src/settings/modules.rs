@@ -67,6 +67,16 @@ impl MenuModule {
     }
 
     fn read(&self, root: &Path) -> Result<Fragment, String> {
+        let text = self.source_text(root)?;
+        let fragment: Fragment =
+            toml::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
+        if fragment.items.is_empty() && fragment.native_rules.is_empty() {
+            return Err("Expected [[items]] or [[native_rules]]".into());
+        }
+        Ok(fragment)
+    }
+
+    pub(super) fn source_text(&self, root: &Path) -> Result<String, String> {
         let directory = root.join("imports");
         let path = directory.join(&self.file);
         for entry in [&directory, &path] {
@@ -82,16 +92,11 @@ impl MenuModule {
         if text.len() as u64 > MAX_FILE {
             return Err("Module exceeds 256 KiB".into());
         }
-        let fragment: Fragment =
-            toml::from_str(text.trim_start_matches('\u{feff}')).map_err(|e| e.to_string())?;
-        if fragment.items.is_empty() && fragment.native_rules.is_empty() {
-            return Err("Expected [[items]] or [[native_rules]]".into());
-        }
-        Ok(fragment)
+        Ok(text)
     }
 }
 
-fn is_link(meta: &fs::Metadata) -> bool {
+pub(super) fn is_link(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

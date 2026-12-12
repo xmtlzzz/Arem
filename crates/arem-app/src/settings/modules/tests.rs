@@ -39,7 +39,14 @@ impl Drop for Fixture {
         for entry in fs::read_dir(&imports).unwrap().flatten() {
             let _ = fs::remove_file(entry.path());
         }
-        let _ = fs::remove_file(self.0.join("config.toml"));
+        for file in [
+            "config.toml",
+            "config.last-good.toml",
+            "config.invalid.toml",
+            "config.previous.toml",
+        ] {
+            let _ = fs::remove_file(self.0.join(file));
+        }
         let _ = fs::remove_dir(imports);
         let _ = fs::remove_dir(&self.0);
     }

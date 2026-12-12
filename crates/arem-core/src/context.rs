@@ -14,7 +14,7 @@ pub struct MenuIconData {
     pub width: u32,
     pub height: u32,
     /// Base64-encoded straight RGBA8 pixels (`width * height * 4` bytes).
-    pub rgba_base64: String,
+    pub rgba_base64: std::sync::Arc<str>,
 }
 
 impl MenuIconData {
@@ -28,7 +28,7 @@ impl MenuIconData {
         Some(Self {
             width,
             height,
-            rgba_base64: encode_base64(rgba),
+            rgba_base64: encode_base64(rgba).into(),
         })
     }
 
@@ -134,6 +134,9 @@ pub struct MenuCaptureStats {
     pub explorer_view: u64,
     pub probe_us: u64,
     pub total_us: u64,
+    /// Synchronous WM_INITMENUPOPUP calls, included in total_us.
+    /// Older extensions did not measure this separately.
+    pub initialization_us: Option<u64>,
     pub icons_us: u64,
     pub sent_unix_us: u64,
     pub initialized_submenus: u32,
@@ -623,6 +626,20 @@ mod tests {
             };
             assert_eq!(behavior.excludes(&context), excluded, "{process} / {class}");
         }
+    }
+
+    #[test]
+    fn snapshot_clones_share_icon_bytes_and_legacy_metrics_stay_unknown() {
+        let icon = MenuIconData::from_rgba(1, 1, &[0, 0, 0, 255]).unwrap();
+        let copy = icon.clone();
+        assert!(std::sync::Arc::ptr_eq(&icon.rgba_base64, &copy.rgba_base64));
+        let encoded = serde_json::to_string(&icon).unwrap();
+        assert_eq!(
+            serde_json::from_str::<MenuIconData>(&encoded).unwrap(),
+            icon
+        );
+        let old: super::MenuCaptureStats = serde_json::from_str(r#"{"total_us":7}"#).unwrap();
+        assert_eq!(old.initialization_us, None);
     }
 
     #[test]

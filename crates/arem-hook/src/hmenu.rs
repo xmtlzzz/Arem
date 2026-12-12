@@ -85,6 +85,7 @@ pub(crate) struct CaptureBudget {
     items: usize,
     icons: usize,
     icon_time: Duration,
+    initialization_time: Duration,
     initialized_submenus: u32,
     owner: HWND,
     defer: bool,
@@ -146,6 +147,7 @@ pub unsafe fn capture_timed(
         items: MAX_ITEMS,
         icons: MAX_ICONS,
         icon_time: Duration::ZERO,
+        initialization_time: Duration::ZERO,
         initialized_submenus: 0,
         owner: hwnd_owner,
         defer,
@@ -154,12 +156,15 @@ pub unsafe fn capture_timed(
         commands: Vec::new(),
     };
     if is_owner_thread(hwnd_owner) {
+        let init = Instant::now();
         initialize_popup(hmenu, hwnd_owner, 0);
+        budget.initialization_time += init.elapsed();
     }
     let items = capture_level(hmenu, hwnd_owner, 0, &mut budget);
     let stats = MenuCaptureStats {
         total_us: started.elapsed().as_micros() as u64,
         icons_us: budget.icon_time.as_micros() as u64,
+        initialization_us: Some(budget.initialization_time.as_micros() as u64),
         initialized_submenus: budget.initialized_submenus,
         ..Default::default()
     };
@@ -247,7 +252,9 @@ fn capture_level(
             if !owner.is_invalid() {
                 // The owner may populate a previously empty submenu or replace its items.
                 budget.initialized_submenus += 1;
+                let init = Instant::now();
                 initialize_popup(submenu, owner, position);
+                budget.initialization_time += init.elapsed();
             }
             budget.parents.push(row);
             children = capture_level(submenu, owner, depth + 1, budget);
@@ -1048,7 +1055,7 @@ mod tests {
         let (items, stats, _) = unsafe { capture_timed(parent.0, owner.hwnd, false) };
         assert_eq!(items[0].children[0].command_id, 123);
         assert_eq!(stats.initialized_submenus, 1);
-        assert!(stats.icons_us <= stats.total_us);
+        assert!(stats.icons_us + stats.initialization_us.unwrap() <= stats.total_us);
         let (root, stats, mut session) = unsafe { capture_timed(parent.0, owner.hwnd, true) };
         assert!(root[0].deferred && root[0].children.is_empty());
         assert_eq!(stats.initialized_submenus, 0);

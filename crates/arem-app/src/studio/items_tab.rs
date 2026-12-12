@@ -2,8 +2,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use arem_core::{
-    BuiltinCommand, MatchCondition, MenuItemRule, MenuPosition, RuleKind, SelectionMode, ShellKind,
-    eval::preview_condition, join_args_line, split_args_line,
+    BuiltinCommand, EscapeKey, MatchCondition, MenuItemRule, MenuPosition, MenuScene, RuleKind,
+    SelectionMode, ShellKind, eval::preview_condition, join_args_line, split_args_line,
 };
 
 use super::*;
@@ -402,12 +402,73 @@ impl StudioView {
             .flex()
             .flex_col()
             .gap_4()
+            .when(level.is_empty(), |content| {
+                content.child(self.menu_scene(cx))
+            })
             .child(self.quick_templates(cx))
             .child(list);
         if let Some(rule) = active {
             content = content.child(self.item_detail(&rule, subtitle, window, cx));
         }
         content
+    }
+
+    fn menu_scene(&self, cx: &Context<Self>) -> Div {
+        let behavior = &self.state.read(cx).draft.core.behavior;
+        let label = |zh: &'static str, en: &'static str| match behavior.locale {
+            UiLocale::ZhCn => zh,
+            UiLocale::EnUs => en,
+        };
+        let modes = [
+            (MenuScene::Off, label("关闭", "Off")),
+            (MenuScene::Auto, label("自动", "Auto")),
+            (MenuScene::Development, label("开发", "Development")),
+            (MenuScene::Daily, label("日常", "Daily")),
+            (MenuScene::Minimal, label("极简", "Minimal")),
+        ];
+        let description = match behavior.menu_scene {
+            MenuScene::Off => "",
+            MenuScene::Auto => label(
+                "选中常见源文件时使用开发场景，其余使用日常场景。",
+                "Use Development for source files and Daily otherwise.",
+            ),
+            MenuScene::Development => label(
+                "优先显示终端、编辑器和路径复制工具。",
+                "Keep terminals, code editors and path tools in view.",
+            ),
+            MenuScene::Daily => label(
+                "将开发工具和系统设置收进「更多命令」。",
+                "Find developer tools and system settings under More commands.",
+            ),
+            MenuScene::Minimal => label(
+                "保留常用操作和原生子菜单，其余收进「更多命令」。",
+                "Keep common actions and native submenus in view. Find the rest under More commands.",
+            ),
+        };
+        let shift = if behavior.escape_key == EscapeKey::Shift {
+            label(
+                "Shift 已设为原生菜单快捷键。",
+                "Shift is assigned to the native Windows menu.",
+            )
+        } else {
+            label(
+                "按住 Shift 右键可查看完整菜单。",
+                "Shift + right-click for the full menu.",
+            )
+        };
+        card(label("菜单场景", "Menu scene"), cx)
+            .child(choices(
+                "menu-scene",
+                &modes,
+                behavior.menu_scene,
+                |studio, scene, _, cx| {
+                    studio.edit(cx, |settings| settings.core.behavior.menu_scene = scene);
+                },
+                cx,
+            ))
+            .when(behavior.menu_scene != MenuScene::Off, |card| {
+                card.child(note(format!("{description} {shift}"), cx))
+            })
     }
 
     fn quick_templates(&self, cx: &Context<Self>) -> Div {
@@ -1914,5 +1975,47 @@ fn join_shift(shift: bool, expression: &str) -> Option<String> {
         (true, false) => Some(format!("{SHIFT_PREFIX}{expression}{SHIFT_SUFFIX}")),
         (false, true) => None,
         (false, false) => Some(expression.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod scene_tests {
+    use super::{
+        EscapeKey, MenuModel, MenuScene, PreviewContext, Settings, UiLocale, sample_context,
+    };
+
+    #[test]
+    fn scene_preview_survives_save_and_respects_shift_bypass() {
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let mut settings = Settings::preset(locale);
+            settings.core.behavior.menu_scene = MenuScene::Auto;
+            let saved = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
+            for kind in [
+                PreviewContext::File,
+                PreviewContext::Folder,
+                PreviewContext::ShiftFile,
+            ] {
+                let ctx = sample_context(kind, locale);
+                let preview = MenuModel::new(&settings, &ctx).menu;
+                assert_eq!(preview, MenuModel::from_shell(&saved, &ctx).menu);
+                let terminal = preview
+                    .filter_flat("")
+                    .into_iter()
+                    .find(|row| row.id.starts_with("terminal-"))
+                    .unwrap();
+                assert_eq!(
+                    terminal.breadcrumb.is_empty(),
+                    kind != PreviewContext::Folder
+                );
+            }
+            let shifted = sample_context(PreviewContext::ShiftFile, locale);
+            assert!(crate::MenuPolicy::new(&saved).fallback(&shifted).is_none());
+            settings.core.behavior.escape_key = EscapeKey::Shift;
+            assert!(
+                crate::MenuPolicy::new(&settings)
+                    .fallback(&shifted)
+                    .is_some()
+            );
+        }
     }
 }

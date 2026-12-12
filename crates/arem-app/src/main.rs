@@ -11,6 +11,8 @@ mod menu_layout;
 mod menu_view;
 mod notepad;
 mod popup;
+#[cfg(test)]
+mod popup_stress;
 mod settings;
 mod studio;
 mod taskbar;
@@ -93,6 +95,7 @@ struct AppState {
     folder_refresh: Option<Task<()>>,
     folder_due: Option<Instant>,
     config_load_failed: bool,
+    history: settings::History,
     draft: Settings,
     applied: Settings,
     runtime_enabled: bool,
@@ -119,6 +122,7 @@ impl AppState {
             folder_refresh: None,
             folder_due: None,
             config_load_failed: false,
+            history: settings::History::default(),
             runtime_enabled: settings.core.enabled,
             applied: settings.clone(),
             draft: settings,
@@ -175,7 +179,20 @@ impl AppState {
 
     fn edit(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
         let previous_locale = self.draft.core.behavior.locale;
-        edit(&mut self.draft);
+        self.history.edit(&mut self.draft, edit);
+        self.draft_changed(previous_locale, cx);
+    }
+
+    fn step_history(&mut self, undo: bool, cx: &mut Context<Self>) {
+        let previous_locale = self.draft.core.behavior.locale;
+        if self.history.step(&mut self.draft, undo) {
+            self.generation = self.generation.wrapping_add(1);
+            self.draft_changed(previous_locale, cx);
+            self.set_status(Text::ConfigHistory, Text::ReviewAndSave, false, cx);
+        }
+    }
+
+    fn draft_changed(&mut self, previous_locale: arem_core::UiLocale, cx: &mut Context<Self>) {
         let locale = self.draft.core.behavior.locale;
         if locale != previous_locale {
             sync_component_locale(locale);
@@ -188,7 +205,8 @@ impl AppState {
         cx.notify();
     }
 
-    fn replace_draft(&mut self, settings: Settings, cx: &mut Context<Self>) {
+    fn replace_draft(&mut self, mut settings: Settings, cx: &mut Context<Self>) {
+        settings.folders = self.draft.folders.clone();
         self.generation = self.generation.wrapping_add(1);
         self.edit(|draft| *draft = settings, cx);
     }
@@ -219,17 +237,23 @@ impl AppState {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
-        if self.config_load_failed {
+        if self.config_load_failed && !self.history.is_recovery(&self.draft) {
             self.set_status(Text::SaveFailed, Text::FixConfigBeforeSave, true, cx);
             return;
         }
         match self.draft.save() {
-            Ok(()) => {
+            Ok(warning) => {
+                self.config_load_failed = false;
+                self.history.checkpoint();
                 self.applied = self.draft.clone();
                 self.runtime_enabled = self.applied.core.enabled;
                 self.refresh_folders(false, cx);
                 self.publish_policy();
-                self.set_status(Text::Saved, Text::Applied, false, cx);
+                if let Some(error) = warning {
+                    self.set_status(Text::BackupFailed, error, true, cx);
+                } else {
+                    self.set_status(Text::Saved, Text::Applied, false, cx);
+                }
             }
             Err(err) => self.set_status(Text::SaveFailed, err, true, cx),
         }
@@ -245,6 +269,7 @@ impl AppState {
             }
         };
         self.config_load_failed = false;
+        self.history.checkpoint();
         let dirty = self.draft != self.applied;
         self.runtime_enabled = loaded.core.enabled;
         self.applied = loaded.clone();
@@ -323,20 +348,18 @@ impl UiSender {
 }
 
 fn start_services(
-    state: &Entity<AppState>,
+    state: &mut AppState,
     listener: Result<arem_win::pipe::PipeListener, arem_win::WinError>,
-    cx: &mut App,
-) {
-    let waker = Arc::new(Mutex::new(None::<Waker>));
+) -> (mpsc::Receiver<UiEvent>, Vec<(Text, String)>) {
     let (sender, receiver) = mpsc::channel();
     let bridge = UiSender {
         sender,
-        waker: waker.clone(),
+        waker: Arc::default(),
     };
     let pipe_bridge = bridge.clone();
-    state.update(cx, |data, _| data.bridge = Some(bridge.clone()));
-    let policy = state.read(cx).policy.clone();
-    let stopping = state.read(cx).stopping.clone();
+    state.bridge = Some(bridge.clone());
+    let policy = state.policy.clone();
+    let stopping = state.stopping.clone();
     let pipe = listener.and_then(|listener| {
         listener.serve_with_submenus(move |request, load| {
             handle_ipc(request, &pipe_bridge, &policy, &stopping, load)
@@ -355,17 +378,27 @@ fn start_services(
         Ok(tray)
     });
 
+    let mut failures = Vec::new();
+    match pipe {
+        Ok(pipe) => state.pipe = Some(pipe),
+        Err(err) => failures.push((Text::NamedPipe, err.to_string())),
+    }
+    match tray {
+        Ok(tray) => state.tray = Some(tray),
+        Err(err) => failures.push((Text::SystemTray, err.to_string())),
+    }
+    state.publish_policy();
+    (receiver, failures)
+}
+
+fn start_dispatch(
+    state: &Entity<AppState>,
+    receiver: mpsc::Receiver<UiEvent>,
+    failures: Vec<(Text, String)>,
+    cx: &mut App,
+) {
+    let waker = state.read(cx).bridge.as_ref().unwrap().waker.clone();
     state.update(cx, |state, cx| {
-        let mut failures = Vec::new();
-        match pipe {
-            Ok(pipe) => state.pipe = Some(pipe),
-            Err(err) => failures.push((Text::NamedPipe, err.to_string())),
-        }
-        match tray {
-            Ok(tray) => state.tray = Some(tray),
-            Err(err) => failures.push((Text::SystemTray, err.to_string())),
-        }
-        state.publish_policy();
         if !failures.is_empty() {
             tracing::warn!(?failures, "Arem services unavailable");
             let message = Message::bilingual(|locale| {
@@ -421,7 +454,7 @@ fn handle_ipc(
             IpcResponse::Pong {
                 lazy_submenus: active.lazy_submenus,
                 version: env!("CARGO_PKG_VERSION").into(),
-                enabled: active.enabled,
+                enabled: active.enabled && !diagnostics::cooling_down(),
             }
         }
         IpcRequest::OpenStudio => {
@@ -444,7 +477,9 @@ fn handle_ipc(
             context,
         } => {
             let sample = diagnostics::Request::start(&context);
-            let fallback = policy().fallback(&context);
+            let fallback = policy()
+                .fallback(&context)
+                .or_else(|| diagnostics::cooling_down().then_some(diagnostics::COOLDOWN_REASON));
             if let Some(reason) = fallback {
                 return sample.finish(
                     None,
@@ -467,7 +502,9 @@ fn handle_ipc(
             }
             let response = ticket.wait_with_submenus(&receiver, stopping, load);
             bridge.send(UiEvent::MenuClosed(Arc::downgrade(&ticket)));
-            sample.finish(ticket.shown_at(), response)
+            sample
+                .with_build(ticket.build_time.get().copied())
+                .finish(ticket.shown_at(), response)
         }
     }
 }
@@ -512,7 +549,7 @@ fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool 
                     let (total_items, with_icons) = count_native_icons(&context.native_items);
                     tracing::debug!(total_items, with_icons, "Showing Explorer context menu");
                 }
-                popup::open_live(state, &settings, context, reply, cx);
+                popup::open_live(state, settings, context, reply, cx);
                 folders::refresh_if_due(state, cx);
             }
         }
@@ -613,7 +650,14 @@ fn open_studio(state: &Entity<AppState>, preview_after_open: bool, cx: &mut App)
             state.update(cx, |state, cx| {
                 state.opening_studio = false;
                 match opened {
-                    Ok((window, _)) => state.studio = Some(window),
+                    Ok((window, _)) => {
+                        state.studio = Some(window);
+                        let raw = window
+                            .update(cx, |_, win, _| popup::native_hwnd_raw(win))
+                            .ok()
+                            .flatten();
+                        popup::request_foreground_deferred(raw, cx);
+                    }
                     Err(err) => {
                         tracing::error!(%err, "Could not open Studio");
                         state.set_status(Text::OpenStudioFailed, err.to_string(), true, cx);
@@ -771,25 +815,38 @@ fn main() {
         .with_target(false)
         .try_init();
 
+    let (settings, load_error) = match Settings::load() {
+        Ok(settings) => (settings, None),
+        Err(err) => (Settings::default(), Some(err)),
+    };
+    let mut service = AppState::new(settings);
+    let (events, failures) = start_services(&mut service, listener);
+    // The tray, taskbar and pipe own their message loops. A tray-only launch
+    // can answer probes and bypass requests without a GPU or a GPUI executor.
+    // Keep the first event (including its original deadline) across startup.
+    let first = if daemon && !preview && failures.is_empty() {
+        match events.recv() {
+            Ok(UiEvent::Tray(TrayEvent::Exit)) | Err(_) => return,
+            Ok(event) => Some(event),
+        }
+    } else {
+        None
+    };
     gpui_kit::application()
         .with_assets(assets::AppAssets)
         .with_quit_mode(QuitMode::Explicit)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let (settings, load_error) = match Settings::load() {
-                Ok(settings) => (settings, None),
-                Err(err) => (Settings::default(), Some(err)),
-            };
-            let locale = settings.core.behavior.locale;
+            let locale = service.applied.core.behavior.locale;
             sync_component_locale(locale);
-            theme::sync_gpui_theme(&settings.core.theme, cx);
-            let state = cx.new(|_| AppState::new(settings));
+            theme::sync_gpui_theme(&service.applied.core.theme, cx);
+            let state = cx.new(|_| service);
             if let Some(err) = load_error {
                 state.update(cx, |s, _| s.config_load_failed = true);
                 tracing::warn!(error = %err.get(locale), "Using Nilesoft defaults");
                 AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
             }
-            start_services(&state, listener, cx);
+            start_dispatch(&state, events, failures, cx);
             state.update(cx, |state, cx| state.refresh_folders(false, cx));
             let quitting = state.clone();
             cx.on_app_quit(move |cx| {
@@ -797,7 +854,9 @@ fn main() {
                 async {}
             })
             .detach();
-            if !daemon || preview {
+            if let Some(first) = first {
+                handle_event(&state, first, cx);
+            } else if !daemon || preview {
                 open_studio(&state, preview, cx);
             }
         });

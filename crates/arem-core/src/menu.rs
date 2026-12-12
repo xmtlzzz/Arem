@@ -1,6 +1,7 @@
 //! Deterministic merging of configured actions and the menu supplied by Explorer.
 
 mod find;
+mod scene;
 pub use find::validate_native_find;
 
 use std::cell::LazyCell;
@@ -166,6 +167,7 @@ impl MenuEngine {
                     &fill,
                 );
             }
+            scene::apply(&config.behavior, ctx, &mut custom, &mut native.middle);
         } else {
             native = resolve_native(&ctx.native_items, &[], &mut Vec::new(), true, &[], &fill);
         }

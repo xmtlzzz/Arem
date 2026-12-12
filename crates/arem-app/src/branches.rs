@@ -49,14 +49,13 @@ pub fn collect(menu: &ResolvedSubMenu, indices: &mut Vec<usize>) {
 
 impl Branches {
     pub fn new(
-        settings: &Settings,
-        context: &MenuContext,
+        settings: Settings,
+        context: MenuContext,
         send: mpsc::Sender<Fetch>,
         ticket: Option<Ticket>,
     ) -> Self {
         Self {
-            context: RefCell::new(context.clone()),
-            settings: settings.clone(),
+            settings,
             queue: RefCell::default(),
             active: Cell::default(),
             remaining: RefCell::new(
@@ -67,6 +66,7 @@ impl Branches {
                     .filter_map(|(i, item)| (item.deferred && item.enabled).then_some(i))
                     .collect(),
             ),
+            context: RefCell::new(context),
             closed: Cell::default(),
             dirty: Cell::default(),
             send,
@@ -178,7 +178,7 @@ mod tests {
     #[test]
     fn explicit_request_replaces_search_backlog_behind_one_slow_branch() {
         let (send, requests) = mpsc::channel();
-        let branches = Branches::new(&Settings::default(), &sample(), send, None);
+        let branches = Branches::new(Settings::default(), sample(), send, None);
         assert!(branches.plan(vec![3, 4, 999, 0, 1, 2]));
         let (index, first) = branches.next().unwrap();
         assert_eq!(index, 0);
@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn replanning_does_not_duplicate_work_or_rebuild_for_each_reply() {
         let (send, _requests) = mpsc::channel();
-        let branches = Branches::new(&Settings::default(), &sample(), send, None);
+        let branches = Branches::new(Settings::default(), sample(), send, None);
         let child = |i| {
             vec![NativeMenuItem {
                 command_id: i,
@@ -232,7 +232,7 @@ mod tests {
     #[test]
     fn repeated_indices_and_a_closed_pipe_cannot_leave_pending_work() {
         let (send, requests) = mpsc::channel();
-        let branches = Branches::new(&Settings::default(), &sample(), send, None);
+        let branches = Branches::new(Settings::default(), sample(), send, None);
         assert!(branches.can_search());
         assert!(branches.plan(vec![0, 0]));
         assert_eq!(branches.next().unwrap().0, 0);
@@ -288,8 +288,8 @@ mod tests {
         let request = std::sync::Arc::downgrade(&reply.ticket);
         let capture = recorder.arm();
         let capture_ticket = recorder.begin(request.clone(), &ctx);
-        let branches = Branches::new(&settings, &ctx, send, capture_ticket);
         let root = MenuModel::new(&settings, &ctx);
+        let branches = Branches::new(settings, ctx, send, capture_ticket);
         let mut indices = vec![];
         for item in &root.menu.entries {
             if let ResolvedEntry::SubMenu(menu) = item {

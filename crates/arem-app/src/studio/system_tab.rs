@@ -356,6 +356,64 @@ impl StudioView {
                             .on_click(cx.listener(|studio, _, _, cx| studio.export_toml(cx))),
                     ),
             );
+        let history = card(t(Text::ConfigHistory), cx)
+            .child(note(data.draft.changes(&data.applied, locale), cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .children(
+                        [(true, Text::UndoDraft), (false, Text::RedoDraft)]
+                            .into_iter()
+                            .map(|(undo, label)| {
+                                Button::new(if undo { "undo-draft" } else { "redo-draft" })
+                                    .small()
+                                    .secondary()
+                                    .label(t(label))
+                                    .disabled(!data.history.can_step(undo))
+                                    .on_click(cx.listener(move |studio, _, _, cx| {
+                                        studio
+                                            .state
+                                            .update(cx, |state, cx| state.step_history(undo, cx));
+                                    }))
+                            }),
+                    )
+                    .child(
+                        Button::new("recover-config")
+                            .small()
+                            .secondary()
+                            .label(t(Text::RestoreConfig))
+                            .on_click(cx.listener(|studio, _, _, cx| match Settings::recover() {
+                                Ok(saved) => studio.state.update(cx, |state, cx| {
+                                    state.replace_draft(saved, cx);
+                                    state.history.mark_recovery(&state.draft);
+                                    state.set_status(
+                                        Text::RestoreConfig,
+                                        Text::ReviewAndSave,
+                                        false,
+                                        cx,
+                                    );
+                                }),
+                                Err(err) => AppState::report(
+                                    &studio.state,
+                                    Text::RestoreConfig,
+                                    err,
+                                    true,
+                                    cx,
+                                ),
+                            })),
+                    )
+                    .child(
+                        Button::new("export-bundle")
+                            .small()
+                            .secondary()
+                            .label(t(Text::ExportBundle))
+                            .disabled(busy)
+                            .on_click(cx.listener(|studio, _, _, cx| studio.export_bundle(cx))),
+                    ),
+            )
+            .child(note(t(Text::HistoryHint), cx));
         if let Some(IntegrationAction::Reset) = self.system.pending {
             config = config.child(confirmation(
                 "reset",
@@ -424,6 +482,7 @@ impl StudioView {
             .child(escape_keys)
             .child(self.menu_diagnostics(window, cx))
             .child(config)
+            .child(history)
             .child(self.module_panel(window, cx))
             .child(import)
     }
@@ -632,6 +691,36 @@ impl StudioView {
             if let Err(err) = task.await {
                 cx.update(|cx| AppState::report(&state, Text::OpenConfigDirFailed, err, true, cx));
             }
+        })
+        .detach();
+    }
+
+    fn export_bundle(&mut self, cx: &mut Context<Self>) {
+        if self.system.busy {
+            return;
+        }
+        self.system.busy = true;
+        cx.notify();
+        let draft = self.state.read(cx).draft.clone();
+        let work = cx
+            .background_executor()
+            .spawn(async move { draft.export_bundle() });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |view, cx| {
+                view.system.busy = false;
+                match result {
+                    Ok(path) => AppState::report(
+                        &view.state,
+                        Text::ExportBundle,
+                        path.display().to_string(),
+                        false,
+                        cx,
+                    ),
+                    Err(err) => AppState::report(&view.state, Text::ExportBundle, err, true, cx),
+                }
+                cx.notify();
+            });
         })
         .detach();
     }

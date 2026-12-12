@@ -34,7 +34,8 @@ impl<'a> Evaluation<'a> {
         }
     }
 
-    pub(crate) fn matches_condition(&self, cond: &MatchCondition) -> bool {
+    /// Check multiple rules against the same time and file metadata snapshot.
+    pub fn matches_condition(&self, cond: &MatchCondition) -> bool {
         matches_selection(cond, self.ctx) && self.expression_matches(cond).unwrap_or(false)
     }
 

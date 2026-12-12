@@ -373,11 +373,14 @@ impl StudioView {
                     .step(step)
                     .default_value(value)
             });
-            let subscription = cx.subscribe_in(&slider, window, move |studio, _, event, _, cx| {
-                if let SliderEvent::Change(SliderValue::Single(value)) = event {
-                    studio.edit(cx, |settings| metric.write(settings, *value));
-                }
-            });
+            let subscription =
+                cx.subscribe_in(&slider, window, move |studio, slider, event, _, cx| {
+                    if let SliderEvent::Change(SliderValue::Single(value)) = event {
+                        studio.continuous_edit(slider.entity_id(), cx, |studio, cx| {
+                            studio.edit(cx, |settings| metric.write(settings, *value));
+                        });
+                    }
+                });
             (slider, subscription)
         });
         if slider.read(cx).value() != SliderValue::Single(value) {

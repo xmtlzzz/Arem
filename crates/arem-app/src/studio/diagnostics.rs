@@ -37,6 +37,29 @@ impl StudioView {
         for row in crate::diagnostics::summary(locale) {
             stats = stats.child(note(row, cx));
         }
+        stats = stats.child(note(if zh {
+            "连续 3 次显示失败后，文件右键会自动使用系统菜单 30 秒。计时截至窗口可见，包含项不重复相加。"
+        } else {
+            "After three display failures Explorer uses its native menu for 30 seconds. Timings end at window visibility. Subtotals overlap."
+        }, cx));
+        if crate::diagnostics::cooling_down() {
+            stats = stats.child(
+                div().child(
+                    Button::new("retry-menu")
+                        .small()
+                        .secondary()
+                        .label(if zh {
+                            "立即重试接管"
+                        } else {
+                            "Retry now"
+                        })
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            crate::diagnostics::retry_now();
+                            cx.notify();
+                        })),
+                ),
+            );
+        }
         stats = stats.child(
             div().child(
                 Button::new("refresh-menu-diagnostics")

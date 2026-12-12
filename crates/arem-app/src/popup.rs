@@ -56,6 +56,7 @@ pub(crate) struct PopupTicket {
     deadline: Instant,
     // The UI and the pipe worker must agree which side won the first-show race.
     presentation: OnceLock<Presentation>,
+    pub(crate) build_time: OnceLock<crate::diagnostics::BuildTime>,
     branches: OnceLock<Mutex<mpsc::Receiver<crate::branches::Fetch>>>,
 }
 
@@ -196,6 +197,7 @@ impl PopupReply {
                     first_deadline: now + first_show,
                     deadline: now + REQUEST_LIFETIME,
                     presentation: OnceLock::new(),
+                    build_time: OnceLock::new(),
                     branches: OnceLock::new(),
                 }),
                 sender: Some(sender),
@@ -686,22 +688,37 @@ pub(crate) fn shutdown(state: &Entity<AppState>, cx: &mut App) {
 
 pub(crate) fn open_live(
     state: &Entity<AppState>,
-    settings: &Settings,
-    context: MenuContext,
+    settings: Settings,
+    mut context: MenuContext,
     reply: PopupReply,
     cx: &mut App,
 ) {
     let weak = state.downgrade();
-    let mut model = MenuModel::from_shell(settings, &context);
+    let start = Instant::now();
+    let mut model = MenuModel::from_shell(&settings, &context);
+    let _ = reply.ticket.build_time.set(crate::diagnostics::BuildTime {
+        start,
+        end: Instant::now(),
+        cold: state.read(cx).popup.warm.is_none(),
+    });
     let recording = state
         .read(cx)
         .inspection
         .begin(Arc::downgrade(&reply.ticket), &context);
-    if context.native_items.iter().any(|item| item.deferred) {
+    // Custom actions need the selection and view, never a second copy of
+    // the HMENU tree. Move the original tree into the lazy resolver.
+    let native_items = std::mem::take(&mut context.native_items);
+    if native_items.iter().any(|item| item.deferred) {
         let (send, receive) = mpsc::channel();
         let _ = reply.ticket.branches.set(Mutex::new(receive));
         model.branches = Some(Rc::new(crate::branches::Branches::new(
-            settings, &context, send, recording,
+            settings,
+            MenuContext {
+                native_items,
+                ..context.clone()
+            },
+            send,
+            recording,
         )));
     }
     if model.menu.entries.is_empty()
@@ -1331,7 +1348,32 @@ pub(crate) fn native_hwnd_raw(window: &Window) -> Option<isize> {
 pub(crate) fn request_foreground_deferred(hwnd_raw: Option<isize>, cx: &mut App) {
     let Some(hwnd_raw) = hwnd_raw else { return };
     cx.spawn(async move |_| {
-        let _ = unsafe { SetForegroundWindow(HWND(hwnd_raw as _)) };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, ShowWindow,
+        };
+        let hwnd = HWND(hwnd_raw as _);
+        if !belongs_to_arem(hwnd) {
+            return;
+        }
+        // A launcher can pass SW_HIDE to the daemon. A subsequent explicit
+        // Studio request must show the window, even on the first activation.
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_SHOWWINDOW,
+                );
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
     })
     .detach();
 }

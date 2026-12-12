@@ -366,6 +366,19 @@ impl StudioView {
         self.state.update(cx, |state, cx| state.edit(edit, cx));
     }
 
+    fn continuous_edit(
+        &mut self,
+        control: EntityId,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        self.state
+            .update(cx, |state, _| state.history.control = Some(control));
+        change(self, cx);
+        self.state
+            .update(cx, |state, _| state.history.control = None);
+    }
+
     fn locale(&self, cx: &App) -> UiLocale {
         self.state.read(cx).draft.core.behavior.locale
     }
@@ -495,7 +508,9 @@ impl StudioView {
             let subscription =
                 cx.subscribe_in(&input, window, move |studio, input, event, _, cx| {
                     if let InputEvent::Change = event {
-                        change(studio, input.read(cx).value().to_string(), cx);
+                        studio.continuous_edit(input.entity_id(), cx, |studio, cx| {
+                            change(studio, input.read(cx).value().to_string(), cx);
+                        });
                     }
                 });
             Field {
@@ -534,7 +549,9 @@ impl StudioView {
             let subscription =
                 cx.subscribe_in(&input, window, move |studio, input, event, _, cx| {
                     if let InputEvent::Change = event {
-                        change(studio, input.read(cx).value().to_string(), cx);
+                        studio.continuous_edit(input.entity_id(), cx, |studio, cx| {
+                            change(studio, input.read(cx).value().to_string(), cx);
+                        });
                     }
                 });
             AreaField {

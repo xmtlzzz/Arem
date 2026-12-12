@@ -2,8 +2,11 @@ use super::*;
 use crate::inspection::{self, Capture, Row};
 use arem_core::{NativeItemRule, NativeOperation, menu::matching_native_rules};
 
+mod checks;
+
 #[derive(Default)]
 pub(super) struct Inspector {
+    check: Option<checks::Check>,
     capture: Option<Capture>,
     pub(super) snapshot: Option<MenuContext>,
     selected: Option<usize>,

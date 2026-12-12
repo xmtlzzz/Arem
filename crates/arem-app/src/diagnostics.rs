@@ -1,21 +1,88 @@
 //! Bounded, in-memory measurements. Never retain paths, menu titles or commands.
 use std::collections::VecDeque;
 use std::sync::{Mutex, PoisonError};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arem_core::{IpcResponse, MenuContext, UiLocale, context::MenuCaptureStats};
 
 const LIMIT: usize = 128;
+pub const COOLDOWN_REASON: &str = "Arem is recovering from repeated display failures";
+const RETRY_AFTER: Duration = Duration::from_secs(30);
+const FAILURE_LIMIT: u8 = 3;
 static HISTORY: Mutex<History> = Mutex::new(History {
     samples: VecDeque::new(),
     fallback: None,
     nilesoft: None,
     submenus: 0,
+    recovery: Recovery {
+        failures: 0,
+        until: None,
+        trips: 0,
+    },
 });
 
 #[derive(Default)]
+struct Recovery {
+    failures: u8,
+    until: Option<Instant>,
+    trips: u64,
+}
+
+impl Recovery {
+    fn remaining(&self, now: Instant) -> Duration {
+        self.until
+            .map(|t| t.saturating_duration_since(now))
+            .unwrap_or_default()
+    }
+
+    fn observe(&mut self, now: Instant, shown: bool, reason: Option<&str>) {
+        if !self.remaining(now).is_zero() {
+            return;
+        }
+        if shown {
+            self.failures = 0;
+        } else if matches!(reason, Some("timeout" | "unavailable")) {
+            self.failures += 1;
+            if self.failures == FAILURE_LIMIT {
+                self.failures = 0;
+                self.trips += 1;
+                self.until = Some(now + RETRY_AFTER);
+            }
+        }
+    }
+}
+
+pub fn cooling_down() -> bool {
+    !HISTORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .recovery
+        .remaining(Instant::now())
+        .is_zero()
+}
+
+pub fn retry_now() {
+    let mut h = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+    h.recovery.until = None;
+    h.recovery.failures = 0;
+}
+
+#[derive(Clone, Copy)]
+pub struct BuildTime {
+    pub start: Instant,
+    pub end: Instant,
+    pub cold: bool,
+}
+
+struct Sample {
+    values: [Option<u64>; 10],
+    cold: Option<bool>,
+}
+
+#[derive(Default)]
 struct History {
-    samples: VecDeque<[u64; 5]>,
+    samples: VecDeque<Sample>,
+    recovery: Recovery,
     fallback: Option<&'static str>,
     nilesoft: Option<bool>,
     submenus: u32,
@@ -25,6 +92,7 @@ pub struct Request {
     received: Instant,
     capture: Option<MenuCaptureStats>,
     delivery_us: Option<u64>,
+    build: Option<BuildTime>,
 }
 
 impl Request {
@@ -45,7 +113,13 @@ impl Request {
             received,
             capture,
             delivery_us,
+            build: None,
         }
+    }
+
+    pub fn with_build(mut self, build: Option<BuildTime>) -> Self {
+        self.build = build;
+        self
     }
 
     pub fn finish(self, visible: Option<Instant>, response: IpcResponse) -> IpcResponse {
@@ -57,15 +131,23 @@ impl Request {
 
 impl History {
     fn record(&mut self, request: Request, visible: Option<Instant>, response: &IpcResponse) {
-        if let IpcResponse::FallbackNative { reason, .. } = response {
-            self.fallback = Some(match reason.as_str() {
+        let reason = if let IpcResponse::FallbackNative { reason, .. } = response {
+            Some(match reason.as_str() {
                 "Arem menu did not appear in time" => "timeout",
                 "The source process or window is excluded" => "excluded",
                 "Arem resolved an empty menu" => "empty",
                 "Arem is disabled" => "paused",
                 "The native menu bypass key is pressed" => "key",
+                COOLDOWN_REASON => "cooldown",
                 _ => "unavailable",
-            });
+            })
+        } else {
+            None
+        };
+        self.recovery
+            .observe(Instant::now(), visible.is_some(), reason);
+        if reason.is_some() && reason != Some("cooldown") {
+            self.fallback = reason;
         }
         let Some(data) = request.capture else { return };
         self.nilesoft = Some(data.nilesoft_loaded);
@@ -77,15 +159,42 @@ impl History {
         if self.samples.len() == LIMIT {
             self.samples.pop_front();
         }
-        self.samples
-            .push_back([data.probe_us, data.total_us, data.icons_us, delivery, ui_us]);
+        let micros = |end: Instant, start| end.saturating_duration_since(start).as_micros() as u64;
+        let total = data
+            .probe_us
+            .saturating_add(data.total_us)
+            .saturating_add(delivery)
+            .saturating_add(ui_us);
+        self.samples.push_back(Sample {
+            values: [
+                Some(data.probe_us),
+                Some(data.total_us),
+                Some(data.icons_us),
+                Some(delivery),
+                Some(ui_us),
+                data.initialization_us,
+                request.build.map(|b| micros(b.start, request.received)),
+                request.build.map(|b| micros(b.end, b.start)),
+                request.build.map(|b| micros(at, b.end)),
+                Some(total),
+            ],
+            cold: request.build.map(|b| b.cold),
+        });
     }
 
-    fn percentiles(&self, column: usize) -> (u64, u64) {
-        let mut values: Vec<_> = self.samples.iter().map(|s| s[column]).collect();
+    fn percentiles(&self, column: usize, cold: Option<bool>) -> Option<(usize, u64, u64)> {
+        let mut values: Vec<_> = self
+            .samples
+            .iter()
+            .filter(|s| cold.is_none() || s.cold == cold)
+            .filter_map(|s| s.values[column])
+            .collect();
+        if values.is_empty() {
+            return None;
+        }
         values.sort_unstable();
         let percentile = |p: usize| values[(values.len() * p).div_ceil(100) - 1];
-        (percentile(50), percentile(95))
+        Some((values.len(), percentile(50), percentile(95)))
     }
 }
 
@@ -93,6 +202,18 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
     let history = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
     let zh = locale == UiLocale::ZhCn;
     let mut rows = Vec::new();
+    let recovery = &history.recovery;
+    if recovery.trips > 0 {
+        let trips = recovery.trips;
+        let seconds = recovery.remaining(Instant::now()).as_secs_f64().ceil() as u64;
+        rows.push(if zh {
+            format!("连续显示失败后自动放行 {trips} 次 · 距下次尝试 {seconds} 秒")
+        } else {
+            format!(
+                "Automatic bypass periods after display failures · {trips} · Retry in {seconds}s"
+            )
+        });
+    }
     if let Some(reason) = history.fallback {
         let (cn, en) = match reason {
             "timeout" => ("菜单显示超时", "Menu display timed out"),
@@ -143,6 +264,13 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
             "其中图标耗时",
             "请求传输（估算）",
             "收到请求至窗口可见",
+            "采集中的系统与扩展初始化",
+            "请求排队与配置准备",
+            "规则解析与菜单构建",
+            "构建完成至窗口可见",
+            "探测至窗口可见（估算）",
+            "  新建窗口",
+            "  已有窗口",
         ]
     } else {
         [
@@ -151,12 +279,26 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
             "Of which icons",
             "Request delivery (estimated)",
             "Receipt to visible window",
+            "Shell and extension initialization within capture",
+            "Queue and settings preparation",
+            "Rules and menu model",
+            "Model ready to visible window",
+            "Probe to visible window (estimated)",
+            "  No existing windows",
+            "  Existing windows",
         ]
     };
     for (index, label) in labels.iter().enumerate() {
-        let (p50, p95) = history.percentiles(index);
+        let cold = match index {
+            10 => Some(true),
+            11 => Some(false),
+            _ => None,
+        };
+        let Some((count, p50, p95)) = history.percentiles(index.min(9), cold) else {
+            continue;
+        };
         rows.push(format!(
-            "{label}    {:.2} / {:.2}",
+            "{label}    {:.2} / {:.2}   (n={count})",
             p50 as f64 / 1000.0,
             p95 as f64 / 1000.0
         ));
@@ -170,6 +312,61 @@ mod tests {
     use std::time::Duration;
 
     #[test]
+    fn three_display_failures_bypass_then_retry_without_counting_manual_bypasses() {
+        let mut r = Recovery::default();
+        let t = Instant::now();
+        for reason in ["key", "excluded", "paused", "empty", "cooldown"] {
+            r.observe(t, false, Some(reason));
+        }
+        assert_eq!(r.failures, 0);
+        r.observe(t, false, Some("unavailable"));
+        r.observe(t, true, None);
+        assert_eq!(r.failures, 0);
+        for reason in ["timeout", "timeout", "unavailable"] {
+            assert!(r.remaining(t).is_zero());
+            r.observe(t, false, Some(reason));
+        }
+        assert_eq!(r.remaining(t), RETRY_AFTER);
+        r.observe(t + Duration::from_secs(5), false, Some("timeout"));
+        assert!(r.remaining(t + RETRY_AFTER).is_zero());
+        assert_eq!(r.trips, 1);
+        assert_eq!(r.failures, 0);
+    }
+
+    #[test]
+    fn sample_totals_exclude_overlapping_phases_and_split_cold_and_warm() {
+        let mut h = History::default();
+        let now = Instant::now();
+        let us = Duration::from_micros;
+        for (cold, duration) in [(true, 400), (false, 200)] {
+            h.record(
+                Request {
+                    received: now,
+                    capture: Some(MenuCaptureStats {
+                        probe_us: 7,
+                        total_us: 50,
+                        initialization_us: Some(20),
+                        icons_us: 15,
+                        ..Default::default()
+                    }),
+                    delivery_us: Some(3),
+                    build: Some(BuildTime {
+                        start: now + us(10),
+                        end: now + us(60),
+                        cold,
+                    }),
+                },
+                Some(now + us(duration)),
+                &IpcResponse::Dismissed { request_id: 1 },
+            );
+        }
+        assert_eq!(h.percentiles(9, Some(true)), Some((1, 460, 460)));
+        assert_eq!(h.percentiles(9, Some(false)), Some((1, 260, 260)));
+        assert_eq!(h.percentiles(7, None), Some((2, 50, 50)));
+        assert_eq!(h.percentiles(8, None), Some((2, 140, 340)));
+    }
+
+    #[test]
     fn samples_are_bounded_and_exclude_time_spent_choosing_an_action() {
         let mut history = History::default();
         let now = Instant::now();
@@ -178,6 +375,7 @@ mod tests {
                 received: now,
                 capture: Some(MenuCaptureStats::default()),
                 delivery_us: Some(250),
+                build: None,
             };
             history.record(
                 sample,
@@ -186,8 +384,9 @@ mod tests {
             );
         }
         assert_eq!(history.samples.len(), LIMIT);
-        assert_eq!(history.percentiles(3), (250, 250));
-        assert_eq!(history.percentiles(4), (64, 122));
+        assert_eq!(history.percentiles(3, None), Some((LIMIT, 250, 250)));
+        assert_eq!(history.percentiles(4, None), Some((LIMIT, 64, 122)));
+        assert_eq!(history.percentiles(5, None), None);
     }
 
     #[test]

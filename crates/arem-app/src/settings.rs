@@ -10,7 +10,9 @@ use arem_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{Message, Text};
+mod history;
 mod modules;
+pub(crate) use history::History;
 pub(crate) use modules::MenuModule;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -148,42 +150,44 @@ impl Settings {
         toml::to_string_pretty(&config)
     }
 
-    pub fn save(&self) -> Result<(), String> {
+    pub fn save(&self) -> Result<Option<String>, String> {
         self.save_at(&default_config_path())
     }
 
-    fn save_at(&self, path: &std::path::Path) -> Result<(), String> {
+    fn save_at(&self, path: &std::path::Path) -> Result<Option<String>, String> {
         validate_rules(&self.core)?;
-        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-
         let text = self.to_toml().map_err(|err| err.to_string())?;
         let parent = path
             .parent()
             .expect("default config has a parent directory");
         self.check_modules_before_save(parent)?;
-        let save = || -> io::Result<()> {
-            fs::create_dir_all(parent)?;
-            let (temp, mut file) = loop {
-                let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-                let temp = parent.join(format!(".arem-studio-{}-{serial}.tmp", std::process::id()));
-                match OpenOptions::new().write(true).create_new(true).open(&temp) {
-                    Ok(file) => break (temp, file),
-                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(err) => return Err(err),
-                }
-            };
-            let written = file
-                .write_all(text.as_bytes())
-                .and_then(|()| file.sync_all());
-            drop(file);
-            let result = written.and_then(|()| fs::rename(&temp, path));
-            if result.is_err() {
-                let _ = fs::remove_file(temp);
-            }
-            result
-        };
-        save().map_err(|err| format!("{}\n{err}", path.display()))
+        self.save_with_history(path, &text)
     }
+}
+
+fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path.parent().unwrap();
+    let save = || -> io::Result<()> {
+        fs::create_dir_all(parent)?;
+        let (temp, mut file) = loop {
+            let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+            let temp = parent.join(format!(".arem-studio-{}-{serial}.tmp", std::process::id()));
+            match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                Ok(file) => break (temp, file),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            }
+        };
+        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        drop(file);
+        let result = written.and_then(|()| fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result
+    };
+    save().map_err(|err| format!("{}\n{err}", path.display()))
 }
 
 fn validate_rules(core: &AremConfig) -> Result<(), String> {
