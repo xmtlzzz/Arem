@@ -1,0 +1,117 @@
+<p align="center">
+  <img src="assets/arem-app.png" width="108" height="108" alt="Arem 蟹钳图标">
+</p>
+<h1 align="center">Arem</h1>
+<p align="center">
+  用 Rust 和 GPUI 打造的 Windows 11 右键菜单与可视化编辑器
+</p>
+<p align="center">
+  简体中文 · <a href="README.en.md">English</a> · <a href="LICENSE">MIT License</a>
+</p>
+
+Arem 让你在文件资源管理器里按自己的习惯安排右键菜单。把常用的「在终端中打开」放到顶部，将不常用的系统命令收进子菜单，或者只在选中某类文件时显示自己的工具。在 **Arem Studio** 里改规则、看预览，满意后保存即可应用。
+
+项目面向 **Windows 11 x64**，目前处于开发阶段。可以先从源码构建并预览，接入资源管理器需要手动启用。
+
+## 能做什么
+
+| 需求 | Arem 的做法 |
+| --- | --- |
+| 整理原有菜单 | 按标题、命令动词和父菜单路径匹配系统与第三方命令，支持隐藏、改名、换图标、置顶、置底和分组 |
+| 添加自己的工具 | 根据文件类型、扩展名和选择数量显示命令。支持启动程序、复制文本、打开网址和执行脚本 |
+| 快速找到命令 | 顶部快捷栏提供剪切、复制、粘贴、重命名、删除和属性。键入文字即可搜索子菜单中的命令 |
+| 看全长菜单 | 按屏幕工作区和缩放比例调整位置，优先单栏完整展开，再尝试紧凑行距和双栏。仍超高时，悬停列表上下沿即可滚动 |
+| 调整外观 | 在 Studio 中预览主题、透明度、字体和间距，界面支持简体中文与英文 |
+
+## 从源码运行
+
+准备好 Git、通过 rustup 安装的 Rust MSVC 工具链，以及 Visual Studio Build Tools 的「使用 C++ 的桌面开发」工作负载和 Windows SDK。仓库通过 [rust-toolchain.toml](rust-toolchain.toml) 指定 Rust 1.100.1。
+
+在 PowerShell 中运行以下命令。
+
+```powershell
+git clone https://github.com/xmtlzzz/Arem.git
+Set-Location Arem
+cargo build --locked --workspace
+.\target\debug\arem-app.exe --preview-popup
+```
+
+首次预览使用示例文件，不会自动注册 Shell 扩展。去掉 `--preview-popup` 可打开 Studio，使用 `--daemon` 可仅在托盘运行。已有常驻实例时，预览和打开 Studio 的请求会交给该实例。
+
+## 接入资源管理器
+
+> **重启资源管理器前请先完成文件操作。** 重启会让任务栏短暂消失，也可能关闭已打开的文件夹窗口。
+
+1. 将同一次构建生成的 `arem-app.exe` 和 `arem_hook.dll` 放在同一个固定目录，从该目录打开 Arem Studio。注册后请保持 DLL 路径不变。
+2. 打开 **系统集成**，确认检测到 DLL，命名管道正在监听。
+3. 若 Windows 11 经典菜单尚未启用，点击 **启用经典菜单**。再点击 **注册 Hook**，确认 **启用 Arem** 已开启。
+4. 确认文件操作已经结束后，点击 **重启资源管理器**。在文件资源管理器里右键一个文件，检查菜单和快捷栏。
+
+**临时绕过**　按住 `Win` 或 `Ctrl + Shift` 再右键，交回原有菜单。其他已安装的菜单扩展仍可能生效。Arem 未启动、被禁用或无法连接时也会放行。
+
+**停用和卸载**　在删除或移动 DLL 之前，先到 **系统集成** 点击 **注销并清理 Hook**，然后在没有文件操作时重启资源管理器，退出托盘应用。注册和经典菜单开关仅影响当前用户。Arem 只会还原由它启用、有有效备份且此后未被改动的经典菜单设置。
+
+## 配置示例
+
+Studio 的 **保存配置** 会将设置写入 `%APPDATA%\Arem\config.toml`。手动编辑前请先保存草稿，编辑完成后使用 **重新加载配置**。配置可以启动外部程序或执行脚本，请先检查来源和内容。
+
+### 复制不含扩展名的文件名
+
+下面的命令只在单选文件时显示。右键 `report.pdf` 并点击它，剪贴板中就会得到 `report`。
+
+```toml
+[[items]]
+id = "copy-file-stem"
+title = "复制文件名（不含扩展名）"
+position = "top"
+condition = { targets = ["file"], selection = "single" }
+action = { type = "copy_text", template = "@sel.stem" }
+```
+
+### 只隐藏指定子菜单内的命令
+
+这条规则隐藏「打开方式」中的 Visual Studio Code，其他位置的同名命令仍会保留。
+
+```toml
+[[native_rules]]
+id = "hide-vscode-under-open-with"
+title = "Visual Studio Code"
+parent_path = ["verb:openwith"]
+operation = { type = "hide" }
+```
+
+把示例作为新的数组项合并到现有配置，确保每条规则的 `id` 唯一。若配置里已有 `items = []` 或 `native_rules = []`，请先移除对应的空数组声明。
+
+- `parent_path` 从外到内填写原始菜单标题或 `verb:名称`。省略时匹配所有层级，`[]` 仅匹配根菜单。Studio 中对应的写法为留空或单独填写 `/`。
+- `@sel.path`、`@sel.paths`、`@sel.dir` 和 `@sel.count` 分别代表第一个选中路径、全部选中路径、当前目录和选择数量。更多用法见[内置菜单](crates/arem-core/src/presets.rs)。
+- 如需排除特定窗口，在 **系统集成** 填写进程文件名或顶层窗口类名，每行一项。当前宿主只有 `explorer.exe`，排除它会放行所有菜单。
+
+## 使用与排查
+
+- **键盘操作**　↑ 和 ↓ 循环选择可用项，Home 和 End 跳到首尾，Page Up 和 Page Down 翻页。Esc 逐级退出子菜单、清除搜索或关闭菜单。
+- **应用命令**　终端和 VS Code 等预设依赖本机已安装的程序。「以 Notepad++ 编辑」优先使用原生命令。仅选中文件、根菜单中能唯一识别该灰显项且系统登记了有效的 Notepad++ 路径时，Arem 会直接启动编辑器并分别传入文件路径。
+- **右键响应慢**　关闭真实菜单后，在 **系统集成 → 菜单响应时间** 刷新统计。最近 128 次有效样本只保存在内存里。采集时间包含图标处理，传输时间是估算值，显示时间截至窗口可见。第三方扩展同步初始化时仍可能产生等待。
+- **兼容范围**　Arem 接入文件、文件夹、驱动器以及文件夹和桌面背景。任务栏菜单保留原有行为。菜单规则受 Nilesoft Shell 启发，使用独立的 TOML 格式，无法直接导入 NSS 脚本。
+
+## 开发与测试
+
+| 模块 | 职责 |
+| --- | --- |
+| [arem-app](crates/arem-app) | 独立的 GPUI 进程，负责菜单渲染、Studio、托盘与预览 |
+| [arem-core](crates/arem-core) | TOML 配置、条件判断、变量展开、菜单规则与命令执行计划 |
+| [arem-hook](crates/arem-hook) | Explorer 内的 Rust Shell 扩展，获取选中项、读取原生菜单并校验原生命令 |
+| [arem-win](crates/arem-win) | Windows 命名管道、注册表、图标、窗口定位和托盘接口 |
+
+默认先读取根菜单，用户展开或搜索时再请求原生子菜单。旧版组件或依赖非常规原生命令的快捷栏会触发完整采集。GPUI 在独立进程中绘制窗口，原生命令由 Explorer 执行。
+
+```powershell
+cargo fmt --all --check
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+```
+
+有关真实环境的验收范围和已知限制，参见[第三阶段检查与 Nilesoft Shell 对照](docs/phase-3-review.md)和[第四阶段计划与验收](docs/phase-4-plan.md)。
+
+## 许可证
+
+[MIT License](LICENSE) © 2026 xmtlzzz

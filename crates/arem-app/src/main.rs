@@ -1,0 +1,859 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod branches;
+mod diagnostics;
+mod i18n;
+mod icon_cache;
+mod menu_layout;
+mod menu_view;
+mod notepad;
+mod popup;
+mod settings;
+mod studio;
+mod theme;
+
+use std::future::poll_fn;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::task::{Poll, Waker};
+use std::time::{Duration, Instant};
+
+use arem_core::{
+    BehaviorConfig, BuiltinCommand, EscapeKey, IpcRequest, IpcResponse, ItemAction, MenuContext,
+    PIPE_NAME,
+};
+use arem_win::{PipeServer, TrayEvent, TrayHandle};
+use gpui_kit::component::TitleBar;
+use gpui_kit::*;
+
+use i18n::{Message, Text, sync_component_locale};
+use menu_view::MenuActivation;
+use popup::{PopupReply, PopupWindows};
+use settings::Settings;
+use studio::{StudioView, describe_activation, sample_context};
+
+struct Status {
+    title: Text,
+    text: Message,
+    error: bool,
+}
+
+struct MenuPolicy {
+    enabled: bool,
+    behavior: BehaviorConfig,
+    lazy_submenus: bool,
+}
+
+impl MenuPolicy {
+    fn new(settings: &Settings) -> Self {
+        Self {
+            enabled: settings.core.enabled,
+            behavior: settings.core.behavior.clone(),
+            // A non-standard quick action may depend on a nested command before
+            // any branch has been opened. In that case send the complete tree.
+            lazy_submenus: !settings.core.behavior.show_quick_actions
+                || settings
+                    .core
+                    .quick_actions
+                    .iter()
+                    .filter(|quick| quick.enabled)
+                    .all(|quick| match &quick.target {
+                        arem_core::QuickActionTarget::NativeVerb(verb) => matches!(
+                            verb.to_ascii_lowercase().as_str(),
+                            "cut" | "copy" | "paste" | "rename" | "delete" | "properties"
+                        ),
+                        _ => true,
+                    }),
+        }
+    }
+
+    fn fallback(&self, context: &MenuContext) -> Option<&'static str> {
+        if !self.enabled {
+            return Some("Arem is disabled");
+        }
+        if self.behavior.excludes(context) {
+            return Some("The source process or window is excluded");
+        }
+        let pressed = match self.behavior.escape_key {
+            EscapeKey::Win => context.win_down,
+            EscapeKey::CtrlShift => context.ctrl_down && context.shift_down,
+            EscapeKey::Shift => context.shift_down,
+            EscapeKey::Alt => context.alt_down,
+            EscapeKey::None => false,
+        };
+        pressed.then_some("The native menu bypass key is pressed")
+    }
+}
+
+struct AppState {
+    draft: Settings,
+    applied: Settings,
+    runtime_enabled: bool,
+    generation: u64,
+    revision: u64,
+    status: Option<Status>,
+    policy: Arc<Mutex<MenuPolicy>>,
+    stopping: Arc<AtomicBool>,
+    pipe: Option<PipeServer>,
+    tray: Option<TrayHandle>,
+    _dispatch: Option<Task<()>>,
+    studio: Option<AnyWindowHandle>,
+    opening_studio: bool,
+    popup: PopupWindows,
+}
+
+impl AppState {
+    fn new(settings: Settings) -> Self {
+        let policy = Arc::new(Mutex::new(MenuPolicy::new(&settings)));
+        Self {
+            runtime_enabled: settings.core.enabled,
+            applied: settings.clone(),
+            draft: settings,
+            generation: 0,
+            revision: 0,
+            status: None,
+            policy,
+            stopping: Arc::new(AtomicBool::new(false)),
+            pipe: None,
+            tray: None,
+            _dispatch: None,
+            studio: None,
+            opening_studio: false,
+            popup: PopupWindows::default(),
+        }
+    }
+
+    fn publish_policy(&self) {
+        self.publish_enablement();
+        if let Some(tray) = &self.tray {
+            tray.set_locale(self.applied.core.behavior.locale);
+        }
+    }
+
+    fn publish_enablement(&self) {
+        *self.policy.lock().unwrap_or_else(PoisonError::into_inner) = self.runtime_policy();
+        if let Some(tray) = &self.tray {
+            tray.set_enabled(self.runtime_enabled);
+        }
+    }
+
+    fn runtime_policy(&self) -> MenuPolicy {
+        MenuPolicy {
+            enabled: self.runtime_enabled,
+            ..MenuPolicy::new(&self.applied)
+        }
+    }
+
+    fn edit(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
+        let previous_locale = self.draft.core.behavior.locale;
+        edit(&mut self.draft);
+        let locale = self.draft.core.behavior.locale;
+        if locale != previous_locale {
+            sync_component_locale(locale);
+            if let Some(tray) = &self.tray {
+                tray.set_locale(locale);
+            }
+        }
+        self.revision = self.revision.wrapping_add(1);
+        theme::sync_gpui_theme(&self.draft.core.theme, cx);
+        cx.notify();
+    }
+
+    fn replace_draft(&mut self, settings: Settings, cx: &mut Context<Self>) {
+        self.generation = self.generation.wrapping_add(1);
+        self.edit(|draft| *draft = settings, cx);
+    }
+
+    fn report(
+        state: &Entity<Self>,
+        title: Text,
+        text: impl Into<Message>,
+        error: bool,
+        cx: &mut App,
+    ) {
+        state.update(cx, |state, cx| state.set_status(title, text, error, cx));
+    }
+
+    fn set_status(
+        &mut self,
+        title: Text,
+        text: impl Into<Message>,
+        error: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.status = Some(Status {
+            title,
+            text: text.into(),
+            error,
+        });
+        cx.notify();
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) {
+        match self.draft.save() {
+            Ok(()) => {
+                self.applied = self.draft.clone();
+                self.runtime_enabled = self.applied.core.enabled;
+                self.publish_policy();
+                self.set_status(Text::Saved, Text::Applied, false, cx);
+            }
+            Err(err) => self.set_status(Text::SaveFailed, err, true, cx),
+        }
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        let loaded = match Settings::load() {
+            Ok(loaded) => loaded,
+            Err(message) => {
+                let err = message.get(self.draft.core.behavior.locale).to_string();
+                self.set_status(Text::ReloadFailed, message, true, cx);
+                return Err(err);
+            }
+        };
+        let dirty = self.draft != self.applied;
+        self.runtime_enabled = loaded.core.enabled;
+        self.applied = loaded.clone();
+        self.publish_policy();
+        if !dirty {
+            self.replace_draft(loaded, cx);
+        }
+        self.set_status(
+            Text::Reloaded,
+            if dirty {
+                Text::DraftKept
+            } else {
+                Text::ExplorerMenuUpdated
+            },
+            false,
+            cx,
+        );
+        Ok(())
+    }
+
+    fn set_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.runtime_enabled = enabled;
+        self.edit(|draft| draft.core.enabled = enabled, cx);
+        self.publish_enablement();
+        self.set_status(
+            if enabled {
+                Text::AremEnabled
+            } else {
+                Text::AremPaused
+            },
+            Text::EnablementHint,
+            false,
+            cx,
+        );
+    }
+}
+
+impl Drop for AppState {
+    fn drop(&mut self) {
+        // PipeServer joins its worker on drop. Release any outstanding reply wait first.
+        self.stopping.store(true, Ordering::Release);
+    }
+}
+
+enum UiEvent {
+    OpenStudio,
+    Reload(mpsc::SyncSender<IpcResponse>),
+    Show(MenuContext, PopupReply),
+    Tray(TrayEvent),
+}
+
+#[derive(Clone)]
+struct UiSender {
+    sender: mpsc::Sender<UiEvent>,
+    waker: Arc<Mutex<Option<Waker>>>,
+}
+
+impl UiSender {
+    fn send(&self, event: UiEvent) -> bool {
+        if self.sender.send(event).is_err() {
+            return false;
+        }
+        let waker = self
+            .waker
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
+    }
+}
+
+fn start_services(
+    state: &Entity<AppState>,
+    listener: Result<arem_win::pipe::PipeListener, arem_win::WinError>,
+    cx: &mut App,
+) {
+    let waker = Arc::new(Mutex::new(None::<Waker>));
+    let (sender, receiver) = mpsc::channel();
+    let bridge = UiSender {
+        sender,
+        waker: waker.clone(),
+    };
+    let pipe_bridge = bridge.clone();
+    let policy = state.read(cx).policy.clone();
+    let stopping = state.read(cx).stopping.clone();
+    let pipe = listener.and_then(|listener| {
+        listener.serve_with_submenus(move |request, load| {
+            handle_ipc(request, &pipe_bridge, &policy, &stopping, load)
+        })
+    });
+    let tray = TrayHandle::spawn().and_then(|(tray, events)| {
+        std::thread::Builder::new()
+            .name("arem-tray-dispatch".into())
+            .spawn(move || {
+                for event in events {
+                    if !bridge.send(UiEvent::Tray(event)) {
+                        break;
+                    }
+                }
+            })?;
+        Ok(tray)
+    });
+
+    state.update(cx, |state, cx| {
+        let mut failures = Vec::new();
+        match pipe {
+            Ok(pipe) => state.pipe = Some(pipe),
+            Err(err) => failures.push((Text::NamedPipe, err.to_string())),
+        }
+        match tray {
+            Ok(tray) => state.tray = Some(tray),
+            Err(err) => failures.push((Text::SystemTray, err.to_string())),
+        }
+        state.publish_policy();
+        if !failures.is_empty() {
+            tracing::warn!(?failures, "Arem services unavailable");
+            let message = Message::bilingual(|locale| {
+                failures
+                    .iter()
+                    .map(|(service, err)| format!("{} · {err}", service.get(locale)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            });
+            state.set_status(Text::ServicesUnavailable, message, true, cx);
+        }
+    });
+
+    let weak = state.downgrade();
+    let dispatch = cx.spawn(async move |cx| {
+        loop {
+            let event = poll_fn(|cx| {
+                // Subscribe under the same lock used by send, so a wake cannot be lost
+                // between checking the queue and going back to sleep.
+                let mut waker = waker.lock().unwrap_or_else(PoisonError::into_inner);
+                match receiver.try_recv() {
+                    Ok(event) => Poll::Ready(Some(event)),
+                    Err(mpsc::TryRecvError::Disconnected) => Poll::Ready(None),
+                    Err(mpsc::TryRecvError::Empty) => {
+                        *waker = Some(cx.waker().clone());
+                        Poll::Pending
+                    }
+                }
+            })
+            .await;
+            let Some(event) = event else { break };
+            let Some(state) = weak.upgrade() else { break };
+            if cx.update(|cx| handle_event(&state, event, cx)) {
+                break;
+            }
+        }
+    });
+    state.update(cx, |state, _| state._dispatch = Some(dispatch));
+}
+
+fn handle_ipc(
+    request: IpcRequest,
+    bridge: &UiSender,
+    policy: &Mutex<MenuPolicy>,
+    stopping: &AtomicBool,
+    load: &mut arem_win::pipe::BranchLoader<'_>,
+) -> IpcResponse {
+    // A waiting popup must never hold the policy lock across UI dispatch.
+    let policy = || policy.lock().unwrap_or_else(PoisonError::into_inner);
+    match request {
+        IpcRequest::Ping => {
+            let active = policy();
+            IpcResponse::Pong {
+                lazy_submenus: active.lazy_submenus,
+                version: env!("CARGO_PKG_VERSION").into(),
+                enabled: active.enabled,
+            }
+        }
+        IpcRequest::OpenStudio => {
+            bridge.send(UiEvent::OpenStudio);
+            IpcResponse::Ack
+        }
+        IpcRequest::PreviewPopup => {
+            bridge.send(UiEvent::Tray(TrayEvent::PreviewMenu));
+            IpcResponse::Ack
+        }
+        IpcRequest::ReloadConfig => {
+            let (sender, receiver) = mpsc::sync_channel(1);
+            if bridge.send(UiEvent::Reload(sender)) {
+                let _ = wait_for_ui(&receiver, Instant::now() + Duration::from_secs(5), stopping);
+            }
+            IpcResponse::Ack
+        }
+        IpcRequest::ShowContextMenu {
+            request_id,
+            context,
+        } => {
+            let sample = diagnostics::Request::start(&context);
+            let fallback = policy().fallback(&context);
+            if let Some(reason) = fallback {
+                return sample.finish(
+                    None,
+                    IpcResponse::FallbackNative {
+                        request_id,
+                        reason: reason.into(),
+                    },
+                );
+            }
+            let (reply, receiver) = PopupReply::new(request_id);
+            let ticket = reply.ticket.clone();
+            if !bridge.send(UiEvent::Show(context, reply)) {
+                return sample.finish(
+                    None,
+                    IpcResponse::FallbackNative {
+                        request_id,
+                        reason: "Arem UI is unavailable".into(),
+                    },
+                );
+            }
+            let response = ticket.wait_with_submenus(&receiver, stopping, load);
+            sample.finish(ticket.shown_at(), response)
+        }
+    }
+}
+
+fn wait_for_ui(
+    receiver: &mpsc::Receiver<IpcResponse>,
+    deadline: Instant,
+    stopping: &AtomicBool,
+) -> Option<IpcResponse> {
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        if stopping.load(Ordering::Acquire) {
+            return None;
+        }
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(50))) {
+            Ok(reply) => return Some(reply),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool {
+    match event {
+        UiEvent::OpenStudio | UiEvent::Tray(TrayEvent::OpenStudio) => open_studio(state, false, cx),
+        UiEvent::Reload(sender) => {
+            reload_config(state, cx);
+            let _ = sender.send(IpcResponse::Ack);
+        }
+        UiEvent::Tray(TrayEvent::ReloadConfig) => reload_config(state, cx),
+        UiEvent::Show(context, reply) => {
+            let current = state.read(cx);
+            if !reply.pending() {
+                return false;
+            }
+            if let Some(reason) = current.runtime_policy().fallback(&context) {
+                reply.fallback(reason);
+            } else if Instant::now() < reply.deadline() {
+                let mut settings = current.applied.clone();
+                settings.core.enabled = current.runtime_enabled;
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let (total_items, with_icons) = count_native_icons(&context.native_items);
+                    tracing::debug!(total_items, with_icons, "Showing Explorer context menu");
+                }
+                popup::open_live(state, &settings, context, reply, cx);
+            }
+        }
+        UiEvent::Tray(TrayEvent::PreviewMenu) => sample_popup(state, cx),
+        UiEvent::Tray(TrayEvent::ToggleEnabled) => state.update(cx, |state, cx| {
+            state.set_enabled(!state.runtime_enabled, cx)
+        }),
+        UiEvent::Tray(TrayEvent::Exit) => {
+            stop_services(state, cx);
+            cx.quit();
+            return true;
+        }
+    }
+    false
+}
+
+fn count_native_icons(items: &[arem_core::NativeMenuItem]) -> (usize, usize) {
+    let (mut total_items, mut with_icons) = (0, 0);
+    for item in items {
+        if !item.is_separator {
+            total_items += 1;
+            with_icons += usize::from(item.icon_rgba.is_some());
+        }
+        let (child_items, child_icons) = count_native_icons(&item.children);
+        total_items += child_items;
+        with_icons += child_icons;
+    }
+    (total_items, with_icons)
+}
+
+fn stop_services(state: &Entity<AppState>, cx: &mut App) {
+    state.read(cx).stopping.store(true, Ordering::Release);
+    popup::shutdown(state, cx);
+}
+
+fn reload_config(state: &Entity<AppState>, cx: &mut App) {
+    if let Err(err) = state.update(cx, AppState::reload) {
+        tracing::warn!(%err, "Could not reload Arem configuration");
+    }
+}
+
+fn open_studio(state: &Entity<AppState>, preview_after_open: bool, cx: &mut App) {
+    let existing = state.read(cx).studio;
+    if let Some(window) = existing
+        && let Ok(hwnd_raw) = window.update(cx, |_, window, _| {
+            window.activate_window();
+            popup::native_hwnd_raw(window)
+        })
+    {
+        popup::request_foreground_deferred(hwnd_raw, cx);
+        return;
+    }
+    if state.read(cx).opening_studio {
+        return;
+    }
+    state.update(cx, |state, _| state.opening_studio = true);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1260.), px(820.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(960.), px(640.))),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Arem Studio".into()),
+            ..TitleBar::title_bar_options()
+        }),
+        ..TitleBar::window_options()
+    };
+    let data = state.clone();
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
+        cx.new(|cx| StudioView::new(data, window, cx))
+    });
+    let state = state.clone();
+    let timer = cx.background_executor().clone();
+    cx.spawn(async move |cx| {
+        let opened = opening.await;
+        let succeeded = opened.is_ok();
+        cx.update(|cx| {
+            state.update(cx, |state, cx| {
+                state.opening_studio = false;
+                match opened {
+                    Ok((window, _)) => state.studio = Some(window),
+                    Err(err) => {
+                        tracing::error!(%err, "Could not open Studio");
+                        state.set_status(Text::OpenStudioFailed, err.to_string(), true, cx);
+                    }
+                }
+            })
+        });
+        if succeeded && preview_after_open {
+            timer.timer(Duration::from_millis(380)).await;
+            cx.update(|cx| sample_popup(&state, cx));
+        }
+    })
+    .detach();
+}
+
+fn sample_popup(state: &Entity<AppState>, cx: &mut App) {
+    let settings = state.read(cx).draft.clone();
+    let mut context = sample_context(studio::PreviewContext::File, settings.core.behavior.locale);
+    (context.cursor_x, context.cursor_y) = arem_win::cursor_pos();
+    let weak = state.downgrade();
+    let sample = context.clone();
+    popup::open_preview(
+        state,
+        &settings,
+        &context,
+        move |activation, cx| {
+            if !matches!(activation, MenuActivation::Dismissed)
+                && let Some(state) = weak.upgrade()
+            {
+                let description = describe_activation(&activation, &sample);
+                AppState::report(&state, Text::PopOut, description, false, cx);
+            }
+        },
+        cx,
+    );
+}
+
+fn dispatch_action(
+    state: &Entity<AppState>,
+    action: ItemAction,
+    context: MenuContext,
+    cx: &mut App,
+) -> Task<Result<(), String>> {
+    match action {
+        ItemAction::Builtin {
+            command: BuiltinCommand::OpenStudio,
+        } => {
+            let state = state.clone();
+            cx.defer(move |cx| open_studio(&state, false, cx));
+            Task::ready(Ok(()))
+        }
+        ItemAction::Builtin {
+            command: BuiltinCommand::ReloadConfig,
+        } => Task::ready(state.update(cx, AppState::reload)),
+        action => cx.background_executor().spawn(async move {
+            arem_win::execute_action_windows(&action, &context)
+                .map(|_| ())
+                .map_err(|err| err.to_string())
+        }),
+    }
+}
+
+fn main() {
+    let mut daemon = false;
+    let mut preview = false;
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--daemon" {
+            daemon = true;
+        }
+        if arg == "--preview-popup" {
+            preview = true;
+        }
+    }
+    // Reserve the service name before GPUI startup. A busy resident instance
+    // can miss a short probe without authorizing a second tray or editor.
+    let listener = match PipeServer::try_bind(PIPE_NAME) {
+        Ok(Some(listener)) => Ok(listener),
+        Ok(None) => {
+            if !daemon || preview {
+                let request = if preview {
+                    IpcRequest::PreviewPopup
+                } else {
+                    IpcRequest::OpenStudio
+                };
+                let _ = arem_win::PipeClient::request(PIPE_NAME, &request, 1_500);
+            }
+            return;
+        }
+        Err(error) => Err(error),
+    };
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let path = std::env::temp_dir().join("arem-panic.log");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let _ = std::fs::write(&path, format!("{info}\n\n{backtrace}\n"));
+        default_hook(info);
+    }));
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "warn,arem_app=info".into()),
+        )
+        .with_target(false)
+        .try_init();
+
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::AllAssets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let (settings, load_error) = match Settings::load() {
+                Ok(settings) => (settings, None),
+                Err(err) => (Settings::default(), Some(err)),
+            };
+            let locale = settings.core.behavior.locale;
+            sync_component_locale(locale);
+            theme::sync_gpui_theme(&settings.core.theme, cx);
+            let state = cx.new(|_| AppState::new(settings));
+            if let Some(err) = load_error {
+                tracing::warn!(error = %err.get(locale), "Using Nilesoft defaults");
+                AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
+            }
+            start_services(&state, listener, cx);
+            let quitting = state.clone();
+            cx.on_app_quit(move |cx| {
+                stop_services(&quitting, cx);
+                async {}
+            })
+            .detach();
+            if !daemon || preview {
+                open_studio(&state, preview, cx);
+            }
+            popup::prewarm(&state, cx);
+        });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MenuPolicy, Settings, UiEvent, UiSender, handle_ipc};
+    use arem_core::{EscapeKey, IpcRequest, IpcResponse, MenuContext};
+    use arem_win::{PipeClient, PipeServer};
+    use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
+    use std::time::Duration;
+
+    #[test]
+    fn bypass_checks_enablement_and_the_configured_combination() {
+        let mut settings = Settings::default();
+        let mut context = MenuContext::sample_shift_file();
+        settings.core.behavior.escape_key = EscapeKey::CtrlShift;
+        assert_eq!(MenuPolicy::new(&settings).fallback(&context), None);
+        context.ctrl_down = true;
+        assert!(MenuPolicy::new(&settings).fallback(&context).is_some());
+        settings.core.behavior.escape_key = EscapeKey::None;
+        assert_eq!(MenuPolicy::new(&settings).fallback(&context), None);
+        settings.core.enabled = false;
+        assert!(MenuPolicy::new(&settings).fallback(&context).is_some());
+    }
+
+    #[test]
+    fn exclusions_are_applied_before_dispatch_and_survive_studio_round_trip() {
+        let mut settings = Settings::default();
+        settings
+            .core
+            .behavior
+            .excluded_window_classes
+            .push("WorkerW".into());
+        settings
+            .core
+            .behavior
+            .excluded_processes
+            .push("skip.exe".into());
+        let settings = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
+        let policy = MenuPolicy::new(&settings);
+        let mut context = MenuContext::sample_file();
+        assert_eq!(policy.fallback(&context), None);
+        context.window_class = "WorkerW".into();
+        assert!(policy.fallback(&context).is_some());
+        context.window_class.clear();
+        context.source_process = "skip.exe".into();
+        assert!(policy.fallback(&context).is_some());
+    }
+
+    #[test]
+    fn unpolled_menu_times_out_even_when_studio_control_requests_are_serviced() {
+        let name = format!(r"\\.\pipe\arem-app-stall-{}", std::process::id());
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            sender,
+            waker: Arc::new(Mutex::new(None)),
+        };
+        let policy = Mutex::new(MenuPolicy::new(&Settings::default()));
+        let stopping = AtomicBool::new(false);
+        let _server = PipeServer::start(&name, move |request| {
+            handle_ipc(request, &bridge, &policy, &stopping, &mut |_| vec![])
+        })
+        .unwrap();
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                PipeClient::request_popup(
+                    &name,
+                    &IpcRequest::ShowContextMenu {
+                        request_id: 120,
+                        context: MenuContext::sample_file(),
+                    },
+                    500,
+                    2500,
+                    4000,
+                )
+            });
+            let UiEvent::Show(_, reply) = events.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected a popup");
+            };
+            assert!(PipeServer::try_bind(&name).unwrap().is_none());
+            assert_eq!(
+                PipeClient::request(&name, &IpcRequest::OpenStudio, 500).unwrap(),
+                IpcResponse::Ack
+            );
+            assert!(matches!(
+                events.recv_timeout(Duration::from_millis(500)),
+                Ok(UiEvent::OpenStudio)
+            ));
+            assert!(matches!(
+                client.join().unwrap().unwrap(),
+                IpcResponse::FallbackNative {
+                    request_id: 120,
+                    ..
+                }
+            ));
+            assert!(
+                !reply.pending(),
+                "stale UI dispatch must not show the popup"
+            );
+        });
+    }
+
+    #[test]
+    fn named_pipe_replies_to_ping_bypass_and_popup_dismissal() {
+        let name = format!(r"\\.\pipe\arem-app-test-{}", std::process::id());
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            sender,
+            waker: Arc::new(Mutex::new(None)),
+        };
+        let policy = Mutex::new(MenuPolicy {
+            enabled: true,
+            lazy_submenus: true,
+            behavior: arem_core::BehaviorConfig {
+                escape_key: EscapeKey::Shift,
+                ..Default::default()
+            },
+        });
+        let stopping = AtomicBool::new(false);
+        let _server = PipeServer::start(&name, move |request| {
+            handle_ipc(request, &bridge, &policy, &stopping, &mut |_| vec![])
+        })
+        .unwrap();
+        assert_eq!(
+            PipeClient::request(&name, &IpcRequest::Ping, 2_000).unwrap(),
+            IpcResponse::Pong {
+                lazy_submenus: true,
+                version: env!("CARGO_PKG_VERSION").into(),
+                enabled: true,
+            }
+        );
+        let bypass = IpcRequest::ShowContextMenu {
+            request_id: 21,
+            context: MenuContext::sample_shift_file(),
+        };
+        assert!(matches!(
+            PipeClient::request(&name, &bypass, 2_000).unwrap(),
+            IpcResponse::FallbackNative { request_id: 21, .. }
+        ));
+        assert!(events.try_recv().is_err());
+
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                PipeClient::request(
+                    &name,
+                    &IpcRequest::ShowContextMenu {
+                        request_id: 22,
+                        context: MenuContext::sample_file(),
+                    },
+                    2_000,
+                )
+            });
+            let event = events.recv_timeout(Duration::from_secs(2));
+            drop(events);
+            let Ok(UiEvent::Show(context, reply)) = event else {
+                panic!("popup request was not dispatched")
+            };
+            assert_eq!(context, MenuContext::sample_file());
+            drop(reply);
+            assert_eq!(
+                client.join().unwrap().unwrap(),
+                IpcResponse::Dismissed { request_id: 22 }
+            );
+        });
+    }
+}

@@ -1,0 +1,1280 @@
+use std::mem::size_of;
+use std::ptr::NonNull;
+use std::time::{Duration, Instant};
+
+use arem_core::context::MenuCaptureStats;
+use arem_core::{MenuIconData, NativeMenuItem, strip_mnemonic};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteDC, GdiFlush, HBITMAP, HDC, HGDIOBJ, RestoreDC, SaveDC, SelectObject,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetMenuItemCount, GetMenuItemInfoW, GetSystemMetrics, GetWindowThreadProcessId,
+    HBMMENU_CALLBACK, HBMMENU_POPUP_MINIMIZE, HMENU, MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED,
+    MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_CHECKMARKS, MIIM_DATA, MIIM_FTYPE,
+    MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SM_CXSMICON, SM_CYSMICON, SMTO_ABORTIFHUNG,
+    SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_DRAWITEM, WM_INITMENUPOPUP,
+    WM_MEASUREITEM,
+};
+use windows_core::{Owned, PWSTR};
+
+const MAX_DEPTH: usize = 6;
+const MAX_ITEMS: usize = 512;
+const MAX_ICONS: usize = 64;
+const MAX_TITLE_UNITS: usize = 2_048;
+
+const ODT_MENU: u32 = 1;
+const ODA_DRAWENTIRE: u32 = 1;
+
+// DRAWITEMSTRUCT and MEASUREITEMSTRUCT are gated behind Win32_UI_Controls in windows-rs.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrawItemStruct {
+    control_type: u32,
+    control_id: u32,
+    item_id: u32,
+    item_action: u32,
+    item_state: u32,
+    menu: HWND,
+    dc: HDC,
+    rect: RECT,
+    item_data: usize,
+}
+
+#[repr(C)]
+struct MeasureItemStruct {
+    control_type: u32,
+    control_id: u32,
+    item_id: u32,
+    item_width: u32,
+    item_height: u32,
+    item_data: usize,
+}
+
+#[derive(Clone)]
+struct MenuRow {
+    menu: HMENU,
+    position: u32,
+    submenu: HMENU,
+    id: u32,
+    title: String,
+    enabled: bool,
+}
+
+impl MenuRow {
+    fn still_valid(&self) -> bool {
+        let mut info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_STATE | MIIM_FTYPE | MIIM_SUBMENU | MIIM_STRING,
+            ..Default::default()
+        };
+        self.enabled
+            && unsafe { GetMenuItemInfoW(self.menu, self.position, true, &mut info) }.is_ok()
+            && info.fType.0 & MFT_SEPARATOR.0 == 0
+            && info.fState.0 & (MFS_DISABLED | MFS_GRAYED).0 == 0
+            && info.hSubMenu == self.submenu
+            && info.wID == self.id
+            && read_title(self.menu, self.position, info.cch) == self.title
+    }
+}
+
+/// Never leaves the intercepted call or crosses a thread boundary.
+pub(crate) struct CaptureBudget {
+    items: usize,
+    icons: usize,
+    icon_time: Duration,
+    initialized_submenus: u32,
+    owner: HWND,
+    defer: bool,
+    pending: Vec<(usize, MenuRow)>,
+    parents: Vec<MenuRow>,
+    commands: Vec<(MenuRow, Vec<MenuRow>)>,
+}
+
+impl CaptureBudget {
+    pub fn expand(&mut self, index: usize) -> Vec<NativeMenuItem> {
+        let Some(pos) = self.pending.iter().position(|(i, _)| *i == index) else {
+            return Vec::new();
+        };
+        let (_, row) = self.pending.swap_remove(pos);
+        if !is_owner_thread(self.owner) || !row.still_valid() || self.items == 0 {
+            return Vec::new();
+        }
+        initialize_popup(row.submenu, self.owner, row.position);
+        self.initialized_submenus += 1;
+        if !row.still_valid() || !is_owner_thread(self.owner) {
+            return Vec::new();
+        }
+        let menu = row.submenu;
+        self.parents.push(row);
+        let items = capture_level(menu, self.owner, 1, self);
+        let valid = self.parents.pop().is_some_and(|row| row.still_valid());
+        if valid { items } else { Vec::new() }
+    }
+
+    pub fn valid_command(&self, id: u32) -> bool {
+        if id == 0 || id == u32::MAX || !is_owner_thread(self.owner) {
+            return false;
+        }
+        let mut matches = self.commands.iter().filter(|(row, _)| row.id == id);
+        let Some((row, parents)) = matches.next() else {
+            return false;
+        };
+        matches.next().is_none() && parents.iter().all(MenuRow::still_valid) && row.still_valid()
+    }
+}
+
+#[cfg(test)]
+unsafe fn capture_hmenu(hmenu: HMENU, hwnd_owner: HWND) -> Vec<NativeMenuItem> {
+    unsafe { capture_timed(hmenu, hwnd_owner, false) }.0
+}
+
+/// Asks the owner to initialize the popup and its submenus before reading them.
+///
+/// # Safety
+/// Call on the menu's owning thread while the caller still owns the menu. Its owner must
+/// be prepared to handle `WM_INITMENUPOPUP`, `WM_MEASUREITEM`, and `WM_DRAWITEM` synchronously.
+pub unsafe fn capture_timed(
+    hmenu: HMENU,
+    hwnd_owner: HWND,
+    defer: bool,
+) -> (Vec<NativeMenuItem>, MenuCaptureStats, CaptureBudget) {
+    let started = Instant::now();
+    let mut budget = CaptureBudget {
+        items: MAX_ITEMS,
+        icons: MAX_ICONS,
+        icon_time: Duration::ZERO,
+        initialized_submenus: 0,
+        owner: hwnd_owner,
+        defer,
+        pending: Vec::new(),
+        parents: Vec::new(),
+        commands: Vec::new(),
+    };
+    if is_owner_thread(hwnd_owner) {
+        initialize_popup(hmenu, hwnd_owner, 0);
+    }
+    let items = capture_level(hmenu, hwnd_owner, 0, &mut budget);
+    let stats = MenuCaptureStats {
+        total_us: started.elapsed().as_micros() as u64,
+        icons_us: budget.icon_time.as_micros() as u64,
+        initialized_submenus: budget.initialized_submenus,
+        ..Default::default()
+    };
+    (items, stats, budget)
+}
+
+fn is_owner_thread(owner: HWND) -> bool {
+    !owner.is_invalid()
+        && unsafe { GetWindowThreadProcessId(owner, None) } == unsafe { GetCurrentThreadId() }
+}
+
+fn initialize_popup(menu: HMENU, owner: HWND, position: u32) {
+    unsafe {
+        SendMessageTimeoutW(
+            owner,
+            WM_INITMENUPOPUP,
+            WPARAM(menu.0 as usize),
+            LPARAM(position as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+            50,
+            None,
+        );
+    }
+}
+
+fn capture_level(
+    menu: HMENU,
+    owner: HWND,
+    depth: usize,
+    budget: &mut CaptureBudget,
+) -> Vec<NativeMenuItem> {
+    let count = unsafe { GetMenuItemCount(Some(menu)) };
+    let mut items = Vec::with_capacity((count.max(0) as usize).min(budget.items));
+    for position in 0..count.max(0) as u32 {
+        if budget.items == 0 {
+            break;
+        }
+        budget.items -= 1;
+
+        let mut info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID
+                | MIIM_FTYPE
+                | MIIM_STATE
+                | MIIM_STRING
+                | MIIM_SUBMENU
+                | MIIM_BITMAP
+                | MIIM_CHECKMARKS
+                | MIIM_DATA,
+            ..Default::default()
+        };
+        if unsafe { GetMenuItemInfoW(menu, position, true, &mut info) }.is_err() {
+            continue;
+        }
+        if info.fType.0 & MFT_SEPARATOR.0 != 0 {
+            items.push(NativeMenuItem {
+                enabled: false,
+                is_separator: true,
+                ..Default::default()
+            });
+            continue;
+        }
+
+        let raw_title = read_title(menu, position, info.cch);
+        let title = strip_mnemonic(raw_title.split('\t').next().unwrap_or_default());
+        let verb = infer_verb(&title).map(str::to_owned);
+        let started = Instant::now();
+        let icon_rgba = capture_item_icon(menu, owner, &info, budget);
+        budget.icon_time += started.elapsed();
+        let submenu = info.hSubMenu;
+        let enabled = info.fState.0 & (MFS_DISABLED | MFS_GRAYED).0 == 0;
+        let row = MenuRow {
+            menu,
+            position,
+            submenu,
+            enabled,
+            id: info.wID,
+            title: raw_title.clone(),
+        };
+        let deferred = budget.defer && depth == 0 && !submenu.is_invalid();
+        let mut children = Vec::new();
+        if deferred {
+            budget.pending.push((items.len(), row));
+        } else if !submenu.is_invalid() && depth < MAX_DEPTH && budget.items > 0 {
+            if !owner.is_invalid() {
+                // The owner may populate a previously empty submenu or replace its items.
+                budget.initialized_submenus += 1;
+                initialize_popup(submenu, owner, position);
+            }
+            budget.parents.push(row);
+            children = capture_level(submenu, owner, depth + 1, budget);
+            budget.parents.pop();
+        } else if submenu.is_invalid() && enabled {
+            budget.commands.push((row, budget.parents.clone()));
+        }
+
+        items.push(NativeMenuItem {
+            deferred,
+            command_id: if submenu.is_invalid() && info.wID != u32::MAX {
+                info.wID
+            } else {
+                0
+            },
+            title,
+            raw_title,
+            verb,
+            enabled,
+            checked: info.fState.0 & MFS_CHECKED.0 != 0,
+            is_separator: false,
+            children,
+            icon_rgba,
+        });
+    }
+    items
+}
+
+fn capture_item_icon(
+    menu: HMENU,
+    owner: HWND,
+    info: &MENUITEMINFOW,
+    budget: &mut CaptureBudget,
+) -> Option<MenuIconData> {
+    let checkmark = if info.fState.contains(MFS_CHECKED) {
+        info.hbmpChecked
+    } else {
+        info.hbmpUnchecked
+    };
+    let bitmaps = [
+        Some(info.hbmpItem),
+        (checkmark != info.hbmpItem).then_some(checkmark),
+    ];
+    for bitmap in bitmaps.into_iter().flatten() {
+        if budget.icons == 0 {
+            return None;
+        }
+        if bitmap.is_invalid()
+            || bitmap == HBMMENU_CALLBACK
+            || (1..=HBMMENU_POPUP_MINIMIZE.0 as usize).contains(&(bitmap.0 as usize))
+        {
+            continue;
+        }
+        budget.icons -= 1;
+        if let Some(icon) = unsafe { arem_win::hbitmap_to_rgba(bitmap) } {
+            return Some(icon);
+        }
+    }
+
+    if budget.icons == 0
+        || (info.hbmpItem != HBMMENU_CALLBACK && !info.fType.contains(MFT_OWNERDRAW))
+        || !is_owner_thread(owner)
+    {
+        return None;
+    }
+    budget.icons -= 1;
+    capture_drawn_icon(menu, owner, info)
+}
+
+struct MenuIconDc {
+    handle: HDC,
+    previous_bitmap: HGDIOBJ,
+}
+
+impl MenuIconDc {
+    fn acquire(bitmap: HBITMAP) -> Option<Self> {
+        let handle = unsafe { CreateCompatibleDC(None) };
+        if handle.is_invalid() {
+            return None;
+        }
+        let previous_bitmap = unsafe { SelectObject(handle, bitmap.into()) };
+        let dc = Self {
+            handle,
+            previous_bitmap,
+        };
+        (!previous_bitmap.is_invalid()).then_some(dc)
+    }
+}
+
+impl Drop for MenuIconDc {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.previous_bitmap.is_invalid() {
+                SelectObject(self.handle, self.previous_bitmap);
+            }
+            let _ = DeleteDC(self.handle);
+        }
+    }
+}
+
+fn capture_drawn_icon(menu: HMENU, owner: HWND, info: &MENUITEMINFOW) -> Option<MenuIconData> {
+    let mut measure = MeasureItemStruct {
+        control_type: ODT_MENU,
+        control_id: 0,
+        item_id: info.wID,
+        item_width: 0,
+        item_height: 0,
+        item_data: info.dwItemData,
+    };
+    // capture_item_icon checks that the owner is on this thread before passing a stack pointer.
+    unsafe {
+        SendMessageTimeoutW(
+            owner,
+            WM_MEASUREITEM,
+            WPARAM(0),
+            LPARAM((&raw mut measure) as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+            30,
+            None,
+        );
+    }
+    // Some shell extensions set both flags and draw the entire row, including
+    // the icon gutter. Only a bitmap-only callback gets an icon-sized canvas.
+    let bitmap_callback = info.hbmpItem == HBMMENU_CALLBACK
+        && !info.fType.contains(MFT_OWNERDRAW)
+        && measure.item_width <= 48;
+    let (width, height) = if bitmap_callback {
+        let icon_dimension = |measured, metric| {
+            if (12..=48).contains(&measured) {
+                measured as i32
+            } else {
+                unsafe { GetSystemMetrics(metric) }.max(1)
+            }
+        };
+        (
+            icon_dimension(measure.item_width, SM_CXSMICON),
+            icon_dimension(measure.item_height, SM_CYSMICON),
+        )
+    } else {
+        let height = owner_draw_height(measure.item_height, unsafe {
+            GetSystemMetrics(SM_CYSMICON)
+        });
+        (measure.item_width.clamp(160, 280) as i32, height)
+    };
+    let dib = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let bitmap = unsafe {
+        Owned::new(CreateDIBSection(None, &dib, DIB_RGB_COLORS, &mut bits, None, 0).ok()?)
+    };
+    let bits = NonNull::new(bits.cast::<[u8; 4]>())?;
+    let dc = MenuIconDc::acquire(*bitmap)?;
+    let draw = DrawItemStruct {
+        control_type: ODT_MENU,
+        control_id: 0,
+        item_id: info.wID,
+        item_action: ODA_DRAWENTIRE,
+        item_state: 0,
+        menu: HWND(menu.0),
+        dc: dc.handle,
+        rect: RECT {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        },
+        item_data: info.dwItemData,
+    };
+    // Give extensions the full row for layout, but copy and convert only the
+    // area inspected by row_icon. Alpha in the label must not mask a GDI icon.
+    let columns = if bitmap_callback { width } else { 2 * height } as usize;
+    let render = |matte| {
+        render_draw_item(
+            owner,
+            draw,
+            bits,
+            width as usize,
+            height as usize,
+            columns,
+            matte,
+        )
+    };
+    let mut pixels = render([0; 4])?;
+    // Legacy GDI leaves the icon's alpha plane at zero. Recover coverage from a white matte.
+    let white = pixels
+        .iter()
+        .all(|pixel| pixel[3] == 0)
+        .then(|| render([255, 255, 255, 0]))
+        .flatten();
+    for (index, pixel) in pixels.iter_mut().enumerate() {
+        *pixel = drawn_pixel_to_rgba(*pixel, white.as_ref().map(|pixels| pixels[index]));
+    }
+    if !bitmap_callback {
+        return row_icon(&mut pixels, columns, height as usize);
+    }
+    if pixels.iter().all(|pixel| pixel[3] == 0) {
+        return None;
+    }
+    MenuIconData::from_rgba(width as u32, height as u32, pixels.as_flattened())
+}
+
+fn owner_draw_height(measured: u32, small_icon: i32) -> i32 {
+    // Explorer sometimes reports only the padding (0, 3 or 6 px) while
+    // drawing a full DPI-scaled small icon.
+    (measured.clamp(18, 32) as i32).max(small_icon.clamp(0, 64))
+}
+
+fn row_icon(pixels: &mut [[u8; 4]], width: usize, height: usize) -> Option<MenuIconData> {
+    // Skip any transparent border. A solid panel painted over both mattes
+    // has the same color in the padding on both sides of the icon.
+    let middle = &pixels[height / 2 * width..][..height / 2];
+    let rows = pixels.chunks_exact(width);
+    let background = middle
+        .windows(2)
+        .position(|pair| pair[0][3] == 255 && pair[0] == pair[1])
+        .filter(|&x| {
+            rows.clone()
+                .filter(|row| {
+                    row[x] == middle[x] && row[3 * height / 2..2 * height].contains(&middle[x])
+                })
+                .count()
+                >= height / 2
+        })
+        .map(|x| middle[x]);
+    if let Some(background) = background {
+        for row in pixels.chunks_exact_mut(width) {
+            for pixel in &mut row[..2 * height] {
+                if *pixel == background {
+                    *pixel = [0; 4];
+                }
+            }
+        }
+    }
+
+    // Padding scales with DPI. Search only the gutter so a text-only row
+    // falls back to its semantic icon instead of capturing the label.
+    let rows = pixels.chunks_exact(width);
+    let has_ink = |x: usize| rows.clone().any(|row| row[x][3] != 0);
+    let mut left = (0..height).find(|&x| has_ink(x))?;
+    if background.is_some() {
+        // Keep narrower glyphs centered in the square.
+        let trailing = (left..left + height)
+            .rev()
+            .take_while(|&x| !has_ink(x))
+            .count();
+        left = left.saturating_sub(trailing / 2);
+    }
+    let icon: Vec<_> = rows
+        .flat_map(|row| &row[left..left + height])
+        .copied()
+        .collect();
+    MenuIconData::from_rgba(height as u32, height as u32, icon.as_flattened())
+}
+
+fn render_draw_item(
+    owner: HWND,
+    mut draw: DrawItemStruct,
+    bits: NonNull<[u8; 4]>,
+    width: usize,
+    height: usize,
+    columns: usize,
+    background: [u8; 4],
+) -> Option<Vec<[u8; 4]>> {
+    // A same-thread send keeps the draw struct and DC valid through the callback.
+    if !is_owner_thread(owner) {
+        return None;
+    }
+    let dc = draw.dc;
+    let saved = unsafe { SaveDC(dc) };
+    if saved == 0 {
+        return None;
+    }
+    let len = width * height;
+    unsafe { std::slice::from_raw_parts_mut(bits.as_ptr(), len) }.fill(background);
+    let result = unsafe {
+        SendMessageTimeoutW(
+            owner,
+            WM_DRAWITEM,
+            WPARAM(0),
+            LPARAM((&raw mut draw) as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+            40,
+            None,
+        )
+    };
+    let flushed = unsafe { GdiFlush() }.as_bool();
+    let restored = unsafe { RestoreDC(dc, saved) }.as_bool();
+    if result.0 == 0 || !flushed || !restored {
+        return None;
+    }
+    let pixels = unsafe { std::slice::from_raw_parts(bits.as_ptr(), len) };
+    Some(copy_icon_columns(pixels, width, columns))
+}
+
+fn copy_icon_columns(pixels: &[[u8; 4]], width: usize, columns: usize) -> Vec<[u8; 4]> {
+    if width == columns {
+        return pixels.to_vec();
+    }
+    let rows = pixels.chunks_exact(width);
+    let mut icon = Vec::with_capacity(rows.len() * columns);
+    for row in rows {
+        icon.extend_from_slice(&row[..columns]);
+    }
+    icon
+}
+
+fn drawn_pixel_to_rgba(black: [u8; 4], white: Option<[u8; 4]>) -> [u8; 4] {
+    let [blue, green, red, drawn_alpha] = black;
+    let alpha = if drawn_alpha != 0 {
+        drawn_alpha
+    } else if let Some(white) = white {
+        // The increase from the black pass to the white pass is visible background.
+        let uncovered: u16 = (0..3)
+            .map(|i| u16::from(white[i].saturating_sub(black[i])))
+            .sum();
+        255 - ((uncovered + 1) / 3) as u8
+    } else {
+        0
+    };
+    if alpha == 0 {
+        return [0; 4];
+    }
+    if drawn_alpha != 0 && red.max(green).max(blue) > drawn_alpha {
+        return [red, green, blue, alpha];
+    }
+    let straight = |channel| {
+        let alpha = u16::from(alpha);
+        ((u16::from(channel) * 255 + alpha / 2) / alpha).min(255) as u8
+    };
+    [straight(red), straight(green), straight(blue), alpha]
+}
+
+fn read_title(menu: HMENU, position: u32, units: u32) -> String {
+    if units == 0 {
+        return String::new();
+    }
+    let mut buffer = vec![0u16; (units as usize).min(MAX_TITLE_UNITS) + 1];
+    let mut info = MENUITEMINFOW {
+        cbSize: size_of::<MENUITEMINFOW>() as u32,
+        fMask: MIIM_STRING,
+        dwTypeData: PWSTR(buffer.as_mut_ptr()),
+        cch: buffer.len() as u32,
+        ..Default::default()
+    };
+    if unsafe { GetMenuItemInfoW(menu, position, true, &mut info) }.is_err() {
+        return String::new();
+    }
+    String::from_utf16_lossy(buffer.split(|&ch| ch == 0).next().unwrap_or_default())
+}
+
+fn infer_verb(title: &str) -> Option<&'static str> {
+    let mut label = title.trim().trim_end_matches(['.', '…']).trim_end();
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if let Some((base, key)) = label.strip_suffix(close).and_then(|s| s.rsplit_once(open))
+            && matches!(key.as_bytes(), [key] if key.is_ascii_alphanumeric())
+        {
+            label = base.trim_end().trim_end_matches(['.', '…']).trim_end();
+            break;
+        }
+    }
+    Some(match label.to_ascii_lowercase().as_str() {
+        "cut" | "剪切" | "剪下" => "cut",
+        "copy" | "复制" | "複製" => "copy",
+        "paste" | "粘贴" | "黏贴" | "貼上" | "黏貼" => "paste",
+        "rename" | "重命名" | "重新命名" | "更名" => "rename",
+        "delete" | "删除" | "刪除" => "delete",
+        "properties" | "属性" | "屬性" | "內容" => "properties",
+        "open" | "打开" | "打開" | "開啟" => "open",
+        "send to" | "发送到" | "發送到" | "傳送到" => "sendto",
+        "new" | "新建" | "新增" => "new",
+        "open with" | "打开方式" | "打開方式" | "開啟方式" => "openwith",
+        "open file location" | "打开文件所在的位置" | "打开文件位置" | "開啟檔案位置" => {
+            "openlocation"
+        }
+        "run as administrator" | "以管理员身份运行" | "以系統管理員身分執行" => {
+            "runas"
+        }
+        "copy as path" | "复制文件地址" | "复制为路径" | "複製為路徑" => {
+            "copyaspath"
+        }
+        "pin to quick access" | "固定到快速访问" | "釘選到快速存取" | "添加到收藏夹" => {
+            "pintohome"
+        }
+        "create shortcut" | "创建快捷方式" | "建立捷徑" => "link",
+        "restore previous versions" | "还原以前的版本" | "還原舊版" => "restore",
+        "give access to" | "授予访问权限" | "授與存取權" | "授與存取權限" => {
+            "share"
+        }
+        "troubleshoot compatibility" | "兼容性疑难解答" | "相容性疑難排解" => {
+            "wrench"
+        }
+        "refresh" | "刷新" | "重新整理" => "refresh",
+        "view" | "查看" | "檢視" => "eye",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::{COLORREF, HINSTANCE, LRESULT};
+    use windows::Win32::Graphics::Gdi::{CreateSolidBrush, FillRect, GetPixel, SetPixelV};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        IsMenu, MF_BYPOSITION, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+        MFT_STRING, RegisterClassW, SetMenuItemBitmaps, SetMenuItemInfoW, UnregisterClassW,
+        WINDOW_EX_STYLE, WNDCLASSW, WS_POPUP,
+    };
+    use windows_core::{PCWSTR, w};
+
+    struct Menu(HMENU);
+
+    impl Drop for Menu {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyMenu(self.0) };
+        }
+    }
+
+    const LAZY_ICON_ID: u32 = 103;
+    const DRAW_ITEM_DATA: usize = 0x2345;
+
+    struct MenuOwner {
+        hwnd: HWND,
+        instance: HINSTANCE,
+        class_name: PCWSTR,
+    }
+
+    impl MenuOwner {
+        fn new(class_name: PCWSTR) -> Self {
+            let instance = HINSTANCE(unsafe { GetModuleHandleW(PCWSTR::null()) }.unwrap().0);
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(menu_owner_proc),
+                hInstance: instance,
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            assert_ne!(unsafe { RegisterClassW(&class) }, 0);
+            let mut owner = Self {
+                hwnd: HWND::default(),
+                instance,
+                class_name,
+            };
+            owner.hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    class_name,
+                    PCWSTR::null(),
+                    WS_POPUP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    None,
+                    None,
+                    Some(instance),
+                    None,
+                )
+            }
+            .unwrap();
+            owner
+        }
+    }
+
+    impl Drop for MenuOwner {
+        fn drop(&mut self) {
+            unsafe {
+                if !self.hwnd.is_invalid() {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+                let _ = UnregisterClassW(self.class_name, Some(self.instance));
+            }
+        }
+    }
+
+    unsafe extern "system" fn menu_owner_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        match msg {
+            WM_INITMENUPOPUP if lparam.0 == 0 => {
+                attach_lazy_icon(HMENU(wparam.0 as _));
+                LRESULT(0)
+            }
+            WM_MEASUREITEM => measure_icon(wparam, lparam),
+            WM_DRAWITEM => draw_icon(wparam, lparam),
+            _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+
+    fn attach_lazy_icon(menu: HMENU) {
+        let mut info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_DATA,
+            ..Default::default()
+        };
+        if unsafe { GetMenuItemInfoW(menu, LAZY_ICON_ID, false, &mut info) }.is_ok() {
+            info.fMask = MIIM_BITMAP;
+            info.hbmpItem = HBITMAP(info.dwItemData as _);
+            let _ = unsafe { SetMenuItemInfoW(menu, LAZY_ICON_ID, false, &info) };
+        }
+    }
+
+    fn measure_icon(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let Some(measure) = (unsafe { (lparam.0 as *mut MeasureItemStruct).as_mut() }) else {
+            return LRESULT(0);
+        };
+        if measure.control_type != ODT_MENU
+            || measure.control_id != 0
+            || wparam.0 != 0
+            || measure.item_width != 0
+            || measure.item_height != 0
+            || measure.item_data != DRAW_ITEM_DATA
+        {
+            return LRESULT(0);
+        }
+        (measure.item_width, measure.item_height) = match measure.item_id {
+            101 => (24, 20),
+            102 => (350, 40),
+            104..=106 => (240, 24),
+            _ => return LRESULT(0),
+        };
+        LRESULT(1)
+    }
+
+    fn draw_icon(wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        let Some(draw) = (unsafe { (lparam.0 as *const DrawItemStruct).as_ref() }) else {
+            return LRESULT(0);
+        };
+        let (width, height, x) = match draw.item_id {
+            101 => (24, 20, 1),
+            102 => (280, 32, 5),
+            104..=106 => (240, 24, 12),
+            _ => return LRESULT(0),
+        };
+        if draw.control_type != ODT_MENU
+            || draw.control_id != 0
+            || wparam.0 != 0
+            || draw.item_action != ODA_DRAWENTIRE
+            || draw.item_state != 0
+            || draw.item_data != DRAW_ITEM_DATA
+            || !unsafe { IsMenu(HMENU(draw.menu.0)) }.as_bool()
+            || (
+                draw.rect.left,
+                draw.rect.top,
+                draw.rect.right,
+                draw.rect.bottom,
+            ) != (0, 0, width, height)
+        {
+            return LRESULT(0);
+        }
+        unsafe {
+            if (104..=106).contains(&draw.item_id) {
+                // The shell draws the menu background, an optional icon after
+                // 12 px of padding, and the start of the command label.
+                let background = Owned::new(CreateSolidBrush(COLORREF(0x002c_2c2c)));
+                let foreground = Owned::new(CreateSolidBrush(COLORREF(0x00d7_7800)));
+                // Explorer can leave a transparent border outside the painted
+                // background, including on rows with no icon at all.
+                let panel = RECT {
+                    left: if draw.item_id == 106 { 0 } else { 3 },
+                    top: if draw.item_id == 104 { 3 } else { 0 },
+                    ..draw.rect
+                };
+                FillRect(draw.dc, &panel, *background);
+                let label = RECT {
+                    left: 48,
+                    top: 4,
+                    right: 92,
+                    bottom: 20,
+                };
+                FillRect(draw.dc, &label, *foreground);
+                if draw.item_id != 104 {
+                    let icon = RECT {
+                        left: x,
+                        top: 0,
+                        right: x + height,
+                        bottom: height,
+                    };
+                    FillRect(draw.dc, &icon, *foreground);
+                    let _ = SetPixelV(draw.dc, x + height - 1, 12, COLORREF(0x0000_00ff));
+                }
+                return LRESULT(1);
+            }
+            let y = 1;
+            let _ = SetPixelV(draw.dc, x, y, COLORREF(0x00C0_6020));
+            let _ = SetPixelV(draw.dc, x + 1, y, COLORREF(0));
+            // Paint the antialiased edge of a red stroke at 50 percent coverage.
+            let matte = GetPixel(draw.dc, x + 2, y).0;
+            let blended = 0x80 + ((matte & 0x00FE_FEFE) >> 1);
+            let _ = SetPixelV(draw.dc, x + 2, y, COLORREF(blended));
+            if draw.item_id == 102 {
+                // Model a row label starting immediately after the icon square.
+                let _ = SetPixelV(draw.dc, x + height, y, COLORREF(0x0000_FFFF));
+            }
+        }
+        LRESULT(1)
+    }
+
+    #[test]
+    fn captures_real_menu_tree_with_flags_mnemonics_and_verbs() {
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let submenu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe {
+            AppendMenuW(menu.0, MF_STRING, 100, w!("&Open")).unwrap();
+            AppendMenuW(menu.0, MF_SEPARATOR, 0, PCWSTR::null()).unwrap();
+            AppendMenuW(menu.0, MF_STRING | MF_GRAYED, 101, w!("Properties(&R)")).unwrap();
+            AppendMenuW(
+                submenu.0,
+                MF_STRING | MF_CHECKED,
+                102,
+                w!("复制(&C)\tCtrl+C"),
+            )
+            .unwrap();
+            AppendMenuW(menu.0, MF_POPUP, submenu.0.0 as usize, w!("新建（&W）")).unwrap();
+        }
+        // DestroyMenu on the parent also destroys its owned submenu.
+        std::mem::forget(submenu);
+
+        assert_eq!(
+            unsafe { capture_hmenu(menu.0, HWND::default()) },
+            vec![
+                NativeMenuItem {
+                    command_id: 100,
+                    title: "Open".into(),
+                    raw_title: "&Open".into(),
+                    verb: Some("open".into()),
+                    ..Default::default()
+                },
+                NativeMenuItem {
+                    enabled: false,
+                    is_separator: true,
+                    ..Default::default()
+                },
+                NativeMenuItem {
+                    command_id: 101,
+                    title: "Properties(R)".into(),
+                    raw_title: "Properties(&R)".into(),
+                    verb: Some("properties".into()),
+                    enabled: false,
+                    ..Default::default()
+                },
+                NativeMenuItem {
+                    title: "新建（W）".into(),
+                    raw_title: "新建（&W）".into(),
+                    verb: Some("new".into()),
+                    children: vec![NativeMenuItem {
+                        command_id: 102,
+                        title: "复制(C)".into(),
+                        raw_title: "复制(&C)\tCtrl+C".into(),
+                        verb: Some("copy".into()),
+                        checked: true,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn infers_common_explorer_verbs_from_english_and_chinese_titles() {
+        for (titles, verb) in [
+            (&["Paste", "粘贴(P)", "貼上（P）"][..], "paste"),
+            (
+                &[
+                    "Open file location (I)",
+                    "打开文件所在的位置",
+                    "開啟檔案位置",
+                ][..],
+                "openlocation",
+            ),
+            (
+                &[
+                    "Run as administrator",
+                    "以管理员身份运行",
+                    "以系統管理員身分執行",
+                ][..],
+                "runas",
+            ),
+            (
+                &["Copy as path", "复制文件地址", "複製為路徑"][..],
+                "copyaspath",
+            ),
+            (
+                &[
+                    "Pin to Quick access",
+                    "固定到快速访问",
+                    "釘選到快速存取",
+                    "添加到收藏夹",
+                ][..],
+                "pintohome",
+            ),
+            (&["Create shortcut", "创建快捷方式", "建立捷徑"][..], "link"),
+            (
+                &["Restore previous versions", "还原以前的版本", "還原舊版"][..],
+                "restore",
+            ),
+            (
+                &["Give access to", "授予访问权限", "授與存取權"][..],
+                "share",
+            ),
+            (
+                &[
+                    "Troubleshoot compatibility…",
+                    "兼容性疑难解答",
+                    "相容性疑難排解",
+                ][..],
+                "wrench",
+            ),
+            (&["Refresh", "刷新", "重新整理"][..], "refresh"),
+            (&["View", "查看", "檢視"][..], "eye"),
+        ] {
+            for title in titles {
+                assert_eq!(infer_verb(title), Some(verb), "{title}");
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_menu_and_limits_total_items() {
+        assert!(unsafe { capture_hmenu(HMENU::default(), HWND::default()) }.is_empty());
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        for _ in 0..MAX_ITEMS + 1 {
+            unsafe { AppendMenuW(menu.0, MF_STRING, 1, w!("&Open")) }.unwrap();
+        }
+        assert_eq!(
+            unsafe { capture_hmenu(menu.0, HWND::default()) }.len(),
+            MAX_ITEMS
+        );
+    }
+
+    fn menu_bitmap(bgra: [u8; 4]) -> Owned<HBITMAP> {
+        let dib_info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: 16,
+                biHeight: -16,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = unsafe {
+            Owned::new(
+                CreateDIBSection(None, &dib_info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap(),
+            )
+        };
+        assert!(!bits.is_null());
+        unsafe { std::slice::from_raw_parts_mut(bits.cast::<[u8; 4]>(), 16 * 16) }.fill(bgra);
+        bitmap
+    }
+
+    #[test]
+    fn capture_metrics_include_initialization_and_keep_all_commands() {
+        let owner = MenuOwner::new(w!("AremCaptureTimingTest"));
+        let parent = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let child = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe {
+            AppendMenuW(child.0, MF_STRING, 123, w!("Copy")).unwrap();
+            AppendMenuW(parent.0, MF_POPUP, child.0.0 as usize, w!("Tools")).unwrap();
+        }
+        std::mem::forget(child);
+        let (items, stats, _) = unsafe { capture_timed(parent.0, owner.hwnd, false) };
+        assert_eq!(items[0].children[0].command_id, 123);
+        assert_eq!(stats.initialized_submenus, 1);
+        assert!(stats.icons_us <= stats.total_us);
+        let (root, stats, mut session) = unsafe { capture_timed(parent.0, owner.hwnd, true) };
+        assert!(root[0].deferred && root[0].children.is_empty());
+        assert_eq!(stats.initialized_submenus, 0);
+        assert!(!session.valid_command(123));
+        assert_eq!(session.expand(0), items[0].children);
+        assert!(session.expand(0).is_empty());
+        assert!(session.valid_command(123));
+        let info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_STATE,
+            fState: MFS_GRAYED,
+            ..Default::default()
+        };
+        unsafe { SetMenuItemInfoW(parent.0, 0, true, &info) }.unwrap();
+        assert!(!session.valid_command(123));
+    }
+
+    #[test]
+    fn initializes_the_root_popup_before_capturing_lazy_icons() {
+        let owner = MenuOwner::new(w!("AremMenuInitTestWindow"));
+        let bitmap = menu_bitmap([5, 30, 60, 255]);
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_DATA,
+            dwItemData: (*bitmap).0 as usize,
+            ..Default::default()
+        };
+        unsafe {
+            AppendMenuW(menu.0, MF_STRING, LAZY_ICON_ID as usize, w!("Lazy icon")).unwrap();
+            SetMenuItemInfoW(menu.0, LAZY_ICON_ID, false, &info).unwrap();
+        }
+        let before = unsafe { capture_hmenu(menu.0, HWND::default()) };
+        assert!(before[0].icon_rgba.is_none());
+
+        let items = unsafe { capture_hmenu(menu.0, owner.hwnd) };
+        let icon = items[0].icon_rgba.as_ref().expect("lazy root menu bitmap");
+        assert_eq!((icon.width, icon.height), (16, 16));
+        assert_eq!(
+            icon.decode_rgba().unwrap(),
+            [60, 30, 5, 255].repeat(16 * 16)
+        );
+    }
+
+    #[test]
+    fn captures_checked_and_unchecked_bitmaps_when_hbmp_item_is_null() {
+        let unchecked = menu_bitmap([5, 30, 60, 255]);
+        let checked = menu_bitmap([45, 15, 1, 255]);
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        for (position, state) in [MF_STRING, MF_STRING | MF_CHECKED].into_iter().enumerate() {
+            unsafe {
+                AppendMenuW(menu.0, state, position + 1, w!("Checkmark icon")).unwrap();
+                SetMenuItemBitmaps(
+                    menu.0,
+                    position as u32,
+                    MF_BYPOSITION,
+                    Some(*unchecked),
+                    Some(*checked),
+                )
+                .unwrap();
+                let mut info = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_BITMAP,
+                    ..Default::default()
+                };
+                GetMenuItemInfoW(menu.0, position as u32, true, &mut info).unwrap();
+                assert!(info.hbmpItem.is_invalid());
+            }
+        }
+        let items = unsafe { capture_hmenu(menu.0, HWND::default()) };
+        assert_eq!(items.len(), 2);
+        for (item, expected) in items.iter().zip([[60, 30, 5, 255], [1, 15, 45, 255]]) {
+            let icon = item.icon_rgba.as_ref().expect("checkmark bitmap");
+            assert_eq!((icon.width, icon.height), (16, 16));
+            assert_eq!(icon.decode_rgba().unwrap(), expected.repeat(16 * 16));
+        }
+    }
+
+    #[test]
+    fn measures_callback_icons_and_crops_full_owner_drawn_rows() {
+        let owner = MenuOwner::new(w!("AremMenuDrawTestWindow"));
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        for (position, (bitmap, kind)) in [
+            (HBMMENU_CALLBACK, MFT_STRING),
+            (HBITMAP::default(), MFT_OWNERDRAW),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP | MIIM_FTYPE | MIIM_DATA,
+                fType: kind,
+                hbmpItem: bitmap,
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            };
+            unsafe {
+                AppendMenuW(menu.0, MF_STRING, 101 + position, w!("Drawn icon")).unwrap();
+                SetMenuItemInfoW(menu.0, position as u32, true, &info).unwrap();
+            }
+        }
+
+        let items = unsafe { capture_hmenu(menu.0, owner.hwnd) };
+        assert_eq!(items.len(), 2);
+        for (item, (width, height, left)) in items.into_iter().zip([(24, 20, 1), (32, 32, 0)]) {
+            let icon = item.icon_rgba.expect("owner-drawn menu icon");
+            assert_eq!((icon.width, icon.height), (width, height));
+            let mut expected = vec![[0; 4]; (width * height) as usize];
+            let start = (width + left) as usize;
+            expected[start..start + 3].copy_from_slice(&[
+                [32, 96, 192, 255],
+                [0, 0, 0, 255],
+                [255, 0, 0, 128],
+            ]);
+            assert_eq!(icon.decode_rgba().unwrap(), expected.as_flattened());
+        }
+    }
+
+    #[test]
+    fn alpha_in_the_row_label_does_not_suppress_legacy_icon_recovery() {
+        let mut pixels = vec![[0; 4]; 280 * 32];
+        for (y, row) in pixels.as_chunks_mut::<280>().0.iter_mut().enumerate() {
+            row[63] = [y as u8, 100, 200, 0];
+            row[64..].fill([255; 4]);
+        }
+        let gutter = copy_icon_columns(&pixels, 280, 64);
+        assert_eq!(gutter.len(), 64 * 32);
+        assert!(gutter.iter().all(|pixel| pixel[3] == 0));
+        assert_eq!(gutter.last(), Some(&[31, 100, 200, 0]));
+        assert_eq!(copy_icon_columns(&pixels, 280, 280), pixels);
+    }
+
+    #[test]
+    fn owner_draw_canvas_fits_the_scaled_system_icon() {
+        for measured in [0, 3, 6, 16, 24] {
+            assert_eq!(owner_draw_height(measured, 24), 24);
+        }
+        assert_eq!(owner_draw_height(40, 16), 32);
+        assert_eq!(owner_draw_height(16, 48), 48);
+    }
+
+    #[test]
+    fn centers_inset_icons_without_erasing_solid_icons_on_transparent_rows() {
+        let mut pixels = vec![[0; 4]; 160 * 24];
+        let blue = [0, 120, 215, 255];
+        for row in pixels.as_chunks_mut::<160>().0 {
+            row[3..27].fill(blue);
+        }
+        let icon = row_icon(&mut pixels, 160, 24).unwrap();
+        assert_eq!(icon.decode_rgba().unwrap(), [blue; 24 * 24].as_flattened());
+
+        for row in pixels.as_chunks_mut::<160>().0 {
+            row[3..].fill([240, 240, 240, 255]);
+            row[16..32].fill(blue);
+        }
+        let icon = row_icon(&mut pixels, 160, 24).unwrap();
+        let mut expected = [[0; 4]; 24 * 24];
+        for row in expected.as_chunks_mut::<24>().0 {
+            row[4..20].fill(blue);
+        }
+        assert_eq!(icon.decode_rgba().unwrap(), expected.as_flattened());
+    }
+
+    #[test]
+    fn skips_empty_gutters_and_preserves_both_edges_of_padded_shell_icons() {
+        let owner = MenuOwner::new(w!("AremPaddedMenuTestWindow"));
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        for id in 104..=106 {
+            let mut info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_OWNERDRAW,
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            };
+            if id == 106 {
+                info.fMask |= MIIM_BITMAP;
+                info.hbmpItem = HBMMENU_CALLBACK;
+            }
+            unsafe {
+                AppendMenuW(menu.0, MF_STRING, id, w!("Menu item")).unwrap();
+                SetMenuItemInfoW(menu.0, id as u32, false, &info).unwrap();
+            }
+        }
+        let items = unsafe { capture_hmenu(menu.0, owner.hwnd) };
+        assert_eq!(items.len(), 3);
+        assert!(
+            items[0].icon_rgba.is_none(),
+            "plain background hid the fallback icon"
+        );
+        let mut expected = [[0, 120, 215, 255]; 24 * 24];
+        expected[12 * 24 + 23] = [255, 0, 0, 255];
+        for item in &items[1..] {
+            let icon = item.icon_rgba.as_ref().expect("padded shell icon");
+            assert_eq!((icon.width, icon.height), (24, 24));
+            assert_eq!(icon.decode_rgba().unwrap(), expected.as_flattened());
+        }
+    }
+
+    #[test]
+    fn captures_real_menu_bitmap_icons_with_a_tree_wide_budget() {
+        let bitmap = menu_bitmap([50, 25, 10, 128]);
+        let item_info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_BITMAP,
+            hbmpItem: *bitmap,
+            ..Default::default()
+        };
+
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let submenu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe {
+            AppendMenuW(submenu.0, MF_STRING, 1, w!("Nested item")).unwrap();
+            SetMenuItemInfoW(submenu.0, 0, true, &item_info).unwrap();
+            AppendMenuW(menu.0, MF_POPUP, submenu.0.0 as usize, w!("Submenu")).unwrap();
+        }
+        std::mem::forget(submenu);
+        for position in 1..MAX_ITEMS - 1 {
+            unsafe {
+                AppendMenuW(menu.0, MF_STRING, position + 1, w!("Item")).unwrap();
+                SetMenuItemInfoW(menu.0, position as u32, true, &item_info).unwrap();
+            }
+        }
+
+        let items = unsafe { capture_hmenu(menu.0, HWND::default()) };
+        assert_eq!(items.len() + items[0].children.len(), MAX_ITEMS);
+        let icon = items[0].children[0]
+            .icon_rgba
+            .as_ref()
+            .expect("submenu icon");
+        assert_eq!((icon.width, icon.height), (16, 16));
+        assert_eq!(
+            icon.decode_rgba().unwrap(),
+            [20, 50, 100, 128].repeat(16 * 16)
+        );
+        assert!(
+            items[1..MAX_ICONS]
+                .iter()
+                .all(|item| item.icon_rgba.is_some())
+        );
+        assert!(
+            items[MAX_ICONS..]
+                .iter()
+                .all(|item| item.icon_rgba.is_none())
+        );
+    }
+}

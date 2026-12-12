@@ -1,0 +1,586 @@
+//! Template interpolation and a bounded, typed predicate language.
+
+use std::path::Path;
+
+use thiserror::Error;
+
+use crate::config::{MatchCondition, SelectionMode, TargetKind};
+use crate::context::MenuContext;
+use crate::exec::quote_windows_argument;
+
+/// Expands each variable once. Unknown variables are left intact for editing in the studio.
+/// `@sel.paths` is a Windows-quoted argument list, and `@sel.paths_lines` uses newlines.
+pub fn expand_template(template: &str, ctx: &MenuContext, clipboard: Option<&str>) -> String {
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some((before, variable)) = rest.split_once('@') {
+        output.push_str(before);
+        let end = if let Some(name) = variable
+            .strip_prefix("sel.")
+            .or_else(|| variable.strip_prefix("env."))
+        {
+            4 + identifier_len(name)
+        } else {
+            identifier_len(variable)
+        };
+        let (name, after) = variable.split_at(end);
+        match name {
+            "sel.path" => output.push_str(selected_path(ctx)),
+            "sel.paths" => output.push_str(
+                &ctx.paths
+                    .iter()
+                    .map(|path| quote_windows_argument(path, true))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            "sel.paths_lines" => output.push_str(&ctx.paths.join("\n")),
+            "sel.posix" => output.push_str(&selected_path(ctx).replace('\\', "/")),
+            "sel.dir" => output.push_str(selected_directory(ctx)),
+            "sel.name" => output.push_str(file_name(selected_path(ctx))),
+            "sel.stem" => output.push_str(
+                Path::new(file_name(selected_path(ctx)))
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .unwrap_or_default(),
+            ),
+            "sel.ext" => output.push_str(extension(selected_path(ctx))),
+            "sel.count" => output.push_str(&ctx.paths.len().to_string()),
+            "clipboard" => output.push_str(clipboard.unwrap_or_default()),
+            name if name.starts_with("env.") && name.len() > 4 => {
+                output.push_str(&std::env::var(&name[4..]).unwrap_or_default());
+            }
+            _ => {
+                output.push('@');
+                output.push_str(name);
+            }
+        }
+        rest = after;
+    }
+    output.push_str(rest);
+    output
+}
+
+fn identifier_len(text: &str) -> usize {
+    text.bytes()
+        .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == b'_')
+        .count()
+}
+
+fn selected_path(ctx: &MenuContext) -> &str {
+    ctx.paths.first().map_or("", String::as_str)
+}
+
+pub(crate) fn selected_directory(ctx: &MenuContext) -> &str {
+    ctx.directory
+        .as_deref()
+        .or_else(|| path_parent(selected_path(ctx)))
+        .unwrap_or_default()
+}
+
+pub(crate) fn path_parent(path: &str) -> Option<&str> {
+    let path = path.trim_end_matches(['\\', '/']);
+    let split = path.rfind(['\\', '/'])?;
+    let root = split == 0 || (split == 2 && path.as_bytes()[1] == b':');
+    Some(&path[..split + usize::from(root)])
+}
+
+pub(crate) fn file_name(path: &str) -> &str {
+    let name = path
+        .trim_end_matches(['\\', '/'])
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default();
+    if name.len() == 2 && name.ends_with(':') {
+        ""
+    } else {
+        name
+    }
+}
+
+fn extension(path: &str) -> &str {
+    Path::new(file_name(path))
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+}
+
+fn has_target(ctx: &MenuContext, kind: TargetKind) -> bool {
+    kind == TargetKind::Any
+        || (kind == TargetKind::Multiple && ctx.paths.len() > 1)
+        || ctx.targets.contains(&kind)
+}
+
+pub fn matches_condition(cond: &MatchCondition, ctx: &MenuContext) -> bool {
+    if !cond.targets.is_empty() && !cond.targets.iter().any(|kind| has_target(ctx, *kind)) {
+        return false;
+    }
+    let selection_matches = match cond.selection {
+        SelectionMode::Any => true,
+        SelectionMode::Single => ctx.paths.len() == 1 && !has_target(ctx, TargetKind::Multiple),
+        SelectionMode::Multiple => has_target(ctx, TargetKind::Multiple),
+    };
+    if !selection_matches {
+        return false;
+    }
+    if !cond.extensions.is_empty()
+        && (ctx.paths.is_empty()
+            || !ctx.paths.iter().all(|path| {
+                let actual = extension(path).to_lowercase();
+                cond.extensions
+                    .iter()
+                    .any(|wanted| actual == wanted.trim().trim_start_matches('.').to_lowercase())
+            }))
+    {
+        return false;
+    }
+    cond.where_expr
+        .as_deref()
+        .is_none_or(|expr| expr.trim().is_empty() || eval_where(expr, ctx) == Ok(true))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+#[error("{message} at byte {offset}")]
+pub struct EvalError {
+    pub offset: usize,
+    pub message: String,
+}
+
+impl EvalError {
+    fn new(offset: usize, message: impl Into<String>) -> Self {
+        Self {
+            offset,
+            message: message.into(),
+        }
+    }
+}
+
+/// Returns a boolean, with `!`, comparison, `&&`, and `||` in descending precedence.
+/// Both sides of a logical operator are validated. String comparisons are case-sensitive.
+pub fn eval_where(expr: &str, ctx: &MenuContext) -> Result<bool, EvalError> {
+    let mut lexer = Lexer {
+        input: expr,
+        offset: 0,
+    };
+    let next = lexer.next()?;
+    let mut parser = Parser { lexer, next, ctx };
+    let result = parser.parse_or(0)?;
+    if parser.next.kind != Token::End {
+        return Err(EvalError::new(parser.next.offset, "unexpected token"));
+    }
+    result.boolean(0)
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Value {
+    Text(String),
+    Integer(i64),
+    Bool(bool),
+}
+
+impl Value {
+    fn boolean(self, offset: usize) -> Result<bool, EvalError> {
+        match self {
+            Self::Bool(value) => Ok(value),
+            _ => Err(EvalError::new(offset, "expected a boolean")),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Token<'a> {
+    Literal(Value),
+    Identifier(&'a str),
+    End,
+    Open,
+    Close,
+    Or,
+    And,
+    Not,
+    Equal,
+    NotEqual,
+    Less,
+    LessEqual,
+    Greater,
+    GreaterEqual,
+    Contains,
+    StartsWith,
+    EndsWith,
+}
+
+struct Spanned<'a> {
+    kind: Token<'a>,
+    offset: usize,
+}
+
+struct Lexer<'a> {
+    input: &'a str,
+    offset: usize,
+}
+
+impl<'a> Lexer<'a> {
+    fn next(&mut self) -> Result<Spanned<'a>, EvalError> {
+        let rest = self.input[self.offset..].trim_start();
+        let offset = self.input.len() - rest.len();
+        let Some(first) = rest.chars().next() else {
+            return Ok(Spanned {
+                kind: Token::End,
+                offset,
+            });
+        };
+        for (operator, kind) in [
+            ("||", Token::Or),
+            ("&&", Token::And),
+            ("==", Token::Equal),
+            ("!=", Token::NotEqual),
+            ("<=", Token::LessEqual),
+            (">=", Token::GreaterEqual),
+            ("!", Token::Not),
+            ("<", Token::Less),
+            (">", Token::Greater),
+            ("(", Token::Open),
+            (")", Token::Close),
+        ] {
+            if rest.starts_with(operator) {
+                self.offset = offset + operator.len();
+                return Ok(Spanned { kind, offset });
+            }
+        }
+        let (kind, len) = match first {
+            '\'' | '"' => {
+                let (text, len) = lex_string(rest, offset, first)?;
+                (Token::Literal(Value::Text(text)), len)
+            }
+            '0'..='9' | '-' | '+' => {
+                let sign = usize::from(first == '-' || first == '+');
+                let len = sign + rest[sign..].bytes().take_while(u8::is_ascii_digit).count();
+                let number = rest[..len]
+                    .parse()
+                    .map_err(|_| EvalError::new(offset, "invalid integer"))?;
+                (Token::Literal(Value::Integer(number)), len)
+            }
+            'a'..='z' | 'A'..='Z' | '_' => {
+                let len = rest
+                    .bytes()
+                    .take_while(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b'_' | b'.'))
+                    .count();
+                let word = &rest[..len];
+                let kind = match word {
+                    "true" => Token::Literal(Value::Bool(true)),
+                    "false" => Token::Literal(Value::Bool(false)),
+                    "contains" => Token::Contains,
+                    "starts_with" => Token::StartsWith,
+                    "ends_with" => Token::EndsWith,
+                    _ => Token::Identifier(word),
+                };
+                (kind, len)
+            }
+            _ => {
+                return Err(EvalError::new(
+                    offset,
+                    format!("unexpected character {first:?}"),
+                ));
+            }
+        };
+        self.offset = offset + len;
+        Ok(Spanned { kind, offset })
+    }
+}
+
+fn lex_string(input: &str, offset: usize, quote: char) -> Result<(String, usize), EvalError> {
+    let mut chars = input.char_indices().skip(1);
+    let mut string = String::new();
+    while let Some((index, ch)) = chars.next() {
+        match ch {
+            ch if ch == quote => return Ok((string, index + 1)),
+            '\\' => {
+                let ch = match chars.next() {
+                    Some((_, ch @ ('\\' | '"' | '\''))) => ch,
+                    Some((_, 'n')) => '\n',
+                    Some((_, 'r')) => '\r',
+                    Some((_, 't')) => '\t',
+                    _ => return Err(EvalError::new(offset + index, "invalid string escape")),
+                };
+                string.push(ch);
+            }
+            _ => string.push(ch),
+        }
+    }
+    Err(EvalError::new(offset, "unterminated string"))
+}
+
+const MAX_NESTING: usize = 64;
+
+struct Parser<'a, 'ctx> {
+    lexer: Lexer<'a>,
+    next: Spanned<'a>,
+    ctx: &'ctx MenuContext,
+}
+
+impl<'a> Parser<'a, '_> {
+    fn advance(&mut self) -> Result<Spanned<'a>, EvalError> {
+        Ok(std::mem::replace(&mut self.next, self.lexer.next()?))
+    }
+
+    fn parse_or(&mut self, depth: usize) -> Result<Value, EvalError> {
+        let mut left = self.parse_and(depth)?;
+        while self.next.kind == Token::Or {
+            let op = self.advance()?;
+            let right = self.parse_and(depth)?;
+            left = Value::Bool(left.boolean(op.offset)? | right.boolean(op.offset)?);
+        }
+        Ok(left)
+    }
+
+    fn parse_and(&mut self, depth: usize) -> Result<Value, EvalError> {
+        let mut left = self.parse_comparison(depth)?;
+        while self.next.kind == Token::And {
+            let op = self.advance()?;
+            let right = self.parse_comparison(depth)?;
+            left = Value::Bool(left.boolean(op.offset)? & right.boolean(op.offset)?);
+        }
+        Ok(left)
+    }
+
+    fn parse_comparison(&mut self, depth: usize) -> Result<Value, EvalError> {
+        let left = self.parse_unary(depth)?;
+        if !matches!(
+            self.next.kind,
+            Token::Equal
+                | Token::NotEqual
+                | Token::Less
+                | Token::LessEqual
+                | Token::Greater
+                | Token::GreaterEqual
+                | Token::Contains
+                | Token::StartsWith
+                | Token::EndsWith
+        ) {
+            return Ok(left);
+        }
+        let op = self.advance()?;
+        let right = self.parse_unary(depth)?;
+        compare(left, right, op).map(Value::Bool)
+    }
+
+    fn parse_unary(&mut self, depth: usize) -> Result<Value, EvalError> {
+        if depth > MAX_NESTING {
+            return Err(EvalError::new(
+                self.next.offset,
+                "expression nesting limit exceeded",
+            ));
+        }
+        let next = self.advance()?;
+        match next.kind {
+            Token::Not => Ok(Value::Bool(
+                !self.parse_unary(depth + 1)?.boolean(next.offset)?,
+            )),
+            Token::Open => {
+                let value = self.parse_or(depth + 1)?;
+                if self.next.kind != Token::Close {
+                    return Err(EvalError::new(self.next.offset, "expected ')'"));
+                }
+                self.advance()?;
+                Ok(value)
+            }
+            Token::Literal(value) => Ok(value),
+            Token::Identifier(name) => self.resolve(name, next.offset),
+            _ => Err(EvalError::new(next.offset, "expected a value")),
+        }
+    }
+
+    fn resolve(&self, name: &str, offset: usize) -> Result<Value, EvalError> {
+        let ctx = self.ctx;
+        let path = selected_path(ctx);
+        let value = match name {
+            "sel.ext" => Value::Text(extension(path).into()),
+            "sel.name" => Value::Text(file_name(path).into()),
+            "sel.path" => Value::Text(path.into()),
+            "sel.dir" => Value::Text(selected_directory(ctx).into()),
+            "sel.count" => Value::Integer(ctx.paths.len() as i64),
+            "sel.is_file" => Value::Bool(has_target(ctx, TargetKind::File)),
+            "sel.is_dir" => Value::Bool(has_target(ctx, TargetKind::Directory)),
+            "sel.is_back" => Value::Bool(has_target(ctx, TargetKind::Background)),
+            "sel.is_desktop" => Value::Bool(has_target(ctx, TargetKind::Desktop)),
+            "sel.is_drive" => Value::Bool(has_target(ctx, TargetKind::Drive)),
+            "sel.is_multi" => Value::Bool(has_target(ctx, TargetKind::Multiple)),
+            "key.shift" => Value::Bool(ctx.shift_down),
+            "key.ctrl" => Value::Bool(ctx.ctrl_down),
+            "key.alt" => Value::Bool(ctx.alt_down),
+            "key.win" => Value::Bool(ctx.win_down),
+            _ => {
+                return Err(EvalError::new(
+                    offset,
+                    format!("unknown identifier {name:?}"),
+                ));
+            }
+        };
+        Ok(value)
+    }
+}
+
+fn compare(left: Value, right: Value, op: Spanned<'_>) -> Result<bool, EvalError> {
+    if std::mem::discriminant(&left) != std::mem::discriminant(&right) {
+        return Err(EvalError::new(
+            op.offset,
+            "comparison operands must have the same type",
+        ));
+    }
+    match op.kind {
+        Token::Equal => return Ok(left == right),
+        Token::NotEqual => return Ok(left != right),
+        _ => {}
+    }
+    if let (Value::Text(left), Value::Text(right)) = (&left, &right) {
+        match op.kind {
+            Token::Contains => return Ok(left.contains(right)),
+            Token::StartsWith => return Ok(left.starts_with(right)),
+            Token::EndsWith => return Ok(left.ends_with(right)),
+            _ => {}
+        }
+    }
+    if !matches!(left, Value::Bool(_)) {
+        match op.kind {
+            Token::Less => return Ok(left < right),
+            Token::LessEqual => return Ok(left <= right),
+            Token::Greater => return Ok(left > right),
+            Token::GreaterEqual => return Ok(left >= right),
+            _ => {}
+        }
+    }
+    Err(EvalError::new(
+        op.offset,
+        "operator is unsupported for these operands",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_selection_clipboard_and_environment() {
+        let ctx = MenuContext::sample_multi_select();
+        let dir = ctx.directory.as_deref().unwrap();
+        let [first, second] = ctx.paths.as_slice() else {
+            panic!("expected two paths")
+        };
+        assert_eq!(
+            expand_template(
+                "@sel.path | @sel.dir | @sel.name | @sel.stem.bak | @sel.ext | @sel.count",
+                &ctx,
+                None
+            ),
+            format!("{first} | {dir} | main.rs | main.bak | rs | 2")
+        );
+        assert_eq!(
+            expand_template("@sel.paths", &ctx, None),
+            format!("\"{first}\" \"{second}\"")
+        );
+        assert_eq!(
+            expand_template("@sel.paths_lines", &ctx, None),
+            format!("{first}\n{second}")
+        );
+        assert_eq!(
+            expand_template("@sel.posix", &ctx, None),
+            first.replace('\\', "/")
+        );
+        assert_eq!(
+            expand_template(
+                "@clipboard / @sel.pathology / 名称@",
+                &ctx,
+                Some("@sel.name")
+            ),
+            "@sel.name / @sel.pathology / 名称@"
+        );
+        assert_eq!(
+            expand_template("@env.PATH", &ctx, None),
+            std::env::var("PATH").unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn handles_background_and_root_directory_paths() {
+        let ctx = MenuContext::sample_background();
+        assert_eq!(
+            expand_template("@sel.path|@sel.count|@sel.dir", &ctx, None),
+            format!("|0|{}", ctx.directory.unwrap())
+        );
+        let ctx = MenuContext {
+            paths: vec![r"C:\.gitignore".into()],
+            ..MenuContext::default()
+        };
+        assert_eq!(
+            expand_template("@sel.dir|@sel.stem|@sel.ext", &ctx, None),
+            r"C:\|.gitignore|"
+        );
+    }
+
+    #[test]
+    fn evaluates_precedence_and_comparisons() {
+        let ctx = MenuContext::sample_shift_file();
+        for expr in [
+            "true || false && false",
+            "!(false || false) && key.shift && !key.ctrl",
+            "sel.count >= 1 && sel.count < +2 && sel.count > -2 && sel.count <= 1",
+            "sel.ext == 'rs' && sel.name != 'lib.rs' && sel.is_file && !sel.is_drive",
+            r#"sel.dir starts_with "C:\\" && sel.path contains 'Arem Studio' && sel.name ends_with '.rs'"#,
+            r#"'a\'\n' == "a'\n" && 'abc' < 'abd' && false != true"#,
+        ] {
+            assert_eq!(eval_where(expr, &ctx), Ok(true), "{expr}");
+        }
+        assert_eq!(eval_where("(true || false) && false", &ctx), Ok(false));
+        assert_eq!(
+            eval_where(
+                "sel.is_dir || key.alt || key.win || sel.is_back || sel.is_desktop || sel.is_multi",
+                &ctx
+            ),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn reports_malformed_and_mistyped_expressions() {
+        let ctx = MenuContext::sample_file();
+        for expr in [
+            "",
+            "key.missing",
+            "true &&",
+            "true || unknown",
+            "(true",
+            "true false",
+            "sel.count == 'one'",
+            "sel.count contains 1",
+            "false < true",
+            "sel.name",
+            "'unterminated",
+            r#"'a\z' == 'a'"#,
+            "9223372036854775808 == 1",
+            "true & true",
+        ] {
+            assert!(eval_where(expr, &ctx).is_err(), "{expr}");
+        }
+        assert!(eval_where(&format!("{}true", "!".repeat(MAX_NESTING + 10)), &ctx).is_err());
+        assert!(eval_where(&format!("{}true{}", "(".repeat(100), ")".repeat(100)), &ctx).is_err());
+    }
+
+    #[test]
+    fn condition_combines_targets_selection_extensions_and_expression() {
+        let mut cond = MatchCondition {
+            targets: vec![TargetKind::File],
+            extensions: vec![".RS".into()],
+            selection: SelectionMode::Single,
+            where_expr: Some("key.shift".into()),
+        };
+        assert!(matches_condition(&cond, &MenuContext::sample_shift_file()));
+        assert!(!matches_condition(&cond, &MenuContext::sample_file()));
+        assert!(!matches_condition(&cond, &MenuContext::sample_folder()));
+        cond.selection = SelectionMode::Multiple;
+        cond.where_expr = Some("sel.count > 1".into());
+        let ctx = MenuContext::sample_multi_select();
+        assert!(!matches_condition(&cond, &ctx));
+        cond.extensions.push("toml".into());
+        assert!(matches_condition(&cond, &ctx));
+        cond.where_expr = Some("typo".into());
+        assert!(!matches_condition(&cond, &ctx));
+    }
+}

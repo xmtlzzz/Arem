@@ -1,0 +1,194 @@
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use arem_core::{
+    AremConfig, ItemAction, MenuItemRule, UiLocale, default_config_path,
+    default_nilesoft_config_for,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::i18n::{Message, Text};
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Settings {
+    pub core: AremConfig,
+    pub appearance: Appearance,
+    pub subtitles: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub(crate) struct Appearance {
+    pub opacity: Option<f32>,
+    pub corner_radius: Option<f32>,
+    pub item_height: f32,
+    pub menu_max_width: f32,
+    pub shadow: bool,
+}
+
+impl Default for Appearance {
+    fn default() -> Self {
+        Self {
+            opacity: None,
+            corner_radius: None,
+            item_height: 32.0,
+            menu_max_width: 432.0,
+            shadow: true,
+        }
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct AppFields {
+    #[serde(rename = "theme")]
+    appearance: Appearance,
+    subtitles: BTreeMap<String, String>,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self::preset(UiLocale::ZhCn)
+    }
+}
+
+impl Settings {
+    pub(crate) fn preset(locale: UiLocale) -> Self {
+        fn set_app_icons(rules: &mut [MenuItemRule]) {
+            for rule in rules {
+                if matches!(rule.action, Some(ItemAction::Launch { .. })) {
+                    rule.icon = Some("auto".into());
+                }
+                set_app_icons(&mut rule.children);
+            }
+        }
+        let mut core = default_nilesoft_config_for(locale);
+        set_app_icons(&mut core.items);
+        Self {
+            core,
+            appearance: Appearance::default(),
+            subtitles: BTreeMap::new(),
+        }
+    }
+
+    pub fn load() -> Result<Self, Message> {
+        let path = default_config_path();
+        match fs::read_to_string(&path) {
+            Ok(text) => Self::from_toml(&text),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(err.to_string().into()),
+        }
+        .map_err(|err| {
+            Message::bilingual(|locale| format!("{}\n{}", path.display(), err.get(locale)))
+        })
+    }
+
+    pub fn from_toml(text: &str) -> Result<Self, Message> {
+        let core = AremConfig::from_toml_str(text).map_err(|err| err.to_string())?;
+        let fields: AppFields = toml::from_str(text).map_err(|err| err.to_string())?;
+        let appearance = fields.appearance;
+        let dimensions = [
+            core.theme.font_size,
+            core.theme.min_width,
+            appearance.item_height,
+            appearance.menu_max_width,
+        ];
+        if dimensions
+            .into_iter()
+            .chain(appearance.opacity)
+            .chain(appearance.corner_radius)
+            .any(|metric| !metric.is_finite())
+        {
+            return Err(Text::InvalidThemeNumbers.into());
+        }
+        Ok(Self {
+            core,
+            appearance,
+            subtitles: fields.subtitles,
+        })
+    }
+
+    pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
+        // The existing core reader ignores the Studio fields in the same document.
+        let mut config = toml::Table::try_from(&self.core)?;
+        if let Some(toml::Value::Table(theme)) = config.get_mut("theme") {
+            theme.extend(toml::Table::try_from(&self.appearance)?);
+        }
+        if !self.subtitles.is_empty() {
+            config.insert("subtitles".into(), toml::Value::try_from(&self.subtitles)?);
+        }
+        toml::to_string_pretty(&config)
+    }
+
+    pub fn save(&self) -> Result<(), String> {
+        static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+        let text = self.to_toml().map_err(|err| err.to_string())?;
+        let path = default_config_path();
+        let parent = path
+            .parent()
+            .expect("default config has a parent directory");
+        let save = || -> io::Result<()> {
+            fs::create_dir_all(parent)?;
+            let (temp, mut file) = loop {
+                let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+                let temp = parent.join(format!(".arem-studio-{}-{serial}.tmp", std::process::id()));
+                match OpenOptions::new().write(true).create_new(true).open(&temp) {
+                    Ok(file) => break (temp, file),
+                    Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(err) => return Err(err),
+                }
+            };
+            let written = file
+                .write_all(text.as_bytes())
+                .and_then(|()| file.sync_all());
+            drop(file);
+            let result = written.and_then(|()| fs::rename(&temp, &path));
+            if result.is_err() {
+                let _ = fs::remove_file(temp);
+            }
+            result
+        };
+        save().map_err(|err| format!("{}\n{err}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preset_uses_app_icons_and_loading_preserves_explicit_icons() {
+        let mut settings = Settings::preset(UiLocale::EnUs);
+        for id in ["terminal-folder", "terminal-here", "vscode"] {
+            let rule = settings
+                .core
+                .items
+                .iter_mut()
+                .find(|rule| rule.id == id)
+                .unwrap();
+            assert_eq!(rule.icon.as_deref(), Some("auto"));
+            rule.icon = Some("folder".into());
+        }
+        assert_eq!(
+            Settings::from_toml(&settings.to_toml().unwrap()).unwrap(),
+            settings
+        );
+    }
+
+    #[test]
+    fn studio_settings_round_trip_in_a_core_compatible_document() {
+        let mut settings = Settings::default();
+        settings.appearance.opacity = Some(0.81);
+        settings.appearance.corner_radius = Some(0.0);
+        settings.appearance.menu_max_width = 510.0;
+        settings
+            .subtitles
+            .insert("terminal-here".into(), "@sel.dir".into());
+        let text = settings.to_toml().unwrap();
+        assert_eq!(Settings::from_toml(&text).unwrap(), settings);
+        assert_eq!(AremConfig::from_toml_str(&text).unwrap(), settings.core);
+    }
+}

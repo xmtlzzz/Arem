@@ -1,0 +1,593 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use arem_core::{BuiltinCommand, EscapeKey, PIPE_NAME, default_config_path};
+use arem_win::{ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSID};
+use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
+
+use super::*;
+
+pub(super) struct SystemPanel {
+    pub snapshot: Option<SystemSnapshot>,
+    busy: bool,
+    pending: Option<IntegrationAction>,
+    import: Option<Entity<TextareaState>>,
+    import_error: Option<Message>,
+    _monitor: Task<()>,
+}
+
+pub(super) struct SystemSnapshot {
+    pub hook: HookRegistrationStatus,
+    sibling: Option<PathBuf>,
+    sibling_exists: bool,
+    timestamp: Instant,
+}
+
+impl SystemSnapshot {
+    fn read() -> Self {
+        let timestamp = Instant::now();
+        let sibling = std::env::current_exe()
+            .ok()
+            .map(|exe| exe.with_file_name("arem_hook.dll"));
+        let sibling_exists = sibling.as_ref().is_some_and(|path| path.is_file());
+        Self {
+            hook: arem_win::query_hook_status(),
+            sibling,
+            sibling_exists,
+            timestamp,
+        }
+    }
+}
+
+impl SystemPanel {
+    pub fn new(cx: &Context<StudioView>) -> Self {
+        let background = cx.background_executor().clone();
+        let monitor = cx.spawn(async move |view, cx| {
+            loop {
+                let snapshot = background.spawn(async { SystemSnapshot::read() }).await;
+                if view
+                    .update(cx, |studio, cx| studio.accept_system_snapshot(snapshot, cx))
+                    .is_err()
+                {
+                    break;
+                }
+                background.timer(Duration::from_secs(2)).await;
+            }
+        });
+        Self {
+            snapshot: None,
+            busy: false,
+            pending: None,
+            import: None,
+            import_error: None,
+            _monitor: monitor,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum IntegrationAction {
+    Classic(bool),
+    ReleaseClassic,
+    Register,
+    Unregister,
+    Restart,
+    Refresh,
+    Reset,
+}
+
+impl IntegrationAction {
+    fn label(self) -> Text {
+        match self {
+            Self::Classic(true) => Text::EnableClassic,
+            Self::Classic(false) => Text::RestoreWindowsMenu,
+            Self::ReleaseClassic => Text::ReleaseClassic,
+            Self::Register => Text::RegisterHook,
+            Self::Unregister => Text::UnregisterHook,
+            Self::Restart => Text::RestartExplorer,
+            Self::Refresh => Text::RefreshStatus,
+            Self::Reset => Text::ResetConfig,
+        }
+    }
+
+    fn run(self, sibling: Option<PathBuf>) -> Result<(), Message> {
+        match self {
+            Self::Classic(enabled) => arem_win::set_win11_classic_menu(enabled),
+            Self::ReleaseClassic => arem_win::registry::discard_stale_classic_backup(),
+            Self::Register => arem_win::register_hook_dll(&sibling.ok_or(Text::MissingHookDll)?),
+            Self::Unregister => arem_win::unregister_hook_dll(),
+            Self::Restart => arem_win::restart_explorer(),
+            Self::Refresh | Self::Reset => Ok(()),
+        }
+        .map_err(|err| err.to_string().into())
+    }
+}
+
+impl StudioView {
+    pub(super) fn system_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = StudioPalette::new(cx);
+        let locale = self.locale(cx);
+        let t = |text: Text| text.get(locale);
+        let data = self.state.read(cx);
+        let escape = data.draft.core.behavior.escape_key;
+        let ipc = data.pipe.is_some();
+        let tray = data.tray.is_some();
+        let snapshot = self.system.snapshot.as_ref();
+        let hook = snapshot.map(|snapshot| &snapshot.hook);
+        let com = hook.is_some_and(|hook| hook.com_registered);
+        let handlers = hook.is_some_and(|hook| hook.handlers_registered);
+        let classic = hook.is_some_and(|hook| hook.win11_classic_menu);
+        let classic_state = hook.map(|h| h.classic_state).unwrap_or_default();
+        let (classic_label, classic_action) = match classic_state {
+            ClassicMenuState::Disabled => (Text::DefaultMode, IntegrationAction::Classic(true)),
+            ClassicMenuState::Owned => (Text::Enabled, IntegrationAction::Classic(false)),
+            ClassicMenuState::External => {
+                (Text::ExternalClassic, IntegrationAction::Classic(false))
+            }
+            ClassicMenuState::Changed => (Text::ChangedClassic, IntegrationAction::ReleaseClassic),
+            ClassicMenuState::Unknown => (
+                if hook.is_some() {
+                    Text::UnknownClassic
+                } else {
+                    Text::Checking
+                },
+                IntegrationAction::Classic(true),
+            ),
+        };
+        let sibling_exists = snapshot.is_some_and(|snapshot| snapshot.sibling_exists);
+        let sibling = snapshot.and_then(|snapshot| snapshot.sibling.as_ref());
+        let busy = self.system.busy;
+
+        let integration = GroupBox::new()
+            .id("integration-status")
+            .outline()
+            .title(Label::new(t(Text::IntegrationStatus)).id("integration-status-title"))
+            .child(status_line(
+                t(Text::NamedPipe),
+                t(if ipc { Text::Listening } else { Text::Offline }),
+                ipc,
+                palette,
+            ))
+            .child(note(PIPE_NAME, cx))
+            .child(status_line(
+                t(Text::SystemTray),
+                t(if tray { Text::Running } else { Text::Offline }),
+                tray,
+                palette,
+            ))
+            .child(status_line(
+                "arem_hook.dll",
+                t(if sibling_exists {
+                    Text::Found
+                } else {
+                    Text::Missing
+                }),
+                sibling_exists,
+                palette,
+            ))
+            .when_some(sibling, |card, path| {
+                card.child(note(path.display().to_string(), cx))
+            })
+            .child(status_line(
+                t(Text::ComRegistration),
+                t(if com {
+                    Text::Registered
+                } else {
+                    Text::Unregistered
+                }),
+                com,
+                palette,
+            ))
+            .when_some(
+                hook.and_then(|hook| hook.dll_path.as_deref()),
+                |card, path| {
+                    let path = if hook.is_some_and(|hook| hook.dll_exists_on_disk) {
+                        path.to_owned()
+                    } else {
+                        format!("{path} · {}", t(Text::MissingFile))
+                    };
+                    card.child(note(path, cx))
+                },
+            )
+            .child(status_line(
+                "ContextMenuHandlers",
+                t(if handlers {
+                    Text::Registered
+                } else {
+                    Text::IncompleteRegistration
+                }),
+                handlers,
+                palette,
+            ))
+            .child(status_line(
+                t(Text::ClassicMenu),
+                t(classic_label),
+                classic,
+                palette,
+            ))
+            .child(note(
+                format!("HKCU · CLSID\\{WIN11_CLASSIC_MENU_CLSID}"),
+                cx,
+            ));
+
+        let mut controls = card(t(Text::ExplorerIntegration), cx)
+            .child(note(t(Text::RegistrationHint), cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(integration_button(
+                        "classic-mode",
+                        classic_action,
+                        busy || matches!(
+                            classic_state,
+                            ClassicMenuState::External | ClassicMenuState::Unknown
+                        ),
+                        false,
+                        locale,
+                        cx,
+                    ))
+                    .child(integration_button(
+                        "register-hook",
+                        IntegrationAction::Register,
+                        busy || !sibling_exists,
+                        false,
+                        locale,
+                        cx,
+                    ))
+                    .child(integration_button(
+                        "unregister-hook",
+                        IntegrationAction::Unregister,
+                        busy || hook.is_none(),
+                        false,
+                        locale,
+                        cx,
+                    ))
+                    .child(integration_button(
+                        "restart-explorer",
+                        IntegrationAction::Restart,
+                        busy,
+                        true,
+                        locale,
+                        cx,
+                    ))
+                    .child(integration_button(
+                        "refresh-system",
+                        IntegrationAction::Refresh,
+                        busy,
+                        false,
+                        locale,
+                        cx,
+                    )),
+            )
+            .child(note(t(Text::HookUpdateHint), cx));
+
+        if let Some(IntegrationAction::Restart) = self.system.pending {
+            controls = controls.child(confirmation(
+                "restart",
+                Text::RestartHint,
+                IntegrationAction::Restart,
+                locale,
+                cx,
+            ));
+        }
+        let keys = [
+            (EscapeKey::Win, "Win"),
+            (EscapeKey::CtrlShift, "Ctrl+Shift"),
+            (EscapeKey::Shift, "Shift"),
+            (EscapeKey::Alt, "Alt"),
+            (EscapeKey::None, t(Text::NoKey)),
+        ];
+        let escape_keys = card(t(Text::BypassKey), cx)
+            .child(choices(
+                "native-bypass",
+                &keys,
+                escape,
+                |studio, key, _, cx| {
+                    studio.edit(cx, |settings| settings.core.behavior.escape_key = key);
+                },
+                cx,
+            ))
+            .child(Alert::info("bypass-tip", t(Text::BypassHint)));
+        let mut config = card(t(Text::ConfigFile), cx)
+            .child(note(default_config_path().display().to_string(), cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("open-config-directory")
+                            .small()
+                            .secondary()
+                            .icon(IconName::FolderOpen)
+                            .label(t(Text::OpenConfigDir))
+                            .on_click(cx.listener(|studio, _, _, cx| studio.open_config_dir(cx))),
+                    )
+                    .child(integration_button(
+                        "reset-config",
+                        IntegrationAction::Reset,
+                        false,
+                        true,
+                        locale,
+                        cx,
+                    ))
+                    .child(
+                        Button::new("export-config")
+                            .small()
+                            .secondary()
+                            .icon(IconName::Copy)
+                            .label(t(Text::CopyToml))
+                            .on_click(cx.listener(|studio, _, _, cx| studio.export_toml(cx))),
+                    ),
+            );
+        if let Some(IntegrationAction::Reset) = self.system.pending {
+            config = config.child(confirmation(
+                "reset",
+                Text::ResetHint,
+                IntegrationAction::Reset,
+                locale,
+                cx,
+            ));
+        }
+        let input = self
+            .system
+            .import
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .rows(7)
+                        .placeholder(t(Text::TomlPlaceholder))
+                })
+            })
+            .clone();
+        if input.read(cx).presentation().placeholder().as_str() != t(Text::TomlPlaceholder) {
+            input.update(cx, |input, cx| {
+                input.set_placeholder(t(Text::TomlPlaceholder), window, cx)
+            });
+        }
+        let import = card(t(Text::ImportToml), cx)
+            .child(Textarea::new(&input).aria_label(t(Text::TomlConfig)))
+            .when_some(self.system.import_error.as_ref(), |card, error| {
+                card.child(
+                    div()
+                        .id("import-error-scroll")
+                        .max_h(px(144.))
+                        .overflow_y_scroll()
+                        .child(Alert::error("toml-error", error.get(locale))),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("fill-toml")
+                            .small()
+                            .secondary()
+                            .label(t(Text::LoadDraft))
+                            .on_click(
+                                cx.listener(|studio, _, window, cx| studio.fill_toml(window, cx)),
+                            ),
+                    )
+                    .child(
+                        Button::new("import-toml")
+                            .small()
+                            .primary()
+                            .label(t(Text::ApplyToDraft))
+                            .on_click(cx.listener(|studio, _, _, cx| studio.import_toml(cx))),
+                    ),
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(integration)
+            .child(controls)
+            .child(escape_keys)
+            .child(self.menu_diagnostics(window, cx))
+            .child(config)
+            .child(import)
+    }
+
+    fn accept_system_snapshot(&mut self, snapshot: SystemSnapshot, cx: &mut Context<Self>) {
+        if self
+            .system
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| old.timestamp > snapshot.timestamp)
+        {
+            return;
+        }
+        let changed = self.system.snapshot.as_ref().is_none_or(|old| {
+            old.sibling_exists != snapshot.sibling_exists || old.hook != snapshot.hook
+        });
+        self.system.snapshot = Some(snapshot);
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn run_integration(&mut self, action: IntegrationAction, cx: &mut Context<Self>) {
+        self.system.pending = None;
+        if matches!(action, IntegrationAction::Reset) {
+            let defaults = Settings::preset(self.locale(cx));
+            self.state.update(cx, |state, cx| {
+                state.replace_draft(defaults, cx);
+                state.set_status(Text::DefaultsLoaded, Text::SaveToApply, false, cx);
+            });
+            return;
+        }
+        if self.system.busy {
+            return;
+        }
+        self.system.busy = true;
+        cx.notify();
+        let sibling = self
+            .system
+            .snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.sibling.clone());
+        let work = cx.background_executor().spawn(async move {
+            let result = action.run(sibling);
+            (result, SystemSnapshot::read())
+        });
+        cx.spawn(async move |view, cx| {
+            let (result, snapshot) = work.await;
+            let _ = view.update(cx, |view, cx| {
+                view.system.busy = false;
+                view.accept_system_snapshot(snapshot, cx);
+                match result {
+                    Ok(()) => AppState::report(
+                        &view.state,
+                        action.label(),
+                        Text::OperationComplete,
+                        false,
+                        cx,
+                    ),
+                    Err(err) => AppState::report(&view.state, action.label(), err, true, cx),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_config_dir(&self, cx: &mut Context<Self>) {
+        let action = ItemAction::Builtin {
+            command: BuiltinCommand::OpenConfigDir,
+        };
+        let task = dispatch_action(&self.state, action, MenuContext::default(), cx);
+        let state = self.state.clone();
+        cx.spawn(async move |_, cx| {
+            if let Err(err) = task.await {
+                cx.update(|cx| AppState::report(&state, Text::OpenConfigDirFailed, err, true, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn export_toml(&self, cx: &mut Context<Self>) {
+        let result = self
+            .state
+            .read(cx)
+            .draft
+            .to_toml()
+            .map_err(|err| err.to_string())
+            .and_then(|text| arem_win::set_clipboard_text(&text).map_err(|err| err.to_string()));
+        match result {
+            Ok(()) => AppState::report(
+                &self.state,
+                Text::TomlCopied,
+                Text::TomlPasteHint,
+                false,
+                cx,
+            ),
+            Err(err) => AppState::report(&self.state, Text::CopyTomlFailed, err, true, cx),
+        }
+    }
+
+    fn fill_toml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.state.read(cx).draft.to_toml() {
+            Ok(text) => {
+                if let Some(input) = self.system.import.as_ref() {
+                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                    self.system.import_error = None;
+                    cx.notify();
+                }
+            }
+            Err(err) => AppState::report(
+                &self.state,
+                Text::GenerateTomlFailed,
+                err.to_string(),
+                true,
+                cx,
+            ),
+        }
+    }
+
+    fn import_toml(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.system.import.as_ref() else {
+            return;
+        };
+        let text = input.read(cx).value();
+        if text.trim().is_empty() {
+            self.system.import_error = Some(Text::EmptyToml.into());
+        } else {
+            match Settings::from_toml(&text) {
+                Ok(settings) => {
+                    self.system.import_error = None;
+                    self.state.update(cx, |state, cx| {
+                        state.replace_draft(settings, cx);
+                        state.set_status(Text::TomlDraftLoaded, Text::ReviewAndSave, false, cx);
+                    });
+                }
+                Err(err) => self.system.import_error = Some(err),
+            }
+        }
+        cx.notify();
+    }
+}
+
+fn integration_button(
+    id: &'static str,
+    action: IntegrationAction,
+    disabled: bool,
+    confirm: bool,
+    locale: UiLocale,
+    cx: &Context<StudioView>,
+) -> Button {
+    Button::new(id)
+        .small()
+        .secondary()
+        .label(action.label().get(locale))
+        .disabled(disabled)
+        .on_click(cx.listener(move |studio, _, _, cx| {
+            if confirm {
+                studio.system.pending = Some(action);
+                cx.notify();
+            } else {
+                studio.run_integration(action, cx);
+            }
+        }))
+}
+
+fn confirmation(
+    id: &'static str,
+    message: Text,
+    action: IntegrationAction,
+    locale: UiLocale,
+    cx: &Context<StudioView>,
+) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(Alert::warning(id, message.get(locale)))
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new((id, 1usize))
+                        .small()
+                        .danger()
+                        .label(Text::Confirm.get(locale))
+                        .on_click(
+                            cx.listener(move |studio, _, _, cx| studio.run_integration(action, cx)),
+                        ),
+                )
+                .child(
+                    Button::new((id, 2usize))
+                        .small()
+                        .ghost()
+                        .label(Text::Cancel.get(locale))
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.system.pending = None;
+                            cx.notify();
+                        })),
+                ),
+        )
+}

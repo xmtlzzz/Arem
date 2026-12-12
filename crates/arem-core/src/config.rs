@@ -1,0 +1,627 @@
+//! Editable configuration and TOML persistence.
+
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AremConfig {
+    pub enabled: bool,
+    pub behavior: BehaviorConfig,
+    pub theme: ThemeConfig,
+    pub quick_actions: Vec<QuickAction>,
+    pub items: Vec<MenuItemRule>,
+    pub native_rules: Vec<NativeItemRule>,
+}
+
+impl Default for AremConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            behavior: BehaviorConfig::default(),
+            theme: ThemeConfig::default(),
+            quick_actions: Vec::new(),
+            items: Vec::new(),
+            native_rules: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum UiLocale {
+    #[default]
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "en-US")]
+    EnUs,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BehaviorConfig {
+    pub locale: UiLocale,
+    pub escape_key: EscapeKey,
+    pub show_quick_actions: bool,
+    pub show_native_items: bool,
+    pub enable_search: bool,
+    /// Executable names, matched against the source process basename.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_processes: Vec<String>,
+    /// Exact class names of the top-level menu owner window.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub excluded_window_classes: Vec<String>,
+}
+
+impl Default for BehaviorConfig {
+    fn default() -> Self {
+        Self {
+            locale: UiLocale::ZhCn,
+            escape_key: EscapeKey::Win,
+            show_quick_actions: true,
+            show_native_items: true,
+            enable_search: true,
+            excluded_processes: Vec::new(),
+            excluded_window_classes: Vec::new(),
+        }
+    }
+}
+
+impl BehaviorConfig {
+    /// Missing capture data (including older hooks) never matches an exclusion.
+    pub fn excludes(&self, ctx: &crate::context::MenuContext) -> bool {
+        fn listed(names: &[String], actual: &str) -> bool {
+            let actual = actual.trim();
+            !actual.is_empty()
+                && names
+                    .iter()
+                    .any(|name| name.trim().eq_ignore_ascii_case(actual))
+        }
+
+        let process = ctx
+            .source_process
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default();
+        listed(&self.excluded_processes, process)
+            || listed(&self.excluded_window_classes, &ctx.window_class)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EscapeKey {
+    #[default]
+    Win,
+    CtrlShift,
+    Shift,
+    Alt,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "ThemeOverrides")]
+pub struct ThemeConfig {
+    pub preset: ThemePreset,
+    pub backdrop: BackdropStyle,
+    pub rounded_corners: bool,
+    pub background: String,
+    pub foreground: String,
+    pub muted: String,
+    pub accent: String,
+    pub hover: String,
+    pub border: String,
+    pub font_size: f32,
+    pub min_width: f32,
+}
+
+#[derive(Deserialize)]
+struct ThemeOverrides {
+    #[serde(default)]
+    preset: ThemePreset,
+    backdrop: Option<BackdropStyle>,
+    rounded_corners: Option<bool>,
+    background: Option<String>,
+    foreground: Option<String>,
+    muted: Option<String>,
+    accent: Option<String>,
+    hover: Option<String>,
+    border: Option<String>,
+    font_size: Option<f32>,
+    min_width: Option<f32>,
+}
+
+impl From<ThemeOverrides> for ThemeConfig {
+    fn from(overrides: ThemeOverrides) -> Self {
+        let base = Self::from_preset(overrides.preset);
+        Self {
+            backdrop: overrides.backdrop.unwrap_or(base.backdrop),
+            rounded_corners: overrides.rounded_corners.unwrap_or(base.rounded_corners),
+            background: overrides.background.unwrap_or(base.background),
+            foreground: overrides.foreground.unwrap_or(base.foreground),
+            muted: overrides.muted.unwrap_or(base.muted),
+            accent: overrides.accent.unwrap_or(base.accent),
+            hover: overrides.hover.unwrap_or(base.hover),
+            border: overrides.border.unwrap_or(base.border),
+            font_size: overrides.font_size.unwrap_or(base.font_size),
+            min_width: overrides.min_width.unwrap_or(base.min_width),
+            ..base
+        }
+    }
+}
+
+impl Default for ThemeConfig {
+    fn default() -> Self {
+        Self::from_preset(ThemePreset::default())
+    }
+}
+
+impl ThemeConfig {
+    pub fn from_preset(preset: ThemePreset) -> Self {
+        let (backdrop, [background, foreground, muted, accent, hover, border]) = match preset {
+            ThemePreset::DarkFluent | ThemePreset::Custom => (
+                BackdropStyle::Acrylic,
+                [
+                    "#202020", "#F5F5F5", "#AAAAAA", "#60CDFF", "#383838", "#454545",
+                ],
+            ),
+            ThemePreset::LightFluent => (
+                BackdropStyle::Mica,
+                [
+                    "#FAFAFA", "#202020", "#595959", "#0067C0", "#ECECEC", "#DADADA",
+                ],
+            ),
+            ThemePreset::NilesoftDark => (
+                BackdropStyle::Solid,
+                [
+                    "#242424", "#EFEFEF", "#B0B0B0", "#73A8FF", "#363636", "#494949",
+                ],
+            ),
+            ThemePreset::MidnightGlass => (
+                BackdropStyle::Acrylic,
+                [
+                    "#151927", "#EEF1FF", "#A9B3D5", "#A9A0FF", "#2A3047", "#424A66",
+                ],
+            ),
+        };
+        Self {
+            preset,
+            backdrop,
+            rounded_corners: true,
+            background: background.into(),
+            foreground: foreground.into(),
+            muted: muted.into(),
+            accent: accent.into(),
+            hover: hover.into(),
+            border: border.into(),
+            font_size: 14.0,
+            min_width: 256.0,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreset {
+    #[default]
+    DarkFluent,
+    LightFluent,
+    NilesoftDark,
+    MidnightGlass,
+    Custom,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackdropStyle {
+    #[default]
+    Acrylic,
+    Mica,
+    Transparent,
+    Solid,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuickAction {
+    pub id: String,
+    pub title: String,
+    pub icon: Option<String>,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub condition: MatchCondition,
+    pub target: QuickActionTarget,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuickActionTarget {
+    NativeVerb(String),
+    Custom(ItemAction),
+}
+
+fn enabled() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MenuItemRule {
+    pub id: String,
+    #[serde(default)]
+    pub title: String,
+    pub icon: Option<String>,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub kind: RuleKind,
+    #[serde(default)]
+    pub position: MenuPosition,
+    #[serde(default)]
+    pub condition: MatchCondition,
+    pub action: Option<ItemAction>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub children: Vec<MenuItemRule>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleKind {
+    #[default]
+    Item,
+    #[serde(rename = "submenu")]
+    SubMenu,
+    Separator,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuPosition {
+    Top,
+    #[default]
+    Middle,
+    Bottom,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MatchCondition {
+    /// An empty list matches all target kinds.
+    pub targets: Vec<TargetKind>,
+    /// If specified, every selected path must have one of these extensions.
+    pub extensions: Vec<String>,
+    pub selection: SelectionMode,
+    pub where_expr: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    File,
+    Directory,
+    Background,
+    Desktop,
+    Drive,
+    Multiple,
+    #[default]
+    Any,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SelectionMode {
+    #[default]
+    Any,
+    Single,
+    Multiple,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ItemAction {
+    Launch {
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        working_dir: Option<String>,
+        #[serde(default)]
+        admin: bool,
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        for_each: bool,
+    },
+    CopyText {
+        template: String,
+    },
+    OpenUrl {
+        url: String,
+    },
+    ShellCommand {
+        script: String,
+        #[serde(default)]
+        shell: ShellKind,
+        #[serde(default)]
+        keep_open: bool,
+        #[serde(default)]
+        admin: bool,
+    },
+    Builtin {
+        command: BuiltinCommand,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellKind {
+    #[default]
+    #[serde(rename = "powershell")]
+    PowerShell,
+    Cmd,
+    WindowsTerminal,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinCommand {
+    OpenStudio,
+    ReloadConfig,
+    ToggleHiddenFiles,
+    ToggleFileExtensions,
+    RestartExplorer,
+    CopyPaths,
+    CopyPosixPaths,
+    CopyFileNames,
+    OpenConfigDir,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NativeItemRule {
+    pub id: String,
+    #[serde(default = "enabled")]
+    pub enabled: bool,
+    /// The canonical verb takes precedence when the shell provides one.
+    pub verb: Option<String>,
+    /// An exact display title, also used as a fallback for a missing verb.
+    pub title: Option<String>,
+    /// Full original parent path, from the root. Each component is a display
+    /// title or "verb:NAME". Omit for all levels, use [] for root commands only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_path: Option<Vec<String>>,
+    #[serde(default)]
+    pub condition: MatchCondition,
+    pub operation: NativeOperation,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum NativeOperation {
+    Hide,
+    Rename {
+        new_title: String,
+        new_icon: Option<String>,
+    },
+    MoveToSubmenu {
+        submenu_title: String,
+        submenu_icon: Option<String>,
+    },
+    PromoteToTop,
+    PinToBottom,
+}
+
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("{path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{path}: {source}")]
+    ParseFile {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
+    #[error(transparent)]
+    Parse(#[from] toml::de::Error),
+    #[error(transparent)]
+    Serialize(#[from] toml::ser::Error),
+}
+
+pub fn default_config_path() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Arem")
+        .join("config.toml")
+}
+
+pub fn load_or_default() -> Result<AremConfig, ConfigError> {
+    AremConfig::load_or_default()
+}
+
+pub fn load_from_path(path: impl AsRef<Path>) -> Result<AremConfig, ConfigError> {
+    AremConfig::load_from_path(path)
+}
+
+pub fn save_to_path(config: &AremConfig, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+    config.save_to_path(path)
+}
+
+pub fn save_default(config: &AremConfig) -> Result<(), ConfigError> {
+    config.save_default()
+}
+
+pub fn to_toml_pretty(config: &AremConfig) -> Result<String, ConfigError> {
+    config.to_toml_pretty()
+}
+
+pub fn from_toml_str(text: &str) -> Result<AremConfig, ConfigError> {
+    AremConfig::from_toml_str(text)
+}
+
+impl AremConfig {
+    /// Loads the user's configuration or uses the built-in preset when there is no file.
+    pub fn load_or_default() -> Result<Self, ConfigError> {
+        match Self::load_from_path(default_config_path()) {
+            Err(ConfigError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
+                Ok(crate::presets::default_nilesoft_config())
+            }
+            result => result,
+        }
+    }
+
+    pub fn load_from_path(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
+        let path = path.as_ref();
+        let text = fs::read_to_string(path).map_err(|source| ConfigError::Io {
+            path: path.into(),
+            source,
+        })?;
+        toml::from_str(&text).map_err(|source| ConfigError::ParseFile {
+            path: path.into(),
+            source,
+        })
+    }
+
+    pub fn save_to_path(&self, path: impl AsRef<Path>) -> Result<(), ConfigError> {
+        let path = path.as_ref();
+        let text = self.to_toml_pretty()?;
+        save_atomically(path, text.as_bytes()).map_err(|source| ConfigError::Io {
+            path: path.into(),
+            source,
+        })
+    }
+
+    pub fn save_default(&self) -> Result<(), ConfigError> {
+        self.save_to_path(default_config_path())
+    }
+
+    pub fn to_toml_pretty(&self) -> Result<String, ConfigError> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
+    pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
+        Ok(toml::from_str(text)?)
+    }
+}
+
+fn save_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let (temp, mut file) = loop {
+        let id = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let temp = parent.join(format!(".arem-config-{}-{id}.tmp", std::process::id()));
+        match OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| fs::rename(&temp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_preset_round_trips_through_toml() {
+        let config = crate::default_nilesoft_config();
+        let text = config.to_toml_pretty().unwrap();
+        assert_eq!(AremConfig::from_toml_str(&text).unwrap(), config);
+    }
+
+    #[test]
+    fn legacy_rules_and_hook_contexts_need_no_new_fields() {
+        let config = AremConfig::from_toml_str(
+            r#"
+            [behavior]
+            show_native_items = true
+            [[native_rules]]
+            id = "hide-copy"
+            verb = "copy"
+            operation = { type = "hide" }
+            "#,
+        )
+        .unwrap();
+        let ctx: crate::MenuContext =
+            serde_json::from_str(r#"{"source_process":"explorer.exe"}"#).unwrap();
+        assert!(ctx.window_class.is_empty());
+        assert!(!config.behavior.excludes(&ctx));
+        assert_eq!(config.native_rules[0].parent_path, None);
+        let text = config.to_toml_pretty().unwrap();
+        assert!(!text.contains("parent_path"));
+        assert!(!text.contains("excluded_"));
+    }
+
+    #[test]
+    fn exclusions_match_exact_executable_names_or_window_classes() {
+        let config = AremConfig::from_toml_str(
+            r#"
+            [behavior]
+            excluded_processes = [" Explorer.EXE ", ""]
+            excluded_window_classes = ["Progman", " "]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            AremConfig::from_toml_str(&config.to_toml_pretty().unwrap()).unwrap(),
+            config
+        );
+        let mut ctx = crate::MenuContext::default();
+        assert!(!config.behavior.excludes(&ctx));
+        ctx.source_process = r"C:\Windows\explorer.exe".into();
+        assert!(config.behavior.excludes(&ctx));
+        ctx.source_process = "other-explorer.exe".into();
+        ctx.window_class = "ProgmanHelper".into();
+        assert!(!config.behavior.excludes(&ctx));
+        ctx.window_class = "PROGMAN".into();
+        assert!(config.behavior.excludes(&ctx));
+    }
+
+    #[test]
+    fn partial_theme_inherits_its_preset() {
+        let config =
+            AremConfig::from_toml_str("[theme]\npreset = 'light_fluent'\nfont_size = 16.0")
+                .unwrap();
+        assert!(config.enabled);
+        assert_eq!(config.theme.backdrop, BackdropStyle::Mica);
+        assert_eq!(config.theme.font_size, 16.0);
+        assert_eq!(
+            config.theme.background,
+            ThemeConfig::from_preset(ThemePreset::LightFluent).background
+        );
+    }
+
+    #[test]
+    fn saves_and_replaces_config_without_hiding_read_errors() {
+        let dir = std::env::temp_dir().join(format!("arem-config-test-{}", std::process::id()));
+        let path = dir.join("config.toml");
+        let mut config = crate::default_nilesoft_config();
+        config.save_to_path(&path).unwrap();
+        config.enabled = false;
+        config.save_to_path(&path).unwrap();
+        assert_eq!(AremConfig::load_from_path(&path).unwrap(), config);
+        fs::write(&path, "invalid = [").unwrap();
+        assert!(matches!(
+            AremConfig::load_from_path(&path),
+            Err(ConfigError::ParseFile { .. })
+        ));
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+    }
+}

@@ -1,0 +1,745 @@
+//! Win32 icon and menu bitmap extraction to straight RGBA8.
+
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
+use std::path::Path;
+use std::ptr::NonNull;
+
+use arem_core::MenuIconData;
+use windows::Win32::Foundation::{HANDLE, MAX_PATH, RPC_E_CHANGED_MODE, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, BitBlt, COLOR_BTNFACE, COLOR_MENU,
+    CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS, DeleteDC, GdiFlush, GetDC, GetDIBits,
+    GetObjectW, GetSysColor, HBITMAP, HDC, HGDIOBJ, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileAttributesW, INVALID_FILE_ATTRIBUTES, MAXIMUM_REPARSE_DATA_BUFFER_SIZE, OPEN_EXISTING,
+    SearchPathW,
+};
+use windows::Win32::System::IO::DeviceIoControl;
+use windows::Win32::System::SystemServices::IO_REPARSE_TAG_APPEXECLINK;
+use windows::Win32::UI::Shell::{
+    IShellItemImageFactory, SHCreateItemFromParsingName, SHFILEINFOW, SHGFI_FLAGS, SHGFI_ICON,
+    SHGFI_LARGEICON, SHGFI_SMALLICON, SHGFI_USEFILEATTRIBUTES, SHGetFileInfoW, SIIGBF_BIGGERSIZEOK,
+    SIIGBF_ICONONLY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CopyImage, GetIconInfo, HBMMENU_CALLBACK, HBMMENU_POPUP_MINIMIZE, HICON, ICONINFO,
+    IMAGE_BITMAP, LR_CREATEDIBSECTION,
+};
+use windows_core::{Owned, PCWSTR, w};
+
+use crate::{dialog::StaApartment, raw_handle, take_handle, wide};
+
+const MAX_MENU_BITMAP_DIMENSION: i32 = 128;
+const MAX_SHELL_ICON_DIMENSION: i32 = 256;
+const MAX_PATH_UNITS: usize = 32_768;
+const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+
+pub fn extract_path_icon_rgba(path: &str, size: u32) -> Option<MenuIconData> {
+    let input = wide(path).ok()?;
+    let path = Path::new(path);
+    let exists = path.exists();
+    let resolved = if !exists && path.file_name() == Some(path.as_os_str()) {
+        search_path(&input, path.extension().is_none())
+    } else {
+        None
+    };
+    let existing_path = exists.then_some(input.as_slice()).or(resolved.as_deref());
+    let is_batch = path.extension().is_some_and(|extension| {
+        extension.eq_ignore_ascii_case("cmd") || extension.eq_ignore_ascii_case("bat")
+    });
+    let executable = existing_path
+        .filter(|_| is_batch)
+        .and_then(batch_executable);
+
+    let _apartment = match StaApartment::initialize() {
+        Ok(apartment) => Some(apartment),
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => None, // COM is already initialized.
+        Err(_) => return None,
+    };
+    let flags = SHGFI_ICON
+        | if size <= 16 {
+            SHGFI_SMALLICON
+        } else {
+            SHGFI_LARGEICON
+        };
+    let extract =
+        |path: &[u16], flags| shell_icon(path, flags).and_then(|icon| icon_to_rgba(*icon));
+    if let Some((aumid, target)) = existing_path.and_then(read_app_exec_link)
+        && let Some(icon) = apps_folder_icon_rgba(&aumid, size)
+            .or_else(|| wide(target).ok().and_then(|target| extract(&target, flags)))
+    {
+        return Some(icon);
+    }
+    [executable.as_deref(), existing_path]
+        .into_iter()
+        .flatten()
+        .find_map(|path| extract(path, flags))
+        .or_else(|| {
+            if resolved.is_none() {
+                path.extension()?;
+            }
+            let fallback = resolved.as_deref().unwrap_or(&input);
+            extract(fallback, flags | SHGFI_USEFILEATTRIBUTES)
+        })
+}
+
+fn parse_app_exec_link(buffer: &[u8]) -> Option<(String, String)> {
+    let (header, data) = buffer.split_at_checked(8)?;
+    let tag = u32::from_le_bytes(header[..4].try_into().ok()?);
+    if tag != IO_REPARSE_TAG_APPEXECLINK {
+        return None;
+    }
+    let data_length = usize::from(u16::from_le_bytes(header[4..6].try_into().ok()?));
+    let (units, remainder) = data.get(4..data_length)?.as_chunks::<2>(); // Skip the version.
+    if !remainder.is_empty() {
+        return None;
+    }
+    let utf16: Vec<_> = units.iter().copied().map(u16::from_le_bytes).collect();
+    let mut fields = utf16.split_inclusive(|&unit| unit == 0);
+    fields.next()?; // Package family name.
+    let aumid = fields.next()?.strip_suffix(&[0])?;
+    let target = fields.next()?.strip_suffix(&[0])?;
+    if aumid.is_empty() || target.is_empty() {
+        return None;
+    }
+    Some((
+        String::from_utf16(aumid).ok()?,
+        String::from_utf16(target).ok()?,
+    ))
+}
+
+fn read_app_exec_link(path: &[u16]) -> Option<(String, String)> {
+    let path = PCWSTR(path.as_ptr());
+    let attributes = unsafe { GetFileAttributesW(path) };
+    if attributes == INVALID_FILE_ATTRIBUTES || attributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0 {
+        return None;
+    }
+
+    let handle = unsafe {
+        take_handle(
+            CreateFileW(
+                path,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                None,
+            )
+            .ok()?,
+        )
+    };
+    let mut buffer = [0u8; MAXIMUM_REPARSE_DATA_BUFFER_SIZE as usize];
+    let mut returned = 0;
+    unsafe {
+        DeviceIoControl(
+            raw_handle(&handle),
+            FSCTL_GET_REPARSE_POINT,
+            None,
+            0,
+            Some(buffer.as_mut_ptr().cast()),
+            buffer.len() as u32,
+            Some(&mut returned),
+            None,
+        )
+    }
+    .ok()?;
+    parse_app_exec_link(buffer.get(..returned as usize)?)
+}
+
+fn apps_folder_icon_rgba(aumid: &str, size: u32) -> Option<MenuIconData> {
+    let path = wide(format!(r"shell:AppsFolder\{aumid}")).ok()?;
+    let factory = unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(path.as_ptr()), None)
+    }
+    .ok()?;
+    let size = (size as i32).clamp(16, 64);
+    let bitmap = unsafe {
+        Owned::new(
+            factory
+                .GetImage(
+                    SIZE { cx: size, cy: size },
+                    SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK,
+                )
+                .ok()?,
+        )
+    };
+    unsafe { hbitmap_to_rgba(*bitmap) }
+}
+
+fn batch_executable(path: &[u16]) -> Option<Vec<u16>> {
+    let path = OsString::from_wide(path.strip_suffix(&[0])?);
+    let script = Path::new(&path);
+    let sibling = script.with_extension("exe");
+    if sibling.is_file() {
+        return wide(sibling).ok();
+    }
+    // Installers such as VS Code place command wrappers in a bin subdirectory.
+    let bin = script.parent()?;
+    if !bin.file_name()?.eq_ignore_ascii_case("bin") {
+        return None;
+    }
+    let executable = bin.parent()?.join(sibling.file_name()?);
+    executable
+        .is_file()
+        .then(|| wide(executable).ok())
+        .flatten()
+}
+
+fn search_path(name: &[u16], extensionless: bool) -> Option<Vec<u16>> {
+    let extension = if extensionless {
+        w!(".exe")
+    } else {
+        PCWSTR::null()
+    };
+    let mut path = vec![0u16; MAX_PATH as usize];
+    let search = |buffer: &mut [u16]| unsafe {
+        SearchPathW(
+            PCWSTR::null(),
+            PCWSTR(name.as_ptr()),
+            extension,
+            Some(buffer),
+            None,
+        ) as usize
+    };
+    let mut len = search(&mut path);
+    if len >= path.len() && len <= MAX_PATH_UNITS {
+        path.resize(len, 0);
+        len = search(&mut path);
+    }
+    if len == 0 || len >= path.len() {
+        return None;
+    }
+    path.truncate(len + 1);
+    Some(path)
+}
+
+fn shell_icon(path: &[u16], flags: SHGFI_FLAGS) -> Option<Owned<HICON>> {
+    let mut info = SHFILEINFOW::default();
+    let result = unsafe {
+        SHGetFileInfoW(
+            PCWSTR(path.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut info),
+            size_of::<SHFILEINFOW>() as u32,
+            flags,
+        )
+    };
+    // An icon returned by SHGetFileInfoW belongs to the caller. Owned calls DestroyIcon.
+    let icon = unsafe { Owned::new(info.hIcon) };
+    (result != 0 && !icon.is_invalid()).then_some(icon)
+}
+
+fn icon_to_rgba(icon: HICON) -> Option<MenuIconData> {
+    let mut info = ICONINFO::default();
+    unsafe { GetIconInfo(icon, &mut info) }.ok()?;
+    // GetIconInfo returns owned copies. Owned calls DeleteObject on each bitmap.
+    let color = unsafe { Owned::new(info.hbmColor) };
+    let mask = unsafe { Owned::new(info.hbmMask) };
+
+    let monochrome = color.is_invalid();
+    let bitmap = if monochrome { *mask } else { *color };
+    let (width, bitmap_height) = bitmap_size(bitmap)?;
+    let height = if monochrome {
+        bitmap_height / 2
+    } else {
+        bitmap_height
+    };
+    if !dimensions_fit(width, height, MAX_SHELL_ICON_DIMENSION)
+        || (monochrome && bitmap_height % 2 != 0)
+    {
+        return None;
+    }
+    let dc = ScreenDc::acquire()?;
+    let mut bgra = read_bgra(dc.0, bitmap, width, bitmap_height)?;
+    if monochrome {
+        // A monochrome icon stores the AND mask above the XOR (color) mask.
+        let mut xor_pixels = bgra.split_off(bgra.len() / 2);
+        apply_and_mask(&mut xor_pixels, &bgra);
+        bgra = xor_pixels;
+    } else if !has_alpha(&bgra) {
+        if bitmap_size(*mask)? != (width, height) {
+            return None;
+        }
+        let and_pixels = read_bgra(dc.0, *mask, width, height)?;
+        apply_and_mask(&mut bgra, &and_pixels);
+    }
+    encode_rgba(width, height, bgra)
+}
+
+/// Converts a Win32 menu item `HBITMAP` to straight RGBA8 `MenuIconData`.
+///
+/// # Safety
+/// The caller must keep a valid `hbmp` live and prevent concurrent drawing or DC selection changes.
+pub unsafe fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<MenuIconData> {
+    // GDI can sign-extend a valid handle. Compare the stock values as unsigned.
+    if hbmp.is_invalid()
+        || hbmp == HBMMENU_CALLBACK
+        || (1..=HBMMENU_POPUP_MINIMIZE.0 as usize).contains(&(hbmp.0 as usize))
+    {
+        return None;
+    }
+    let bitmap = bitmap_info(hbmp)?;
+    let (width, height) = (bitmap.bmWidth, bitmap.bmHeight.unsigned_abs() as i32);
+    if !dimensions_fit(width, height, MAX_MENU_BITMAP_DIMENSION) {
+        return None;
+    }
+    let dc = ScreenDc::acquire()?;
+    let mut bgra = read_bgra(dc.0, hbmp, width, height)
+        .filter(|pixels| pixels.iter().any(|&byte| byte != 0))
+        .or_else(|| blit_to_bgra(dc.0, hbmp, width, height))?;
+    if bitmap.bmBitsPixel == 32 && has_alpha(&bgra) {
+        unpremultiply_menu_pixels(&mut bgra);
+    } else {
+        apply_legacy_bitmap_alpha(&mut bgra, width as usize);
+    }
+    encode_rgba(width, height, bgra)
+}
+
+fn bitmap_size(bitmap: HBITMAP) -> Option<(i32, i32)> {
+    let info = bitmap_info(bitmap)?;
+    Some((info.bmWidth, info.bmHeight))
+}
+
+fn bitmap_info(bitmap: HBITMAP) -> Option<BITMAP> {
+    let mut info = BITMAP::default();
+    let size = size_of::<BITMAP>() as i32;
+    let copied =
+        unsafe { GetObjectW(bitmap.into(), size, Some((&mut info as *mut BITMAP).cast())) };
+    (copied == size).then_some(info)
+}
+
+fn dimensions_fit(width: i32, height: i32, max: i32) -> bool {
+    (1..=max).contains(&width) && (1..=max).contains(&height)
+}
+
+struct ScreenDc(HDC);
+
+impl ScreenDc {
+    fn acquire() -> Option<Self> {
+        let dc = unsafe { GetDC(None) };
+        (!dc.is_invalid()).then(|| Self(dc))
+    }
+}
+
+impl Drop for ScreenDc {
+    fn drop(&mut self) {
+        unsafe { ReleaseDC(None, self.0) };
+    }
+}
+
+struct BitmapDc {
+    handle: HDC,
+    previous_bitmap: HGDIOBJ,
+}
+
+impl BitmapDc {
+    fn acquire(reference: HDC, bitmap: HBITMAP) -> Option<Self> {
+        let handle = unsafe { CreateCompatibleDC(Some(reference)) };
+        if handle.is_invalid() {
+            return None;
+        }
+        let previous_bitmap = unsafe { SelectObject(handle, bitmap.into()) };
+        let dc = Self {
+            handle,
+            previous_bitmap,
+        };
+        (!previous_bitmap.is_invalid()).then_some(dc)
+    }
+}
+
+impl Drop for BitmapDc {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.previous_bitmap.is_invalid() {
+                SelectObject(self.handle, self.previous_bitmap);
+            }
+            let _ = DeleteDC(self.handle);
+        }
+    }
+}
+
+fn bgra_bitmap_info(width: i32, height: i32) -> BITMAPINFO {
+    BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            biSizeImage: (width * height * 4) as u32,
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
+fn read_bgra(dc: HDC, bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
+    let mut info = bgra_bitmap_info(width, height);
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let copied = unsafe {
+        GetDIBits(
+            dc,
+            bitmap,
+            0,
+            height as u32,
+            Some(pixels.as_mut_ptr().cast()),
+            &mut info,
+            DIB_RGB_COLORS,
+        )
+    };
+    (copied == height).then_some(pixels)
+}
+
+fn blit_to_bgra(dc: HDC, bitmap: HBITMAP, width: i32, height: i32) -> Option<Vec<u8>> {
+    let source_copy;
+    let source = if let Some(source) = BitmapDc::acquire(dc, bitmap) {
+        source
+    } else {
+        // A bitmap may already be selected in the menu owner's DC.
+        let copy =
+            unsafe { CopyImage(HANDLE(bitmap.0), IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION) }.ok()?;
+        source_copy = unsafe { Owned::new(HBITMAP(copy.0)) };
+        BitmapDc::acquire(dc, *source_copy)?
+    };
+    let mut bits = std::ptr::null_mut();
+    let copy = unsafe {
+        Owned::new(
+            CreateDIBSection(
+                Some(dc),
+                &bgra_bitmap_info(width, height),
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )
+            .ok()?,
+        )
+    };
+    let bits = NonNull::new(bits.cast::<u8>())?;
+    let target = BitmapDc::acquire(dc, *copy)?;
+    unsafe {
+        BitBlt(
+            target.handle,
+            0,
+            0,
+            width,
+            height,
+            Some(source.handle),
+            0,
+            0,
+            SRCCOPY,
+        )
+        .ok()?;
+        GdiFlush().ok().ok()?;
+        Some(std::slice::from_raw_parts(bits.as_ptr(), (width * height * 4) as usize).to_vec())
+    }
+}
+
+fn has_alpha(pixels: &[u8]) -> bool {
+    pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0)
+}
+
+fn apply_legacy_bitmap_alpha(bgra: &mut [u8], width: usize) {
+    let (pixels, _) = bgra.as_chunks_mut::<4>();
+    let [blue, green, red, _] = pixels[0];
+    let color = u32::from_le_bytes([red, green, blue, 0]);
+    let background = [blue, green, red];
+    let corners = [width - 1, pixels.len() - width, pixels.len() - 1];
+    // Use a legacy color key only when all corners agree and the bitmap has a foreground.
+    let keyed = [
+        unsafe { GetSysColor(COLOR_MENU) },
+        unsafe { GetSysColor(COLOR_BTNFACE) },
+        0x00FF_00FF,
+    ]
+    .contains(&color)
+        && corners
+            .iter()
+            .all(|&corner| pixels[corner][..3] == background)
+        && pixels.iter().any(|pixel| pixel[..3] != background);
+    for pixel in pixels {
+        if keyed && pixel[..3] == background {
+            *pixel = [0; 4];
+        } else {
+            pixel[3] = 255;
+        }
+    }
+}
+
+fn apply_and_mask(pixels: &mut [u8], mask: &[u8]) {
+    let (pixels, _) = pixels.as_chunks_mut::<4>();
+    let (mask, _) = mask.as_chunks::<4>();
+    for (pixel, mask_pixel) in pixels.iter_mut().zip(mask) {
+        pixel[3] = if mask_pixel[0] == 0 { 255 } else { 0 };
+    }
+}
+
+fn unpremultiply_menu_pixels(pixels: &mut [u8]) {
+    // Menu bitmaps use premultiplied alpha for GDI blending. Preserve straight
+    // colors from producers that supply a channel above alpha.
+    let (pixels, _) = pixels.as_chunks_mut::<4>();
+    if pixels.iter().any(|pixel| {
+        let alpha = pixel[3];
+        pixel[0] > alpha || pixel[1] > alpha || pixel[2] > alpha
+    }) {
+        return;
+    }
+    for pixel in pixels {
+        let alpha = u16::from(pixel[3]);
+        if (1..255).contains(&alpha) {
+            for channel in &mut pixel[..3] {
+                *channel = ((u16::from(*channel) * 255 + alpha / 2) / alpha) as u8;
+            }
+        }
+    }
+}
+
+fn encode_rgba(width: i32, height: i32, mut pixels: Vec<u8>) -> Option<MenuIconData> {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    MenuIconData::from_rgba(width as u32, height as u32, &pixels)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ptr::null_mut;
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateCompatibleBitmap, CreateSolidBrush, FillRect, SetPixelV,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateIconFromResourceEx, CreateIconIndirect, HBMMENU_SYSTEM, LR_DEFAULTCOLOR,
+    };
+    use windows_core::BOOL;
+
+    fn dib(pixels: &[[u8; 4]; 16 * 16]) -> Owned<HBITMAP> {
+        let mut bits = null_mut();
+        let bitmap = unsafe {
+            CreateDIBSection(
+                None,
+                &bgra_bitmap_info(16, 16),
+                DIB_RGB_COLORS,
+                &mut bits,
+                None,
+                0,
+            )
+            .unwrap()
+        };
+        let bitmap = unsafe { Owned::new(bitmap) };
+        assert!(!bits.is_null());
+        unsafe { std::slice::from_raw_parts_mut(bits.cast(), pixels.len()) }
+            .copy_from_slice(pixels);
+        bitmap
+    }
+
+    #[test]
+    fn extracts_a_notepad_icon_from_a_bare_command() {
+        let icon = extract_path_icon_rgba("notepad.exe", 16).expect("Notepad icon");
+        let pixels = icon.decode_rgba().unwrap();
+        assert_eq!(pixels.len(), (icon.width * icon.height * 4) as usize);
+        assert!(has_alpha(&pixels));
+    }
+
+    #[test]
+    fn parses_app_exec_link_fields_and_rejects_invalid_buffers() {
+        let package = "Arem.Example_abc123";
+        let aumid = "Arem.Example_abc123!App";
+        let target = r"C:\Program Files\WindowsApps\示例\example.exe";
+        let mut data = 3u32.to_le_bytes().to_vec();
+        for field in [package, aumid, target] {
+            for unit in field.encode_utf16().chain([0]) {
+                data.extend_from_slice(&unit.to_le_bytes());
+            }
+        }
+        let data_length = data.len() as u16;
+        let mut buffer = IO_REPARSE_TAG_APPEXECLINK.to_le_bytes().to_vec();
+        buffer.extend_from_slice(&data_length.to_le_bytes());
+        buffer.extend_from_slice(&[0, 0]);
+        buffer.extend_from_slice(&data);
+
+        assert_eq!(
+            parse_app_exec_link(&buffer),
+            Some((aumid.to_owned(), target.to_owned()))
+        );
+        for length in 0..buffer.len() {
+            assert!(parse_app_exec_link(&buffer[..length]).is_none());
+        }
+        let mut wrong_tag = buffer.clone();
+        wrong_tag[0] = 0;
+        assert!(parse_app_exec_link(&wrong_tag).is_none());
+        buffer.truncate(buffer.len() - 2);
+        buffer[4..6].copy_from_slice(&(data_length - 2).to_le_bytes());
+        assert!(parse_app_exec_link(&buffer).is_none());
+    }
+
+    #[test]
+    fn extracts_a_terminal_icon_distinct_from_the_generic_exe_icon() {
+        if search_path(&wide("wt.exe").unwrap(), false).is_none() {
+            eprintln!("SearchPathW could not find wt.exe for the icon comparison.");
+            return;
+        }
+        let terminal = extract_path_icon_rgba("wt.exe", 24).expect("Windows Terminal icon");
+        let generic = extract_path_icon_rgba("arem-nonexistent-generic-test.exe", 24)
+            .expect("generic executable icon");
+        assert_ne!(
+            terminal.decode_rgba().unwrap(),
+            generic.decode_rgba().unwrap()
+        );
+    }
+
+    #[test]
+    fn extracts_icons_for_installed_terminal_and_code_commands() {
+        for command in ["wt.exe", "code.cmd"] {
+            let Some(resolved) = search_path(&wide(command).unwrap(), false) else {
+                eprintln!("SearchPathW could not find {command} for the icon test.");
+                continue;
+            };
+            let icon = extract_path_icon_rgba(command, 16).expect(command);
+            assert!(has_alpha(&icon.decode_rgba().unwrap()));
+            if command == "code.cmd" {
+                let script = OsString::from_wide(resolved.strip_suffix(&[0]).unwrap());
+                let bin = Path::new(&script).parent().unwrap();
+                let executable = bin.parent().unwrap().join("Code.exe");
+                if bin
+                    .file_name()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("bin"))
+                    && executable.is_file()
+                {
+                    assert_eq!(
+                        Some(icon),
+                        extract_path_icon_rgba(executable.to_str().unwrap(), 16)
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn converts_a_dib_to_straight_top_down_rgba() {
+        let mut bgra = [[64, 32, 16, 128]; 16 * 16];
+        bgra[0] = [0, 0, 0, 0];
+        bgra[15 * 16] = [1, 20, 180, 255];
+        let bitmap = dib(&bgra);
+        let screen = ScreenDc::acquire().unwrap();
+        let _selected = BitmapDc::acquire(screen.0, *bitmap).unwrap();
+        let icon = unsafe { hbitmap_to_rgba(*bitmap) }.unwrap();
+        assert_eq!((icon.width, icon.height), (16, 16));
+        let mut expected = [[32, 64, 128, 128]; 16 * 16];
+        expected[0] = [0, 0, 0, 0];
+        expected[15 * 16] = [180, 20, 1, 255];
+        assert_eq!(icon.decode_rgba().unwrap(), expected.as_flattened());
+        assert_eq!(
+            blit_to_bgra(screen.0, *bitmap, 16, 16).unwrap(),
+            bgra.as_flattened()
+        );
+    }
+
+    #[test]
+    fn converts_a_compatible_ddb_and_preserves_a_legacy_color_key() {
+        let screen = ScreenDc::acquire().unwrap();
+        let bitmap = unsafe { Owned::new(CreateCompatibleBitmap(screen.0, 16, 16)) };
+        assert!(!bitmap.is_invalid());
+        let mut copied = {
+            let paint = BitmapDc::acquire(screen.0, *bitmap).unwrap();
+            let magenta = unsafe { Owned::new(CreateSolidBrush(COLORREF(0x00FF_00FF))) };
+            let rect = RECT {
+                left: 0,
+                top: 0,
+                right: 16,
+                bottom: 16,
+            };
+            assert_ne!(unsafe { FillRect(paint.handle, &rect, *magenta) }, 0);
+            assert!(unsafe { SetPixelV(paint.handle, 1, 2, COLORREF(0x0056_3412)) }.as_bool());
+            assert!(unsafe { GdiFlush() }.as_bool());
+            blit_to_bgra(screen.0, *bitmap, 16, 16).expect("copy from a selected DDB")
+        };
+        let icon = unsafe { hbitmap_to_rgba(*bitmap) }.unwrap();
+        assert_eq!((icon.width, icon.height), (16, 16));
+        let mut expected = [[0; 4]; 16 * 16];
+        expected[2 * 16 + 1] = [0x12, 0x34, 0x56, 255];
+        assert_eq!(icon.decode_rgba().unwrap(), expected.as_flattened());
+
+        apply_legacy_bitmap_alpha(&mut copied, 16);
+        assert_eq!(encode_rgba(16, 16, copied), Some(icon));
+    }
+
+    #[test]
+    fn converts_opaque_black_ddbs_at_legacy_color_depths() {
+        for depth in [1, 4, 8, 16, 24] {
+            let bits = vec![0u8; (16 * 16 * depth / 8) as usize];
+            let bitmap =
+                unsafe { Owned::new(CreateBitmap(16, 16, 1, depth, Some(bits.as_ptr().cast()))) };
+            let icon =
+                unsafe { hbitmap_to_rgba(*bitmap) }.unwrap_or_else(|| panic!("{depth}-bit DDB"));
+            assert_eq!(
+                icon.decode_rgba().unwrap(),
+                [0, 0, 0, 255].repeat(16 * 16),
+                "{depth}-bit DDB"
+            );
+        }
+    }
+
+    #[test]
+    fn treats_a_dib_with_unused_alpha_as_opaque() {
+        let mut bgra = [[12, 34, 56, 0]; 16 * 16];
+        bgra[0] = [0, 0, 0, 0];
+        let bitmap = dib(&bgra);
+        let icon = unsafe { hbitmap_to_rgba(*bitmap) }.unwrap();
+        let pixels = icon.decode_rgba().unwrap();
+        assert_eq!(&pixels[..8], &[0, 0, 0, 255, 56, 34, 12, 255]);
+    }
+
+    #[test]
+    fn rejects_null_and_sentinel_menu_bitmaps() {
+        for bitmap in [HBITMAP::default(), HBMMENU_CALLBACK, HBMMENU_SYSTEM] {
+            assert!(unsafe { hbitmap_to_rgba(bitmap) }.is_none());
+        }
+    }
+
+    #[test]
+    fn preserves_straight_colors_and_alpha_from_an_icon_resource() {
+        // RT_ICON data starts with a DIB header and stores the AND rows after the BGRA image.
+        let mut resource = [0u32; 10 + 16 * 16 + 16];
+        resource[..4].copy_from_slice(&[40, 16, 32, (32 << 16) | 1]);
+        resource[10..10 + 16 * 16].fill(u32::from_le_bytes([32, 64, 96, 128]));
+        let resource =
+            unsafe { std::slice::from_raw_parts(resource.as_ptr().cast(), size_of_val(&resource)) };
+        let icon = unsafe {
+            Owned::new(
+                CreateIconFromResourceEx(resource, true, 0x0003_0000, 16, 16, LR_DEFAULTCOLOR)
+                    .unwrap(),
+            )
+        };
+        let icon = icon_to_rgba(*icon).unwrap();
+        assert_eq!((icon.width, icon.height), (16, 16));
+        assert_eq!(
+            icon.decode_rgba().unwrap(),
+            [96, 64, 32, 128].repeat(16 * 16)
+        );
+    }
+
+    #[test]
+    fn uses_the_legacy_and_mask_for_an_icon_with_unused_alpha() {
+        let bgr = dib(&[[12, 34, 56, 0]; 16 * 16]);
+        let and_bits = [[0x80u8, 0]; 16];
+        let mask = unsafe { CreateBitmap(16, 16, 1, 1, Some(and_bits.as_ptr().cast())) };
+        assert!(!mask.is_invalid());
+        let mask = unsafe { Owned::new(mask) };
+        let info = ICONINFO {
+            fIcon: BOOL(1),
+            hbmColor: *bgr,
+            hbmMask: *mask,
+            ..Default::default()
+        };
+        let icon = unsafe { Owned::new(CreateIconIndirect(&info).unwrap()) };
+        let pixels = icon_to_rgba(*icon).unwrap().decode_rgba().unwrap();
+        assert_eq!(&pixels[..8], &[56, 34, 12, 0, 56, 34, 12, 255]);
+    }
+}

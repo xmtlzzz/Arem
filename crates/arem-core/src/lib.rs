@@ -1,0 +1,23 @@
+//! Arem core: Nilesoft-inspired context menu rules, evaluation, IPC protocol, and execution.
+
+pub mod config;
+pub mod context;
+pub mod eval;
+pub mod exec;
+pub mod ipc;
+pub mod menu;
+pub mod presets;
+
+pub use config::*;
+pub use context::{MenuContext, MenuIconData, NativeMenuItem, strip_mnemonic};
+pub use eval::{EvalError, eval_where, expand_template, matches_condition};
+pub use exec::{
+    CommandPlan, ExecutionError, ExecutionOutcome, build_command_plan, execute_custom_action,
+    execute_custom_action_with, join_args_line, launch_command, split_args_line,
+};
+pub use ipc::{IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PIPE_NAME, read_frame, write_frame};
+pub use menu::{
+    MenuEngine, ResolvedAction, ResolvedEntry, ResolvedMenu, ResolvedOrigin, ResolvedQuickAction,
+    ResolvedSubMenu,
+};
+pub use presets::{default_nilesoft_config, default_nilesoft_config_for, localize_builtin_items};

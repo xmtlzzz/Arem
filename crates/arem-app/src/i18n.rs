@@ -1,0 +1,447 @@
+use arem_core::{BuiltinCommand, UiLocale};
+use gpui_kit::SharedString;
+
+macro_rules! translations {
+    ($($key:ident => ($zh:literal, $en:literal)),+ $(,)?) => {
+        #[derive(Clone, Copy, Debug)]
+        pub(crate) enum Text { $($key),+ }
+
+        impl Text {
+            #[cfg(test)]
+            const ALL: &[Self] = &[$(Self::$key),+];
+
+            pub(crate) fn get(self, locale: UiLocale) -> &'static str {
+                let (zh, en) = match self { $(Self::$key => ($zh, $en)),+ };
+                match locale {
+                    UiLocale::ZhCn => zh,
+                    UiLocale::EnUs => en,
+                }
+            }
+        }
+    };
+}
+
+translations! {
+    // Studio shell and preview
+    ItemsTab => ("自定义菜单", "Custom Menu"),
+    ItemsDescription => ("组织菜单项、子菜单和执行命令。", "Organize menu items, submenus, and commands."),
+    NativeTab => ("原生菜单规则", "Native Menu Rules"),
+    NativeDescription => ("调整快捷操作和资源管理器自带的菜单项。", "Customize quick actions and Explorer menu entries."),
+    ThemeTab => ("外观与主题", "Appearance"),
+    ThemeDescription => ("调整菜单材质、色彩、尺寸和搜索行为。", "Tune the menu material, colors, dimensions, and search."),
+    SystemTab => ("系统集成", "System Integration"),
+    SystemDescription => ("管理当前用户的资源管理器集成与配置文件。", "Manage Explorer integration and settings for the current user."),
+    EnableArem => ("启用 Arem", "Enable Arem"),
+    Unsaved => ("未保存", "Unsaved"),
+    PopOut => ("弹出测试菜单", "Test Popup"),
+    SaveConfig => ("保存配置", "Save Settings"),
+    SwitchLanguage => ("切换到 English", "Switch to 中文"),
+    ExplorerHook => ("资源管理器 Hook", "Explorer Hook"),
+    Checking => ("检测中", "Checking"),
+    PendingRegistration => ("待注册", "Registration pending"),
+    Registered => ("已注册", "Registered"),
+    Listening => ("监听中", "Listening"),
+    Offline => ("离线", "Offline"),
+    LivePreview => ("实时预览", "Live Preview"),
+    PreviewSearch => ("搜索菜单 (Ctrl+F)", "Search menu (Ctrl+F)"),
+    PreviewHint => ("点击菜单项查看执行内容。", "Click a menu item to see what it does."),
+    PreviewHistory => ("交互记录", "Activity"),
+    ExecutePreview => ("在预览中真实执行自定义命令", "Run custom commands in preview"),
+    File => ("文件", "File"),
+    Folder => ("文件夹", "Folder"),
+    Background => ("空白处", "Background"),
+    Multiple => ("多选", "Multiple"),
+    ShiftFile => ("Shift+文件", "Shift+File"),
+    AddArchive => ("添加到压缩包…", "Add to archive…"),
+    ExtractHere => ("解压到此处", "Extract here"),
+    GiveAccess => ("授予访问权限", "Give access to"),
+    RestoreVersions => ("还原以前的版本", "Restore previous versions"),
+    MenuDismissed => ("菜单已关闭", "Menu dismissed"),
+    NoSelectedPaths => ("没有匹配的选中路径", "No matching selected paths"),
+    PreviewExecuted => ("已执行", "Executed"),
+    PreviewFailed => ("执行失败", "Execution failed"),
+    SearchMenu => ("搜索菜单…", "Search menu…"),
+    NoSearchMatches => ("没有匹配的菜单项", "No matching menu items"),
+    EmptyMenu => ("当前没有可显示的菜单项", "No menu items to show"),
+    ParentMenu => ("上级菜单", "Parent Menu"),
+    Unavailable => ("当前不可用", "Unavailable"),
+    Native => ("原生", "Native"),
+    Custom => ("自定义", "Custom"),
+
+    // Custom menu builder
+    QuickTemplates => ("快速添加模板", "Quick Templates"),
+    OpenWithApp => ("用软件打开", "Open with App"),
+    TerminalHere => ("在此打开终端", "Open Terminal Here"),
+    RunScript => ("运行脚本", "Run Script"),
+    CopyPath => ("复制路径", "Copy Path"),
+    JumpToFolder => ("快捷跳转目录", "Jump to Folder"),
+    WebSearch => ("网页搜索", "Web Search"),
+    Submenu => ("子菜单", "Submenu"),
+    Separator => ("分隔线", "Separator"),
+    Item => ("菜单项", "Menu item"),
+    MenuStructure => ("菜单结构", "Menu Structure"),
+    UpOneLevel => ("返回上一级", "Back to parent"),
+    AddItem => ("添加菜单项", "Add Item"),
+    Duplicate => ("复制", "Duplicate"),
+    Copy => ("复制", "Copy"),
+    CopySuffix => ("副本", "copy"),
+    Delete => ("删除", "Delete"),
+    Untitled => ("未命名", "Untitled"),
+    EnableItem => ("启用菜单项", "Enable menu item"),
+    MoveUp => ("上移", "Move up"),
+    MoveDown => ("下移", "Move down"),
+    RemoveChild => ("移除子项", "Remove child"),
+    EmptyLevel => ("此级菜单还没有项目。", "This menu level has no items yet."),
+    NewItem => ("新菜单项", "New Menu Item"),
+    NewSubmenu => ("新子菜单", "New Submenu"),
+    BasicInfo => ("基本信息", "Basic Information"),
+    ItemName => ("名称", "Name"),
+    Icon => ("图标", "Icon"),
+    AutoIcon => ("自动 (软件图标)", "Auto (App Icon)"),
+    DefaultIcon => ("默认", "Default"),
+    IconKey => ("自定义图标键", "Custom icon key"),
+    OptionalIconKey => ("图标键（可选）", "Icon key (optional)"),
+    IconKeyExample => ("例如 terminal、folder 或 @sel.ext", "For example, terminal, folder, or @sel.ext"),
+    TerminalIcon => ("终端", "Terminal"),
+    CodeIcon => ("代码", "Code"),
+    TrashIcon => ("回收站", "Trash"),
+    ShieldIcon => ("盾牌", "Shield"),
+    SettingsIcon => ("设置", "Settings"),
+    LinkIcon => ("链接", "Link"),
+    SearchIcon => ("搜索", "Search"),
+    WrenchIcon => ("扳手", "Wrench"),
+    GlobeIcon => ("地球", "Globe"),
+    GitIcon => ("Git 分支", "Git branch"),
+    ArchiveIcon => ("压缩包", "Archive"),
+    StarIcon => ("星标", "Star"),
+    InfoIcon => ("信息", "Information"),
+    PlayIcon => ("播放", "Play"),
+    EditIcon => ("编辑", "Edit"),
+    AppliesTo => ("适用场景", "Applies to"),
+    AllTargets => ("全部", "All"),
+    OnlyFiles => ("仅文件", "Files only"),
+    OnlyFolders => ("仅文件夹", "Folders only"),
+    Action => ("执行动作", "Action"),
+    ChooseAction => ("选择此菜单项要执行的动作。", "Choose an action for this item."),
+    Launch => ("启动程序", "Launch Program"),
+    ShellCommand => ("Shell 命令", "Shell Command"),
+    CopyToClipboard => ("复制文本", "Copy Text"),
+    OpenUrl => ("打开网址", "Open URL"),
+    BuiltinCommand => ("内置命令", "Built-in Command"),
+    Program => ("程序", "Program"),
+    EmptyProgram => ("请选择或输入程序。", "Choose or enter a program."),
+    ProgramExample => ("例如 wt.exe", "For example, wt.exe"),
+    BrowseProgram => ("浏览程序…", "Browse…"),
+    ChooseProgram => ("选择 .exe 可执行程序", "Select an .exe program"),
+    BrowseProgramFailed => ("无法浏览程序", "Could not browse for a program"),
+    WorkingDirectory => ("工作目录", "Working directory"),
+    WorkingDirectoryExample => ("例如 @sel.dir", "For example, @sel.dir"),
+    BrowseFolder => ("选择文件夹…", "Browse…"),
+    BrowseDestination => ("选择目录…", "Choose Folder…"),
+    ChooseFolder => ("选择文件夹", "Select a folder"),
+    BrowseFolderFailed => ("无法浏览文件夹", "Could not browse for a folder"),
+    Arguments => ("参数", "Arguments"),
+    ArgumentsExample => ("例如 -d \"@sel.dir\"", "For example, -d \"@sel.dir\""),
+    SelectedPathTip => ("当前选中文件的路径", "Path of the selected item"),
+    SelectedDirTip => ("所在目录", "Containing directory"),
+    SelectedNameTip => ("选中项的文件名", "Name of the selected item"),
+    SelectedExtTip => ("选中项的扩展名", "Extension of the selected item"),
+    SelectedPosixTip => ("使用正斜杠的选中路径", "Selected path with forward slashes"),
+    SelectedPathsTip => ("所有选中路径，各自作为独立参数", "All selected paths as separate arguments"),
+    Administrator => ("管理员权限", "Run as administrator"),
+    Shell => ("命令环境", "Shell"),
+    Script => ("命令脚本", "Script"),
+    ScriptPlaceholder => ("在此输入命令", "Enter a command"),
+    KeepOpen => ("保持窗口开启", "Keep window open"),
+    ClipboardTemplate => ("文本模板", "Text template"),
+    ClipboardTemplateExample => ("例如 @sel.posix", "For example, @sel.posix"),
+    Url => ("网址", "URL"),
+    ShowAdvanced => ("展开高级设置（位置 / 副标题 / 扩展名 / where 表达式 / 工作目录）", "Show advanced settings (position, subtitle, extensions, where expression, working directory)"),
+    HideAdvanced => ("收起高级设置", "Hide advanced settings"),
+    Position => ("位置", "Position"),
+    Top => ("顶部", "Top"),
+    Middle => ("中部", "Middle"),
+    Bottom => ("底部", "Bottom"),
+    Subtitle => ("副标题", "Subtitle"),
+    SubtitleExample => ("可选，例如 @sel.ext", "Optional, for example @sel.ext"),
+    TargetTypes => ("目标类型", "Target types"),
+    AnyTarget => ("任意", "Any"),
+    Desktop => ("桌面", "Desktop"),
+    Drive => ("驱动器", "Drive"),
+    SelectionCount => ("选择数量", "Selection count"),
+    AnySelection => ("不限", "Any"),
+    SingleSelection => ("单项", "Single"),
+    MultipleSelection => ("多项", "Multiple"),
+    Extensions => ("扩展名", "Extensions"),
+    ShiftOnly => ("仅按住 Shift 时显示", "Show only when Shift is held"),
+    WhereExpression => ("where 表达式", "where expression"),
+    WhereMatches => ("语法有效 · 当前匹配", "Valid · Matches preview"),
+    WhereDoesNotMatch => ("语法有效 · 当前不匹配", "Valid · Does not match preview"),
+    WhereInvalid => ("语法错误", "Syntax error"),
+    WhereUnrestricted => ("未限制 where 条件", "No where condition"),
+    HiddenWindow => ("隐藏窗口", "Hide window"),
+    ForEach => ("逐个选中项执行", "Run for each selected item"),
+    SubmenuContents => ("子菜单内容", "Submenu Contents"),
+    AddChild => ("添加子项", "Add Child Item"),
+    AddChildSubmenu => ("添加下级子菜单", "Add Child Submenu"),
+    AddChildSeparator => ("添加子分隔线", "Add Child Separator"),
+
+    // Native rules
+    QuickActions => ("快捷操作栏", "Quick Actions"),
+    ShowQuickActions => ("显示快捷操作栏", "Show quick actions"),
+    RestoreQuickActions => ("添加默认快捷操作", "Restore default quick actions"),
+    UnconfiguredRule => ("待设置匹配条件", "No match configured"),
+    EnableRule => ("启用原生规则", "Enable native rule"),
+    AddRuleHint => ("添加一条规则以筛选原生菜单项。", "Add a rule to filter native menu items."),
+    NativeMenus => ("资源管理器与第三方菜单", "Explorer and Third-Party Menus"),
+    ShowNativeItems => ("显示原生菜单项", "Show native menu items"),
+    AddRule => ("添加规则", "Add Rule"),
+    DeleteRule => ("删除规则", "Delete Rule"),
+    RulePresets => ("常用规则", "Rule Presets"),
+    HideSharingPreset => ("隐藏「授予访问权限」", "Hide ‘Give access to’"),
+    HideVersionsPreset => ("隐藏「还原以前的版本」", "Hide ‘Restore previous versions’"),
+    GroupToolsPreset => ("将 7-Zip / Git 收纳到「工具」", "Group 7-Zip and Git in ‘Tools’"),
+    Hide => ("隐藏", "Hide"),
+    Rename => ("重命名", "Rename"),
+    MoveToSubmenu => ("移到子菜单", "Move to submenu"),
+    PinTop => ("置顶", "Pin to top"),
+    PinBottom => ("置底", "Pin to bottom"),
+    Tools => ("工具", "Tools"),
+    RuleDetails => ("规则属性", "Rule Details"),
+    MatchTitle => ("匹配标题", "Match title"),
+    MatchTitleExample => ("例如 Properties", "For example, Properties"),
+    Verb => ("Verb（可选）", "Verb (optional)"),
+    VerbExample => ("例如 properties", "For example, properties"),
+    Operation => ("操作", "Operation"),
+    NewTitle => ("新标题", "New title"),
+    SubmenuTitle => ("子菜单标题", "Submenu title"),
+
+    // Theme controls
+    ThemePresets => ("主题预设", "Theme Presets"),
+    DarkFluent => ("深色 Fluent", "Dark Fluent"),
+    LightFluent => ("浅色 Fluent", "Light Fluent"),
+    NilesoftDark => ("深色 Nilesoft", "Nilesoft Dark"),
+    MidnightGlass => ("午夜玻璃", "Midnight Glass"),
+    MaterialAndSize => ("材质与尺寸", "Material and Size"),
+    WindowBackground => ("窗口背景", "Window background"),
+    Acrylic => ("亚克力", "Acrylic"),
+    Mica => ("云母", "Mica"),
+    Transparent => ("透明", "Transparent"),
+    Solid => ("纯色", "Solid"),
+    Opacity => ("不透明度", "Opacity"),
+    CornerRadius => ("圆角半径", "Corner radius"),
+    MenuMinWidth => ("菜单最小宽度", "Minimum menu width"),
+    MenuMaxWidth => ("菜单最大宽度", "Maximum menu width"),
+    RowHeight => ("菜单行高", "Row height"),
+    FontSize => ("字号", "Font size"),
+    Shadow => ("显示阴影", "Show shadow"),
+    MenuColors => ("菜单色彩", "Menu Colors"),
+    SurfaceColor => ("菜单底色", "Menu background"),
+    AccentColor => ("强调色", "Accent color"),
+    ForegroundColor => ("文字颜色", "Text color"),
+    BorderColor => ("边框颜色", "Border color"),
+    MutedColor => ("次要文字", "Secondary text"),
+    HoverColor => ("悬停背景", "Hover background"),
+    IceBlue => ("冰蓝", "Ice blue"),
+    Cornflower => ("矢车菊蓝", "Cornflower"),
+    Violet => ("紫罗兰", "Violet"),
+    Mint => ("薄荷绿", "Mint"),
+    Amber => ("琥珀", "Amber"),
+    Rose => ("玫瑰粉", "Rose"),
+    HexColorHint => ("请输入 6 位或 8 位十六进制颜色。", "Enter a 6- or 8-digit hex color."),
+    MenuBehavior => ("菜单交互", "Menu Behavior"),
+    TypeToSearch => ("启用键入搜索", "Enable type-to-search"),
+
+    // System settings and feedback
+    IntegrationStatus => ("集成状态", "Integration Status"),
+    NamedPipe => ("命名管道 IPC", "Named pipe IPC"),
+    SystemTray => ("系统托盘", "System tray"),
+    Running => ("运行中", "Running"),
+    Found => ("已找到", "Found"),
+    Missing => ("未找到", "Missing"),
+    ComRegistration => ("COM 注册", "COM registration"),
+    Unregistered => ("未注册", "Unregistered"),
+    MissingFile => ("文件缺失", "File missing"),
+    MissingHookDll => ("在 arem-app.exe 同目录未找到 arem_hook.dll。", "arem_hook.dll was not found beside arem-app.exe."),
+    IncompleteRegistration => ("未完整注册", "Registration incomplete"),
+    ClassicMenu => ("Windows 11 经典菜单", "Windows 11 classic menu"),
+    ExternalClassic => ("已启用，Arem 无还原记录", "Enabled without an Arem backup"),
+    ChangedClassic => ("设置已被其他程序更改，将保留现状", "Changed outside Arem. Current setting will be kept."),
+    UnknownClassic => ("无法核实设置或还原记录", "Cannot verify the setting or backup"),
+    ReleaseClassic => ("清除失效的还原记录", "Discard Stale Backup"),
+    Enabled => ("已启用", "Enabled"),
+    DefaultMode => ("默认模式", "Default mode"),
+    ExplorerIntegration => ("资源管理器集成", "Explorer Integration"),
+    RegistrationHint => ("仅影响当前用户。注销 Hook 时，Arem 只还原由它启用且此后未被更改的经典菜单设置。原先已启用或没有还原记录的设置会保留。", "Applies to the current user. Unregistering the hook restores the previous menu only if Arem enabled classic mode and the value still matches. Existing settings without an Arem backup are kept."),
+    HookUpdateHint => ("更新或重新构建 arem_hook.dll 后，点击「重启资源管理器」加载新版 DLL。", "After updating or rebuilding arem_hook.dll, click Restart Explorer to load the new DLL."),
+    EnableClassic => ("启用经典菜单", "Enable Classic Menu"),
+    RestoreWindowsMenu => ("还原原有菜单设置", "Restore Previous Menu Setting"),
+    RegisterHook => ("注册 Hook", "Register Hook"),
+    UnregisterHook => ("注销并清理 Hook", "Unregister Hook"),
+    RestartExplorer => ("重启资源管理器", "Restart Explorer"),
+    RefreshStatus => ("刷新状态", "Refresh Status"),
+    RestartHint => ("资源管理器窗口将关闭并重新启动。", "Explorer windows will close and restart."),
+    BypassKey => ("额外绕过键", "Additional Bypass Key"),
+    NoKey => ("无", "None"),
+    BypassHint => ("按住 Win 或 Ctrl+Shift 再右键，始终可以绕过 Arem。这里选择的是额外绕过键，选「无」仍保留这两组快捷键。其他菜单扩展可能仍会生效。", "Hold Win or Ctrl+Shift while right-clicking to bypass Arem. Both shortcuts always work, even if you select None for the additional key. Other menu extensions may still apply."),
+    ConfigFile => ("配置文件", "Configuration File"),
+    OpenConfigDir => ("打开配置文件夹", "Open Configuration Folder"),
+    ResetConfig => ("重置为默认配置", "Reset to Defaults"),
+    ResetHint => ("默认设置将替换当前草稿。点击保存配置后应用。", "Defaults replace the current draft. Save Settings to apply them."),
+    CopyToml => ("复制 TOML", "Copy TOML"),
+    ImportToml => ("TOML 导入", "Import TOML"),
+    TomlConfig => ("TOML 配置", "TOML configuration"),
+    TomlPlaceholder => ("在这里粘贴 TOML，也可以载入当前草稿后编辑。", "Paste TOML here or load the current draft to edit it."),
+    LoadDraft => ("载入当前草稿", "Load Current Draft"),
+    ApplyToDraft => ("应用到草稿", "Apply to Draft"),
+    Confirm => ("确认", "Confirm"),
+    Cancel => ("取消", "Cancel"),
+    DefaultsLoaded => ("已载入 Nilesoft 默认配置", "Nilesoft defaults loaded"),
+    SaveToApply => ("保存配置后应用到资源管理器。", "Save Settings to apply them to Explorer."),
+    OperationComplete => ("操作完成。", "Operation complete."),
+    OpenConfigDirFailed => ("无法打开配置文件夹", "Could not open configuration folder"),
+    TomlCopied => ("TOML 已复制", "TOML copied"),
+    TomlPasteHint => ("可以粘贴到文本编辑器。", "Paste the configuration into a text editor."),
+    CopyTomlFailed => ("无法复制 TOML", "Could not copy TOML"),
+    GenerateTomlFailed => ("无法生成 TOML", "Could not generate TOML"),
+    EmptyToml => ("请输入要导入的 TOML。", "Enter the TOML to import."),
+    TomlDraftLoaded => ("TOML 已载入草稿", "TOML loaded into draft"),
+    ReviewAndSave => ("检查实时预览后保存配置。", "Review the live preview and save your settings."),
+    Saved => ("配置已保存", "Settings saved"),
+    Applied => ("已应用到资源管理器菜单。", "Applied to the Explorer menu."),
+    SaveFailed => ("保存失败", "Could not save settings"),
+    ReloadFailed => ("重新加载失败", "Could not reload settings"),
+    Reloaded => ("已从磁盘重新加载", "Settings reloaded from disk"),
+    DraftKept => ("Studio 中的未保存编辑已保留。", "Studio kept your unsaved edits."),
+    ExplorerMenuUpdated => ("资源管理器菜单已更新。", "Explorer menu updated."),
+    AremEnabled => ("Arem 已启用", "Arem enabled"),
+    AremPaused => ("Arem 已暂停", "Arem paused"),
+    EnablementHint => ("此设置立即生效。保存配置可在重启后保留设置。", "This takes effect immediately. Save Settings to retain it after restart."),
+    ServicesUnavailable => ("部分后台服务不可用", "Some background services are unavailable"),
+    OpenStudioFailed => ("无法打开 Arem Studio", "Could not open Arem Studio"),
+    ReadConfigFailed => ("读取配置失败", "Could not read settings"),
+    PopupFailed => ("无法打开浮动菜单", "Could not open the popup menu"),
+    MissingPopupHandle => ("浮动菜单窗口缺少 Win32 句柄。", "The popup window has no Win32 handle."),
+    CommandFailed => ("命令执行失败", "Could not run the command"),
+    InvalidThemeNumbers => ("主题尺寸与不透明度必须是有限数值。", "Theme dimensions and opacity must be finite numbers."),
+
+    // Built-in actions
+    OpenStudio => ("打开 Arem Studio", "Open Arem Studio"),
+    ReloadConfig => ("重新加载配置", "Reload Settings"),
+    ToggleHiddenFiles => ("切换隐藏文件", "Toggle Hidden Files"),
+    ToggleFileExtensions => ("切换文件扩展名", "Toggle File Extensions"),
+    CopyPaths => ("复制完整路径", "Copy Full Paths"),
+    CopyPosixPaths => ("复制 POSIX 路径", "Copy POSIX Paths"),
+    CopyFileNames => ("复制文件名", "Copy File Names"),
+}
+
+#[derive(Debug)]
+pub(crate) enum Message {
+    Text(Text),
+    Verbatim(SharedString),
+    Bilingual { zh: SharedString, en: SharedString },
+}
+
+impl Message {
+    pub(crate) fn bilingual(format: impl Fn(UiLocale) -> String) -> Self {
+        Self::Bilingual {
+            zh: format(UiLocale::ZhCn).into(),
+            en: format(UiLocale::EnUs).into(),
+        }
+    }
+
+    pub(crate) fn get(&self, locale: UiLocale) -> SharedString {
+        match self {
+            Self::Text(text) => text.get(locale).into(),
+            Self::Verbatim(text) => text.clone(),
+            Self::Bilingual { zh, en } => match locale {
+                UiLocale::ZhCn => zh.clone(),
+                UiLocale::EnUs => en.clone(),
+            },
+        }
+    }
+}
+
+impl From<Text> for Message {
+    fn from(text: Text) -> Self {
+        Self::Text(text)
+    }
+}
+
+impl From<String> for Message {
+    fn from(text: String) -> Self {
+        Self::Verbatim(text.into())
+    }
+}
+
+pub(crate) fn option_labels<T, const N: usize>(
+    locale: UiLocale,
+    options: [(T, Text); N],
+) -> [(T, &'static str); N] {
+    options.map(|(value, text)| (value, text.get(locale)))
+}
+
+pub(crate) fn sync_component_locale(locale: UiLocale) {
+    gpui_kit::component::set_locale(match locale {
+        UiLocale::ZhCn => "zh-CN",
+        UiLocale::EnUs => "en",
+    });
+}
+
+pub(crate) fn builtin_label(command: BuiltinCommand) -> Text {
+    match command {
+        BuiltinCommand::OpenStudio => Text::OpenStudio,
+        BuiltinCommand::ReloadConfig => Text::ReloadConfig,
+        BuiltinCommand::ToggleHiddenFiles => Text::ToggleHiddenFiles,
+        BuiltinCommand::ToggleFileExtensions => Text::ToggleFileExtensions,
+        BuiltinCommand::RestartExplorer => Text::RestartExplorer,
+        BuiltinCommand::CopyPaths => Text::CopyPaths,
+        BuiltinCommand::CopyPosixPaths => Text::CopyPosixPaths,
+        BuiltinCommand::CopyFileNames => Text::CopyFileNames,
+        BuiltinCommand::OpenConfigDir => Text::OpenConfigDir,
+    }
+}
+
+pub(crate) fn open_with_name(locale: UiLocale, name: &str) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("用 {name} 打开"),
+        UiLocale::EnUs => format!("Open with {name}"),
+    }
+}
+
+pub(crate) fn selected_count(locale: UiLocale, count: usize) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("已选择 {count} 个项目"),
+        UiLocale::EnUs => format!("{count} items selected"),
+    }
+}
+
+pub(crate) fn run_count(locale: UiLocale, count: usize) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("{count} 次运行"),
+        UiLocale::EnUs => format!("{count} runs"),
+    }
+}
+
+pub(crate) fn enable_quick_action(locale: UiLocale, title: &str) -> String {
+    match locale {
+        UiLocale::ZhCn => format!("启用 {title}"),
+        UiLocale::EnUs => format!("Enable {title}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_studio_strings_have_distinct_nonempty_translations() {
+        for &text in Text::ALL {
+            let zh = text.get(UiLocale::ZhCn);
+            let en = text.get(UiLocale::EnUs);
+            assert!(!zh.trim().is_empty(), "{text:?} in Chinese");
+            assert!(!en.trim().is_empty(), "{text:?} in English");
+            assert_ne!(zh, en, "{text:?}");
+        }
+    }
+}

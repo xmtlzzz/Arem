@@ -1,0 +1,184 @@
+//! Versioned, length-prefixed JSON protocol shared by Explorer and the app.
+
+use std::io::{self, Read, Write};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+use crate::context::MenuContext;
+
+pub const PIPE_NAME: &str = r"\\.\pipe\arem-menu-v1";
+pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcRequest {
+    ShowContextMenu {
+        request_id: u64,
+        context: MenuContext,
+    },
+    Ping,
+    OpenStudio,
+    PreviewPopup,
+    ReloadConfig,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Dismissed {
+        request_id: u64,
+    },
+    InvokeNative {
+        request_id: u64,
+        command_id: u32,
+    },
+    ExecutedCustom {
+        request_id: u64,
+        item_id: String,
+    },
+    FallbackNative {
+        request_id: u64,
+        reason: String,
+    },
+    Pong {
+        version: String,
+        enabled: bool,
+        #[serde(default)]
+        lazy_submenus: bool,
+    },
+    /// Intermediate frame. The client answers on the original connection, on the owning thread.
+    Expand {
+        request_id: u64,
+        index: usize,
+    },
+    Ack,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct SubmenuReply {
+    pub request_id: u64,
+    pub index: usize,
+    pub items: Vec<crate::NativeMenuItem>,
+}
+
+/// Writes a little-endian `u32` byte length followed by one UTF-8 JSON value.
+pub fn write_frame<W: Write, T: Serialize + ?Sized>(mut writer: W, value: &T) -> io::Result<()> {
+    let mut payload = BoundedPayload(Vec::new());
+    serde_json::to_writer(&mut payload, value)
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    writer.write_all(&(payload.0.len() as u32).to_le_bytes())?;
+    writer.write_all(&payload.0)
+}
+
+pub fn read_frame<R: Read, T: DeserializeOwned>(mut reader: R) -> io::Result<T> {
+    let mut prefix = [0; 4];
+    reader.read_exact(&mut prefix)?;
+    let len = u32::from_le_bytes(prefix) as usize;
+    if len == 0 || len > MAX_IPC_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid IPC frame length",
+        ));
+    }
+    let mut payload = vec![0; len];
+    reader.read_exact(&mut payload)?;
+    serde_json::from_slice(&payload).map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+}
+
+struct BoundedPayload(Vec<u8>);
+
+impl Write for BoundedPayload {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > MAX_IPC_FRAME_BYTES - self.0.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "IPC frame is too large",
+            ));
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn framed_requests_and_responses_round_trip_in_order() {
+        let request = IpcRequest::ShowContextMenu {
+            request_id: 42,
+            context: MenuContext::sample_shift_file(),
+        };
+        let response = IpcResponse::InvokeNative {
+            request_id: 42,
+            command_id: 0x1000,
+        };
+        let mut bytes = Vec::new();
+        write_frame(&mut bytes, &request).unwrap();
+        let first_len = bytes.len();
+        assert_eq!(
+            u32::from_le_bytes(bytes[..4].try_into().unwrap()) as usize,
+            first_len - 4
+        );
+        write_frame(&mut bytes, &response).unwrap();
+        let mut reader = bytes.as_slice();
+        assert_eq!(read_frame::<_, IpcRequest>(&mut reader).unwrap(), request);
+        assert_eq!(read_frame::<_, IpcResponse>(&mut reader).unwrap(), response);
+        assert!(reader.is_empty());
+    }
+
+    #[test]
+    fn old_pong_and_menu_items_default_to_eager_capture() {
+        let old = r#"{"type":"pong","version":"0.1.0","enabled":true}"#;
+        assert!(matches!(
+            serde_json::from_str::<IpcResponse>(old).unwrap(),
+            IpcResponse::Pong {
+                enabled: true,
+                lazy_submenus: false,
+                ..
+            }
+        ));
+        let item = crate::NativeMenuItem {
+            command_id: 9,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&item).unwrap();
+        assert!(!json.contains("deferred"));
+        assert_eq!(
+            serde_json::from_str::<crate::NativeMenuItem>(&json).unwrap(),
+            item
+        );
+    }
+
+    #[test]
+    fn rejects_oversized_empty_truncated_and_invalid_frames() {
+        for len in [0, (MAX_IPC_FRAME_BYTES + 1) as u32] {
+            assert_eq!(
+                read_frame::<_, IpcResponse>(&len.to_le_bytes()[..])
+                    .unwrap_err()
+                    .kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
+        assert_eq!(
+            read_frame::<_, IpcResponse>(&[2, 0, 0, 0, b'{'][..])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert_eq!(
+            read_frame::<_, IpcResponse>(&[1, 0, 0, 0, b'!'][..])
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        let mut bytes = Vec::new();
+        assert!(write_frame(&mut bytes, &"x".repeat(MAX_IPC_FRAME_BYTES)).is_err());
+        assert!(bytes.is_empty());
+    }
+}

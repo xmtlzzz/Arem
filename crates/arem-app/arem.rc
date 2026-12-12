@@ -1,0 +1,2 @@
+// GPUI loads icon group 1 for the Windows window class.
+1 ICON "../../assets/arem-app.ico"

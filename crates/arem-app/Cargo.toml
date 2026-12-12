@@ -1,0 +1,20 @@
+[package]
+name = "arem-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+arem-core.workspace = true
+arem-win.workspace = true
+gpui-kit.workspace = true
+raw-window-handle = "0.6.2"
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+windows.workspace = true
+
+[build-dependencies]
+embed-resource = "3"
