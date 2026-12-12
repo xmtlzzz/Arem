@@ -2,8 +2,8 @@ use std::mem::size_of;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use arem_core::context::MenuCaptureStats;
-use arem_core::{MenuIconData, NativeMenuItem, strip_mnemonic};
+use arem_core::context::{MenuCaptureStats, infer_verb, native_display_title};
+use arem_core::{MenuIconData, NativeMenuItem};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -224,7 +224,7 @@ fn capture_level(
         }
 
         let raw_title = read_title(menu, position, info.cch);
-        let title = strip_mnemonic(raw_title.split('\t').next().unwrap_or_default());
+        let title = native_display_title(&raw_title);
         let verb = infer_verb(&title).map(str::to_owned);
         let started = Instant::now();
         let icon_rgba = capture_item_icon(menu, owner, &info, budget);
@@ -608,53 +608,6 @@ fn read_title(menu: HMENU, position: u32, units: u32) -> String {
     String::from_utf16_lossy(buffer.split(|&ch| ch == 0).next().unwrap_or_default())
 }
 
-fn infer_verb(title: &str) -> Option<&'static str> {
-    let mut label = title.trim().trim_end_matches(['.', '…']).trim_end();
-    for (open, close) in [('(', ')'), ('（', '）')] {
-        if let Some((base, key)) = label.strip_suffix(close).and_then(|s| s.rsplit_once(open))
-            && matches!(key.as_bytes(), [key] if key.is_ascii_alphanumeric())
-        {
-            label = base.trim_end().trim_end_matches(['.', '…']).trim_end();
-            break;
-        }
-    }
-    Some(match label.to_ascii_lowercase().as_str() {
-        "cut" | "剪切" | "剪下" => "cut",
-        "copy" | "复制" | "複製" => "copy",
-        "paste" | "粘贴" | "黏贴" | "貼上" | "黏貼" => "paste",
-        "rename" | "重命名" | "重新命名" | "更名" => "rename",
-        "delete" | "删除" | "刪除" => "delete",
-        "properties" | "属性" | "屬性" | "內容" => "properties",
-        "open" | "打开" | "打開" | "開啟" => "open",
-        "send to" | "发送到" | "發送到" | "傳送到" => "sendto",
-        "new" | "新建" | "新增" => "new",
-        "open with" | "打开方式" | "打開方式" | "開啟方式" => "openwith",
-        "open file location" | "打开文件所在的位置" | "打开文件位置" | "開啟檔案位置" => {
-            "openlocation"
-        }
-        "run as administrator" | "以管理员身份运行" | "以系統管理員身分執行" => {
-            "runas"
-        }
-        "copy as path" | "复制文件地址" | "复制为路径" | "複製為路徑" => {
-            "copyaspath"
-        }
-        "pin to quick access" | "固定到快速访问" | "釘選到快速存取" | "添加到收藏夹" => {
-            "pintohome"
-        }
-        "create shortcut" | "创建快捷方式" | "建立捷徑" => "link",
-        "restore previous versions" | "还原以前的版本" | "還原舊版" => "restore",
-        "give access to" | "授予访问权限" | "授與存取權" | "授與存取權限" => {
-            "share"
-        }
-        "troubleshoot compatibility" | "兼容性疑难解答" | "相容性疑難排解" => {
-            "wrench"
-        }
-        "refresh" | "刷新" | "重新整理" => "refresh",
-        "view" | "查看" | "檢視" => "eye",
-        _ => return None,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -918,6 +871,34 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn captured_localized_commands_share_the_resolver_and_keep_their_original_ids() {
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe {
+            AppendMenuW(menu.0, MF_STRING, 41, w!("切り取り(&T)\tCtrl+X")).unwrap();
+            AppendMenuW(menu.0, MF_STRING, 42, w!("복사（&C）…")).unwrap();
+            AppendMenuW(menu.0, MF_STRING, 43, w!("&EINFÜGEN\tStrg+V")).unwrap();
+            AppendMenuW(menu.0, MF_STRING, 44, w!("Пере&именовать\tF2")).unwrap();
+            AppendMenuW(menu.0, MF_STRING, 45, w!("&Eliminar")).unwrap();
+            AppendMenuW(menu.0, MF_STRING, 46, w!("P&ROPRIÉTÉS …")).unwrap();
+            AppendMenuW(menu.0, MF_STRING, 47, w!("Delete (1)")).unwrap();
+        }
+        let ctx = arem_core::MenuContext {
+            native_items: unsafe { capture_hmenu(menu.0, HWND::default()) },
+            ..arem_core::MenuContext::sample_file()
+        };
+        assert_eq!(ctx.native_items[6].verb, None);
+        let resolved =
+            arem_core::MenuEngine::resolve(&arem_core::default_nilesoft_config(), &ctx, None);
+        assert_eq!(resolved.quick_actions.len(), 6);
+        for (index, action) in resolved.quick_actions.iter().enumerate() {
+            assert!(action.enabled);
+            assert!(
+                matches!(action.origin, Some(arem_core::ResolvedOrigin::Native {command_id, ..}) if command_id == index as u32 + 41)
+            );
+        }
     }
 
     #[test]

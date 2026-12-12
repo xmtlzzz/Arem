@@ -474,7 +474,7 @@ impl WarmPopup {
     // Return the request if this window cannot be reused for it.
     fn try_present(&self, request: PopupRequest, cx: &mut App) -> Option<PopupRequest> {
         let theme = request.model.theme;
-        if self.root.native.backdrop != theme.backdrop
+        if self.root.native.backdrop != theme.popup_backdrop()
             || !self.root.native.exists()
             || !self.submenu.native.exists()
         {
@@ -722,6 +722,39 @@ pub(crate) fn open_live(
     );
 }
 
+pub(crate) fn open_taskbar(
+    state: &Entity<AppState>,
+    settings: &Settings,
+    context: MenuContext,
+    cx: &mut App,
+) {
+    let weak = state.downgrade();
+    let model = MenuModel::new(settings, &context);
+    open(
+        state,
+        model,
+        (context.cursor_x, context.cursor_y),
+        None,
+        move |activation, _, cx| {
+            let MenuActivation::Custom { action, .. } = activation else {
+                return;
+            };
+            let Some(state) = weak.upgrade() else { return };
+            if state.read(cx).taskbar.is_none() {
+                return;
+            }
+            let task = dispatch_action(&state, action, context, cx);
+            cx.spawn(async move |cx| {
+                if let Err(err) = task.await {
+                    cx.update(|cx| AppState::report(&state, Text::CommandFailed, err, true, cx));
+                }
+            })
+            .detach();
+        },
+        cx,
+    );
+}
+
 pub(crate) fn open_preview(
     state: &Entity<AppState>,
     settings: &Settings,
@@ -859,7 +892,7 @@ fn create_warm_window(
         is_minimizable: false,
         focus: false,
         show: false,
-        window_background: background(theme.backdrop),
+        window_background: background(theme.popup_backdrop()),
         ..WindowOptions::default()
     };
     let built = Rc::new(RefCell::new(None));
@@ -893,7 +926,7 @@ fn create_warm_window(
         let appearance = popup_appearance(theme);
         let native = Rc::new(NativePopup {
             hwnd_raw,
-            backdrop: theme.backdrop,
+            backdrop: appearance.backdrop,
             appearance: Cell::new(appearance),
             visibility: Cell::new(Visibility::Hidden),
         });
@@ -1242,7 +1275,7 @@ fn submenu_placement(
 
 fn popup_appearance(theme: ParsedTheme) -> PopupWindowAppearance {
     PopupWindowAppearance {
-        backdrop: theme.backdrop,
+        backdrop: theme.popup_backdrop(),
         rounded: theme.corner_radius > 0.0,
         dark_mode: theme.is_dark(),
         border_rgb: Some(theme.dwm_border_rgb()),
@@ -1251,9 +1284,11 @@ fn popup_appearance(theme: ParsedTheme) -> PopupWindowAppearance {
 
 fn background(backdrop: BackdropStyle) -> WindowBackgroundAppearance {
     match backdrop {
-        BackdropStyle::Acrylic => WindowBackgroundAppearance::Blurred,
-        BackdropStyle::Mica => WindowBackgroundAppearance::MicaBackdrop,
-        BackdropStyle::Transparent => WindowBackgroundAppearance::Transparent,
+        // The native popup code owns the DWM material. GPUI only needs to
+        // allocate an alpha-capable surface, not install a second blur policy.
+        BackdropStyle::Acrylic | BackdropStyle::Mica | BackdropStyle::Transparent => {
+            WindowBackgroundAppearance::Transparent
+        }
         BackdropStyle::Solid => WindowBackgroundAppearance::Opaque,
     }
 }

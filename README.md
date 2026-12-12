@@ -51,6 +51,14 @@ cargo build --locked --workspace
 
 **停用和卸载**　在删除或移动 DLL 之前，先到 **系统集成** 点击 **注销并清理 Hook**，然后在没有文件操作时重启资源管理器，退出托盘应用。注册和经典菜单开关仅影响当前用户。Arem 只会还原由它启用、有有效备份且此后未被改动的经典菜单设置。
 
+## 任务栏空白处菜单
+
+在 Studio 的 **系统集成 → 任务栏空白处** 选择「关闭」「Ctrl + 右键」或「右键」，再保存配置。默认关闭。此功能由常驻应用提供，独立于文件右键扩展，切换时无需重启 Explorer。退出 Arem 或暂停接管即可停用。
+
+鼠标移到任务栏空白处，短暂停留后右键。菜单包含常用应用、Windows 设置、Arem Studio、任务管理器和任务栏设置。按住 **Ctrl + Shift** 再右键可使用原有菜单。只有 Windows 能确认空白位置时才接管，移入后立即点击、自动隐藏的任务栏和不同版本的任务栏可能仍显示原菜单。
+
+在「自定义菜单」中将顶层项目的目标设为「任务栏」，即可增加命令。在右侧选择「任务栏」预览。任务栏没有文件选择，普通文件菜单的「全部」项目不会自动加入。任务栏子菜单中的子项可以沿用默认的目标设置。
+
 ## 配置示例
 
 Studio 的 **保存配置** 会将设置写入 `%APPDATA%\Arem\config.toml`。手动编辑前请先保存草稿，编辑完成后使用 **重新加载配置**。配置可以启动外部程序或执行脚本，请先检查来源和内容。
@@ -85,13 +93,27 @@ operation = { type = "hide" }
 - `parent_path` 从外到内填写原始菜单标题或 `verb:名称`。省略时匹配所有层级，`[]` 仅匹配根菜单。Studio 中对应的写法为留空或单独填写 `/`。
 - `@sel.path`、`@sel.paths`、`@sel.dir` 和 `@sel.count` 分别代表第一个选中路径、全部选中路径、当前目录和选择数量。更多用法见[内置菜单](crates/arem-core/src/presets.rs)。
 - 如需排除特定窗口，在 **系统集成** 填写进程文件名或顶层窗口类名，每行一项。当前宿主只有 `explorer.exe`，排除它会放行所有菜单。
+- `sel.is_unc` 表示所有选中路径均为 UNC，`sel.has_unc` 表示至少有一项为 UNC。右键空白处时检查当前目录。`@sel.root` 取首项或当前目录的盘符根、共享根。映射盘按盘符处理。
+
+### 给任务栏添加自定义命令
+
+下面的项目只在任务栏显示。触发方式可在已有的 `[behavior]` 表中设置 `taskbar_menu = "right_click"`，另有 `"ctrl_right_click"` 和 `"off"` 可选。
+
+```toml
+[[items]]
+id = "taskbar-display-settings"
+title = "显示设置"
+icon = "settings"
+condition = { targets = ["taskbar"] }
+action = { type = "open_url", url = "ms-settings:display" }
+```
 
 ## 使用与排查
 
-- **键盘操作**　↑ 和 ↓ 循环选择可用项，Home 和 End 跳到首尾，Page Up 和 Page Down 翻页。Esc 逐级退出子菜单、清除搜索或关闭菜单。
+- **键盘操作**　↑ 和 ↓ 循环选择可用项，Home 和 End 跳到首尾，Page Up 和 Page Down 翻页。双栏中可用 ← 和 → 跨栏，→ 优先展开子菜单。Esc 逐级退出子菜单、清除搜索或关闭菜单。
 - **应用命令**　终端和 VS Code 等预设依赖本机已安装的程序。「以 Notepad++ 编辑」优先使用原生命令。仅选中文件、根菜单中能唯一识别该灰显项且系统登记了有效的 Notepad++ 路径时，Arem 会直接启动编辑器并分别传入文件路径。
 - **右键响应慢**　关闭真实菜单后，在 **系统集成 → 菜单响应时间** 刷新统计。最近 128 次有效样本只保存在内存里。采集时间包含图标处理，传输时间是估算值，显示时间截至窗口可见。第三方扩展同步初始化时仍可能产生等待。
-- **兼容范围**　Arem 接入文件、文件夹、驱动器以及文件夹和桌面背景。任务栏菜单保留原有行为。菜单规则受 Nilesoft Shell 启发，使用独立的 TOML 格式，无法直接导入 NSS 脚本。
+- **兼容范围**　Arem 接入文件、文件夹、驱动器以及文件夹和桌面背景。任务栏空白处可单独启用。菜单规则受 Nilesoft Shell 启发，使用独立的 TOML 格式，无法直接导入 NSS 脚本。
 
 ## 开发与测试
 
@@ -110,7 +132,7 @@ cargo test --locked --workspace
 cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 ```
 
-有关真实环境的验收范围和已知限制，参见[第三阶段检查与 Nilesoft Shell 对照](docs/phase-3-review.md)和[第四阶段计划与验收](docs/phase-4-plan.md)。
+有关验收范围和已知限制，参见[第五阶段交互与兼容性记录](docs/phase-5-review.md)、[第四阶段计划与验收](docs/phase-4-plan.md)及[第三阶段与 Nilesoft Shell 的对照](docs/phase-3-review.md)。
 
 ## 许可证
 

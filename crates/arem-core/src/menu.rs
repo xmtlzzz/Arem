@@ -1,12 +1,15 @@
 //! Deterministic merging of configured actions and the menu supplied by Explorer.
 
+use std::cell::LazyCell;
 use std::collections::HashMap;
 
 use crate::config::{
     AremConfig, ItemAction, MenuItemRule, MenuPosition, NativeItemRule, NativeOperation,
     QuickActionTarget, RuleKind,
 };
-use crate::context::{MenuContext, MenuIconData, NativeMenuItem, strip_mnemonic};
+use crate::context::{
+    MenuContext, MenuIconData, NativeMenuItem, infer_verb, native_display_title, native_title_key,
+};
 use crate::eval::{expand_template, matches_condition};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -91,6 +94,7 @@ impl MenuEngine {
     ) -> ResolvedMenu {
         let fill = |text: &str| expand_template(text, ctx, clipboard);
         let quick_actions = if config.enabled && config.behavior.show_quick_actions {
+            let commands = LazyCell::new(|| QuickCommands::new(&ctx.native_items));
             config
                 .quick_actions
                 .iter()
@@ -104,12 +108,11 @@ impl MenuEngine {
                             }),
                             true,
                         ),
-                        QuickActionTarget::NativeVerb(verb) => {
-                            find_quick_native(&ctx.native_items, verb)
-                                .map_or((None, false), |(item, enabled)| {
-                                    (Some(native_origin(item)), enabled)
-                                })
-                        }
+                        QuickActionTarget::NativeVerb(verb) => commands
+                            .find(verb)
+                            .map_or((None, false), |(item, enabled)| {
+                                (Some(native_origin(item)), enabled)
+                            }),
                     };
                     ResolvedQuickAction {
                         id: quick.id.clone(),
@@ -314,6 +317,18 @@ fn resolve_native<'a>(
                 .as_deref()
                 .is_none_or(|path| parent_path_matches(path, parents))
         })
+        .map(|rule| {
+            // A fallback label must not also edit an unrelated sibling when
+            // the requested verb is already present at this level.
+            let supplied = rule.verb.as_deref().map(verb_name).is_some_and(|wanted| {
+                items.iter().any(|item| {
+                    !item.is_separator
+                        && explicit_verb(item)
+                            .is_some_and(|actual| wanted.eq_ignore_ascii_case(actual))
+                })
+            });
+            (rule, supplied)
+        })
         .collect();
     let mut resolved = Sections::default();
     let mut groups = HashMap::new();
@@ -322,13 +337,13 @@ fn resolve_native<'a>(
             resolved.middle.push(ResolvedEntry::Separator);
             continue;
         }
-        let base_title = display_title(item);
+        let base_title = item.display_title();
         let mut title = base_title.clone();
         let mut icon = None;
         let mut placement = NativePlacement::Section(MenuPosition::Middle);
-        for rule in level_rules
+        for (rule, _) in level_rules
             .iter()
-            .filter(|rule| native_matches(rule, item, &base_title))
+            .filter(|(rule, supplied)| native_matches(rule, item, &base_title, *supplied))
         {
             match &rule.operation {
                 NativeOperation::Hide => continue 'items,
@@ -362,7 +377,7 @@ fn resolve_native<'a>(
         // zero for dismissal and Arem cannot invoke a command with that ID.
         let deferred_index = (item.deferred && parents.is_empty()).then_some(index);
         let submenu = deferred_index.is_some() || !item.children.is_empty();
-        let enabled = parent_enabled && item.enabled && (submenu || item.command_id != 0);
+        let enabled = parent_enabled && item.enabled && (submenu || item.is_command());
         let entry = if !submenu {
             ResolvedEntry::Action(ResolvedAction {
                 id: format!("native:{}", item.command_id),
@@ -431,118 +446,139 @@ fn native_origin(item: &NativeMenuItem) -> ResolvedOrigin {
     }
 }
 
-fn display_title(item: &NativeMenuItem) -> String {
-    if item.title.is_empty() {
-        strip_mnemonic(item.raw_title.split('\t').next().unwrap_or_default())
-    } else {
-        item.title.split('\t').next().unwrap_or_default().to_owned()
-    }
+fn title_matches(wanted: &str, item: &NativeMenuItem, display: &str) -> bool {
+    let wanted = native_title_key(wanted);
+    // Studio accepts display text as well as a copied raw Explorer label.
+    !wanted.is_empty()
+        && (wanted == native_title_key(display)
+            || (wanted.contains('&') && wanted == native_title_key(&item.raw_title)))
 }
 
-fn title_key(title: &str) -> String {
-    let title = title
-        .split('\t')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .trim_end_matches(['.', '…']);
-    for (open, close) in [('(', ')'), ('（', '）')] {
-        if let Some((base, key)) = title
-            .strip_suffix(close)
-            .and_then(|title| title.rsplit_once(open))
-        {
-            let key = key.trim_start_matches('&');
-            if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() {
-                return base.trim_end().trim_end_matches(['.', '…']).to_lowercase();
-            }
-        }
-    }
-    title.to_lowercase()
+fn verb_name(verb: &str) -> &str {
+    verb.split('\t').next().unwrap_or_default().trim()
+}
+
+fn explicit_verb(item: &NativeMenuItem) -> Option<&str> {
+    item.verb
+        .as_deref()
+        .map(verb_name)
+        .filter(|v| !v.is_empty())
 }
 
 fn parent_path_matches(path: &[String], parents: &[&NativeMenuItem]) -> bool {
     path.len() == parents.len()
         && path.iter().zip(parents).all(|(segment, parent)| {
             let segment = segment.trim();
-            if let Some(verb) = segment.strip_prefix("verb:") {
-                let verb = verb.trim();
+            if let Some((prefix, verb)) = segment.split_once(':')
+                && prefix.eq_ignore_ascii_case("verb")
+            {
+                let verb = verb_name(verb);
                 !verb.is_empty()
-                    && parent
-                        .verb
-                        .as_deref()
-                        .is_some_and(|actual| verb.eq_ignore_ascii_case(actual.trim()))
+                    && explicit_verb(parent)
+                        .or_else(|| infer_verb(&parent.display_title()))
+                        .is_some_and(|actual| verb.eq_ignore_ascii_case(actual))
             } else {
-                !segment.is_empty() && title_key(segment) == title_key(&display_title(parent))
+                title_matches(segment, parent, &parent.display_title())
             }
         })
 }
 
-fn native_matches(rule: &NativeItemRule, item: &NativeMenuItem, base_title: &str) -> bool {
-    if let (Some(wanted), Some(actual)) = (&rule.verb, &item.verb)
-        && !actual.trim().is_empty()
+fn native_matches(
+    rule: &NativeItemRule,
+    item: &NativeMenuItem,
+    base_title: &str,
+    supplied: bool,
+) -> bool {
+    if let Some(wanted) = rule
+        .verb
+        .as_deref()
+        .map(verb_name)
+        .filter(|v| !v.is_empty())
     {
-        return wanted.trim().eq_ignore_ascii_case(actual.trim());
+        if let Some(actual) = explicit_verb(item) {
+            return wanted.eq_ignore_ascii_case(actual);
+        }
+        if supplied {
+            return false;
+        }
+        if infer_verb(base_title).is_some_and(|actual| wanted.eq_ignore_ascii_case(actual)) {
+            return true;
+        }
     }
     rule.title
         .as_deref()
-        .is_some_and(|title| title_key(title) == title_key(base_title))
+        .is_some_and(|title| title_matches(title, item, base_title))
 }
 
-fn find_quick_native<'a>(
+/// Build once per snapshot, including after a deferred branch is loaded.
+struct QuickCommands<'a> {
     items: &'a [NativeMenuItem],
-    verb: &str,
-) -> Option<(&'a NativeMenuItem, bool)> {
-    fn find<'a>(
-        items: &'a [NativeMenuItem],
-        parent_enabled: bool,
-        matches: &impl Fn(&NativeMenuItem) -> bool,
-    ) -> Option<(&'a NativeMenuItem, bool)> {
-        // A nested extension command should not shadow a standard command
-        // later in the same menu, even if that standard command is disabled.
-        if let Some(item) = items.iter().find(|item| {
-            !item.is_separator && item.command_id != 0 && item.children.is_empty() && matches(item)
-        }) {
-            return Some((item, parent_enabled && item.enabled));
-        }
-        items
-            .iter()
-            .filter(|item| !item.is_separator && !item.children.is_empty())
-            .find_map(|item| find(&item.children, parent_enabled && item.enabled, matches))
+    by_verb: HashMap<String, QuickMatch<'a>>,
+}
+
+struct QuickMatch<'a> {
+    // Prefer supplied verbs to title guesses, then root commands to extensions.
+    rank: (bool, bool),
+    unique: Option<(&'a NativeMenuItem, bool)>,
+}
+
+impl<'a> QuickCommands<'a> {
+    fn new(items: &'a [NativeMenuItem]) -> Self {
+        let mut commands = Self {
+            items,
+            by_verb: HashMap::new(),
+        };
+        commands.collect(items, true, true);
+        commands
     }
 
-    const ALIASES: &[&[&str]] = &[
-        &["cut", "剪切"],
-        &["copy", "复制", "複製"],
-        &["paste", "粘贴", "貼上"],
-        &["rename", "重命名", "重新命名", "更名"],
-        &["delete", "删除", "刪除"],
-        &["properties", "属性", "內容", "屬性"],
-    ];
-    let verb = verb.trim();
-    if verb.is_empty() {
-        return None;
+    fn collect(&mut self, items: &'a [NativeMenuItem], parent_enabled: bool, root: bool) {
+        for item in items.iter().filter(|item| !item.is_separator) {
+            let enabled = parent_enabled && item.enabled;
+            if !item.children.is_empty() {
+                self.collect(&item.children, enabled, false);
+                continue;
+            }
+            if !item.is_command() {
+                continue;
+            }
+            let explicit = explicit_verb(item);
+            let Some(verb) = explicit.or_else(|| infer_verb(&item.display_title())) else {
+                continue;
+            };
+            let rank = (explicit.is_some(), root);
+            let unique = Some((item, enabled));
+            self.by_verb
+                .entry(verb.to_ascii_lowercase())
+                .and_modify(|best| {
+                    // Never resolve a tie by order or enabled state. An
+                    // ambiguous verb also blocks all lower-ranked fallbacks.
+                    if rank > best.rank {
+                        *best = QuickMatch { rank, unique };
+                    } else if rank == best.rank {
+                        best.unique = None;
+                    }
+                })
+                .or_insert(QuickMatch { rank, unique });
+        }
     }
-    let key = verb.to_lowercase();
-    let aliases = ALIASES
-        .iter()
-        .find(|aliases| aliases.contains(&key.as_str()));
-    find(items, true, &|item| {
-        item.verb.as_deref().is_some_and(|actual| {
-            let actual = actual.trim();
-            actual.eq_ignore_ascii_case(&key)
-                || aliases.is_some_and(|names| actual.eq_ignore_ascii_case(names[0]))
-        })
-    })
-    .or_else(|| {
-        let aliases = aliases?;
-        find(items, true, &|item| {
-            item.verb
-                .as_deref()
-                .is_none_or(|verb| verb.trim().is_empty())
-                && (aliases.contains(&title_key(&display_title(item)).as_str())
-                    || aliases.contains(&title_key(&strip_mnemonic(&item.raw_title)).as_str()))
-        })
-    })
+
+    fn find(&self, verb: &str) -> Option<(&'a NativeMenuItem, bool)> {
+        let verb = verb_name(verb);
+        let best = self.by_verb.get(&verb.to_ascii_lowercase()).or_else(|| {
+            // Localized aliases apply only to the six standard shortcuts.
+            // Keep arbitrary extension verbs opaque.
+            let alias = infer_verb(&native_display_title(verb))?;
+            match alias {
+                "cut" | "copy" | "paste" | "rename" | "delete" | "properties" => {
+                    self.by_verb.get(alias)
+                }
+                _ => None,
+            }
+        })?;
+        best.unique
+            .filter(|(item, _)| NativeMenuItem::unique_command_id(self.items, item.command_id))
+    }
 }
 
 #[cfg(test)]
@@ -917,9 +953,165 @@ mod tests {
             native_items: vec![native(0, "Rename", Some("rename"))],
             ..Default::default()
         };
-        assert!(find_quick_native(&context.native_items, "rename").is_none());
+        assert!(
+            QuickCommands::new(&context.native_items)
+                .find("rename")
+                .is_none()
+        );
         let menu = MenuEngine::resolve(&AremConfig::default(), &context, None);
         assert!(!menu.filter_flat("Rename")[0].enabled);
+    }
+
+    #[test]
+    fn conflicting_commands_disable_only_the_ambiguous_shortcut() {
+        for verb in [Some("delete"), None] {
+            let ctx = MenuContext {
+                native_items: vec![
+                    native(1, "&Delete\tDel", verb),
+                    native(2, "删除(&D)", verb),
+                    native(3, "L&öschen", verb),
+                    native(4, "Copier", None),
+                ],
+                ..MenuContext::sample_file()
+            };
+            let menu = MenuEngine::resolve(&crate::default_nilesoft_config(), &ctx, None);
+            let delete = menu
+                .quick_actions
+                .iter()
+                .find(|q| q.id == "quick-delete")
+                .unwrap();
+            assert!(!delete.enabled);
+            assert_eq!(delete.origin, None);
+            let copy = menu
+                .quick_actions
+                .iter()
+                .find(|q| q.id == "quick-copy")
+                .unwrap();
+            assert_eq!(copy.origin, Some(native_origin(&ctx.native_items[3])));
+            let rows = menu.filter_flat("");
+            for original in &ctx.native_items {
+                assert!(
+                    rows.iter()
+                        .any(|r| r.enabled && r.origin == native_origin(original))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ambiguous_nested_verbs_do_not_fall_back_to_a_different_root_label() {
+        let branch = |id, enabled| NativeMenuItem {
+            enabled,
+            children: vec![native(id, "Duplicate", Some("COPY"))],
+            ..native(0, "Extension", None)
+        };
+        let mut items = vec![
+            native(1, "コピー(&C)", None),
+            branch(2, false),
+            branch(3, true),
+        ];
+        assert_eq!(QuickCommands::new(&items).find("copy"), None);
+        items.pop();
+        assert_eq!(
+            QuickCommands::new(&items).find("copy"),
+            Some((&items[1].children[0], false))
+        );
+        items.push(native(4, "Custom", Some("copy\tCtrl+C")));
+        assert_eq!(
+            QuickCommands::new(&items).find("复制(&C)\tCtrl+C"),
+            Some((&items[2], true))
+        );
+        items.push(native(4, "Another command", Some("other")));
+        assert_eq!(QuickCommands::new(&items).find("copy"), None);
+    }
+
+    #[test]
+    fn a_rule_uses_the_label_only_at_levels_missing_its_verb() {
+        let config = AremConfig {
+            native_rules: vec![NativeItemRule {
+                title: Some("Preview".into()),
+                ..native_rule("preview", NativeOperation::Hide)
+            }],
+            ..Default::default()
+        };
+        let ctx = MenuContext {
+            native_items: vec![
+                native(1, "&Preview", None),
+                native(2, "Vorschau", Some("PREVIEW\tAlt+P")),
+                NativeMenuItem {
+                    children: vec![native(3, "Preview", None)],
+                    ..native(0, "Tools", None)
+                },
+            ],
+            ..Default::default()
+        };
+        let rows = MenuEngine::resolve(&config, &ctx, None).filter_flat("");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "native:1");
+    }
+
+    #[test]
+    fn localized_verbs_and_raw_labels_match_rules_without_overriding_real_verbs() {
+        let rule = NativeItemRule {
+            parent_path: Some(vec!["VERB:openwith".into()]),
+            title: Some("Rename".into()),
+            ..native_rule("rename", NativeOperation::Hide)
+        };
+        let mut parent = NativeMenuItem {
+            children: vec![
+                native(11, "名前の変更（&M） …\tF2", None),
+                native(12, "Rena&me", Some("extension.rename")),
+                native(13, "R&&D", None),
+                native(14, "RD", None),
+            ],
+            ..native(0, "Ö&ffnen mit…", None)
+        };
+        assert!(parent_path_matches(
+            rule.parent_path.as_ref().unwrap(),
+            &[&parent]
+        ));
+        assert!(parent_path_matches(&["Ö&ffnen mit".into()], &[&parent]));
+        parent.verb = Some("extension.open".into());
+        assert!(!parent_path_matches(
+            rule.parent_path.as_ref().unwrap(),
+            &[&parent]
+        ));
+        parent.verb = None;
+        let config = AremConfig {
+            native_rules: vec![
+                rule,
+                NativeItemRule {
+                    verb: None,
+                    title: Some("R&D".into()),
+                    ..native_rule("literal", NativeOperation::Hide)
+                },
+            ],
+            ..AremConfig::default()
+        };
+        let ctx = MenuContext {
+            native_items: vec![parent],
+            ..Default::default()
+        };
+        let rows = MenuEngine::resolve(&config, &ctx, None).filter_flat("");
+        assert_eq!(
+            rows.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["native:12", "native:14"]
+        );
+    }
+
+    #[test]
+    fn known_shortcuts_and_invalid_ids_never_identify_a_command_by_themselves() {
+        let items = [
+            native(1, "Delete (1)\tDel", None),
+            native(2, "Delete permanently\tDel", None),
+            native(3, "D&&elete", None),
+            native(u32::MAX, "Delete", Some("delete")),
+            NativeMenuItem {
+                deferred: true,
+                ..native(4, "Delete", Some("delete"))
+            },
+        ];
+        assert_eq!(QuickCommands::new(&items).find("delete"), None);
     }
 
     #[test]
@@ -935,9 +1127,15 @@ mod tests {
             },
             native(3, "Paste", Some("paste-special")),
         ];
-        assert_eq!(find_quick_native(&items, "copy"), Some((&items[1], false)));
-        assert_eq!(find_quick_native(&items, "复制"), Some((&items[1], false)));
-        assert_eq!(find_quick_native(&items, "paste"), None);
+        assert_eq!(
+            QuickCommands::new(&items).find("copy"),
+            Some((&items[1], false))
+        );
+        assert_eq!(
+            QuickCommands::new(&items).find("复制"),
+            Some((&items[1], false))
+        );
+        assert_eq!(QuickCommands::new(&items).find("paste"), None);
     }
 
     #[test]

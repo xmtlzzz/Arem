@@ -13,17 +13,32 @@ pub struct MenuLayout {
     pub columns: Vec<Range<usize>>,
 }
 
+fn height(entry: &ResolvedEntry, row: f32) -> f32 {
+    if matches!(entry, ResolvedEntry::Separator) {
+        SEPARATOR
+    } else {
+        row
+    }
+}
+
 fn measure(entries: &[ResolvedEntry], row: f32) -> f32 {
-    entries
-        .iter()
-        .map(|item| {
-            if matches!(item, ResolvedEntry::Separator) {
-                SEPARATOR
-            } else {
-                row
-            }
-        })
-        .sum()
+    entries.iter().map(|item| height(item, row)).sum()
+}
+
+pub fn entry_enabled(entry: &ResolvedEntry) -> bool {
+    match entry {
+        ResolvedEntry::Action(action) => action.enabled,
+        ResolvedEntry::SubMenu(menu) => menu.enabled,
+        ResolvedEntry::Separator => false,
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Navigation {
+    Step(bool),
+    Edge(bool),
+    Page(bool),
+    Column(bool),
 }
 
 impl MenuLayout {
@@ -97,6 +112,85 @@ impl MenuLayout {
             .map_or(0, |r| r.start);
         measure(&entries[start..index], self.row)
     }
+
+    // GPUI snaps each explicit height to device pixels. Snap the running
+    // boundaries instead, so rounding errors cannot add up down a column.
+    pub fn row_heights<'a>(
+        &self,
+        entries: &'a [ResolvedEntry],
+        scale: f32,
+    ) -> impl Iterator<Item = f32> + use<'a> {
+        let row = self.row;
+        entries.iter().scan(0_f32, move |y, entry| {
+            let top = (*y * scale).round();
+            *y += height(entry, row);
+            Some(((*y * scale).round() - top) / scale)
+        })
+    }
+
+    pub fn navigate(
+        &self,
+        entries: &[ResolvedEntry],
+        current: Option<usize>,
+        key: Navigation,
+        viewport: f32,
+    ) -> Option<usize> {
+        let current = current.filter(|&i| entries.get(i).is_some_and(entry_enabled));
+        let first = || entries.iter().position(entry_enabled);
+        let last = || entries.iter().rposition(entry_enabled);
+        match key {
+            Navigation::Edge(false) => first(),
+            Navigation::Edge(true) => last(),
+            Navigation::Step(true) => (current.map_or(0, |i| i + 1)..entries.len())
+                .find(|&i| entry_enabled(&entries[i]))
+                .or_else(first),
+            Navigation::Step(false) => (0..current.unwrap_or(entries.len()))
+                .rfind(|&i| entry_enabled(&entries[i]))
+                .or_else(last),
+            Navigation::Column(right) => {
+                let from = current?;
+                let target = self.columns.get(usize::from(right))?.clone();
+                if target.contains(&from) {
+                    return None;
+                }
+                let y = self.item_y(entries, from);
+                let mut top = 0.;
+                target
+                    .filter_map(|i| {
+                        let distance = (y - top).abs();
+                        top += height(&entries[i], self.row);
+                        entry_enabled(&entries[i]).then_some((distance, i))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, i)| i)
+            }
+            Navigation::Page(down) => {
+                // Both columns fit on one page. No list scroll handle is mounted.
+                if !self.columns.is_empty() {
+                    return if down { last() } else { first() };
+                }
+                let Some(from) = current else {
+                    return if down { first() } else { last() };
+                };
+                // Leave one row of overlap. Disabled rows and separators still
+                // occupy space. Always advance at least one enabled command.
+                let mut distance = 0.;
+                let mut target = None;
+                let remaining = if down { entries.len() - from - 1 } else { from };
+                for delta in 1..=remaining {
+                    let i = if down { from + delta } else { from - delta };
+                    distance += height(&entries[i], self.row);
+                    if target.is_some() && distance + self.row > viewport {
+                        break;
+                    }
+                    if entry_enabled(&entries[i]) {
+                        target = Some(i);
+                    }
+                }
+                Some(target.unwrap_or(from))
+            }
+        }
+    }
 }
 
 fn split_at(entries: &[ResolvedEntry], row: f32, available: f32) -> Option<(usize, f32)> {
@@ -155,6 +249,100 @@ mod tests {
     fn fit(entries: &[ResolvedEntry], work: Option<(f32, f32)>) -> MenuLayout {
         MenuLayout::fit(entries, 260., 47., 108., 32., 14., work)
     }
+    fn disable(entries: &mut [ResolvedEntry], i: usize) {
+        let ResolvedEntry::SubMenu(menu) = &mut entries[i] else {
+            panic!()
+        };
+        menu.enabled = false;
+    }
+
+    #[test]
+    fn keyboard_navigation_skips_disabled_rows_and_clamps_pages() {
+        use Navigation::*;
+        let mut entries = rows(13);
+        for i in [0, 2, 3, 6, 7, 8, 10, 11] {
+            disable(&mut entries, i);
+        }
+        let layout = fit(&entries, None);
+        let go = |i, key| layout.navigate(&entries, i, key, 160.);
+        assert_eq!(layout.navigate(&[], None, Edge(false), 160.), None);
+        assert_eq!(go(None, Edge(false)), Some(1));
+        assert_eq!(go(Some(4), Edge(true)), Some(12));
+        assert_eq!(go(Some(1), Step(false)), Some(12));
+        assert_eq!(go(Some(12), Step(true)), Some(1));
+        assert_eq!(go(Some(1), Page(true)), Some(5));
+        assert_eq!(go(Some(9), Page(true)), Some(12));
+        assert_eq!(go(Some(4), Page(false)), Some(1));
+        assert_eq!(go(Some(9), Page(false)), Some(5));
+        assert_eq!(layout.navigate(&entries, Some(1), Page(true), 25.), Some(4));
+    }
+
+    #[test]
+    fn pages_use_compact_row_size_and_count_separators() {
+        let mut entries = rows(25);
+        entries.insert(3, ResolvedEntry::Separator);
+        let layout = fit(&entries, Some((1250., 710.)));
+        assert_eq!(layout.row, 26.);
+        let down = |viewport| layout.navigate(&entries, Some(0), Navigation::Page(true), viewport);
+        assert_eq!(down(26. * 5. + SEPARATOR - 1.), Some(4));
+        assert_eq!(down(26. * 5. + SEPARATOR), Some(5));
+    }
+
+    #[test]
+    fn columns_match_visible_heights_and_keep_linear_navigation() {
+        use Navigation::*;
+        let mut entries = rows(36);
+        entries.insert(2, ResolvedEntry::Separator);
+        entries.insert(4, ResolvedEntry::Separator);
+        entries.insert(19, ResolvedEntry::Separator);
+        disable(&mut entries, 21);
+        let layout = fit(&entries, Some((1250., 680.)));
+        assert_eq!(layout.columns, vec![0..19, 20..39]);
+        let go = |i, key| layout.navigate(&entries, Some(i), key, 0.);
+        assert_eq!(go(1, Column(true)), Some(20));
+        assert_eq!(go(5, Column(true)), Some(24));
+        assert_eq!(go(38, Column(false)), Some(18));
+        assert_eq!(go(20, Column(true)), None);
+        assert_eq!(go(0, Column(false)), None);
+        assert_eq!(go(18, Step(true)), Some(20));
+        assert_eq!(go(20, Step(false)), Some(18));
+        assert_eq!(go(5, Page(true)), Some(38));
+        assert_eq!(go(32, Page(false)), Some(0));
+        assert_eq!(layout.navigate(&entries, None, Page(true), 0.), Some(38));
+        assert_eq!(layout.navigate(&entries, None, Page(false), 0.), Some(0));
+        for i in 20..39 {
+            disable(&mut entries, i);
+        }
+        assert_eq!(layout.navigate(&entries, Some(1), Column(true), 0.), None);
+    }
+
+    #[test]
+    fn fractional_dpi_does_not_accumulate_row_or_separator_rounding() {
+        let mut entries = rows(47);
+        for i in (1..47).step_by(4) {
+            entries.insert(i, ResolvedEntry::Separator);
+        }
+        for scale in [1., 1.25, 1.5, 1.75, 2., 2.25] {
+            let work = (1920. / scale, 1080. / scale);
+            let layout = MenuLayout::fit(&entries, 260., 47., 108., 33., 14., Some(work));
+            assert!(layout.size.0 <= work.0 && layout.size.1 <= work.1);
+            let mut ranges = layout.columns.clone();
+            if ranges.is_empty() {
+                ranges.push(0..entries.len());
+            }
+            for range in ranges {
+                let mut device_y = 0.;
+                let heights = layout.row_heights(&entries[range.clone()], scale);
+                for (i, h) in range.zip(heights) {
+                    assert_eq!(device_y, (layout.item_y(&entries, i) * scale).round());
+                    device_y += (h * scale).round();
+                }
+                if !layout.columns.is_empty() {
+                    assert!(device_y <= (layout.size.1 - 47.) * scale);
+                }
+            }
+        }
+    }
     #[test]
     fn live_menu_can_grow_past_preview_and_compact_only_when_needed() {
         let entries = rows(25);
@@ -177,6 +365,30 @@ mod tests {
         assert_eq!(fit(&entries, Some((400., 660.))).size, (260., 660.));
         assert!(fit(&rows(120), Some((1250., 710.))).columns.is_empty());
     }
+    #[test]
+    fn extreme_lists_reach_both_edges_at_fractional_dpi() {
+        let entries = rows(300);
+        for scale in [1.25, 1.5, 1.75, 2.] {
+            let work = (1920. / scale, 1040. / scale);
+            let layout = fit(&entries, Some(work));
+            assert!(layout.columns.is_empty());
+            let viewport = layout.size.1 - 47.;
+            let limit = measure(&entries, layout.row) - viewport;
+            let mut offset = 0.;
+            for (y, end) in [(viewport - 14., limit), (14., 0.)] {
+                for _ in 0..=(limit / 8.).ceil() as usize {
+                    let Some(next) = edge_step(y, viewport, offset, limit) else {
+                        break;
+                    };
+                    assert!((next - offset).abs() <= 8.);
+                    offset = next;
+                }
+                assert_eq!(offset, end);
+                assert_eq!(edge_step(y, viewport, offset, limit), None);
+            }
+        }
+    }
+
     #[test]
     fn hover_scroll_stops_outside_edges_and_at_both_ends() {
         assert_eq!(edge_step(395., 400., 95., 100.), Some(100.));

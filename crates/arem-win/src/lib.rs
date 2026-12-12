@@ -15,6 +15,7 @@ pub mod dialog;
 pub mod icon;
 pub mod pipe;
 pub mod registry;
+pub mod taskbar;
 pub mod tray;
 pub mod window;
 

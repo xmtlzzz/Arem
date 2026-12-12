@@ -46,6 +46,8 @@ pub enum UiLocale {
 pub struct BehaviorConfig {
     pub locale: UiLocale,
     pub escape_key: EscapeKey,
+    #[serde(skip_serializing_if = "TaskbarMode::is_off")]
+    pub taskbar_menu: TaskbarMode,
     pub show_quick_actions: bool,
     pub show_native_items: bool,
     pub enable_search: bool,
@@ -62,12 +64,28 @@ impl Default for BehaviorConfig {
         Self {
             locale: UiLocale::ZhCn,
             escape_key: EscapeKey::Win,
+            taskbar_menu: TaskbarMode::Off,
             show_quick_actions: true,
             show_native_items: true,
             enable_search: true,
             excluded_processes: Vec::new(),
             excluded_window_classes: Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarMode {
+    #[default]
+    Off,
+    CtrlRightClick,
+    RightClick,
+}
+
+impl TaskbarMode {
+    fn is_off(&self) -> bool {
+        *self == Self::Off
     }
 }
 
@@ -304,6 +322,7 @@ pub enum TargetKind {
     Directory,
     Background,
     Desktop,
+    Taskbar,
     Drive,
     Multiple,
     #[default]

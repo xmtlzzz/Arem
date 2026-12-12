@@ -9,7 +9,9 @@ use arem_core::{
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
+use gpui_kit::component::input::{
+    Enter, Escape, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp,
+};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, Sizable};
@@ -18,7 +20,7 @@ use gpui_kit::*;
 
 use crate::i18n::Text;
 use crate::icon_cache::{self, menu_icon};
-use crate::menu_layout::{COLUMN_GAP, MenuLayout, SEPARATOR, edge_step};
+use crate::menu_layout::{COLUMN_GAP, MenuLayout, Navigation, edge_step, entry_enabled};
 use crate::settings::Settings;
 use crate::theme::{ParsedTheme, semantic_icon};
 
@@ -87,6 +89,7 @@ const QUICK_BAR_PADDING: f32 = 4.0;
 const QUICK_BAR_MARGIN: f32 = 3.0;
 const BREADCRUMB_HEIGHT: f32 = 20.0;
 const BREADCRUMB_MARGIN: f32 = 2.0;
+const SUBMENU_OPEN_DELAY: Duration = Duration::from_millis(150);
 const SUBMENU_COLLAPSE_DELAY: Duration = Duration::from_millis(110);
 
 fn panel_inset(preview: bool) -> f32 {
@@ -107,6 +110,13 @@ pub(crate) struct MenuModel {
 
 impl MenuModel {
     pub fn new(settings: &Settings, context: &MenuContext) -> Self {
+        let scoped;
+        let settings = if context.targets == [arem_core::TargetKind::Taskbar] {
+            scoped = crate::taskbar::for_taskbar(settings);
+            &scoped
+        } else {
+            settings
+        };
         fn collect_shortcuts(items: &[NativeMenuItem], out: &mut BTreeMap<u32, String>) {
             for item in items {
                 if let Some((_, shortcut)) = item.raw_title.split_once('\t') {
@@ -287,33 +297,42 @@ struct Cursor {
     index: usize,
 }
 
-#[derive(Clone, Copy)]
-enum Navigation {
-    Step(bool),
-    Edge(bool),
-    Page(bool, usize),
+struct SearchOrigin {
+    cursor: Option<Cursor>,
+    scroll: ScrollHandle,
 }
 
-fn navigate(enabled: &[usize], current: Option<usize>, key: Navigation) -> Option<usize> {
-    let last = enabled.len().checked_sub(1)?;
-    let position = current.and_then(|index| enabled.binary_search(&index).ok());
-    let next = match key {
-        Navigation::Edge(false) => 0,
-        Navigation::Edge(true) => last,
-        Navigation::Step(true) => position.map_or(0, |pos| (pos + 1) % enabled.len()),
-        Navigation::Step(false) => position.map_or(last, |pos| (pos + last) % enabled.len()),
-        Navigation::Page(true, rows) => {
-            position.map_or(0, |pos| pos.saturating_add(rows).min(last))
+impl SearchOrigin {
+    fn capture(cursor: Option<Cursor>, root: &mut ScrollHandle) -> Self {
+        // Filtering mounts a separate, single-column list. Never leave a
+        // pending scroll_to_item for that list on the original handle.
+        let scroll = std::mem::take(root);
+        root.set_offset(scroll.offset());
+        if let Some(cursor) = cursor {
+            root.scroll_to_item(cursor.index);
         }
-        Navigation::Page(false, rows) => position.map_or(last, |pos| pos.saturating_sub(rows)),
-    };
-    Some(enabled[next])
+        Self { cursor, scroll }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum CollapseTarget {
+enum HoverTarget {
+    Open(usize),
     Row(usize),
     QuickBar,
+}
+
+impl HoverTarget {
+    fn delay(self, current: Option<usize>) -> Option<Duration> {
+        match self {
+            Self::Open(i) => (current != Some(i)).then_some(SUBMENU_OPEN_DELAY),
+            Self::Row(_) | Self::QuickBar => current.map(|_| SUBMENU_COLLAPSE_DELAY),
+        }
+    }
+
+    fn cancels_fetch(self, waiting: Option<(usize, bool)>) -> bool {
+        matches!(self, Self::Open(index) if waiting == Some((index, false)))
+    }
 }
 
 pub(crate) struct ContextMenuSurface {
@@ -321,15 +340,16 @@ pub(crate) struct ContextMenuSurface {
     mode: SurfaceMode,
     focus: FocusHandle,
     search: Entity<InputState>,
-    search_open: bool,
+    search_origin: Option<SearchOrigin>,
     query: String,
     results: Vec<ResolvedEntry>,
     branch: Vec<usize>,
-    pending_collapse: Option<(CollapseTarget, Task<()>)>,
-    edge_scroll: Option<Task<()>>,
+    pending_hover: Option<(HoverTarget, Task<()>)>,
+    edge_scroll: Option<(bool, Task<()>)>,
     waiting: Option<(usize, bool)>,
     cursor: Option<Cursor>,
     root_scroll: ScrollHandle,
+    column_bounds: [ScrollHandle; 2],
     child_scroll: ScrollHandle,
     on_activation: Rc<ActivationHandler>,
     _search_subscription: Subscription,
@@ -351,9 +371,8 @@ impl ContextMenuSurface {
                     let value = search.read(cx).value().to_string();
                     this.set_query(value, cx);
                 }
-                InputEvent::Blur if this.query.is_empty() => {
-                    this.search_open = false;
-                    cx.notify();
+                InputEvent::Blur if this.query.is_empty() && this.branch.is_empty() => {
+                    this.finish_search(cx);
                 }
                 _ => {}
             });
@@ -362,15 +381,16 @@ impl ContextMenuSurface {
             mode,
             focus: cx.focus_handle(),
             search,
-            search_open: false,
+            search_origin: None,
             query: String::new(),
             results: Vec::new(),
             branch: Vec::new(),
-            pending_collapse: None,
+            pending_hover: None,
             edge_scroll: None,
             waiting: None,
             cursor: None,
             root_scroll: ScrollHandle::new(),
+            column_bounds: Default::default(),
             child_scroll: ScrollHandle::new(),
             on_activation: Rc::new(on_activation),
             _search_subscription: subscription,
@@ -387,14 +407,28 @@ impl ContextMenuSurface {
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.search_enabled() {
-            if !self.branch.is_empty() {
-                self.close_submenu(cx);
-                self.cursor = self.first_enabled(Pane::Root);
+            self.close_submenu(cx);
+            self.edge_scroll = None;
+            if self.search_origin.is_none() {
+                self.search_origin =
+                    Some(SearchOrigin::capture(self.cursor, &mut self.root_scroll));
             }
-            self.search_open = true;
             self.search.read(cx).focus_handle(cx).focus(window, cx);
             cx.notify();
         }
+    }
+
+    fn finish_search(&mut self, cx: &mut Context<Self>) {
+        let Some(origin) = self.search_origin.take() else {
+            return;
+        };
+        self.edge_scroll = None;
+        self.pending_hover = None;
+        self.query.clear();
+        self.results.clear();
+        self.root_scroll = origin.scroll;
+        self.cursor = origin.cursor;
+        cx.notify();
     }
 
     pub fn replace_model(
@@ -415,12 +449,16 @@ impl ContextMenuSurface {
         }
         self.model = Rc::new(model);
         if reset || !self.model.menu.search_enabled {
-            self.search_open = false;
+            self.search_origin = None;
             self.search
                 .update(cx, |search, cx| search.set_value("", window, cx));
             self.query.clear();
         }
         if reset_navigation {
+            if let Some(origin) = &mut self.search_origin {
+                origin.cursor = None;
+                origin.scroll = ScrollHandle::new();
+            }
             self.set_query(self.query.clone(), cx);
         }
         cx.notify();
@@ -434,11 +472,12 @@ impl ContextMenuSurface {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.pending_collapse = None;
+        self.pending_hover = None;
         self.edge_scroll = None;
         self.waiting = None;
         self.branch.clear();
-        self.child_scroll.set_offset(point(px(0.), px(0.)));
+        self.column_bounds = Default::default();
+        self.child_scroll = ScrollHandle::new();
         self.mode = mode;
         self.on_activation = Rc::new(on_activation);
         self.replace_model(model, true, window, cx);
@@ -455,10 +494,11 @@ impl ContextMenuSurface {
     ) -> (f32, f32) {
         self.model = request.model;
         self.edge_scroll = None;
+        self.pending_hover = None;
         self.mode = SurfaceMode::Submenu(on_submenu);
         self.branch = vec![request.index];
         self.on_activation = Rc::new(on_activation);
-        self.child_scroll.set_offset(point(px(0.), px(0.)));
+        self.child_scroll = ScrollHandle::new();
         self.cursor = if request.focus {
             self.first_enabled(Pane::Child)
         } else {
@@ -489,32 +529,48 @@ impl ContextMenuSurface {
             }
             self.fetch_branches(&indices, cx);
         }
-        self.results = if self.filtering() {
-            self.model
-                .menu
-                .filter_flat(&self.query)
-                .into_iter()
-                .map(ResolvedEntry::Action)
-                .collect()
-        } else {
-            Vec::new()
-        };
         self.close_submenu(cx);
-        self.root_scroll.set_offset(point(px(0.), px(0.)));
-        self.cursor = self
-            .filtering()
-            .then(|| self.first_enabled(Pane::Root))
-            .flatten();
+        self.root_scroll = ScrollHandle::new();
+        self.cursor = None;
+        self.results.clear();
+        if self.filtering() {
+            self.refresh_results();
+        }
         cx.notify();
+    }
+
+    fn refresh_results(&mut self) {
+        // A deferred branch can insert results above the keyboard selection.
+        // Keep the same command selected when it is still present.
+        let results = self.model.menu.filter_flat(&self.query);
+        let selected = self.cursor.and_then(|cursor| {
+            let ResolvedEntry::Action(previous) = self.results.get(cursor.index)? else {
+                return None;
+            };
+            results.iter().position(|item| {
+                item.enabled && item.id == previous.id && item.origin == previous.origin
+            })
+        });
+        self.results = results.into_iter().map(ResolvedEntry::Action).collect();
+        self.cursor = selected
+            .map(|index| Cursor {
+                pane: Pane::Root,
+                index,
+            })
+            .or_else(|| self.first_enabled(Pane::Root));
+        if let Some(cursor) = self.cursor {
+            self.root_scroll.scroll_to_item(cursor.index);
+        }
     }
 
     fn set_branch(&mut self, branch: Vec<usize>, cx: &mut Context<Self>) {
         self.waiting = None;
+        self.pending_hover = None;
         if matches!(self.mode, SurfaceMode::Submenu(_)) {
             self.edge_scroll = None;
         }
         self.branch = branch;
-        self.child_scroll.set_offset(point(px(0.), px(0.)));
+        self.child_scroll = ScrollHandle::new();
         if let SurfaceMode::Submenu(on_submenu) = &self.mode {
             on_submenu(SubmenuEvent::Resize(self.submenu_size()), cx);
         }
@@ -522,7 +578,7 @@ impl ContextMenuSurface {
     }
 
     pub fn close_submenu(&mut self, cx: &mut Context<Self>) {
-        self.pending_collapse = None;
+        self.pending_hover = None;
         let Some(&index) = self.branch.first() else {
             return;
         };
@@ -604,25 +660,46 @@ impl ContextMenuSurface {
         }
     }
 
-    fn move_cursor(&mut self, key: Navigation, cx: &mut Context<Self>) {
-        self.pending_collapse = None;
+    fn pane_layout(&self, pane: Pane) -> MenuLayout {
+        match pane {
+            Pane::Root => {
+                let mut layout = self.model.root_layout(self.model.work_size);
+                if self.search_origin.is_some() || self.filtering() {
+                    layout.columns.clear();
+                }
+                layout
+            }
+            Pane::Child => self.submenu_layout(),
+        }
+    }
+
+    fn cancel_pointer_navigation(&mut self) {
+        self.pending_hover = None;
+        self.edge_scroll = None;
+    }
+
+    fn move_cursor(&mut self, key: Navigation, cx: &mut Context<Self>) -> bool {
+        self.cancel_pointer_navigation();
         let pane = self
             .cursor
             .map_or_else(|| self.visible_pane(), |cursor| cursor.pane);
-        let enabled: Vec<_> = self
-            .entries(pane)
-            .iter()
-            .enumerate()
-            .filter_map(|(index, entry)| entry_enabled(entry).then_some(index))
-            .collect();
-        let Some(index) = navigate(&enabled, self.cursor.map(|cursor| cursor.index), key) else {
-            return;
+        let layout = self.pane_layout(pane);
+        let Some(index) = layout.navigate(
+            self.entries(pane),
+            self.cursor.map(|cursor| cursor.index),
+            key,
+            self.scroll(pane).bounds().size.height.as_f32(),
+        ) else {
+            return false;
         };
         self.cursor = Some(Cursor { pane, index });
-        self.scroll(pane).scroll_to_item(index);
+        if layout.columns.is_empty() {
+            self.scroll(pane).scroll_to_item(index);
+        }
         if pane == Pane::Root && self.branch.first() != Some(&index) {
             self.close_submenu(cx);
         }
+        true
     }
 
     fn scroll(&self, pane: Pane) -> &ScrollHandle {
@@ -632,40 +709,50 @@ impl ContextMenuSurface {
         }
     }
 
-    fn next_edge_offset(&self, pane: Pane, window: &Window) -> Option<f32> {
+    fn next_edge_offset(&self, pane: Pane, window: &Window) -> Option<(bool, f32)> {
         let scroll = self.scroll(pane);
         let bounds = scroll.bounds();
         let point = window.mouse_position();
         if !window.is_window_hovered() || !bounds.contains(&point) {
             return None;
         }
-        edge_step(
+        let offset = -scroll.offset().y.as_f32();
+        let next = edge_step(
             (point.y - bounds.top()).as_f32(),
             bounds.size.height.as_f32(),
-            -scroll.offset().y.as_f32(),
+            offset,
             scroll.max_offset().y.as_f32(),
-        )
+        )?;
+        Some((next > offset, next))
     }
 
     fn begin_edge_scroll(&mut self, pane: Pane, window: &Window, cx: &Context<Self>) {
-        if self.next_edge_offset(pane, window).is_none() {
+        let Some((down, _)) = self.next_edge_offset(pane, window) else {
             self.edge_scroll = None;
             return;
-        }
-        if self.edge_scroll.is_some() {
+        };
+        if self
+            .edge_scroll
+            .as_ref()
+            .is_some_and(|(active, _)| *active == down)
+        {
             return;
         }
         let executor = cx.background_executor().clone();
-        self.edge_scroll = Some(cx.spawn_in(window, async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             executor.timer(Duration::from_millis(190)).await;
             loop {
                 let keep_scrolling = cx
                     .update(|window, cx| {
                         this.update(cx, |this, cx| {
-                            let Some(offset) = this.next_edge_offset(pane, window) else {
+                            let Some((_, offset)) = this
+                                .next_edge_offset(pane, window)
+                                .filter(|(direction, _)| *direction == down)
+                            else {
                                 this.edge_scroll = None;
                                 return false;
                             };
+                            this.pending_hover = None;
                             if pane == Pane::Root && !this.branch.is_empty() {
                                 this.close_submenu(cx);
                             }
@@ -682,7 +769,8 @@ impl ContextMenuSurface {
                 }
                 executor.timer(Duration::from_millis(28)).await;
             }
-        }));
+        });
+        self.edge_scroll = Some((down, task));
     }
 
     fn fetch_branches(&self, indices: &[usize], cx: &Context<Self>) -> bool {
@@ -720,7 +808,7 @@ impl ContextMenuSurface {
                     model.branches = Some(source);
                     this.model = Rc::new(model);
                     if this.filtering() {
-                        this.set_query(this.query.clone(), cx);
+                        this.refresh_results();
                     } else if let Some((index, focus)) = this.waiting.take() {
                         this.branch.clear();
                         this.enter_submenu(
@@ -751,7 +839,7 @@ impl ContextMenuSurface {
         if cursor.pane == Pane::Root && self.model.branches.is_some() {
             crate::branches::collect(menu, &mut indices);
         }
-        self.pending_collapse = None;
+        self.pending_hover = None;
         if cursor.pane == Pane::Root {
             let changed = self.branch.first() != Some(&cursor.index);
             if changed {
@@ -789,14 +877,21 @@ impl ContextMenuSurface {
     }
 
     fn trigger_row_y(&self, index: usize) -> f32 {
-        let layout = self.model.root_layout(self.model.work_size);
+        let layout = self.pane_layout(Pane::Root);
         let item_y = || {
             PANEL_INSET
                 + self.model.quick_bar_height()
                 + layout.item_y(&self.model.menu.entries, index)
         };
-        if !layout.columns.is_empty() {
-            return item_y();
+        if let Some(column) = layout
+            .columns
+            .iter()
+            .position(|range| range.contains(&index))
+        {
+            let local_index = index - layout.columns[column].start;
+            return self.column_bounds[column]
+                .bounds_for_item(local_index)
+                .map_or_else(item_y, |row| row.top().as_f32());
         }
         self.root_scroll
             .bounds_for_item(index)
@@ -808,49 +903,76 @@ impl ContextMenuSurface {
             })
     }
 
-    fn hover_collapse(
+    fn hover_target(
         &mut self,
-        target: CollapseTarget,
+        target: HoverTarget,
         hovered: bool,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) {
         if !hovered {
+            // The native fetch may outlive this hover. Keep its cache update,
+            // but don't let a late reply open an abandoned branch or cancel
+            // the next row's timer. Explicit click and key requests survive.
+            if target.cancels_fetch(self.waiting) {
+                self.waiting = None;
+                self.branch.clear();
+                cx.notify();
+            }
             if self
-                .pending_collapse
+                .pending_hover
                 .as_ref()
                 .is_some_and(|(pending, _)| *pending == target)
             {
-                self.pending_collapse = None;
+                self.pending_hover = None;
             }
             return;
         }
-        if self.branch.is_empty() {
+        self.pending_hover = None;
+        let Some(delay) = target.delay(self.branch.first().copied()) else {
             return;
-        }
-        let timer = cx.background_executor().timer(SUBMENU_COLLAPSE_DELAY);
+        };
+        let timer = cx.background_executor().timer(delay);
         let task = cx.spawn_in(window, async move |this, cx| {
             timer.await;
             let _ = cx.update(|window, cx| {
                 let _ = this.update(cx, |this, cx| {
                     if !this
-                        .pending_collapse
+                        .pending_hover
                         .as_ref()
                         .is_some_and(|(pending, _)| *pending == target)
                     {
                         return;
                     }
-                    this.pending_collapse = None;
-                    if window.is_window_hovered() {
-                        this.close_submenu(cx);
+                    this.pending_hover = None;
+                    if !window.is_window_hovered() {
+                        return;
+                    }
+                    match target {
+                        HoverTarget::Open(index) => {
+                            if this.edge_scroll.is_none()
+                                || this.next_edge_offset(Pane::Root, window).is_none()
+                            {
+                                this.enter_submenu(
+                                    Cursor {
+                                        pane: Pane::Root,
+                                        index,
+                                    },
+                                    false,
+                                    cx,
+                                );
+                            }
+                        }
+                        HoverTarget::Row(_) | HoverTarget::QuickBar => this.close_submenu(cx),
                     }
                 });
             });
         });
-        self.pending_collapse = Some((target, task));
+        self.pending_hover = Some((target, task));
     }
 
     fn back(&mut self, cx: &mut Context<Self>) {
+        self.cancel_pointer_navigation();
         let mut branch = self.branch.clone();
         if let Some(index) = branch.pop() {
             let pane = if branch.is_empty() {
@@ -865,11 +987,14 @@ impl ContextMenuSurface {
                 Pane::Child
             };
             self.cursor = Some(Cursor { pane, index });
-            self.scroll(pane).scroll_to_item(index);
+            if self.pane_layout(pane).columns.is_empty() {
+                self.scroll(pane).scroll_to_item(index);
+            }
         }
     }
 
     fn activate(&mut self, cursor: Cursor, window: &mut Window, cx: &mut Context<Self>) {
+        self.cancel_pointer_navigation();
         match self.entries(cursor.pane).get(cursor.index) {
             Some(ResolvedEntry::Action(action)) if action.enabled => {
                 (self.on_activation)(
@@ -898,11 +1023,10 @@ impl ContextMenuSurface {
             cx.notify();
             return;
         }
-        if self.search_open {
-            self.search_open = false;
+        if self.search_origin.is_some() {
             self.search
                 .update(cx, |search, cx| search.set_value("", window, cx));
-            self.set_query(String::new(), cx);
+            self.finish_search(cx);
             self.focus(window, cx);
             cx.notify();
             return;
@@ -918,26 +1042,36 @@ impl ContextMenuSurface {
             .or_else(|| self.first_enabled(self.visible_pane()));
         match key.key.as_str() {
             "escape" => self.dismiss(window, cx),
-            "up" | "down" => self.move_cursor(Navigation::Step(key.key == "down"), cx),
+            "up" | "down" => {
+                self.move_cursor(Navigation::Step(key.key == "down"), cx);
+            }
             "home" | "end" if !input_focused => {
                 self.move_cursor(Navigation::Edge(key.key == "end"), cx);
             }
-            "pageup" | "pagedown" if !input_focused => {
-                let pane = cursor.map_or_else(|| self.visible_pane(), |cursor| cursor.pane);
-                let rows = (self.scroll(pane).bounds().size.height.as_f32()
-                    / self.model.theme.item_height)
-                    .floor() as usize;
-                self.move_cursor(
-                    Navigation::Page(key.key == "pagedown", rows.saturating_sub(1).max(1)),
-                    cx,
-                );
+            "pageup" | "pagedown" => {
+                self.move_cursor(Navigation::Page(key.key == "pagedown"), cx);
             }
             "right" if !input_focused => {
-                if let Some(cursor) = cursor {
+                self.cancel_pointer_navigation();
+                if let Some(cursor) = cursor
+                    && matches!(
+                        self.entries(cursor.pane).get(cursor.index),
+                        Some(ResolvedEntry::SubMenu(_))
+                    )
+                {
                     self.enter_submenu(cursor, true, cx);
+                } else {
+                    self.move_cursor(Navigation::Column(true), cx);
                 }
             }
-            "left" if !input_focused && !self.branch.is_empty() => self.back(cx),
+            "left" if !input_focused => {
+                if !self.move_cursor(Navigation::Column(false), cx) {
+                    if self.branch.is_empty() {
+                        return;
+                    }
+                    self.back(cx);
+                }
+            }
             "enter" if input_focused || self.focus.is_focused(window) => {
                 self.activate_current(window, cx)
             }
@@ -958,10 +1092,10 @@ impl ContextMenuSurface {
                 };
                 let mut query = self.query.clone();
                 query.push_str(typed);
+                self.focus_search(window, cx);
                 self.search
                     .update(cx, |search, cx| search.set_value(query.clone(), window, cx));
                 self.set_query(query, cx);
-                self.focus_search(window, cx);
             }
             _ => return,
         }
@@ -982,7 +1116,7 @@ impl ContextMenuSurface {
             .border_b_1()
             .border_color(theme.border)
             .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
-                this.hover_collapse(CollapseTarget::QuickBar, *hovered, window, cx);
+                this.hover_target(HoverTarget::QuickBar, *hovered, window, cx);
             }));
         for (row, actions) in self.model.menu.quick_actions.chunks(6).enumerate() {
             let mut controls = div().flex().items_center().gap(px(QUICK_ACTION_GAP));
@@ -1091,13 +1225,7 @@ impl ContextMenuSurface {
         } else {
             "menu-child-list"
         };
-        let mut layout = match pane {
-            Pane::Root => self.model.root_layout(self.model.work_size),
-            Pane::Child => self.submenu_layout(),
-        };
-        if pane == Pane::Root && (self.search_open || self.filtering()) {
-            layout.columns.clear();
-        }
+        let layout = self.pane_layout(pane);
         let mut list = div()
             .id(pane_id)
             .flex_1()
@@ -1106,12 +1234,27 @@ impl ContextMenuSurface {
             .track_scroll(self.scroll(pane));
         if layout.columns.is_empty() {
             if !preview {
-                list = list.on_mouse_move(cx.listener(move |this, _, window, cx| {
-                    this.begin_edge_scroll(pane, window, cx);
-                }));
+                list = list
+                    .on_mouse_move(cx.listener(move |this, _, window, cx| {
+                        this.begin_edge_scroll(pane, window, cx);
+                    }))
+                    .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                        if !hovered {
+                            this.edge_scroll = None;
+                        }
+                    }));
             }
-            for (index, entry) in entries.iter().enumerate() {
-                list = list.child(self.row(entry, Cursor { pane, index }, layout.row, window, cx));
+            for (index, height) in layout
+                .row_heights(entries, window.scale_factor())
+                .enumerate()
+            {
+                list = list.child(self.row(
+                    &entries[index],
+                    Cursor { pane, index },
+                    height,
+                    window,
+                    cx,
+                ));
             }
         }
         if entries.is_empty() {
@@ -1154,7 +1297,8 @@ impl ContextMenuSurface {
             if !self.model.menu.quick_actions.is_empty() && !self.filtering() {
                 panel = panel.child(self.quick_bar(window, cx));
             }
-            if self.model.menu.search_enabled && (self.search_open || self.filtering()) {
+            if self.model.menu.search_enabled && (self.search_origin.is_some() || self.filtering())
+            {
                 panel = panel.child(
                     div().mb_1().child(
                         Input::new(&self.search)
@@ -1173,16 +1317,20 @@ impl ContextMenuSurface {
             .flex_1()
             .min_h_0()
             .gap(px((COLUMN_GAP - 1.) / 2.));
-        for range in layout.columns {
+        for (column_index, range) in layout.columns.iter().enumerate() {
             if range.start != 0 {
                 columns = columns.child(div().w(px(1.)).bg(theme.border));
             }
-            let mut column = div().flex_1().min_w_0();
-            for index in range {
+            let mut column = div().id(("menu-column", column_index)).flex_1().min_w_0();
+            if pane == Pane::Root {
+                column = column.track_scroll(&self.column_bounds[column_index]);
+            }
+            let heights = layout.row_heights(&entries[range.clone()], window.scale_factor());
+            for (index, height) in range.clone().zip(heights) {
                 column = column.child(self.row(
                     &entries[index],
                     Cursor { pane, index },
-                    layout.row,
+                    height,
                     window,
                     cx,
                 ));
@@ -1204,7 +1352,7 @@ impl ContextMenuSurface {
         let (title, icon, image, enabled, checked, submenu, custom, subtitle) = match entry {
             ResolvedEntry::Separator => {
                 return div()
-                    .h(px(SEPARATOR))
+                    .h(px(row_height))
                     .flex()
                     .items_center()
                     .px_2()
@@ -1340,13 +1488,12 @@ impl ContextMenuSurface {
         }
         row = row.on_hover(cx.listener(move |this, hovered: &bool, window, cx| {
             if cursor.pane == Pane::Root {
-                if submenu && enabled {
-                    if *hovered {
-                        this.enter_submenu(cursor, false, cx);
-                    }
+                let target = if submenu && enabled {
+                    HoverTarget::Open(cursor.index)
                 } else {
-                    this.hover_collapse(CollapseTarget::Row(cursor.index), *hovered, window, cx);
-                }
+                    HoverTarget::Row(cursor.index)
+                };
+                this.hover_target(target, *hovered, window, cx);
             }
             if *hovered && enabled {
                 this.cursor = Some(cursor);
@@ -1363,6 +1510,7 @@ impl ContextMenuSurface {
                     if submenu
                         && cursor.pane == Pane::Root
                         && this.branch.first() == Some(&cursor.index)
+                        && this.waiting.is_none()
                     {
                         this.close_submenu(cx);
                     } else {
@@ -1372,14 +1520,6 @@ impl ContextMenuSurface {
                 }));
         }
         row.into_any_element()
-    }
-}
-
-fn entry_enabled(entry: &ResolvedEntry) -> bool {
-    match entry {
-        ResolvedEntry::Action(action) => action.enabled,
-        ResolvedEntry::SubMenu(menu) => menu.enabled,
-        ResolvedEntry::Separator => false,
     }
 }
 
@@ -1403,6 +1543,16 @@ impl Render for ContextMenuSurface {
                 cx.stop_propagation();
                 cx.notify();
             }))
+            .capture_action(cx.listener(|this, _: &MovePageUp, _, cx| {
+                this.move_cursor(Navigation::Page(false), cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
+            .capture_action(cx.listener(|this, _: &MovePageDown, _, cx| {
+                this.move_cursor(Navigation::Page(true), cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .capture_action(cx.listener(|this, _: &Enter, window, cx| {
                 this.activate_current(window, cx);
                 cx.stop_propagation();
@@ -1422,18 +1572,47 @@ impl Render for ContextMenuSurface {
 
 #[cfg(test)]
 mod tests {
-    use super::{Navigation::*, navigate};
+    use super::{
+        Cursor, Duration, HoverTarget, Pane, SUBMENU_COLLAPSE_DELAY, SUBMENU_OPEN_DELAY,
+        ScrollHandle, SearchOrigin, point, px,
+    };
 
     #[test]
-    fn keyboard_navigation_skips_disabled_rows_and_clamps_pages() {
-        let enabled = [1, 4, 5, 9, 12];
-        assert_eq!(navigate(&[], None, Edge(false)), None);
-        assert_eq!(navigate(&enabled, None, Edge(false)), Some(1));
-        assert_eq!(navigate(&enabled, Some(4), Edge(true)), Some(12));
-        assert_eq!(navigate(&enabled, Some(1), Step(false)), Some(12));
-        assert_eq!(navigate(&enabled, Some(12), Step(true)), Some(1));
-        assert_eq!(navigate(&enabled, Some(1), Page(true, 2)), Some(5));
-        assert_eq!(navigate(&enabled, Some(9), Page(true, 5)), Some(12));
-        assert_eq!(navigate(&enabled, Some(4), Page(false, 4)), Some(1));
+    fn search_preserves_the_original_scroll_and_selection() {
+        let mut list = ScrollHandle::new();
+        list.set_offset(point(px(0.), px(-326.5)));
+        let cursor = Some(Cursor {
+            pane: Pane::Root,
+            index: 23,
+        });
+        let origin = SearchOrigin::capture(cursor, &mut list);
+        assert_eq!(list.offset().y, px(-326.5));
+        list.set_offset(point(px(0.), px(-42.)));
+        assert_eq!(origin.scroll.offset().y, px(-326.5));
+        assert_eq!(origin.cursor, cursor);
+    }
+
+    #[test]
+    fn leaving_a_loading_submenu_only_cancels_its_hover_request() {
+        use HoverTarget::*;
+        let waiting = Some((7, false));
+        assert!(Open(7).cancels_fetch(waiting));
+        assert!(!Open(9).cancels_fetch(waiting));
+        assert!(!Open(7).cancels_fetch(Some((7, true))));
+        assert!(!Open(7).cancels_fetch(None));
+        assert!(!Row(7).cancels_fetch(waiting));
+        assert!(!QuickBar.cancels_fetch(waiting));
+    }
+
+    #[test]
+    fn hover_only_schedules_changes_and_keeps_existing_branch_during_switch() {
+        use HoverTarget::*;
+        assert_eq!(Open(4).delay(None), Some(Duration::from_millis(150)));
+        assert_eq!(Open(4).delay(Some(4)), None);
+        assert_eq!(Open(5).delay(Some(4)), Some(SUBMENU_OPEN_DELAY));
+        for target in [Row(3), QuickBar] {
+            assert_eq!(target.delay(None), None);
+            assert_eq!(target.delay(Some(4)), Some(SUBMENU_COLLAPSE_DELAY));
+        }
     }
 }

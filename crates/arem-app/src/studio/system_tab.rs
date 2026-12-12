@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use arem_core::{BuiltinCommand, EscapeKey, PIPE_NAME, default_config_path};
+use arem_core::{BuiltinCommand, EscapeKey, PIPE_NAME, TaskbarMode, default_config_path};
 use arem_win::{ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSID};
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
 
@@ -272,6 +272,22 @@ impl StudioView {
                 cx,
             ));
         }
+        let taskbar = card(t(Text::TaskbarBlank), cx)
+            .child(choices(
+                "taskbar-mode",
+                &[
+                    (TaskbarMode::Off, t(Text::TaskbarOff)),
+                    (TaskbarMode::CtrlRightClick, t(Text::CtrlRightClick)),
+                    (TaskbarMode::RightClick, t(Text::RightClick)),
+                ],
+                data.draft.core.behavior.taskbar_menu,
+                |studio, mode, _, cx| {
+                    studio.edit(cx, |settings| settings.core.behavior.taskbar_menu = mode);
+                },
+                cx,
+            ))
+            .child(note(t(Text::TaskbarHint), cx))
+            .child(note(t(Text::TaskbarRules), cx));
         let keys = [
             (EscapeKey::Win, "Win"),
             (EscapeKey::CtrlShift, "Ctrl+Shift"),
@@ -386,6 +402,7 @@ impl StudioView {
             .gap_4()
             .child(integration)
             .child(controls)
+            .child(taskbar)
             .child(escape_keys)
             .child(self.menu_diagnostics(window, cx))
             .child(config)

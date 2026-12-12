@@ -78,15 +78,17 @@ pub(crate) enum PreviewContext {
     Background,
     Multiple,
     ShiftFile,
+    Taskbar,
 }
 
 impl PreviewContext {
-    const OPTIONS: [(Self, Text); 5] = [
+    const OPTIONS: [(Self, Text); 6] = [
         (Self::File, Text::File),
         (Self::Folder, Text::Folder),
         (Self::Background, Text::Background),
         (Self::Multiple, Text::Multiple),
         (Self::ShiftFile, Text::ShiftFile),
+        (Self::Taskbar, Text::Taskbar),
     ];
 }
 
@@ -97,6 +99,7 @@ pub(crate) fn sample_context(kind: PreviewContext, locale: UiLocale) -> MenuCont
         PreviewContext::Background => MenuContext::sample_background_for(locale),
         PreviewContext::Multiple => MenuContext::sample_multi_select_for(locale),
         PreviewContext::ShiftFile => MenuContext::sample_shift_file_for(locale),
+        PreviewContext::Taskbar => return crate::taskbar::context(),
     };
     if kind != PreviewContext::Background {
         let sample = |id, title: &str| NativeMenuItem {
@@ -651,6 +654,9 @@ impl StudioView {
         let (menu_width, menu_height) = self.preview.read(cx).preferred_size();
         let context = sample_context(self.preview_context, locale);
         let description = match context.paths.as_slice() {
+            [] if self.preview_context == PreviewContext::Taskbar => {
+                Text::TaskbarBlank.get(locale).into()
+            }
             [path] => path.clone(),
             [] => context.directory.unwrap_or_default(),
             paths => i18n::selected_count(locale, paths.len()),
@@ -1069,6 +1075,7 @@ fn target_chips(
         (TargetKind::Directory, Text::Folder),
         (TargetKind::Background, Text::Background),
         (TargetKind::Desktop, Text::Desktop),
+        (TargetKind::Taskbar, Text::Taskbar),
         (TargetKind::Drive, Text::Drive),
         (TargetKind::Multiple, Text::Multiple),
     ];

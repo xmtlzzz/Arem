@@ -8,8 +8,14 @@ use crate::config::{MatchCondition, SelectionMode, TargetKind};
 use crate::context::MenuContext;
 use crate::exec::quote_windows_argument;
 
+mod paths;
+pub use paths::{common_directory, drive_root, unc_root};
+pub(crate) use paths::{file_name, path_directory, selected_directory};
+use paths::{locations, selected_root};
+
 /// Expands each variable once. Unknown variables are left intact for editing in the studio.
 /// `@sel.paths` is a Windows-quoted argument list, and `@sel.paths_lines` uses newlines.
+/// `@sel.root` uses the first selection's drive or share root, or the background folder's.
 pub fn expand_template(template: &str, ctx: &MenuContext, clipboard: Option<&str>) -> String {
     let mut output = String::with_capacity(template.len());
     let mut rest = template;
@@ -36,6 +42,7 @@ pub fn expand_template(template: &str, ctx: &MenuContext, clipboard: Option<&str
             "sel.paths_lines" => output.push_str(&ctx.paths.join("\n")),
             "sel.posix" => output.push_str(&selected_path(ctx).replace('\\', "/")),
             "sel.dir" => output.push_str(selected_directory(ctx)),
+            "sel.root" => output.push_str(selected_root(ctx)),
             "sel.name" => output.push_str(file_name(selected_path(ctx))),
             "sel.stem" => output.push_str(
                 Path::new(file_name(selected_path(ctx)))
@@ -68,33 +75,6 @@ fn identifier_len(text: &str) -> usize {
 
 fn selected_path(ctx: &MenuContext) -> &str {
     ctx.paths.first().map_or("", String::as_str)
-}
-
-pub(crate) fn selected_directory(ctx: &MenuContext) -> &str {
-    ctx.directory
-        .as_deref()
-        .or_else(|| path_parent(selected_path(ctx)))
-        .unwrap_or_default()
-}
-
-pub(crate) fn path_parent(path: &str) -> Option<&str> {
-    let path = path.trim_end_matches(['\\', '/']);
-    let split = path.rfind(['\\', '/'])?;
-    let root = split == 0 || (split == 2 && path.as_bytes()[1] == b':');
-    Some(&path[..split + usize::from(root)])
-}
-
-pub(crate) fn file_name(path: &str) -> &str {
-    let name = path
-        .trim_end_matches(['\\', '/'])
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or_default();
-    if name.len() == 2 && name.ends_with(':') {
-        ""
-    } else {
-        name
-    }
 }
 
 fn extension(path: &str) -> &str {
@@ -156,6 +136,8 @@ impl EvalError {
 
 /// Returns a boolean, with `!`, comparison, `&&`, and `||` in descending precedence.
 /// Both sides of a logical operator are validated. String comparisons are case-sensitive.
+/// sel.is_unc requires all selected paths to be UNC, while sel.has_unc accepts any.
+/// Both test the current folder on background clicks and never resolve mapped drives.
 pub fn eval_where(expr: &str, ctx: &MenuContext) -> Result<bool, EvalError> {
     let mut lexer = Lexer {
         input: expr,
@@ -396,11 +378,15 @@ impl<'a> Parser<'a, '_> {
             "sel.name" => Value::Text(file_name(path).into()),
             "sel.path" => Value::Text(path.into()),
             "sel.dir" => Value::Text(selected_directory(ctx).into()),
+            "sel.root" => Value::Text(selected_root(ctx).into()),
+            "sel.is_unc" => Value::Bool(locations(ctx).all(|path| unc_root(path).is_some())),
+            "sel.has_unc" => Value::Bool(locations(ctx).any(|path| unc_root(path).is_some())),
             "sel.count" => Value::Integer(ctx.paths.len() as i64),
             "sel.is_file" => Value::Bool(has_target(ctx, TargetKind::File)),
             "sel.is_dir" => Value::Bool(has_target(ctx, TargetKind::Directory)),
             "sel.is_back" => Value::Bool(has_target(ctx, TargetKind::Background)),
             "sel.is_desktop" => Value::Bool(has_target(ctx, TargetKind::Desktop)),
+            "sel.is_taskbar" => Value::Bool(has_target(ctx, TargetKind::Taskbar)),
             "sel.is_drive" => Value::Bool(has_target(ctx, TargetKind::Drive)),
             "sel.is_multi" => Value::Bool(has_target(ctx, TargetKind::Multiple)),
             "key.shift" => Value::Bool(ctx.shift_down),
@@ -513,6 +499,106 @@ mod tests {
             expand_template("@sel.dir|@sel.stem|@sel.ext", &ctx, None),
             r"C:\|.gitignore|"
         );
+    }
+
+    #[test]
+    fn root_and_directory_do_not_traverse_above_drives_or_shares() {
+        for (path, root, dir) in [
+            (r"C:\", r"C:\", r"C:\"),
+            ("D:/file.txt", "D:/", "D:/"),
+            (r"\\?\C:\x", r"\\?\C:\", r"\\?\C:\"),
+            (r"\\主机\共享", r"\\主机\共享", r"\\主机\共享"),
+            (r"\\主机\共享\", r"\\主机\共享", r"\\主机\共享"),
+            (r"\\主机\共享\file", r"\\主机\共享", r"\\主机\共享"),
+            ("//host/share/sub/dir/", "//host/share", "//host/share/sub"),
+            (r"\\?\UNC\srv\a b\", r"\\?\UNC\srv\a b", r"\\?\UNC\srv\a b"),
+            (
+                r"\\?\unc\s\共享\子\项",
+                r"\\?\unc\s\共享",
+                r"\\?\unc\s\共享\子",
+            ),
+            (r"\\server", "", ""),
+            (r"\\?\UNC\server", "", ""),
+            ("relative", "", ""),
+        ] {
+            let ctx = MenuContext {
+                paths: vec![path.into()],
+                ..MenuContext::default()
+            };
+            assert_eq!(
+                expand_template("@sel.root|@sel.dir", &ctx, None),
+                format!("{root}|{dir}"),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn unc_filters_distinguish_background_mixed_and_entirely_unc_selections() {
+        let mut ctx = MenuContext {
+            targets: vec![TargetKind::Background],
+            directory: Some(r"\\server\Team Files\src".into()),
+            ..MenuContext::default()
+        };
+        assert_eq!(
+            eval_where(
+                "sel.is_unc && sel.has_unc && sel.is_back && sel.count == 0",
+                &ctx
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            expand_template("@sel.path|@sel.root|@sel.dir", &ctx, None),
+            r"|\\server\Team Files|\\server\Team Files\src"
+        );
+        ctx.targets = vec![TargetKind::File];
+        ctx.paths = vec![
+            r"\\server\Team Files\a.txt".into(),
+            r"\\?\UNC\host\shared\b.txt".into(),
+        ];
+        ctx.directory = None;
+        let condition = MatchCondition {
+            selection: SelectionMode::Multiple,
+            extensions: vec!["txt".into()],
+            where_expr: Some(
+                r"sel.is_unc && sel.has_unc && sel.root == '\\\\server\\Team Files'".into(),
+            ),
+            ..MatchCondition::default()
+        };
+        assert!(matches_condition(&condition, &ctx));
+        assert_eq!(selected_directory(&ctx), "");
+        ctx.paths[1] = r"Z:\b.txt".into();
+        assert!(!matches_condition(&condition, &ctx));
+        for _ in 0..2 {
+            assert_eq!(eval_where("!sel.is_unc && sel.has_unc", &ctx), Ok(true));
+            ctx.paths.reverse();
+        }
+        ctx.paths.remove(0);
+        ctx.directory = Some(r"\\host\search".into());
+        assert_eq!(eval_where("!sel.is_unc && !sel.has_unc", &ctx), Ok(true));
+        assert_eq!(
+            eval_where("sel.is_unc || sel.has_unc", &MenuContext::default()),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn unc_requires_a_server_and_share_and_excludes_local_device_paths() {
+        for path in [
+            r"\local",
+            r"\\server",
+            r"\\server\",
+            r"\\server\\name",
+            r"\\.\pipe\name",
+            r"\\?\C:\dir",
+            r"\\?\Volume{abcd}\",
+            r"\\?\UNC\server",
+            r"\\?\中文\dir",
+            "https://host/share",
+            "Z:/share",
+        ] {
+            assert_eq!(unc_root(path), None, "{path}");
+        }
     }
 
     #[test]

@@ -47,6 +47,12 @@ The preview uses a sample file and leaves the Shell extension unregistered on a 
 
 **Remove integration.** Before moving or deleting the DLL, select **Unregister Hook**, restart Explorer when safe, then quit Arem from the tray. Registration affects the current user only. Arem restores the previous classic menu setting only when it enabled classic mode, has a valid backup, and the value is unchanged.
 
+## Optional taskbar menu
+
+Open **System Integration → Empty taskbar space**, select **Ctrl + right-click** or **Right-click**, and save. The default is **Off**. Pause briefly over a blank part of the Windows 11 taskbar before clicking. Hold **Ctrl + Shift** to use the original menu. Buttons and the notification area are excluded. Arem passes through clicks when it cannot verify the hit, including on some auto-hidden taskbars.
+
+The resident application handles this menu independently of the Explorer DLL. Add a top-level custom command with the **Taskbar** target and select the taskbar preview in Studio. Ordinary file rules and file quick actions stay out of this menu. Pause or quit Arem to disable it.
+
 ## Example rules
 
 Studio writes settings to `%APPDATA%\Arem\config.toml`. Save pending edits before editing the file and use **Reload Settings** afterward. Review any shared configuration before loading it because rules can launch programs and run scripts.
@@ -70,11 +76,13 @@ operation = { type = "hide" }
 
 Use a unique `id` for every rule. Remove the corresponding empty `items = []` or `native_rules = []` declaration before adding the first entry. Omit `parent_path` to match at any depth or set it to `[]` to target the root menu. See the [built-in presets](crates/arem-core/src/presets.rs) for more examples.
 
+Use `sel.is_unc` to require all selected paths to be UNC, or `sel.has_unc` for any UNC path. On a folder background these check the current folder. The `@sel.root` template returns the drive or share root of the first path or current folder. Mapped drives use drive-letter semantics.
+
 ## Architecture and scope
 
 [arem-hook](crates/arem-hook) reads the native menu in Explorer. [arem-app](crates/arem-app) runs the GPUI menu and Studio in a separate process. [arem-core](crates/arem-core) resolves rules and command arguments. [arem-win](crates/arem-win) provides named pipes, registry access, icons, and window positioning.
 
-Native submenus load on demand by default. Older components and certain custom quick actions require a full menu capture. Arem supports files, directories, drives, and folder and desktop backgrounds. Taskbar menus remain unchanged. The rule design takes inspiration from Nilesoft Shell. Arem uses its own TOML format and cannot import NSS scripts directly.
+Native submenus load on demand by default. Older components and certain custom quick actions require a full menu capture. Arem supports files, directories, drives, folder and desktop backgrounds, and optional empty taskbar space. The rule design takes inspiration from Nilesoft Shell. Arem uses its own TOML format and cannot import NSS scripts directly.
 
 ```powershell
 cargo fmt --all --check

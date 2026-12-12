@@ -93,7 +93,7 @@ impl Metric {
         let theme = &mut settings.core.theme;
         let appearance = &mut settings.appearance;
         match self {
-            Self::Opacity => appearance.opacity = Some(value),
+            Self::Opacity => appearance.opacity = Some((value * 100.).round() / 100.),
             Self::Radius => {
                 appearance.corner_radius = Some(value);
                 theme.rounded_corners = value > 0.;

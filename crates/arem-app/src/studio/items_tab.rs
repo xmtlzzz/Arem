@@ -199,15 +199,17 @@ enum TargetScope {
     Files,
     Folders,
     Background,
+    Taskbar,
     Custom,
 }
 
 impl TargetScope {
-    const OPTIONS: [(Self, Text); 5] = [
+    const OPTIONS: [(Self, Text); 6] = [
         (Self::All, Text::AllTargets),
         (Self::Files, Text::OnlyFiles),
         (Self::Folders, Text::OnlyFolders),
         (Self::Background, Text::Background),
+        (Self::Taskbar, Text::Taskbar),
         (Self::Custom, Text::Custom),
     ];
 
@@ -217,6 +219,7 @@ impl TargetScope {
             [TargetKind::File] => Self::Files,
             [TargetKind::Directory] => Self::Folders,
             [TargetKind::Background] => Self::Background,
+            [TargetKind::Taskbar] => Self::Taskbar,
             _ => Self::Custom,
         }
     }
@@ -227,6 +230,7 @@ impl TargetScope {
             Self::Files => vec![TargetKind::File],
             Self::Folders => vec![TargetKind::Directory],
             Self::Background => vec![TargetKind::Background],
+            Self::Taskbar => vec![TargetKind::Taskbar],
             Self::Custom => return None,
         })
     }

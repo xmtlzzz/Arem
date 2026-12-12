@@ -10,6 +10,7 @@ mod notepad;
 mod popup;
 mod settings;
 mod studio;
+mod taskbar;
 mod theme;
 
 use std::future::poll_fn;
@@ -96,6 +97,8 @@ struct AppState {
     stopping: Arc<AtomicBool>,
     pipe: Option<PipeServer>,
     tray: Option<TrayHandle>,
+    taskbar: Option<arem_win::taskbar::TaskbarListener>,
+    bridge: Option<UiSender>,
     _dispatch: Option<Task<()>>,
     studio: Option<AnyWindowHandle>,
     opening_studio: bool,
@@ -116,6 +119,8 @@ impl AppState {
             stopping: Arc::new(AtomicBool::new(false)),
             pipe: None,
             tray: None,
+            taskbar: None,
+            bridge: None,
             _dispatch: None,
             studio: None,
             opening_studio: false,
@@ -123,17 +128,30 @@ impl AppState {
         }
     }
 
-    fn publish_policy(&self) {
+    fn publish_policy(&mut self) {
         self.publish_enablement();
         if let Some(tray) = &self.tray {
             tray.set_locale(self.applied.core.behavior.locale);
         }
     }
 
-    fn publish_enablement(&self) {
+    fn publish_enablement(&mut self) {
         *self.policy.lock().unwrap_or_else(PoisonError::into_inner) = self.runtime_policy();
         if let Some(tray) = &self.tray {
             tray.set_enabled(self.runtime_enabled);
+        }
+        self.taskbar = None;
+        let behavior = &self.applied.core.behavior;
+        if self.runtime_enabled
+            && behavior.taskbar_menu != arem_core::TaskbarMode::Off
+            && let Some(bridge) = self.bridge.clone()
+        {
+            match arem_win::taskbar::TaskbarListener::start(behavior.clone(), move |context| {
+                bridge.send(UiEvent::Taskbar(context, Instant::now()));
+            }) {
+                Ok(service) => self.taskbar = Some(service),
+                Err(error) => tracing::warn!(%error, "Could not start taskbar menu"),
+            }
         }
     }
 
@@ -258,6 +276,7 @@ enum UiEvent {
     OpenStudio,
     Reload(mpsc::SyncSender<IpcResponse>),
     Show(MenuContext, PopupReply),
+    Taskbar(MenuContext, Instant),
     Tray(TrayEvent),
 }
 
@@ -296,6 +315,7 @@ fn start_services(
         waker: waker.clone(),
     };
     let pipe_bridge = bridge.clone();
+    state.update(cx, |data, _| data.bridge = Some(bridge.clone()));
     let policy = state.read(cx).policy.clone();
     let stopping = state.read(cx).stopping.clone();
     let pipe = listener.and_then(|listener| {
@@ -475,6 +495,17 @@ fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool 
                 popup::open_live(state, &settings, context, reply, cx);
             }
         }
+        UiEvent::Taskbar(context, at) => {
+            let current = state.read(cx);
+            if current.taskbar.is_some()
+                && at.elapsed() < Duration::from_millis(500)
+                && current.runtime_policy().fallback(&context).is_none()
+            {
+                let mut settings = current.applied.clone();
+                settings.core.enabled = true;
+                popup::open_taskbar(state, &settings, context, cx);
+            }
+        }
         UiEvent::Tray(TrayEvent::PreviewMenu) => sample_popup(state, cx),
         UiEvent::Tray(TrayEvent::ToggleEnabled) => state.update(cx, |state, cx| {
             state.set_enabled(!state.runtime_enabled, cx)
@@ -504,6 +535,7 @@ fn count_native_icons(items: &[arem_core::NativeMenuItem]) -> (usize, usize) {
 
 fn stop_services(state: &Entity<AppState>, cx: &mut App) {
     state.read(cx).stopping.store(true, Ordering::Release);
+    state.update(cx, |data, _| data.taskbar = None);
     popup::shutdown(state, cx);
 }
 

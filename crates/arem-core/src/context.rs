@@ -178,11 +178,161 @@ pub fn strip_mnemonic(raw: &str) -> String {
     result
 }
 
+/// Decode Win32 mnemonic escapes only on the raw label. A display title
+/// already has literal ampersands (e.g. "R&D") and must not be decoded twice.
+pub fn native_display_title(raw: &str) -> String {
+    strip_mnemonic(label(raw))
+}
+
+fn label(title: &str) -> &str {
+    title.split(['\t', '\x08']).next().unwrap_or_default()
+}
+
+impl NativeMenuItem {
+    pub fn is_command(&self) -> bool {
+        !self.is_separator
+            && !self.deferred
+            && self.children.is_empty()
+            && !matches!(self.command_id, 0 | u32::MAX)
+    }
+
+    /// The reply carries only a numeric ID, so inspect the whole captured
+    /// tree, including disabled rows and branches hidden by display rules.
+    pub fn unique_command_id(items: &[Self], id: u32) -> bool {
+        fn count(items: &[NativeMenuItem], id: u32) -> usize {
+            items
+                .iter()
+                .map(|item| {
+                    usize::from(item.command_id == id && item.is_command())
+                        + count(&item.children, id)
+                })
+                .sum()
+        }
+        count(items, id) == 1
+    }
+
+    pub fn display_title(&self) -> String {
+        if self.title.is_empty() {
+            native_display_title(&self.raw_title)
+        } else {
+            label(&self.title).to_owned()
+        }
+    }
+}
+
+/// For matching only. Keep the original text for display and HMENU validation.
+pub fn native_title_key(title: &str) -> String {
+    fn trim_suffix(text: &str) -> &str {
+        text.trim_end().trim_end_matches(['.', '…']).trim_end()
+    }
+    let title = trim_suffix(label(title).trim_start());
+    for (open, close) in [('(', ')'), ('（', '）')] {
+        if let Some((base, key)) = title.strip_suffix(close).and_then(|s| s.rsplit_once(open))
+            && matches!(key.trim().strip_prefix('&').unwrap_or(key.trim()).as_bytes(), [key] if key.is_ascii_alphabetic())
+        {
+            return trim_suffix(base).to_lowercase();
+        }
+    }
+    title.to_lowercase()
+}
+
+/// HMENU provides a label, not a canonical shell verb. Use exact localized
+/// names only and never infer a command from its shortcut or a substring.
+pub fn infer_verb(display_title: &str) -> Option<&'static str> {
+    Some(match native_title_key(display_title).as_str() {
+        "cut" | "剪切" | "剪下" | "切り取り" | "잘라내기" | "ausschneiden" | "couper"
+        | "cortar" | "recortar" | "taglia" | "вырезать" => "cut",
+        "copy"
+        | "复制"
+        | "複製"
+        | "コピー"
+        | "복사"
+        | "kopieren"
+        | "copier"
+        | "copiar"
+        | "copia"
+        | "копировать" => "copy",
+        "paste" | "粘贴" | "黏贴" | "貼上" | "黏貼" | "貼り付け" | "붙여넣기" | "einfügen"
+        | "coller" | "pegar" | "colar" | "incolla" | "вставить" => "paste",
+        "rename"
+        | "重命名"
+        | "重新命名"
+        | "更名"
+        | "名前の変更"
+        | "이름 바꾸기"
+        | "umbenennen"
+        | "renommer"
+        | "cambiar nombre"
+        | "renomear"
+        | "rinomina"
+        | "переименовать" => "rename",
+        "delete" | "删除" | "刪除" | "削除" | "삭제" | "löschen" | "supprimer" | "eliminar"
+        | "excluir" | "elimina" | "удалить" => "delete",
+        "properties" | "属性" | "屬性" | "內容" | "プロパティ" | "속성" | "eigenschaften"
+        | "propriétés" | "propiedades" | "propriedades" | "proprietà" | "свойства" => {
+            "properties"
+        }
+        "open" | "開く" | "열기" | "öffnen" | "ouvrir" | "abrir" | "apri" | "открыть" | "打开"
+        | "打開" | "開啟" => "open",
+        "send to" | "送る" | "보내기" | "senden an" | "envoyer vers" | "enviar a"
+        | "enviar para" | "invia a" | "отправить" | "发送到" | "發送到" | "傳送到" => {
+            "sendto"
+        }
+        "new" | "新建" | "新增" => "new",
+        "open with"
+        | "プログラムから開く"
+        | "연결 프로그램"
+        | "öffnen mit"
+        | "ouvrir avec"
+        | "abrir con"
+        | "abrir com"
+        | "apri con"
+        | "открыть с помощью"
+        | "打开方式"
+        | "打開方式"
+        | "開啟方式" => "openwith",
+        "open in terminal"
+        | "在终端中打开"
+        | "在終端機中開啟"
+        | "ターミナルで開く"
+        | "터미널에서 열기"
+        | "in terminal öffnen"
+        | "ouvrir dans le terminal"
+        | "abrir en terminal"
+        | "abrir no terminal"
+        | "apri nel terminale"
+        | "открыть в терминале" => "OpenInTerminal",
+        "open file location" | "打开文件所在的位置" | "打开文件位置" | "開啟檔案位置" => {
+            "openlocation"
+        }
+        "run as administrator" | "以管理员身份运行" | "以系統管理員身分執行" => {
+            "runas"
+        }
+        "copy as path" | "复制文件地址" | "复制为路径" | "複製為路徑" => {
+            "copyaspath"
+        }
+        "pin to quick access" | "固定到快速访问" | "釘選到快速存取" | "添加到收藏夹" => {
+            "pintohome"
+        }
+        "create shortcut" | "创建快捷方式" | "建立捷徑" => "link",
+        "restore previous versions" | "还原以前的版本" | "還原舊版" => "restore",
+        "give access to" | "授予访问权限" | "授與存取權" | "授與存取權限" => {
+            "share"
+        }
+        "troubleshoot compatibility" | "兼容性疑难解答" | "相容性疑難排解" => {
+            "wrench"
+        }
+        "refresh" | "刷新" | "重新整理" => "refresh",
+        "view" | "查看" | "檢視" => "eye",
+        _ => return None,
+    })
+}
+
 // Illustrative command IDs are independent of the IDs Explorer assigns on a live menu.
 fn item(command_id: u32, raw_title: &str, verb: Option<&str>) -> NativeMenuItem {
     NativeMenuItem {
         command_id,
-        title: strip_mnemonic(raw_title.split('\t').next().unwrap_or_default()),
+        title: native_display_title(raw_title),
         raw_title: raw_title.into(),
         verb: verb.map(str::to_owned),
         ..NativeMenuItem::default()

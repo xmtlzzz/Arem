@@ -7,7 +7,7 @@ use thiserror::Error;
 
 use crate::config::{BuiltinCommand, ItemAction, ShellKind};
 use crate::context::MenuContext;
-use crate::eval::{expand_template, file_name, path_parent, selected_directory};
+use crate::eval::{expand_template, file_name, path_directory, selected_directory};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandPlan {
@@ -105,7 +105,7 @@ pub fn build_command_plan(
                     .map(|path| {
                         plan(&MenuContext {
                             paths: vec![path.clone()],
-                            directory: path_parent(path)
+                            directory: path_directory(path)
                                 .map(str::to_owned)
                                 .or_else(|| ctx.directory.clone()),
                             ..MenuContext::default()
@@ -445,6 +445,74 @@ mod tests {
             launched[1].args,
             ["--reuse-window", &ctx.paths[1], "--count=1"]
         );
+    }
+
+    #[test]
+    fn background_launch_has_a_location_but_no_selection_arguments() {
+        let mut ctx = MenuContext::sample_background();
+        ctx.directory = Some(r"\\host\Team Files\项目 A".into());
+        let launch = ItemAction::Launch {
+            program: "tool.exe".into(),
+            args: vec!["@sel.paths".into(), "@sel.root".into(), "@sel.count".into()],
+            working_dir: Some("@sel.dir".into()),
+            admin: false,
+            hidden: false,
+            for_each: true,
+        };
+        let plans = build_command_plan(&launch, &ctx, None).unwrap();
+        assert_eq!(plans.len(), 1);
+        assert_eq!(plans[0].working_dir, ctx.directory);
+        assert_eq!(plans[0].args, [r"\\host\Team Files", "0"]);
+    }
+
+    #[test]
+    fn root_arguments_round_trip_and_each_launch_uses_its_own_directory() {
+        let ctx = MenuContext {
+            paths: vec![
+                r"\\host\Team Files\".into(),
+                r"D:\".into(),
+                r"\\?\UNC\主机\共享\子目录\项 1".into(),
+            ],
+            ..MenuContext::default()
+        };
+        let launch = |for_each| ItemAction::Launch {
+            program: "tool.exe".into(),
+            args: vec!["@sel.paths".into(), "--root=@sel.root".into()],
+            working_dir: Some("@sel.dir".into()),
+            admin: false,
+            hidden: false,
+            for_each,
+        };
+        let plans = build_command_plan(&launch(false), &ctx, None).unwrap();
+        assert_eq!(plans[0].working_dir, None);
+        assert_eq!(plans[0].args[..3], ctx.paths);
+        assert_eq!(
+            split_args_line(&plans[0].windows_parameters()),
+            plans[0].args
+        );
+
+        let ctx = MenuContext {
+            directory: Some(r"C:\search".into()),
+            ..ctx
+        };
+        let plans = build_command_plan(&launch(true), &ctx, None).unwrap();
+        assert_eq!(plans.len(), 3);
+        for (index, (root, dir)) in [
+            (r"\\host\Team Files", r"\\host\Team Files"),
+            (r"D:\", r"D:\"),
+            (r"\\?\UNC\主机\共享", r"\\?\UNC\主机\共享\子目录"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let plan = &plans[index];
+            assert_eq!(plan.working_dir.as_deref(), Some(dir));
+            assert_eq!(
+                plan.args,
+                [ctx.paths[index].clone(), format!("--root={root}")]
+            );
+            assert_eq!(split_args_line(&plan.windows_parameters()), plan.args);
+        }
     }
 
     #[test]

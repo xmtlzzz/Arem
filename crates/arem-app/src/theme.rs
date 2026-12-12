@@ -68,9 +68,24 @@ impl ParsedTheme {
     }
 
     pub fn fill(self) -> Hsla {
+        // A 1% slider step can produce 0.99999994 at its upper endpoint.
+        // Match the 8-bit framebuffer, including any alpha in the theme color.
+        let alpha = self.surface.a * self.opacity;
         Hsla {
-            a: self.surface.a * self.opacity,
+            a: if alpha >= 1.0 - 0.5 / 255.0 {
+                1.0
+            } else {
+                alpha
+            },
             ..self.surface
+        }
+    }
+
+    pub fn popup_backdrop(self) -> BackdropStyle {
+        if self.fill().a == 1.0 {
+            BackdropStyle::Solid
+        } else {
+            self.backdrop
         }
     }
 
@@ -184,6 +199,38 @@ mod tests {
         assert_eq!(parsed.backdrop, BackdropStyle::Acrylic);
         assert_eq!(parsed.opacity, 0.58);
         assert_eq!(parsed.fill().a, 0.58);
+        assert_eq!(parsed.popup_backdrop(), BackdropStyle::Acrylic);
+    }
+
+    #[test]
+    fn opaque_slider_endpoint_skips_native_material_but_respects_rgba() {
+        let mut theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        for material in [
+            BackdropStyle::Acrylic,
+            BackdropStyle::Mica,
+            BackdropStyle::Transparent,
+        ] {
+            theme.backdrop = material;
+            theme.background = "#202020".into();
+            let appearance = Appearance {
+                opacity: Some(0.999_999_94),
+                ..Default::default()
+            };
+            let opaque = ParsedTheme::new(&theme, &appearance);
+            assert_eq!(opaque.fill().a, 1.0);
+            assert_eq!(opaque.popup_backdrop(), BackdropStyle::Solid);
+            assert_eq!(opaque.backdrop, material);
+            let almost = ParsedTheme {
+                opacity: 0.99,
+                ..opaque
+            };
+            assert_eq!(almost.popup_backdrop(), material);
+            theme.background = "#20202080".into();
+            assert_eq!(
+                ParsedTheme::new(&theme, &appearance).popup_backdrop(),
+                material
+            );
+        }
     }
 
     #[test]

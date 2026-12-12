@@ -1,6 +1,10 @@
 //! Some ExplorerCommand handlers publish a disabled placeholder before
 //! Explorer's native menu loop completes state evaluation. Never invoke that ID.
-use arem_core::{ItemAction, MenuContext, ResolvedEntry, ResolvedMenu, ResolvedOrigin, TargetKind};
+use arem_core::context::native_title_key;
+use arem_core::{
+    ItemAction, MenuContext, NativeMenuItem, ResolvedEntry, ResolvedMenu, ResolvedOrigin,
+    TargetKind,
+};
 use std::path::Path;
 use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
 use windows::core::{PCWSTR, w};
@@ -33,13 +37,40 @@ fn app_path() -> Option<String> {
     .then(|| value.to_owned())
 }
 
-fn edit_label(title: &str) -> bool {
-    let normalized = title
-        .split_whitespace()
-        .collect::<String>()
-        .to_ascii_lowercase();
+fn edit_label(item: &NativeMenuItem) -> bool {
+    // Localized command labels from NppShell. A name containing just the
+    // product name could be a different action, e.g. extension settings.
+    let title = native_title_key(&item.display_title());
+    if !title.contains("notepad++") {
+        return false;
+    }
     matches!(
-        normalized.as_str(),
+        title.as_str(),
+        "edit dengan notepad++"
+            | "editar com o notepad++"
+            | "editar con notepad++"
+            | "editează cu notepad++"
+            | "editovat pomocí notepad++"
+            | "edytuj w notepad++"
+            | "mit notepad++ bearbeiten"
+            | "modifica con notepad++"
+            | "mudificà cù notepad++"
+            | "notepad++ में एडिट करें"
+            | "notepad++ பயன்படுத்தி தொகுக்க"
+            | "notepad++ で編集"
+            | "notepad++로 편집"
+            | "rediger i notepad++"
+            | "rediger med notepad++"
+            | "redigera med notepad++"
+            | "sửa bằng notepad++"
+            | "uredi s notepad++"
+            | "éditer avec notepad++"
+            | "επεξεργασία στο notepad++"
+            | "редагувати в notepad++"
+            | "редактиране с notepad++"
+            | "редактировать в notepad++"
+    ) || matches!(
+        title.split_whitespace().collect::<String>().as_str(),
         "editwithnotepad++"
             | "以notepad++编辑"
             | "用notepad++编辑"
@@ -72,11 +103,19 @@ fn resolve_with(
     let mut candidates = context
         .native_items
         .iter()
-        .filter(|item| !item.is_separator && item.children.is_empty() && edit_label(&item.title));
+        .filter(|item| !item.is_separator && item.children.is_empty() && edit_label(item));
     let Some(item) = candidates.next() else {
         return;
     };
-    if item.enabled || item.command_id == 0 || candidates.next().is_some() {
+    if item.enabled
+        || !item.is_command()
+        || candidates.next().is_some()
+        || item
+            .verb
+            .as_deref()
+            .is_some_and(|verb| !verb.trim().is_empty())
+        || !NativeMenuItem::unique_command_id(&context.native_items, item.command_id)
+    {
         return;
     }
     // Only the original root entry may be substituted. Preserve hide, rename,
@@ -85,15 +124,6 @@ fn resolve_with(
         matches!(entry, ResolvedEntry::Action(a) if !a.enabled &&
             matches!(a.origin, ResolvedOrigin::Native { command_id, .. } if command_id == item.command_id))
     }) else { return };
-    if context
-        .native_items
-        .iter()
-        .filter(|other| other.command_id == item.command_id)
-        .count()
-        != 1
-    {
-        return;
-    }
     let Some(program) = locate() else { return };
     action.enabled = true;
     action.origin = ResolvedOrigin::Custom {
@@ -150,6 +180,37 @@ mod tests {
         assert!(!plans[0].admin);
         assert!(!ctx.native_items[0].enabled);
     }
+    #[test]
+    fn localized_editor_labels_accept_mnemonics_but_reject_conflicting_commands() {
+        let mut ctx = sample();
+        ctx.native_items[0].title.clear();
+        for label in [
+            "Edit with &Notepad++\tCtrl+E",
+            "以 &Notepad++ 編輯(&E)",
+            "&Notepad++ で編集",
+            "Éditer avec &Notepad++",
+            "Mit &Notepad++ bearbeiten",
+            "Редактировать в &Notepad++",
+            "&Notepad++로 편집",
+        ] {
+            ctx.native_items[0].raw_title = label.into();
+            let menu = resolve(&ctx, || Some(r"D:\Apps\Notepad++\notepad++.exe".into()));
+            assert!(menu.filter_flat("Notepad++")[0].enabled, "{label}");
+        }
+        ctx.native_items[0].verb = Some("extension.settings".into());
+        resolve(&ctx, || panic!());
+        ctx.native_items[0].verb = None;
+        ctx.native_items.push(NativeMenuItem {
+            children: vec![NativeMenuItem {
+                command_id: 88,
+                title: "Other".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        resolve(&ctx, || panic!());
+    }
+
     #[test]
     fn preserve_active_entries_mixed_selections_missing_editors_and_other_commands() {
         let mut ctx = sample();

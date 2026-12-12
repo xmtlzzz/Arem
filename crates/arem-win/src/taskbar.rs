@@ -1,0 +1,539 @@
+//! Optional taskbar integration. Only the UI Automation worker queries Explorer.
+//! The input thread never calls COM, opens a pipe, or waits for a UI response.
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, UIA_CONTROLTYPE_ID};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GA_ROOT, GetAncestor, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, WindowFromPoint,
+};
+
+struct Apartment;
+
+impl Apartment {
+    fn start() -> windows_core::Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+        Ok(Self)
+    }
+}
+
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn client() -> windows_core::Result<IUIAutomation> {
+    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+}
+
+fn class(hwnd: HWND) -> String {
+    let mut buf = [0u16; 100];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
+    String::from_utf16_lossy(&buf[..len])
+}
+
+fn process(hwnd: HWND) -> u32 {
+    let mut pid = 0;
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    pid
+}
+
+#[derive(Debug)]
+struct Surface {
+    root: &'static str,
+    window: isize,
+    pid: u32,
+}
+
+fn surface(point: POINT) -> Option<Surface> {
+    let window = unsafe { WindowFromPoint(point) };
+    if window.is_invalid() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(window, GA_ROOT) };
+    if root.is_invalid() {
+        return None;
+    }
+    let name = match class(root).as_str() {
+        "Shell_TrayWnd" => "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd" => "Shell_SecondaryTrayWnd",
+        _ => return None,
+    };
+    let pid = process(root);
+    (pid != 0 && pid == process(unsafe { GetShellWindow() }) && pid == process(window)).then_some(
+        Surface {
+            root: name,
+            window: window.0 as isize,
+            pid,
+        },
+    )
+}
+
+#[derive(Debug)]
+struct Element {
+    kind: UIA_CONTROLTYPE_ID,
+    class: String,
+    id: String,
+    pid: u32,
+}
+
+fn element(client: &IUIAutomation, point: POINT) -> windows_core::Result<Element> {
+    unsafe {
+        let el = client.ElementFromPoint(point)?;
+        Ok(Element {
+            kind: el.CurrentControlType()?,
+            class: el.CurrentClassName()?.to_string(),
+            id: el.CurrentAutomationId()?.to_string(),
+            pid: el.CurrentProcessId()? as u32,
+        })
+    }
+}
+
+use crate::{ModifierState, WinError, modifier_key_state};
+use arem_core::{BehaviorConfig, EscapeKey, MenuContext, TargetKind, TaskbarMode};
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::Accessibility::UIA_PaneControlTypeId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, GetCursorPos, GetMessageW, HHOOK, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
+    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP,
+    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+};
+
+const UPDATE: u32 = WM_APP + 1;
+const INTERVAL: Duration = Duration::from_millis(65);
+const MAX_AGE: Duration = Duration::from_millis(165);
+
+#[derive(Clone, Copy)]
+struct Hit {
+    point: POINT,
+    root: &'static str,
+    window: isize,
+    at: Instant,
+}
+
+impl Hit {
+    fn current(&self, point: POINT, now: Instant) -> bool {
+        self.point == point && now.saturating_duration_since(self.at) <= MAX_AGE
+    }
+}
+
+fn blank(surface: &Surface, el: &Element) -> bool {
+    surface.pid != 0
+        && surface.pid == el.pid
+        && el.kind == UIA_PaneControlTypeId
+        && el.class == "Taskbar.TaskbarFrameAutomationPeer"
+        && el.id == "TaskbarFrame"
+}
+
+fn probe(client: &IUIAutomation, behavior: &BehaviorConfig) -> Option<Hit> {
+    let mut point = POINT::default();
+    unsafe { GetCursorPos(&mut point) }.ok()?;
+    probe_at(client, behavior, point)
+}
+
+fn probe_at(client: &IUIAutomation, behavior: &BehaviorConfig, point: POINT) -> Option<Hit> {
+    let at = Instant::now();
+    // Ordinary application windows are inside the work area. Do not ask their
+    // accessibility providers for anything. Auto-hidden bars fail open.
+    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
+    let mut info = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if monitor.is_invalid() || !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool() {
+        return None;
+    }
+    let area = info.rcWork;
+    if (area.left..area.right).contains(&point.x) && (area.top..area.bottom).contains(&point.y) {
+        return None;
+    }
+    let surface = surface(point)?;
+    if behavior.excludes(&MenuContext {
+        source_process: "explorer.exe".into(),
+        window_class: surface.root.into(),
+        ..Default::default()
+    }) || !blank(&surface, &element(client, point).ok()?)
+        || at.elapsed() > MAX_AGE
+    {
+        return None;
+    }
+    Some(Hit {
+        point,
+        root: surface.root,
+        window: surface.window,
+        at,
+    })
+}
+
+fn accepts(behavior: &BehaviorConfig, keys: ModifierState) -> bool {
+    if keys.win
+        || (keys.ctrl && keys.shift)
+        || (behavior.escape_key == EscapeKey::Shift && keys.shift)
+        || (behavior.escape_key == EscapeKey::Alt && keys.alt)
+    {
+        return false;
+    }
+    match behavior.taskbar_menu {
+        TaskbarMode::Off => false,
+        TaskbarMode::CtrlRightClick => keys.ctrl,
+        TaskbarMode::RightClick => true,
+    }
+}
+
+struct Input {
+    behavior: BehaviorConfig,
+    hit: Option<Hit>,
+    pressed: Option<(Hit, ModifierState)>,
+    send: Box<dyn Fn(MenuContext)>,
+    stopped: Arc<AtomicBool>,
+}
+
+impl Input {
+    fn button(&mut self, message: u32, point: POINT) -> bool {
+        if self.stopped.load(Ordering::Acquire) {
+            return false;
+        }
+        if message == WM_RBUTTONDOWN {
+            self.pressed = None;
+            let Some(hit) = self.hit.filter(|h| h.current(point, Instant::now())) else {
+                return false;
+            };
+            let keys = modifier_key_state();
+            if !accepts(&self.behavior, keys)
+                || unsafe { WindowFromPoint(point) }.0 as isize != hit.window
+            {
+                return false;
+            }
+            self.pressed = Some((hit, keys));
+            return true;
+        }
+        let Some((hit, keys)) = self.pressed.take() else {
+            return false;
+        };
+        // Pair only our own press and release. A drag or shell restart
+        // cancels the request without executing anything.
+        if (i64::from(point.x) - i64::from(hit.point.x)).abs() <= 4
+            && (i64::from(point.y) - i64::from(hit.point.y)).abs() <= 4
+            && unsafe { WindowFromPoint(point) }.0 as isize == hit.window
+            && hit.at.elapsed() < Duration::from_secs(3)
+        {
+            (self.send)(MenuContext {
+                targets: vec![TargetKind::Taskbar],
+                source_process: "explorer.exe".into(),
+                window_class: hit.root.into(),
+                cursor_x: point.x,
+                cursor_y: point.y,
+                ctrl_down: keys.ctrl,
+                shift_down: keys.shift,
+                alt_down: keys.alt,
+                ..Default::default()
+            });
+        }
+        true
+    }
+}
+
+thread_local! {
+    static INPUT: RefCell<Option<Input>> = const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn on_mouse(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
+    if code == 0 && matches!(w.0 as u32, WM_RBUTTONDOWN | WM_RBUTTONUP) && l.0 != 0 {
+        // Windows owns the event data until this callback returns.
+        let pt = unsafe { (*(l.0 as *const MSLLHOOKSTRUCT)).pt };
+        if std::panic::catch_unwind(|| {
+            INPUT.with(|input| {
+                input
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut input| input.as_mut().map(|s| s.button(w.0 as u32, pt)))
+                    .unwrap_or(false)
+            })
+        })
+        .unwrap_or(false)
+        {
+            return LRESULT(1);
+        }
+    }
+    unsafe { CallNextHookEx(None, code, w, l) }
+}
+
+struct Listener(HHOOK);
+
+impl Listener {
+    fn arm() -> windows_core::Result<Self> {
+        let app = unsafe { GetModuleHandleW(None) }?;
+        unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(on_mouse), Some(HINSTANCE(app.0)), 0) }
+            .map(Self)
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        let _ = unsafe { UnhookWindowsHookEx(self.0) };
+    }
+}
+
+pub struct TaskbarListener {
+    stopped: Arc<AtomicBool>,
+    id: u32,
+}
+
+impl TaskbarListener {
+    pub fn start(
+        behavior: BehaviorConfig,
+        send: impl Fn(MenuContext) + Send + 'static,
+    ) -> Result<Self, WinError> {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let stopping = stopped.clone();
+        let (ready, start) = mpsc::sync_channel(1);
+        thread::Builder::new()
+            .name("arem-taskbar-input".into())
+            .spawn(move || {
+                let id = unsafe { GetCurrentThreadId() };
+                let mut msg = MSG::default();
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                }
+                let latest = Arc::new(Mutex::new(None::<Hit>));
+                let found = latest.clone();
+                let closed = stopping.clone();
+                let config = behavior.clone();
+                let worker = thread::Builder::new()
+                    .name("arem-taskbar-hit-test".into())
+                    .spawn(move || {
+                        let Ok(_com) = Apartment::start() else {
+                            tracing::warn!("Cannot initialize taskbar COM worker");
+                            return;
+                        };
+                        let Ok(client) = client() else {
+                            tracing::warn!("Taskbar hit testing unavailable");
+                            return;
+                        };
+                        let mut last_hit = None;
+                        while !closed.load(Ordering::Acquire) {
+                            let hit = probe(&client, &config);
+                            // Keep sending disarm messages while a press might still be
+                            // held. The callback must remain available for its release.
+                            if hit.is_some() {
+                                last_hit = Some(Instant::now());
+                            }
+                            if last_hit.is_some() && !closed.load(Ordering::Acquire) {
+                                *found.lock().unwrap() = hit;
+                                if unsafe { PostThreadMessageW(id, UPDATE, WPARAM(0), LPARAM(0)) }
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                if last_hit.is_some_and(|at| at.elapsed() > Duration::from_secs(3))
+                                {
+                                    last_hit = None;
+                                }
+                            }
+                            thread::sleep(INTERVAL);
+                        }
+                    });
+                if let Err(err) = worker {
+                    let _ = ready.send(Err(err));
+                    return;
+                }
+                if ready.send(Ok(id)).is_err() {
+                    stopping.store(true, Ordering::Release);
+                    return;
+                }
+                INPUT.with(|cell| {
+                    cell.replace(Some(Input {
+                        behavior,
+                        hit: None,
+                        pressed: None,
+                        send: Box::new(send),
+                        stopped: stopping.clone(),
+                    }))
+                });
+                let mut listener = None;
+                while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
+                    if msg.message != UPDATE {
+                        continue;
+                    }
+                    let hit = *latest.lock().unwrap();
+                    let armed = INPUT.with(|cell| {
+                        let mut borrow = cell.borrow_mut();
+                        let input = borrow.as_mut().unwrap();
+                        input.hit = hit;
+                        if input
+                            .pressed
+                            .is_some_and(|(h, _)| h.at.elapsed() > Duration::from_secs(3))
+                        {
+                            input.pressed = None;
+                        }
+                        hit.is_some() || input.pressed.is_some()
+                    });
+                    if armed && listener.is_none() {
+                        // Register only while a recent taskbar hit is available.
+                        listener = Listener::arm()
+                            .inspect_err(
+                                |err| tracing::warn!(%err, "Cannot listen for taskbar clicks"),
+                            )
+                            .ok();
+                    } else if !armed {
+                        listener = None;
+                    }
+                }
+                stopping.store(true, Ordering::Release);
+                drop(listener);
+                INPUT.with(|cell| cell.take());
+            })?;
+        let id = start
+            .recv()
+            .map_err(|_| WinError::Unavailable("taskbar listener unavailable"))??;
+        Ok(Self { stopped, id })
+    }
+}
+
+impl Drop for TaskbarListener {
+    fn drop(&mut self) {
+        self.stopped.store(true, Ordering::Release);
+        let _ = unsafe { PostThreadMessageW(self.id, WM_QUIT, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
+    use windows_core::w;
+
+    #[test]
+    fn reject_ambiguous_taskbar_controls_movement_and_stale_hits() {
+        let surface = Surface {
+            pid: 55,
+            window: 1,
+            root: "Shell_SecondaryTrayWnd",
+        };
+        let mut frame = Element {
+            class: "Taskbar.TaskbarFrameAutomationPeer".into(),
+            id: "TaskbarFrame".into(),
+            kind: UIA_PaneControlTypeId,
+            pid: 55,
+        };
+        assert!(blank(&surface, &frame));
+        frame.pid = 56;
+        assert!(!blank(&surface, &frame));
+        frame.pid = 55;
+        frame.id.clear();
+        assert!(!blank(&surface, &frame));
+        frame.id = "TaskbarFrame".into();
+        for class in [
+            "Taskbar.TaskListButtonAutomationPeer",
+            "SystemTray.OmniButton",
+            "ToggleButton",
+            "",
+        ] {
+            frame.class = class.into();
+            assert!(!blank(&surface, &frame));
+        }
+        let point = POINT { x: -432, y: 1440 };
+        let now = Instant::now();
+        let hit = Hit {
+            point,
+            root: surface.root,
+            window: 1,
+            at: now,
+        };
+        assert!(hit.current(point, now));
+        assert!(!hit.current(POINT { x: -431, ..point }, now));
+        assert!(!hit.current(point, now + MAX_AGE + INTERVAL));
+    }
+
+    #[test]
+    fn gesture_respects_opt_in_and_bypass_combinations() {
+        let mut behavior = BehaviorConfig::default();
+        let mut keys = ModifierState::default();
+        assert!(!accepts(&behavior, keys));
+        behavior.taskbar_menu = TaskbarMode::RightClick;
+        assert!(accepts(&behavior, keys));
+        behavior.taskbar_menu = TaskbarMode::CtrlRightClick;
+        assert!(!accepts(&behavior, keys));
+        keys.ctrl = true;
+        assert!(accepts(&behavior, keys));
+        keys.shift = true;
+        assert!(!accepts(&behavior, keys));
+        keys.shift = false;
+        keys.win = true;
+        assert!(!accepts(&behavior, keys));
+        keys.win = false;
+        keys.alt = true;
+        behavior.escape_key = EscapeKey::Alt;
+        assert!(!accepts(&behavior, keys));
+    }
+
+    #[test]
+    #[ignore = "requires a visible Windows 11 taskbar"]
+    fn inspect_taskbar_hit_types() {
+        let _apartment = Apartment::start().unwrap();
+        let automation = client().unwrap();
+        let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap();
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) }.unwrap();
+        let mut verified = 0;
+        let mut passed = 0;
+        let behavior = BehaviorConfig {
+            taskbar_menu: TaskbarMode::RightClick,
+            ..Default::default()
+        };
+        let (tx, rx) = mpsc::channel();
+        let mut input = Input {
+            behavior: behavior.clone(),
+            hit: None,
+            pressed: None,
+            stopped: Arc::new(AtomicBool::new(false)),
+            send: Box::new(move |ctx| tx.send(ctx).unwrap()),
+        };
+        for i in 0..64 {
+            let pt = POINT {
+                x: rect.left + (rect.right - rect.left) * (i * 2 + 1) / 128,
+                y: rect.top + (rect.bottom - rect.top) / 2,
+            };
+            let Some(hit) = surface(pt) else { continue };
+            let Ok(info) = element(&automation, pt) else {
+                continue;
+            };
+            input.hit = probe_at(&automation, &behavior, pt);
+            if !blank(&hit, &info) {
+                assert!(input.hit.is_none());
+                assert!(!input.button(WM_RBUTTONDOWN, pt));
+                assert!(!input.button(WM_RBUTTONUP, pt));
+                passed += 1;
+            } else if input.hit.is_some() {
+                // Feed the press and release to the state machine only. No input
+                // is synthesized and no user command is executed by this test.
+                assert!(input.button(WM_RBUTTONDOWN, pt));
+                assert!(input.button(WM_RBUTTONUP, pt));
+                let ctx = rx.try_recv().unwrap();
+                assert_eq!(ctx.targets, [TargetKind::Taskbar]);
+                assert!(ctx.paths.is_empty() && ctx.native_items.is_empty());
+                assert_eq!(ctx.window_class, hit.root);
+                let mut excluded = behavior.clone();
+                excluded.excluded_window_classes.push(hit.root.into());
+                assert!(probe_at(&automation, &excluded, pt).is_none());
+                verified += 1;
+            }
+        }
+        eprintln!("Blank locations: {verified}, excluded controls: {passed}");
+        assert!(verified > 0 && passed > 0 && rx.try_recv().is_err());
+        drop(Listener::arm().expect("listener can be installed and removed"));
+    }
+}

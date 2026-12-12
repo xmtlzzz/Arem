@@ -1,25 +1,30 @@
+use std::cell::LazyCell;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::null_mut;
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
+use arem_core::eval::{common_directory, drive_root, unc_root};
 use arem_core::{MAX_IPC_FRAME_BYTES, TargetKind};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER,
-    E_UNEXPECTED, S_OK,
+    E_UNEXPECTED, HGLOBAL, S_OK,
 };
+use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, INVALID_FILE_ATTRIBUTES};
 use windows::Win32::System::Com::{
     DVASPECT_CONTENT, FORMATETC, IClassFactory, IClassFactory_Impl, IDataObject, TYMED_HGLOBAL,
 };
+use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Registry::HKEY;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
-    CMF_DEFAULTONLY, CMF_OPTIMIZEFORINVOKE, CMINVOKECOMMANDINFO, CSIDL_DESKTOP,
-    CSIDL_DESKTOPDIRECTORY, DragQueryFileW, GPFIDL_DEFAULT, HDROP, IContextMenu, IContextMenu_Impl,
-    ILFree, ILIsEqual, IShellExtInit, IShellExtInit_Impl, SHGetFolderPathW, SHGetPathFromIDListEx,
-    SHGetPathFromIDListW, SHGetSpecialFolderLocation,
+    CFSTR_FILE_ATTRIBUTES_ARRAY, CMF_DEFAULTONLY, CMF_OPTIMIZEFORINVOKE, CMINVOKECOMMANDINFO,
+    CSIDL_DESKTOP, CSIDL_DESKTOPDIRECTORY, DragQueryFileW, GPFIDL_DEFAULT, HDROP, IContextMenu,
+    IContextMenu_Impl, ILFree, ILIsEqual, IShellExtInit, IShellExtInit_Impl, SHGetFolderPathW,
+    SHGetPathFromIDListEx, SHGetPathFromIDListW, SHGetSpecialFolderLocation,
 };
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
 use windows_core::{
@@ -217,9 +222,9 @@ impl Drop for AcquiredMedium {
     }
 }
 
-fn selected_paths(data: &IDataObject) -> Option<Vec<String>> {
+fn acquire_medium(data: &IDataObject, format_id: u16) -> Option<AcquiredMedium> {
     let format = FORMATETC {
-        cfFormat: CF_HDROP.0,
+        cfFormat: format_id,
         dwAspect: DVASPECT_CONTENT.0,
         lindex: -1,
         tymed: TYMED_HGLOBAL.0 as u32,
@@ -235,6 +240,11 @@ fn selected_paths(data: &IDataObject) -> Option<Vec<String>> {
     if medium.0.tymed != format.tymed || medium.0.handle.is_null() {
         return None;
     }
+    Some(medium)
+}
+
+fn selected_paths(data: &IDataObject) -> Option<Vec<String>> {
+    let medium = acquire_medium(data, CF_HDROP.0)?;
     let drop_handle = HDROP(medium.0.handle);
     let count = unsafe { DragQueryFileW(drop_handle, u32::MAX, None) };
     if count == 0 || count > MAX_SELECTED_PATHS {
@@ -259,6 +269,81 @@ fn selected_paths(data: &IDataObject) -> Option<Vec<String>> {
     Some(paths)
 }
 
+// FILE_ATTRIBUTES_ARRAY is a count, union and intersection followed by one DWORD per item.
+// Only use it when it covers exactly the CF_HDROP selection.
+fn item_attributes(words: &[u32], count: usize) -> Option<&[u32]> {
+    let [items, _, _, attributes @ ..] = words else {
+        return None;
+    };
+    if *items as usize != count {
+        return None;
+    }
+    attributes.get(..count)
+}
+
+fn selection_attributes(data: &IDataObject, count: usize) -> Option<Vec<u32>> {
+    let format = unsafe { RegisterClipboardFormatW(CFSTR_FILE_ATTRIBUTES_ARRAY) };
+    if format == 0 {
+        return None;
+    }
+    let medium = acquire_medium(data, format.try_into().ok()?)?;
+    let memory = HGLOBAL(medium.0.handle);
+    let words = count + 3; // count bounded by MAX_SELECTED_PATHS
+    if unsafe { GlobalSize(memory) } < words * size_of::<u32>() {
+        return None;
+    }
+    let ptr = unsafe { GlobalLock(memory) }.cast::<u32>();
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the locked HGLOBAL is DWORD-aligned and contains at least words DWORDs.
+    let result = item_attributes(unsafe { std::slice::from_raw_parts(ptr, words) }, count)
+        .map(<[u32]>::to_vec);
+    let _ = unsafe { GlobalUnlock(memory) };
+    result
+}
+
+fn selection_targets(
+    paths: &[String],
+    attributes: impl Fn(usize) -> Option<u32>,
+    is_dir: impl Fn(&Path) -> bool,
+) -> Vec<TargetKind> {
+    let mut targets = Vec::new();
+    for (index, path) in paths.iter().enumerate() {
+        let kind = if let Some(share) = unc_root(path) {
+            // Never stat a UNC selection on Explorer's menu thread. If the data object
+            // lacks attributes, leave unknown items untyped rather than guessing File.
+            if path == share || path.ends_with(['\\', '/']) {
+                TargetKind::Directory
+            } else {
+                match attributes(index) {
+                    None | Some(INVALID_FILE_ATTRIBUTES) => continue,
+                    Some(attr) if attr & FILE_ATTRIBUTE_DIRECTORY.0 != 0 => TargetKind::Directory,
+                    Some(_) => TargetKind::File,
+                }
+            }
+        } else if let Some(drive) = drive_root(path) {
+            if path.trim_end_matches(['\\', '/']).len() < drive.len() {
+                TargetKind::Drive
+            } else if is_dir(Path::new(path)) {
+                TargetKind::Directory
+            } else {
+                TargetKind::File
+            }
+        } else {
+            // Incomplete UNC paths and device namespaces are not local drive paths.
+            continue;
+        };
+        if !targets.contains(&kind) {
+            targets.push(kind);
+        }
+    }
+    if paths.len() > 1 {
+        targets.push(TargetKind::Multiple);
+    }
+    targets
+}
+
 unsafe fn capture_shell_context(
     folder: *const ITEMIDLIST,
     data: Option<&IDataObject>,
@@ -266,29 +351,14 @@ unsafe fn capture_shell_context(
     let mut directory = folder_path(folder);
     let (paths, targets) = if let Some(data) = data {
         let paths = selected_paths(data)?;
-        let mut targets = Vec::new();
-        for path in paths.iter().map(Path::new) {
-            let kind = if path.has_root() && path.parent().is_none() {
-                TargetKind::Drive
-            } else if path.is_dir() {
-                TargetKind::Directory
-            } else {
-                TargetKind::File
-            };
-            if !targets.contains(&kind) {
-                targets.push(kind);
-            }
-        }
-        if paths.len() > 1 {
-            targets.push(TargetKind::Multiple);
-        }
-        if directory.is_none()
-            && let Some(parent) = Path::new(paths.first()?).parent()
-            && paths
-                .iter()
-                .all(|path| Path::new(path).parent() == Some(parent))
-        {
-            directory = parent.to_str().map(str::to_owned);
+        let attributes = LazyCell::new(|| selection_attributes(data, paths.len()));
+        let targets = selection_targets(
+            &paths,
+            |index| attributes.as_ref()?.get(index).copied(),
+            Path::is_dir,
+        );
+        if directory.is_none() {
+            directory = common_directory(&paths).map(str::to_owned);
         }
         (paths, targets)
     } else if is_desktop_folder(folder) {
@@ -351,6 +421,86 @@ fn is_desktop_folder(folder: *const ITEMIDLIST) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unc_and_drive_roots_never_probe_the_file_system() {
+        let paths = [
+            r"C:\",
+            r"\\?\D:\",
+            r"\\host\share",
+            r"\\?\UNC\host\a b\",
+            "//host/share/",
+        ]
+        .map(str::to_owned);
+        let no_probe = |path: &Path| panic!("unexpected stat on {path:?}");
+        assert_eq!(
+            selection_targets(&paths, |_| panic!("unexpected Shell query"), no_probe),
+            [
+                TargetKind::Drive,
+                TargetKind::Directory,
+                TargetKind::Multiple
+            ]
+        );
+        assert_eq!(
+            selection_targets(&paths[2..3], |_| None, no_probe),
+            [TargetKind::Directory]
+        );
+        let incomplete = [r"\\host", r"\\?\UNC\host", r"\\.\pipe\name"].map(str::to_owned);
+        assert_eq!(
+            selection_targets(&incomplete, |_| None, no_probe),
+            [TargetKind::Multiple]
+        );
+    }
+
+    #[test]
+    fn unc_targets_use_only_matching_shell_attributes() {
+        let paths = [r"\\host\share\folder.txt", r"\\?\UNC\host\share\README"].map(str::to_owned);
+        let no_probe = |path: &Path| panic!("unexpected stat on {path:?}");
+        let words = [2, 0, 0, FILE_ATTRIBUTE_DIRECTORY.0, 128];
+        assert_eq!(
+            selection_targets(&paths, |i| Some(item_attributes(&words, 2)?[i]), no_probe),
+            [
+                TargetKind::Directory,
+                TargetKind::File,
+                TargetKind::Multiple
+            ]
+        );
+        assert_eq!(item_attributes(&words, 1), None);
+        assert_eq!(item_attributes(&words[..4], 2), None);
+        assert_eq!(item_attributes(&words[..1], 2), None);
+        assert_eq!(
+            selection_targets(&paths, |_| None, no_probe),
+            [TargetKind::Multiple]
+        );
+        assert!(
+            selection_targets(&paths[..1], |_| Some(INVALID_FILE_ATTRIBUTES), no_probe).is_empty()
+        );
+    }
+
+    #[test]
+    fn local_and_unc_paths_keep_their_original_attribute_indices() {
+        let paths = [r"\\host\share\a", r"D:\b", r"\\host\share\c"].map(str::to_owned);
+        let types = selection_targets(
+            &paths,
+            |index| match index {
+                0 => Some(128),
+                2 => Some(FILE_ATTRIBUTE_DIRECTORY.0),
+                _ => panic!("unexpected Shell index"),
+            },
+            |path| {
+                assert_eq!(path, Path::new(r"D:\b"));
+                false
+            },
+        );
+        assert_eq!(
+            types,
+            [
+                TargetKind::File,
+                TargetKind::Directory,
+                TargetKind::Multiple
+            ]
+        );
+    }
 
     #[test]
     fn clsid_matches_the_registered_guid() {
