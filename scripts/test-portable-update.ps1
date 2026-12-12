@@ -82,6 +82,11 @@ try {
     Write-TestManifest $source $payload
     $new = (Get-FileHash -LiteralPath (Join-Path $source 'SHA256SUMS.txt')).Hash
     Write-TestPackage
+    # Creating the fixture loads ZIP assemblies in this process. Verify in
+    # a clean Windows PowerShell session too, before any other ZIP calls.
+    $winPS = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    & $winPS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $updater -InstallDir $install -Package $archive -VerifyOnly | Out-Null
+    if ($LASTEXITCODE) { throw 'Fresh Windows PowerShell verification failed' }
     Add-Content -LiteralPath $archive -Value 'corrupt' -Encoding ascii
     Assert-Rejected 'ZIP checksum'
     $extra = Join-Path $source 'local notes.txt'

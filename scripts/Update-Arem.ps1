@@ -71,6 +71,7 @@ function Read-PortableDirectory([string] $Folder) {
 }
 
 function Expand-PortablePackage([string] $Archive, [string] $Folder) {
+    Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Get-Item -LiteralPath $Archive
     $sidecar = [IO.File]::ReadAllText("$($zip.FullName).sha256").Trim()
