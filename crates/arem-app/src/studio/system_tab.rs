@@ -211,7 +211,22 @@ impl StudioView {
             .child(note(
                 format!("HKCU · CLSID\\{WIN11_CLASSIC_MENU_CLSID}"),
                 cx,
-            ));
+            ))
+            .when_some(hook, |card, status| match status.shared_handlers.as_deref() {
+                Some([]) => card,
+                Some(targets) => {
+                    let scopes = targets.join(", ");
+                    let message = match locale {
+                        UiLocale::ZhCn => format!("Arem 和 Nilesoft Shell 同时注册了以下范围（{scopes}）。若菜单显示异常，请分别测试两套扩展。"),
+                        UiLocale::EnUs => format!("Arem and Nilesoft Shell are both registered for {scopes}. If menus misbehave, test each extension separately."),
+                    };
+                    card.child(Alert::warning("shared-handlers", message))
+                }
+                None => card.child(note(match locale {
+                    UiLocale::ZhCn => "无法检查与 Nilesoft Shell 的重叠注册。",
+                    UiLocale::EnUs => "Unable to check for overlapping Nilesoft Shell registrations.",
+                },cx)),
+            });
 
         let mut controls = card(t(Text::ExplorerIntegration), cx)
             .child(note(t(Text::RegistrationHint), cx))

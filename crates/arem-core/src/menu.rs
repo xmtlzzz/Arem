@@ -1,5 +1,8 @@
 //! Deterministic merging of configured actions and the menu supplied by Explorer.
 
+mod find;
+pub use find::validate_native_find;
+
 use std::cell::LazyCell;
 use std::collections::HashMap;
 
@@ -318,40 +321,57 @@ enum NativePlacement<'a> {
     },
 }
 
-fn active_native_rules<'a>(config: &'a AremConfig, ctx: &MenuContext) -> Vec<&'a NativeItemRule> {
+struct ActiveRule<'a> {
+    rule: &'a NativeItemRule,
+    find: find::TitleFilter,
+}
+
+fn active_native_rules<'a>(config: &'a AremConfig, ctx: &MenuContext) -> Vec<ActiveRule<'a>> {
     config
         .native_rules
         .iter()
         .filter(|rule| rule.enabled && matches_condition(&rule.condition, ctx))
+        .filter_map(|rule| {
+            Some(ActiveRule {
+                rule,
+                find: find::TitleFilter::compile(&rule.find).ok()?,
+            })
+        })
         .collect()
 }
 
-fn level_rules<'a>(
+fn level_rules<'r, 'a>(
     items: &[NativeMenuItem],
-    rules: &[&'a NativeItemRule],
+    rules: &'r [ActiveRule<'a>],
     parents: &[&NativeMenuItem],
-) -> Vec<(&'a NativeItemRule, bool)> {
+) -> Vec<(&'r ActiveRule<'a>, bool)> {
     // Scope once per level, before any display-only renaming or regrouping.
     rules
         .iter()
-        .copied()
-        .filter(|rule| {
-            rule.parent_path
+        .filter(|active| {
+            active
+                .rule
+                .parent_path
                 .as_deref()
                 .is_none_or(|path| parent_path_matches(path, parents))
         })
-        .map(|rule| {
+        .map(|active| {
             // A fallback label must not also edit an unrelated sibling when
             // the requested verb is already present at this level.
-            let supplied = rule.verb.as_deref().map(verb_name).is_some_and(|wanted| {
-                items.iter().any(|item| {
-                    !item.is_separator
-                        && item
-                            .explicit_verb()
-                            .is_some_and(|actual| wanted.eq_ignore_ascii_case(actual))
-                })
-            });
-            (rule, supplied)
+            let supplied = active
+                .rule
+                .verb
+                .as_deref()
+                .map(verb_name)
+                .is_some_and(|wanted| {
+                    items.iter().any(|item| {
+                        !item.is_separator
+                            && item
+                                .explicit_verb()
+                                .is_some_and(|actual| wanted.eq_ignore_ascii_case(actual))
+                    })
+                });
+            (active, supplied)
         })
         .collect()
 }
@@ -376,10 +396,10 @@ pub fn matching_native_rules<'a>(
         };
         let title = item.display_title();
         let mut matched = Vec::new();
-        for (rule, supplied) in level_rules(items, &rules, &parents) {
-            if native_matches(rule, item, &title, supplied) {
-                matched.push(rule);
-                if rule.operation == NativeOperation::Hide {
+        for (active, supplied) in level_rules(items, &rules, &parents) {
+            if native_matches(active, item, &title, supplied) {
+                matched.push(active.rule);
+                if active.rule.operation == NativeOperation::Hide {
                     break;
                 }
             }
@@ -509,7 +529,7 @@ fn append_native(
 
 fn resolve_native<'a>(
     items: &'a [NativeMenuItem],
-    rules: &[&NativeItemRule],
+    rules: &[ActiveRule<'_>],
     parents: &mut Vec<&'a NativeMenuItem>,
     parent_enabled: bool,
     compact: &[ResolvedQuickAction],
@@ -535,11 +555,12 @@ fn resolve_native<'a>(
         let mut placement = NativePlacement::Section(MenuPosition::Middle);
         let mut keep = item.checked;
         let mut separator = None;
-        for (order, (rule, _)) in level_rules
+        for (order, (active, _)) in level_rules
             .iter()
             .enumerate()
-            .filter(|(_, (rule, supplied))| native_matches(rule, item, &base_title, *supplied))
+            .filter(|(_, (active, supplied))| native_matches(active, item, &base_title, *supplied))
         {
+            let rule = active.rule;
             match &rule.operation {
                 NativeOperation::Hide => continue 'items,
                 NativeOperation::Rename {
@@ -717,17 +738,26 @@ fn parent_path_matches(path: &[String], parents: &[&NativeMenuItem]) -> bool {
 }
 
 fn native_matches(
-    rule: &NativeItemRule,
+    active: &ActiveRule<'_>,
     item: &NativeMenuItem,
     base_title: &str,
     supplied: bool,
 ) -> bool {
-    if let Some(wanted) = rule
+    let rule = active.rule;
+    let wanted = rule
         .verb
         .as_deref()
         .map(verb_name)
-        .filter(|v| !v.is_empty())
-    {
+        .filter(|v| !v.is_empty());
+    if !rule.find.is_empty() {
+        if !active.find.matches(&native_title_key(base_title)) {
+            return false;
+        }
+        if wanted.is_none() && rule.title.is_none() {
+            return true;
+        }
+    }
+    if let Some(wanted) = wanted {
         if let Some(actual) = item.explicit_verb() {
             return wanted.eq_ignore_ascii_case(actual);
         }
@@ -833,6 +863,7 @@ mod tests {
             enabled: true,
             verb: Some(verb.into()),
             title: None,
+            find: Vec::new(),
             parent_path: None,
             condition: MatchCondition::default(),
             operation,
@@ -1065,6 +1096,115 @@ mod tests {
             assert_eq!(matches.len(), 1);
             assert_eq!(matches[0].id, "native:42");
         }
+    }
+
+    #[test]
+    fn find_groups_dynamic_bandizip_titles_on_the_original_path() {
+        let config = AremConfig::from_toml_str(
+            r#"
+            [[native_rules]]
+            id = "rename"
+            title = 'Compress to "R&D.zip"'
+            operation = { type = "rename", new_title = "Create archive" }
+            [[native_rules]]
+            id = "bandizip"
+            parent_path = ["Bandizip"]
+            find = ['!*private*', '压缩为 "*.zip"', 'Compress to "*.ZIP"', '!*hidden*']
+            operation = { type = "move_to_submenu", submenu_title = "Archives" }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            AremConfig::from_toml_str(&config.to_toml_pretty().unwrap()).unwrap(),
+            config
+        );
+        let ctx = MenuContext {
+            native_items: vec![
+                NativeMenuItem {
+                    children: vec![
+                        native(1, "  &Compress to \"R&&D.zip\"…\tCtrl+Z", Some("bz.zip")),
+                        native(2, "压缩为 \"月报.ZIP\"（&Z）...", None),
+                        native(3, "Compress to \"PRIVATE.zip\"", None),
+                        native(4, "压缩为 \"hidden.zip\"", None),
+                        native(5, "压缩为 \"月报.7z\"", None),
+                    ],
+                    ..native(0, "&Bandizip", None)
+                },
+                native(6, "压缩为 \"月报.ZIP\"", None),
+            ],
+            ..Default::default()
+        };
+        let ids = |path: &[usize]| {
+            matching_native_rules(&config, &ctx, path)
+                .into_iter()
+                .map(|rule| rule.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(&[0, 0]), ["rename", "bandizip"]);
+        assert_eq!(ids(&[0, 1]), ["bandizip"]);
+        for path in [&[0, 2][..], &[0, 3], &[0, 4], &[1]] {
+            assert!(ids(path).is_empty());
+        }
+        let menu = MenuEngine::resolve(&config, &ctx, None);
+        let rows = menu.filter_flat("");
+        assert_eq!(rows.len(), 6);
+        assert_eq!(rows[0].path_label(), "Bandizip › Archives › Create archive");
+        assert_eq!(
+            rows[0].origin,
+            native_origin(&ctx.native_items[0].children[0])
+        );
+        assert_eq!(rows[1].breadcrumb, ["Bandizip", "Archives"]);
+        assert!(
+            rows[2..]
+                .iter()
+                .all(|r| !r.breadcrumb.iter().any(|s| s == "Archives"))
+        );
+    }
+
+    #[test]
+    fn find_narrows_existing_selectors_and_preserves_verb_precedence() {
+        let mut config = AremConfig {
+            native_rules: vec![NativeItemRule {
+                title: Some("Copy".into()),
+                find: vec!["C*".into()],
+                ..native_rule("copy", NativeOperation::Hide)
+            }],
+            ..Default::default()
+        };
+        let ctx = MenuContext {
+            native_items: vec![
+                native(1, "Copy", None),
+                native(2, "Copier", Some("COPY")),
+                native(3, "复制", Some("copy")),
+                native(4, "Copy", Some("other")),
+                native(5, "Copy archive", None),
+            ],
+            ..Default::default()
+        };
+        let check_hidden = |config: &AremConfig, hidden: &[usize]| {
+            let rows = MenuEngine::resolve(config, &ctx, None).filter_flat("");
+            for (i, item) in ctx.native_items.iter().enumerate() {
+                assert_eq!(
+                    matching_native_rules(config, &ctx, &[i]).is_empty(),
+                    !hidden.contains(&i)
+                );
+                assert_eq!(
+                    rows.iter().any(|r| r.origin == native_origin(item)),
+                    !hidden.contains(&i)
+                );
+            }
+        };
+        check_hidden(&config, &[1]);
+        config.native_rules[0].find.clear();
+        check_hidden(&config, &[1, 2]);
+        config.native_rules[0].verb = None;
+        check_hidden(&config, &[0, 3]);
+        config.native_rules[0].find = vec!["C*".into()];
+        check_hidden(&config, &[0, 3]);
+        config.native_rules[0].find = vec!["Copier".into()];
+        check_hidden(&config, &[]);
+        config.native_rules[0].find = vec!["!other".into()];
+        check_hidden(&config, &[]);
     }
 
     #[test]

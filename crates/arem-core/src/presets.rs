@@ -362,6 +362,7 @@ fn launch(program: &str, args: &[&str], working_dir: Option<&str>) -> ItemAction
 
 fn native_rule(id: &str, verb: &str, enabled: bool, operation: NativeOperation) -> NativeItemRule {
     NativeItemRule {
+        find: Vec::new(),
         id: id.into(),
         verb: Some(verb.into()),
         title: Some(

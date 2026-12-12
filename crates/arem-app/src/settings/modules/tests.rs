@@ -46,6 +46,30 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn invalid_title_patterns_cannot_replace_a_working_configuration() {
+    let f = Fixture::new();
+    let valid = r#"
+        [[native_rules]]
+        id = "archives"
+        find = ["*.zip", "!private*"]
+        operation = { type = "hide" }
+    "#;
+    let invalid = valid.replace("\"*.zip\", ", "");
+    assert!(f.parse(&invalid).is_err());
+    f.write("batch-copy.toml", &invalid);
+    assert!(f.parse(CONFIG).is_err());
+    f.write("batch-copy.toml", valid);
+    assert!(f.parse(CONFIG).is_ok());
+    let mut settings = f.parse(valid).unwrap();
+    let file = f.0.join("config.toml");
+    settings.save_at(&file).unwrap();
+    let saved = fs::read(&file).unwrap();
+    settings.core.native_rules[0].find.remove(0);
+    assert!(settings.save_at(&file).is_err());
+    assert_eq!(fs::read(&file).unwrap(), saved);
+}
+
+#[test]
 fn example_runs_through_preview_and_saves_only_references() {
     let f = Fixture::new();
     MenuModule::create_example(&f.0).unwrap();

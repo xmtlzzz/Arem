@@ -416,6 +416,13 @@ pub struct NativeItemRule {
     pub verb: Option<String>,
     /// An exact display title, also used as a fallback for a missing verb.
     pub title: Option<String>,
+    /// Optional whole-title globs on the normalized original display label.
+    /// A nonempty list requires a positive match and no leading `!` veto, in
+    /// addition to the legacy verb/title selector if either is specified.
+    /// `*` matches any sequence, `?` one Unicode scalar. Backslash quotes
+    /// `*`, `?`, `!` or another backslash. Invalid or oversized lists never match.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub find: Vec<String>,
     /// Full original parent path, from the root. Each component is a display
     /// title or "verb:NAME". Omit for all levels, use [] for root commands only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -612,7 +619,9 @@ mod tests {
         assert!(!config.behavior.compact_quick_actions);
         assert!(!config.behavior.excludes(&ctx));
         assert_eq!(config.native_rules[0].parent_path, None);
+        assert!(config.native_rules[0].find.is_empty());
         let text = config.to_toml_pretty().unwrap();
+        assert!(!text.contains("find ="));
         assert!(!text.contains("parent_path"));
         assert!(!text.contains("excluded_"));
     }

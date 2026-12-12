@@ -103,6 +103,7 @@ impl Settings {
 
     fn from_toml_in(text: &str, root: &std::path::Path) -> Result<Self, Message> {
         let core = AremConfig::from_toml_str(text).map_err(|err| err.to_string())?;
+        validate_rules(&core)?;
         let fields: AppFields = toml::from_str(text).map_err(|err| err.to_string())?;
         let appearance = fields.appearance;
         let dimensions = [
@@ -149,6 +150,7 @@ impl Settings {
     }
 
     fn save_at(&self, path: &std::path::Path) -> Result<(), String> {
+        validate_rules(&self.core)?;
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
         let text = self.to_toml().map_err(|err| err.to_string())?;
@@ -179,6 +181,14 @@ impl Settings {
         };
         save().map_err(|err| format!("{}\n{err}", path.display()))
     }
+}
+
+fn validate_rules(core: &AremConfig) -> Result<(), String> {
+    for rule in &core.native_rules {
+        arem_core::validate_native_find(&rule.find)
+            .map_err(|e| format!("{} / find: {e}", rule.id))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

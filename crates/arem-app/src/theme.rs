@@ -152,36 +152,54 @@ pub(crate) fn sync_gpui_theme(theme: &ThemeConfig, cx: &mut App) {
 }
 
 pub(crate) fn semantic_icon(name: Option<&str>) -> IconName {
-    match name
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "terminal" | "openinterminal" => IconName::Terminal,
+    let name = name.unwrap_or_default().trim().to_ascii_lowercase();
+    match arem_core::context::native_command(&name).map_or(name.as_str(), |cmd| cmd.icon) {
+        "terminal" => IconName::Terminal,
         "code" | "braces" => IconName::Code,
-        "copy" | "copyaspath" => IconName::Copy,
-        "folder" | "sendto" => IconName::Folder,
-        "open" | "opennewtab" | "opennewwindow" | "openlocation" => IconName::FolderOpen,
+        "copy" => IconName::Copy,
+        "folder" => IconName::Folder,
+        "folder-open" => IconName::FolderOpen,
+        "folder-plus" => IconName::FolderPlus,
         "file" => IconName::File,
-        "trash" | "delete" => IconName::Trash,
-        "shield" | "runas" => IconName::Shield,
+        "trash" => IconName::Trash,
+        "shield" => IconName::Shield,
         "settings" => IconName::Settings,
-        "link" | "share" => IconName::Link,
+        "link" => IconName::Link,
         "search" => IconName::Search,
         "wrench" => IconName::Wrench,
         "globe" => IconName::Globe,
         "git" => IconName::GitBranch,
         "archive" => IconName::Archive,
-        "star" | "pintohome" => IconName::Star,
-        "info" | "properties" => IconName::Info,
+        "archive-restore" => IconName::ArchiveRestore,
+        "star" => IconName::Star,
+        "star-off" => IconName::StarOff,
+        "pin" => IconName::Pin,
+        "pin-off" => IconName::PinOff,
+        "info" => IconName::Info,
         "play" => IconName::Play,
-        "edit" | "rename" => IconName::Pencil,
-        "refresh" | "reload" | "restore" => IconName::RefreshCw,
+        "edit" => IconName::Pencil,
+        "refresh" | "reload" => IconName::RefreshCw,
+        "rotate-cw" => IconName::RotateCw,
+        "rotate-ccw" => IconName::RotateCcw,
+        "undo" => IconName::Undo,
+        "redo" => IconName::Redo,
+        "user" => IconName::User,
+        "users" => IconName::Users,
+        "plus" => IconName::Plus,
+        "printer" => IconName::Printer,
+        "download" => IconName::Download,
+        "cloud" => IconName::Cloud,
+        "network" => IconName::Network,
+        "drive" => IconName::HardDrive,
+        "eject" => IconName::Eject,
+        "palette" => IconName::Palette,
+        "sort" => IconName::SortAscending,
+        "group" => IconName::Group,
+        "ellipsis" => IconName::Ellipsis,
         "power" => IconName::Power,
         "eye" => IconName::Eye,
-        "scissors" | "cut" => IconName::Scissors,
-        "clipboard" | "paste" => IconName::Clipboard,
+        "scissors" => IconName::Scissors,
+        "clipboard" => IconName::Clipboard,
         "windows" => IconName::AppWindow,
         "desktop" => IconName::Monitor,
         "minimize" => IconName::Minimize,
@@ -312,6 +330,15 @@ mod tests {
     }
 
     #[test]
+    fn every_native_verb_resolves_to_its_catalog_icon() {
+        for command in arem_core::context::NATIVE_COMMANDS {
+            let icon = semantic_icon(Some(command.verb));
+            assert_ne!(icon, IconName::FileText, "{}", command.verb);
+            assert_eq!(icon, semantic_icon(Some(command.icon)), "{}", command.verb);
+        }
+    }
+
+    #[test]
     fn semantic_icons_use_bundled_assets() {
         for (name, path) in [
             ("terminal", "icons/terminal.svg"),
@@ -334,6 +361,11 @@ mod tests {
             ("wrench", "icons/wrench.svg"),
             ("eye", "icons/eye.svg"),
             ("refresh", "icons/refresh-cw.svg"),
+            ("undelete", "icons/undo.svg"),
+            ("emptyrecyclebin", "icons/trash.svg"),
+            ("extractall", "icons/archive-restore.svg"),
+            ("rotateleft", "icons/rotate-ccw.svg"),
+            ("OpenInTerminal", "icons/terminal.svg"),
             ("unknown", "icons/file-text.svg"),
         ] {
             assert_eq!(semantic_icon(Some(name)).path().as_ref(), path);

@@ -14,12 +14,12 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Storage::FileSystem::{CommitTransaction, CreateTransaction};
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE, KEY_WOW64_64KEY, REG_BINARY,
-    REG_CREATE_KEY_DISPOSITION, REG_CREATED_NEW_KEY, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ,
-    REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_DWORD,
-    RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegCreateKeyTransactedW, RegDeleteKeyTransactedW,
-    RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegOpenKeyTransactedW, RegQueryInfoKeyW,
-    RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_READ, KEY_SET_VALUE,
+    KEY_WOW64_64KEY, REG_BINARY, REG_CREATE_KEY_DISPOSITION, REG_CREATED_NEW_KEY, REG_DWORD,
+    REG_EXPAND_SZ, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE, REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE,
+    RRF_RT_REG_DWORD, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegCreateKeyTransactedW,
+    RegDeleteKeyTransactedW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegOpenKeyTransactedW,
+    RegQueryInfoKeyW, RegQueryValueExW, RegSetValueExW,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
@@ -60,12 +60,40 @@ pub enum ClassicMenuState {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HookRegistrationStatus {
+    pub shared_handlers: Option<Vec<&'static str>>,
     pub dll_path: Option<String>,
     pub com_registered: bool,
     pub handlers_registered: bool,
     pub win11_classic_menu: bool,
     pub classic_state: ClassicMenuState,
     pub dll_exists_on_disk: bool,
+}
+
+const NILESOFT_CLSID: &str = "{BAE3934B-8A6A-4BFB-81BD-3FC599A1BAF1}";
+
+// Query the merged classes view so per-machine and per-user registrations are
+// compared on the same target. Registration does not imply a loaded extension.
+fn shared_handlers(
+    mut read: impl FnMut(&str) -> Result<Option<String>, WinError>,
+) -> Result<Vec<&'static str>, WinError> {
+    let mut shared = Vec::new();
+    for target in HANDLER_TYPES {
+        let base = format!(r"{target}\shellex\ContextMenuHandlers");
+        if !read(&format!(r"{base}\Arem"))?
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case(AREM_COM_CLSID))
+        {
+            continue;
+        }
+        for name in [" @nilesoft.shell", "@nilesoft.shell", "Nilesoft Shell"] {
+            if read(&format!(r"{base}\{name}"))?
+                .is_some_and(|s| s.trim().eq_ignore_ascii_case(NILESOFT_CLSID))
+            {
+                shared.push(target);
+                break;
+            }
+        }
+    }
+    Ok(shared)
 }
 
 pub fn is_win11_classic_menu_enabled() -> bool {
@@ -120,6 +148,15 @@ pub fn query_hook_status() -> HookRegistrationStatus {
     let dll = read_existing_string(&com_key, PCWSTR::null()).filter(|path| !path.is_empty());
     let model = read_existing_string(&com_key, w!("ThreadingModel"));
     HookRegistrationStatus {
+        shared_handlers: shared_handlers(|path| {
+            let Some(key) = Key::open_at(HKEY_CLASSES_ROOT, path, KEY_QUERY_VALUE)? else {
+                return Ok(None);
+            };
+            Ok(key
+                .read_string(PCWSTR::null())?
+                .map(|s| String::from_utf16_lossy(&s)))
+        })
+        .ok(),
         dll_path: dll.as_ref().map(|path| String::from_utf16_lossy(path)),
         com_registered: dll.is_some()
             && model.is_some_and(|value| {
@@ -624,11 +661,15 @@ struct Key(HKEY);
 
 impl Key {
     fn open(path: &str, access: REG_SAM_FLAGS) -> Result<Option<Self>, WinError> {
+        Self::open_at(HKEY_CURRENT_USER, path, access)
+    }
+
+    fn open_at(root: HKEY, path: &str, access: REG_SAM_FLAGS) -> Result<Option<Self>, WinError> {
         let path = wide(path)?;
         let mut key = HKEY::default();
         let status = unsafe {
             RegOpenKeyExW(
-                HKEY_CURRENT_USER,
+                root,
                 PCWSTR(path.as_ptr()),
                 None,
                 access | KEY_WOW64_64KEY,
@@ -793,6 +834,26 @@ impl Drop for Key {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detects_only_shared_registrations_by_clsid_and_target() {
+        let shared = shared_handlers(|path| {
+            Ok(match path.rsplit_once('\\').unwrap().1 {
+                "Arem" if !path.starts_with("Drive") => Some(AREM_COM_CLSID.into()),
+                " @nilesoft.shell"
+                    if path.starts_with("Directory") || path.starts_with("Drive") =>
+                {
+                    Some(NILESOFT_CLSID.to_lowercase())
+                }
+                "@nilesoft.shell" if path.starts_with('*') => Some(NILESOFT_CLSID.into()),
+                _ => Some("different-handler".into()),
+            })
+        })
+        .unwrap();
+        assert_eq!(shared, ["*", "Directory", r"Directory\Background"]);
+        assert!(shared_handlers(|_| Ok(None)).unwrap().is_empty());
+        assert!(shared_handlers(|_| Err(WinError::Unavailable("query failed"))).is_err());
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Sandbox(String);

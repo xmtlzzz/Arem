@@ -210,6 +210,8 @@ impl Settings {
                 validate(&i.id, &i.condition)
             })?;
             for rule in &fragment.native_rules {
+                arem_core::validate_native_find(&rule.find)
+                    .map_err(|e| format!("{} / {}: {e}", module.file, rule.id))?;
                 validate(&rule.id, &rule.condition)?;
                 if rule.id.trim().is_empty() || !rules.insert(&rule.id) {
                     return Err(format!(

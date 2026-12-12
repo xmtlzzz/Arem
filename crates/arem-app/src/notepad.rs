@@ -118,13 +118,29 @@ fn resolve_with(
     {
         return;
     }
-    // Only the original root entry may be substituted. Preserve hide, rename,
-    // placement and icon rules. Never revive a disabled parent or a duplicate ID.
-    let Some(ResolvedEntry::Action(action)) = menu.entries.iter_mut().find(|entry| {
+    // A placement rule may have moved this root command into a synthetic
+    // group. Never enter or re-enable a submenu supplied by Explorer.
+    let candidate = |entry: &ResolvedEntry| {
         matches!(entry, ResolvedEntry::Action(a) if !a.enabled &&
             matches!(a.origin, ResolvedOrigin::Native { command_id, .. } if command_id == item.command_id))
-    }) else { return };
+    };
+    let Some((ResolvedEntry::Action(action), parent)) =
+        menu.entries.iter_mut().find_map(|entry| match entry {
+            entry if candidate(entry) => Some((entry, None)),
+            ResolvedEntry::SubMenu(group) if group.id.starts_with("native-group:") => group
+                .children
+                .iter_mut()
+                .find(|child| candidate(child))
+                .map(|child| (child, Some(&mut group.enabled))),
+            _ => None,
+        })
+    else {
+        return;
+    };
     let Some(program) = locate() else { return };
+    if let Some(enabled) = parent {
+        *enabled = true;
+    }
     action.enabled = true;
     action.origin = ResolvedOrigin::Custom {
         rule_id: "arem.edit-with-notepad-plus-plus".into(),
@@ -163,6 +179,38 @@ mod tests {
         let mut menu = MenuEngine::resolve(&config, ctx, None);
         resolve_with(ctx, &mut menu, locate);
         menu
+    }
+    #[test]
+    fn grouped_editor_enables_its_synthetic_parent_only_when_installed() {
+        let ctx = sample();
+        let mut config = AremConfig::from_toml_str(
+            r#"
+            [[native_rules]]
+            id = "editors"
+            find = ["*Notepad++*"]
+            operation = { type = "move_to_submenu", submenu_title = "Editors" }
+        "#,
+        )
+        .unwrap();
+        config.behavior.show_native_items = true;
+        let mut menu = MenuEngine::resolve(&config, &ctx, None);
+        for installed in [false, true] {
+            resolve_with(&ctx, &mut menu, || {
+                installed.then(|| r"D:\Apps\Notepad++\notepad++.exe".into())
+            });
+            let group = menu
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ResolvedEntry::SubMenu(g) if g.title == "Editors" => Some(g),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(group.enabled, installed);
+            assert!(
+                matches!(&group.children[..], [ResolvedEntry::Action(a)] if a.enabled == installed)
+            );
+        }
     }
     #[test]
     fn disabled_editor_gets_a_separate_direct_launch_for_all_files() {

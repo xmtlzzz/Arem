@@ -250,6 +250,7 @@ mod tests {
         let mut settings = Settings::default();
         settings.core.native_rules = vec![
             NativeItemRule {
+                find: Vec::new(),
                 id: "group".into(),
                 enabled: true,
                 title: Some("Tools".into()),
@@ -262,6 +263,7 @@ mod tests {
                 },
             },
             NativeItemRule {
+                find: Vec::new(),
                 id: "rename-child".into(),
                 enabled: true,
                 title: Some("Test entry".into()),

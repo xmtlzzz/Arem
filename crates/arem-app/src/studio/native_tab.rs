@@ -3,6 +3,8 @@ use arem_core::{MatchCondition, NativeItemRule, NativeOperation, SeparatorPositi
 use super::*;
 use crate::theme::semantic_icon;
 
+mod third_party;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Operation {
     Hide,
@@ -207,8 +209,17 @@ impl StudioView {
                 .title
                 .as_deref()
                 .or(rule.verb.as_deref())
+                .or_else(|| rule.find.first().map(String::as_str))
                 .unwrap_or(t(Text::UnconfiguredRule))
                 .to_owned();
+            if !rule.find.is_empty() {
+                title = match &rule.operation {
+                    NativeOperation::MoveToSubmenu { submenu_title, .. } => {
+                        format!("{submenu_title} · {title} (find ×{})", rule.find.len())
+                    }
+                    _ => format!("{title} (find ×{})", rule.find.len()),
+                };
+            }
             if let Some(path) = &rule.parent_path {
                 title = format!("{} / {title}", path.join(" / "));
             }
@@ -312,6 +323,30 @@ impl StudioView {
                 .flex()
                 .flex_wrap()
                 .gap_1()
+                .child(
+                    Button::new("preset-third-party")
+                        .small()
+                        .secondary()
+                        .label(if locale == UiLocale::ZhCn {
+                            "按类别收纳第三方命令"
+                        } else {
+                            "Group third-party commands by category"
+                        })
+                        .tooltip(if locale == UiLocale::ZhCn {
+                            "仅收纳根菜单中的压缩、编辑器、传输与云盘、安全和开发工具。每组可单独修改或关闭。"
+                        } else {
+                            "Group root commands for archives, editors, transfers and cloud, security and development. Edit or disable each group separately."
+                        })
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            let mut first = None;
+                            studio.edit(cx, |settings| first = third_party::apply(settings));
+                            if let Some(index) = first {
+                                // Inserting before manual rules can change the row at index 0.
+                                studio.clear_fields();
+                                studio.select_native(index, cx);
+                            }
+                        })),
+                )
                 .child(
                     Button::new("preset-less-common")
                         .small()
@@ -483,6 +518,27 @@ impl StudioView {
             )
             .child(self.form_area(
                 FieldSpec::new(
+                    "native-find",
+                    if zh { "标题通配符（find，可选）" } else { "Title patterns (find, optional)" },
+                    rule.find.join("\n"),
+                ).placeholder(if zh { "压缩为“*.zip”\n!*备份*" } else { "Compress to \"*.zip\"\n!*backup*" }),
+                window, cx,
+                |studio, value, cx| studio.change_native(cx, |rule| rule.find = parse_lines(&value)),
+            ))
+            .child(note(if zh {
+                "每行一个模式，匹配完整原始标题，不区分大小写。* 匹配任意长度，? 匹配单个字符，行首 ! 排除。仅用通配符时请清空标题和动词，否则还须满足原有匹配条件。"
+            } else {
+                "One pattern per line, matching the whole original title regardless of case. * matches any text, ? one character and a leading ! excludes. Clear title and verb to use patterns alone. Otherwise both filters must match."
+            }, cx))
+            .when(arem_core::validate_native_find(&rule.find).is_err(), |details| {
+                details.child(note(if zh {
+                    "无效模式，规则不会生效。至少填写一个包含模式，每行需有有效内容，最多 64 行、共 4096 个 UTF-8 字节。"
+                } else {
+                    "Invalid patterns. This rule will not match. Include a positive pattern and use up to 64 nonempty patterns totaling at most 4096 UTF-8 bytes."
+                }, cx).text_color(StudioPalette::new(cx).accent))
+            })
+            .child(self.form_area(
+                FieldSpec::new(
                     "native-parent-path",
                     if zh { "父菜单路径" } else { "Parent menu path" },
                     display_parent(rule.parent_path.as_deref()),
@@ -592,17 +648,20 @@ fn display_parent(path: Option<&[String]>) -> String {
     }
 }
 
+fn parse_lines(value: &str) -> Vec<String> {
+    value
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 fn parse_parent(value: &str) -> Option<Vec<String>> {
     match value.trim() {
         "" => None,
         "/" => Some(Vec::new()),
-        path => Some(
-            path.lines()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .collect(),
-        ),
+        path => Some(parse_lines(path)),
     }
 }
 
@@ -611,6 +670,7 @@ fn new_rule(title: Option<String>, operation: NativeOperation) -> NativeItemRule
         id: new_rule_id("native"),
         enabled: true,
         verb: None,
+        find: Vec::new(),
         parent_path: None,
         title,
         condition: MatchCondition::default(),
@@ -622,14 +682,17 @@ fn new_rule(title: Option<String>, operation: NativeOperation) -> NativeItemRule
 fn group_system_commands(config: &mut arem_core::AremConfig) -> Option<usize> {
     let zh = config.behavior.locale == UiLocale::ZhCn;
     let mut first = None;
-    for (verb, cn, en) in [
-        ("giveaccessto", "授予访问权限", "Give access to"),
-        ("restore", "还原以前的版本", "Restore previous versions"),
-        ("includeinlibrary", "包含到库中", "Include in library"),
-        ("casttodevice", "播放到设备", "Cast to Device"),
-        ("link", "创建快捷方式", "Create shortcut"),
-        ("wrench", "兼容性疑难解答", "Troubleshoot compatibility"),
+    for verb in [
+        "giveaccessto",
+        "restore",
+        "includeinlibrary",
+        "casttodevice",
+        "link",
+        "wrench",
     ] {
+        let Some(command) = arem_core::context::native_command(verb) else {
+            continue;
+        };
         let id = format!("more-system-{verb}");
         let index = if let Some(i) = config.native_rules.iter().position(|r| r.id == id) {
             i
@@ -639,7 +702,8 @@ fn group_system_commands(config: &mut arem_core::AremConfig) -> Option<usize> {
                 id,
                 enabled: true,
                 verb: Some(verb.into()),
-                title: Some(if zh { cn } else { en }.into()),
+                title: Some(command.label(config.behavior.locale).into()),
+                find: Vec::new(),
                 parent_path: Some(Vec::new()),
                 condition: MatchCondition::default(),
                 operation: NativeOperation::MoveToSubmenu {
@@ -682,6 +746,7 @@ fn preset_button(
                         rule.title.as_deref() == Some(title)
                             && defaults.contains(&rule.operation)
                             && rule.verb.is_none()
+                            && rule.find.is_empty()
                             && rule.parent_path.is_none()
                             && rule.condition == MatchCondition::default()
                     }) {
@@ -703,6 +768,14 @@ fn preset_button(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn find_lines_preserve_spaces_wildcards_exclusions_and_escapes() {
+        assert_eq!(
+            super::parse_lines("  压缩为“*.zip” \r\n\n Edit with ?ode\n !*test*\n\\!special "),
+            ["压缩为“*.zip”", "Edit with ?ode", "!*test*", "\\!special"]
+        );
+    }
+
     #[test]
     fn system_group_is_idempotent_and_keeps_custom_edits_and_localized_verbs() {
         for locale in [arem_core::UiLocale::ZhCn, arem_core::UiLocale::EnUs] {

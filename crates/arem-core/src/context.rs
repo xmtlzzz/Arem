@@ -4,6 +4,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{TargetKind, UiLocale};
 
+mod commands;
+pub use commands::{
+    NATIVE_COMMANDS, NativeCategory, NativeCommand, native_command, native_command_by_title,
+};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MenuIconData {
     pub width: u32,
@@ -253,142 +258,9 @@ pub fn native_title_key(title: &str) -> String {
     title.to_lowercase()
 }
 
-/// Stable Arem rule keys inferred from exact localized HMENU labels. Some
-/// keys have historical names (e.g. eye for View). Never invoke by these
-/// guesses, or infer a command from its shortcut or a substring.
+/// Infer a stable rule key from a decoded HMENU label for matching only.
 pub fn infer_verb(display_title: &str) -> Option<&'static str> {
-    Some(match native_title_key(display_title).as_str() {
-        "cut" | "剪切" | "剪下" | "切り取り" | "잘라내기" | "ausschneiden" | "couper"
-        | "cortar" | "recortar" | "taglia" | "вырезать" => "cut",
-        "copy"
-        | "复制"
-        | "複製"
-        | "コピー"
-        | "복사"
-        | "kopieren"
-        | "copier"
-        | "copiar"
-        | "copia"
-        | "копировать" => "copy",
-        "paste" | "粘贴" | "黏贴" | "貼上" | "黏貼" | "貼り付け" | "붙여넣기" | "einfügen"
-        | "coller" | "pegar" | "colar" | "incolla" | "вставить" => "paste",
-        "rename"
-        | "重命名"
-        | "重新命名"
-        | "更名"
-        | "名前の変更"
-        | "이름 바꾸기"
-        | "umbenennen"
-        | "renommer"
-        | "cambiar nombre"
-        | "renomear"
-        | "rinomina"
-        | "переименовать" => "rename",
-        "delete" | "删除" | "刪除" | "削除" | "삭제" | "löschen" | "supprimer" | "eliminar"
-        | "excluir" | "elimina" | "удалить" => "delete",
-        "properties" | "属性" | "屬性" | "內容" | "プロパティ" | "속성" | "eigenschaften"
-        | "propriétés" | "propiedades" | "propriedades" | "proprietà" | "свойства" => {
-            "properties"
-        }
-        "open" | "開く" | "열기" | "öffnen" | "ouvrir" | "abrir" | "apri" | "открыть" | "打开"
-        | "打開" | "開啟" => "open",
-        "send to" | "送る" | "보내기" | "senden an" | "envoyer vers" | "enviar a"
-        | "enviar para" | "invia a" | "отправить" | "发送到" | "發送到" | "傳送到" => {
-            "sendto"
-        }
-        "new" | "新建" | "新增" => "new",
-        "open with"
-        | "プログラムから開く"
-        | "연결 프로그램"
-        | "öffnen mit"
-        | "ouvrir avec"
-        | "abrir con"
-        | "abrir com"
-        | "apri con"
-        | "открыть с помощью"
-        | "打开方式"
-        | "打開方式"
-        | "開啟方式" => "openwith",
-        "open in terminal"
-        | "在终端中打开"
-        | "在終端機中開啟"
-        | "ターミナルで開く"
-        | "터미널에서 열기"
-        | "in terminal öffnen"
-        | "ouvrir dans le terminal"
-        | "abrir en terminal"
-        | "abrir no terminal"
-        | "apri nel terminale"
-        | "открыть в терминале" => "OpenInTerminal",
-        "open file location" | "打开文件所在的位置" | "打开文件位置" | "開啟檔案位置" => {
-            "openlocation"
-        }
-        "open in new tab" | "open in a new tab" | "在新选项卡中打开" | "在新索引標籤中開啟" => {
-            "opennewtab"
-        }
-        "open in new window" | "open in a new window" | "在新窗口中打开" | "在新視窗中開啟" => {
-            "opennewwindow"
-        }
-        "run as administrator" | "以管理员身份运行" | "以系統管理員身分執行" => {
-            "runas"
-        }
-        "copy as path" | "复制文件地址" | "复制为路径" | "複製為路徑" => {
-            "copyaspath"
-        }
-        "pin to quick access"
-        | "固定到快速访问"
-        | "固定到“快速访问”"
-        | "釘選到快速存取"
-        | "釘選到「快速存取」" => "pintohome",
-        "unpin from quick access"
-        | "从快速访问取消固定"
-        | "从快速访问中取消固定"
-        | "從快速存取取消釘選" => "unpinfromhome",
-        "add to favorites"
-        | "add to favourites"
-        | "添加到收藏夹"
-        | "添加到“收藏夹”"
-        | "加入我的最愛" => "addtofavorites",
-        "remove from favorites"
-        | "remove from favourites"
-        | "从收藏夹中删除"
-        | "从收藏夹中移除"
-        | "從我的最愛移除" => "removefromfavorites",
-        "create shortcut" | "创建快捷方式" | "建立捷徑" => "link",
-        "restore previous versions" | "还原以前的版本" | "還原舊版" => "restore",
-        "share" | "共享" | "分享" | "共用" => "share",
-        "give access to" | "授予访问权限" | "授與存取權" | "授與存取權限" => {
-            "giveaccessto"
-        }
-        "compress to zip file" | "压缩为 zip 文件" | "壓縮成 zip 檔案" => "compresszip",
-        "include in library" | "包含到库中" | "包含至媒體櫃" => "includeinlibrary",
-        "customize this folder" | "自定义此文件夹" | "自訂此資料夾" => {
-            "customizefolder"
-        }
-        "cast to device" | "播放到设备" => "casttodevice",
-        "print" | "打印" | "列印" => "print",
-        "set as desktop background" | "设置为桌面背景" | "設成桌面背景" => {
-            "setasdesktopbackground"
-        }
-        "rotate left" | "向左旋转" | "向左旋轉" => "rotateleft",
-        "rotate right" | "向右旋转" | "向右旋轉" => "rotateright",
-        "map network drive" | "映射网络驱动器" | "連線網路磁碟機" => {
-            "mapnetworkdrive"
-        }
-        "disconnect network drive" | "断开网络驱动器的连接" | "中斷網路磁碟機" => {
-            "disconnectnetworkdrive"
-        }
-        "format" | "格式化" => "format",
-        "eject" | "弹出" => "eject",
-        "troubleshoot compatibility" | "兼容性疑难解答" | "相容性疑難排解" => {
-            "wrench"
-        }
-        "refresh" | "刷新" | "重新整理" => "refresh",
-        "view" | "查看" | "檢視" => "eye",
-        "sort by" | "排序方式" | "排序依據" => "sortby",
-        "group by" | "分组依据" | "群組依據" => "groupby",
-        _ => return None,
-    })
+    native_command_by_title(display_title).map(|command| command.verb)
 }
 
 // Illustrative command IDs are independent of the IDs Explorer assigns on a live menu.

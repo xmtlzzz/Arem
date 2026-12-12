@@ -18,6 +18,6 @@ pub use exec::{
 pub use ipc::{IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PIPE_NAME, read_frame, write_frame};
 pub use menu::{
     MenuEngine, ResolvedAction, ResolvedEntry, ResolvedMenu, ResolvedOrigin, ResolvedQuickAction,
-    ResolvedSubMenu,
+    ResolvedSubMenu, validate_native_find,
 };
 pub use presets::{default_nilesoft_config, default_nilesoft_config_for, localize_builtin_items};

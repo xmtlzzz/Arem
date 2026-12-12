@@ -83,6 +83,7 @@ fn rule_for(
         enabled: true,
         title: Some(title),
         verb: verb.map(str::to_owned),
+        find: Vec::new(),
         parent_path: Some(row.parents.clone()),
         condition: Default::default(),
         operation,
@@ -189,6 +190,7 @@ impl StudioView {
                 r.parent_path == rule.parent_path
                     && r.verb == rule.verb
                     && r.title == rule.title
+                    && r.find == rule.find
                     && r.condition == rule.condition
                     && r.operation == rule.operation
             });
@@ -286,6 +288,14 @@ impl StudioView {
             if !filter.is_empty()
                 && !title.to_lowercase().contains(&filter)
                 && !verb.to_lowercase().contains(&filter)
+                && !arem_core::context::native_command(verb).is_some_and(|command| {
+                    command.label(locale).to_lowercase().contains(&filter)
+                        || command
+                            .category
+                            .label(locale)
+                            .to_lowercase()
+                            .contains(&filter)
+                })
             {
                 continue;
             }
@@ -380,15 +390,18 @@ impl StudioView {
             .chain([title.clone()])
             .collect::<Vec<_>>()
             .join("  ›  ");
+        let verb = row.item.effective_verb().unwrap_or(t(Text::InspectTitle));
+        let identity = match arem_core::context::native_command(verb) {
+            Some(command) => format!(
+                "{}  ›  {}  ·  {verb}",
+                command.category.label(locale),
+                command.label(locale)
+            ),
+            None => verb.to_owned(),
+        };
         let mut detail = card(path, cx)
             .child(note(row.item.raw_title.clone(), cx))
-            .child(note(
-                row.item
-                    .effective_verb()
-                    .unwrap_or(t(Text::InspectTitle))
-                    .to_string(),
-                cx,
-            ));
+            .child(note(identity, cx));
         let draft = &self.state.read(cx).draft;
         let config = &draft.core;
         let expanded = draft.expanded();

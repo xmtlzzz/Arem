@@ -669,7 +669,34 @@ fn dispatch_action(
 fn main() {
     // Keep validation independent of the resident instance, tray and Explorer.
     let mut args = std::env::args_os().skip(1);
-    if args.next().as_deref() == Some(std::ffi::OsStr::new("--check-config")) {
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new("--check-integration")) {
+        if args.next().is_some() {
+            eprintln!("Usage: arem-app.exe --check-integration");
+            std::process::exit(2);
+        }
+        let status = arem_win::query_hook_status();
+        println!(
+            "Arem COM registered: {}\nArem handlers complete: {}\nArem DLL present: {}",
+            status.com_registered, status.handlers_registered, status.dll_exists_on_disk
+        );
+        let Some(shared) = status.shared_handlers else {
+            eprintln!("Nilesoft Shell registration overlap: unknown");
+            std::process::exit(1);
+        };
+        if shared.is_empty() {
+            println!("Nilesoft Shell registration overlap: 0");
+        } else {
+            println!(
+                "Nilesoft Shell registration overlap: {} ({})",
+                shared.len(),
+                shared.join(", ")
+            );
+        }
+        println!("Registration only. Loaded Explorer modules were not checked.");
+        return;
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--check-config")) {
         let (Some(path), None) = (args.next(), args.next()) else {
             eprintln!("Usage: arem-app.exe --check-config <config.toml>");
             std::process::exit(2);

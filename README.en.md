@@ -19,6 +19,8 @@ With Explorer integration enabled, choose **Menu Inspector → Capture next menu
 
 Paths and menu contents stay in the Studio window until you clear the snapshot or close Studio. Saving a rule persists its match criteria, which can include personal information in titles. In **Native Menu Rules**, turn on compact mode to hide duplicates of available quick actions. Search still finds these commands. New presets enable this option while existing configurations keep their previous layout.
 
+Choose **Native Menu Rules → Group third-party commands by category** to add five editable rules for archives, editors, transfers and cloud, security and developer tools. Review the preview and save to apply. Use `find` to match changing titles, for example `find = ['Compress to "*.zip"', '!*private*']`. System Integration reports overlapping Arem and Nilesoft Shell registrations. It does not change either extension.
+
 ### Conditional rules
 
 Native and custom entries share selection, extension, Shift and expression filters. Choose **Same extension (multiple)** (`selection = "same_extension"`) for two or more files with a matching nonempty suffix. The extension list applies to every path. Try the two Rust files in the matching preview, then switch to the mixed selection to compare.
