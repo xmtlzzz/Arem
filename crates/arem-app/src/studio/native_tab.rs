@@ -1,4 +1,4 @@
-use arem_core::{MatchCondition, NativeItemRule, NativeOperation};
+use arem_core::{MatchCondition, NativeItemRule, NativeOperation, SeparatorPosition};
 
 use super::*;
 use crate::theme::semantic_icon;
@@ -10,15 +10,21 @@ enum Operation {
     Group,
     Top,
     Bottom,
+    Before,
+    After,
+    Separator,
 }
 
 impl Operation {
-    const ALL: [Self; 5] = [
+    const ALL: [Self; 8] = [
         Self::Hide,
         Self::Rename,
         Self::Group,
         Self::Top,
         Self::Bottom,
+        Self::Before,
+        Self::After,
+        Self::Separator,
     ];
 
     fn of(operation: &NativeOperation) -> Self {
@@ -28,6 +34,9 @@ impl Operation {
             NativeOperation::MoveToSubmenu { .. } => Self::Group,
             NativeOperation::PromoteToTop => Self::Top,
             NativeOperation::PinToBottom => Self::Bottom,
+            NativeOperation::PlaceBefore { .. } => Self::Before,
+            NativeOperation::PlaceAfter { .. } => Self::After,
+            NativeOperation::AddSeparator { .. } => Self::Separator,
         }
     }
 
@@ -44,6 +53,15 @@ impl Operation {
             },
             Self::Top => NativeOperation::PromoteToTop,
             Self::Bottom => NativeOperation::PinToBottom,
+            Self::Before => NativeOperation::PlaceBefore {
+                title: String::new(),
+            },
+            Self::After => NativeOperation::PlaceAfter {
+                title: String::new(),
+            },
+            Self::Separator => NativeOperation::AddSeparator {
+                position: SeparatorPosition::Before,
+            },
         }
     }
 
@@ -54,6 +72,9 @@ impl Operation {
             Self::Group => Text::MoveToSubmenu,
             Self::Top => Text::PinTop,
             Self::Bottom => Text::PinBottom,
+            Self::Before => Text::PlaceBefore,
+            Self::After => Text::PlaceAfter,
+            Self::Separator => Text::Separator,
         }
     }
 }
@@ -71,6 +92,17 @@ impl StudioView {
             |studio, value, _, cx| {
                 studio.edit(cx, |settings| {
                     settings.core.behavior.show_quick_actions = value
+                });
+            },
+            cx,
+        ));
+        quick = quick.child(switch(
+            "compact-quick-actions",
+            t(Text::CompactQuick),
+            config.behavior.compact_quick_actions,
+            |studio, checked, _, cx| {
+                studio.edit(cx, |settings| {
+                    settings.core.behavior.compact_quick_actions = checked
                 });
             },
             cx,
@@ -280,6 +312,25 @@ impl StudioView {
                 .flex()
                 .flex_wrap()
                 .gap_1()
+                .child(
+                    Button::new("preset-less-common")
+                        .small()
+                        .secondary()
+                        .label(if locale == UiLocale::ZhCn {
+                            "收纳低频系统命令"
+                        } else {
+                            "Group less-used system commands"
+                        })
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            let mut first = None;
+                            studio.edit(cx, |settings| {
+                                first = group_system_commands(&mut settings.core)
+                            });
+                            if let Some(index) = first {
+                                studio.select_native(index, cx);
+                            }
+                        })),
+                )
                 .child(preset_button(
                     "preset-sharing",
                     t(Text::HideSharingPreset),
@@ -309,7 +360,7 @@ impl StudioView {
         content.child(presets)
     }
 
-    fn select_native(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn select_native(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.selected_native != Some(index) {
             self.selected_native = Some(index);
             self.clear_fields();
@@ -329,7 +380,7 @@ impl StudioView {
         self.select_native(index, cx);
     }
 
-    fn delete_native(&mut self, index: usize, cx: &mut Context<Self>) {
+    pub(super) fn delete_native(&mut self, index: usize, cx: &mut Context<Self>) {
         let count = self.state.read(cx).draft.core.native_rules.len();
         if index >= count {
             return;
@@ -341,7 +392,11 @@ impl StudioView {
         self.clear_fields();
     }
 
-    fn change_native(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut NativeItemRule)) {
+    pub(super) fn change_native(
+        &self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut NativeItemRule),
+    ) {
         if let Some(index) = self.selected_native {
             self.edit(cx, |settings| {
                 if let Some(rule) = settings.core.native_rules.get_mut(index) {
@@ -351,7 +406,17 @@ impl StudioView {
         }
     }
 
-    fn native_detail(
+    pub(super) fn native_detail(
+        &mut self,
+        rule: &NativeItemRule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        self.native_operation_editor(rule, window, cx)
+            .child(self.match_editor(&rule.condition, window, cx))
+    }
+
+    fn native_operation_editor(
         &mut self,
         rule: &NativeItemRule,
         window: &mut Window,
@@ -366,7 +431,19 @@ impl StudioView {
             move |studio, operation, _, cx| {
                 studio.change_native(cx, |rule| {
                     if Operation::of(&rule.operation) != operation {
-                        rule.operation = operation.new_operation(locale);
+                        rule.operation = match (&rule.operation, operation) {
+                            (NativeOperation::PlaceBefore { title }, Operation::After) => {
+                                NativeOperation::PlaceAfter {
+                                    title: title.clone(),
+                                }
+                            }
+                            (NativeOperation::PlaceAfter { title }, Operation::Before) => {
+                                NativeOperation::PlaceBefore {
+                                    title: title.clone(),
+                                }
+                            }
+                            _ => operation.new_operation(locale),
+                        };
                     }
                 });
                 studio.fields.remove("native-operation-title");
@@ -419,25 +496,46 @@ impl StudioView {
                 "Leave blank for all levels or use / for the root. Enter one original title or verb such as verb:openwith per line, starting at the outermost menu."
             }, cx))
             .child(form_field(
-                "native-target-types",
-                t(Text::TargetTypes),
-                target_chips(
-                    "native-target",
-                    &rule.condition.targets,
-                    locale,
-                    |studio, target, cx| {
-                        studio.change_native(cx, |rule| {
-                            toggle_target(&mut rule.condition.targets, target)
-                        });
-                    },
-                    cx,
-                ),
-            ))
-            .child(form_field(
                 "native-rule-operation",
                 t(Text::Operation),
                 controls,
             ));
+        if let NativeOperation::AddSeparator { position } = &rule.operation {
+            use SeparatorPosition::{After, Before, Both};
+            return details.child(choices(
+                "native-separator",
+                &[
+                    (Before, t(Text::SeparatorBefore)),
+                    (After, t(Text::SeparatorAfter)),
+                    (Both, t(Text::SeparatorBoth)),
+                ],
+                *position,
+                |studio, position, _, cx| {
+                    studio.change_native(cx, |rule| {
+                        rule.operation = NativeOperation::AddSeparator { position }
+                    })
+                },
+                cx,
+            ));
+        }
+        if let NativeOperation::PlaceBefore { title } | NativeOperation::PlaceAfter { title } =
+            &rule.operation
+        {
+            return details.child(self.form_input(
+                FieldSpec::new("native-operation-title", t(Text::AnchorTitle), title),
+                window,
+                cx,
+                |studio, value, cx| {
+                    studio.change_native(cx, |rule| {
+                        if let NativeOperation::PlaceBefore { title }
+                        | NativeOperation::PlaceAfter { title } = &mut rule.operation
+                        {
+                            *title = value;
+                        }
+                    });
+                },
+            ));
+        }
         let (title, icon, operation_name) = match &rule.operation {
             NativeOperation::Rename {
                 new_title,
@@ -520,6 +618,47 @@ fn new_rule(title: Option<String>, operation: NativeOperation) -> NativeItemRule
     }
 }
 
+// Add individual editable root rules instead of an opaque global filter.
+fn group_system_commands(config: &mut arem_core::AremConfig) -> Option<usize> {
+    let zh = config.behavior.locale == UiLocale::ZhCn;
+    let mut first = None;
+    for (verb, cn, en) in [
+        ("giveaccessto", "授予访问权限", "Give access to"),
+        ("restore", "还原以前的版本", "Restore previous versions"),
+        ("includeinlibrary", "包含到库中", "Include in library"),
+        ("casttodevice", "播放到设备", "Cast to Device"),
+        ("link", "创建快捷方式", "Create shortcut"),
+        ("wrench", "兼容性疑难解答", "Troubleshoot compatibility"),
+    ] {
+        let id = format!("more-system-{verb}");
+        let index = if let Some(i) = config.native_rules.iter().position(|r| r.id == id) {
+            i
+        } else {
+            let index = config.native_rules.len();
+            config.native_rules.push(NativeItemRule {
+                id,
+                enabled: true,
+                verb: Some(verb.into()),
+                title: Some(if zh { cn } else { en }.into()),
+                parent_path: Some(Vec::new()),
+                condition: MatchCondition::default(),
+                operation: NativeOperation::MoveToSubmenu {
+                    submenu_title: if zh {
+                        "更多系统选项"
+                    } else {
+                        "More Explorer Commands"
+                    }
+                    .into(),
+                    submenu_icon: Some("folder".into()),
+                },
+            });
+            index
+        };
+        first.get_or_insert(index);
+    }
+    first
+}
+
 fn preset_button(
     id: &'static str,
     label: &'static str,
@@ -564,6 +703,27 @@ fn preset_button(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn system_group_is_idempotent_and_keeps_custom_edits_and_localized_verbs() {
+        for locale in [arem_core::UiLocale::ZhCn, arem_core::UiLocale::EnUs] {
+            let mut config = arem_core::AremConfig::default();
+            config.behavior.locale = locale;
+            super::group_system_commands(&mut config);
+            assert_eq!(config.native_rules.len(), 6);
+            for rule in &config.native_rules {
+                assert_eq!(
+                    arem_core::context::infer_verb(rule.title.as_ref().unwrap()),
+                    rule.verb.as_deref()
+                );
+                assert_eq!(rule.parent_path, Some(vec![]));
+            }
+            config.native_rules[0].enabled = false;
+            let before = config.clone();
+            super::group_system_commands(&mut config);
+            assert_eq!(before, config);
+        }
+    }
+
     #[test]
     fn parent_form_distinguishes_any_root_and_nested_titles() {
         for value in ["", "/", "verb:openwith\nA/B"] {

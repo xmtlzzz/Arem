@@ -7,6 +7,15 @@ members = [
     "crates/arem-app",
 ]
 
+# Keep unwinding enabled at Explorer's FFI boundary. The portable build favors
+# small binaries without changing the default developer and release profiles.
+[profile.dist]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"
+
 [workspace.package]
 version = "0.1.0"
 edition = "2024"

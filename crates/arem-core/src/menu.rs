@@ -5,10 +5,11 @@ use std::collections::HashMap;
 
 use crate::config::{
     AremConfig, ItemAction, MenuItemRule, MenuPosition, NativeItemRule, NativeOperation,
-    QuickActionTarget, RuleKind,
+    QuickActionTarget, RuleKind, SeparatorPosition,
 };
 use crate::context::{
     MenuContext, MenuIconData, NativeMenuItem, infer_verb, native_display_title, native_title_key,
+    verb_name,
 };
 use crate::eval::{expand_template, matches_condition};
 
@@ -16,6 +17,9 @@ use crate::eval::{expand_template, matches_condition};
 pub struct ResolvedMenu {
     pub quick_actions: Vec<ResolvedQuickAction>,
     pub entries: Vec<ResolvedEntry>,
+    /// Root rows replaced by quick buttons. Search hides the bar, so retain
+    /// their original labels, icons and invocation IDs for nonempty queries.
+    pub compacted_actions: Vec<ResolvedAction>,
     pub search_enabled: bool,
 }
 
@@ -132,24 +136,25 @@ impl MenuEngine {
         if config.enabled {
             custom = resolve_custom(&config.items, ctx, &fill);
             if config.behavior.show_native_items {
-                let active_rules: Vec<_> = config
-                    .native_rules
-                    .iter()
-                    .filter(|rule| rule.enabled && matches_condition(&rule.condition, ctx))
-                    .collect();
                 native = resolve_native(
                     &ctx.native_items,
-                    &active_rules,
+                    &active_native_rules(config, ctx),
                     &mut Vec::new(),
                     true,
+                    if config.behavior.compact_quick_actions {
+                        &quick_actions
+                    } else {
+                        &[]
+                    },
                     &fill,
                 );
             }
         } else {
-            native = resolve_native(&ctx.native_items, &[], &mut Vec::new(), true, &fill);
+            native = resolve_native(&ctx.native_items, &[], &mut Vec::new(), true, &[], &fill);
         }
         ResolvedMenu {
             quick_actions,
+            compacted_actions: native.compacted_actions,
             entries: join_sections([
                 native.top,
                 custom.top,
@@ -199,6 +204,17 @@ impl ResolvedMenu {
         let terms: Vec<_> = query.split_whitespace().collect();
         let mut found = Vec::new();
         visit(&self.entries, &terms, &mut Vec::new(), &mut found);
+        if !terms.is_empty() {
+            found.extend(
+                self.compacted_actions
+                    .iter()
+                    .filter(|action| {
+                        let title = action.title.to_lowercase();
+                        terms.iter().all(|term| title.contains(term))
+                    })
+                    .cloned(),
+            );
+        }
         found
     }
 }
@@ -208,6 +224,7 @@ struct Sections {
     top: Vec<ResolvedEntry>,
     middle: Vec<ResolvedEntry>,
     bottom: Vec<ResolvedEntry>,
+    compacted_actions: Vec<ResolvedAction>,
 }
 
 impl Sections {
@@ -301,15 +318,21 @@ enum NativePlacement<'a> {
     },
 }
 
-fn resolve_native<'a>(
-    items: &'a [NativeMenuItem],
-    rules: &[&NativeItemRule],
-    parents: &mut Vec<&'a NativeMenuItem>,
-    parent_enabled: bool,
-    fill: &impl Fn(&str) -> String,
-) -> Sections {
+fn active_native_rules<'a>(config: &'a AremConfig, ctx: &MenuContext) -> Vec<&'a NativeItemRule> {
+    config
+        .native_rules
+        .iter()
+        .filter(|rule| rule.enabled && matches_condition(&rule.condition, ctx))
+        .collect()
+}
+
+fn level_rules<'a>(
+    items: &[NativeMenuItem],
+    rules: &[&'a NativeItemRule],
+    parents: &[&NativeMenuItem],
+) -> Vec<(&'a NativeItemRule, bool)> {
     // Scope once per level, before any display-only renaming or regrouping.
-    let level_rules: Vec<_> = rules
+    rules
         .iter()
         .copied()
         .filter(|rule| {
@@ -323,27 +346,199 @@ fn resolve_native<'a>(
             let supplied = rule.verb.as_deref().map(verb_name).is_some_and(|wanted| {
                 items.iter().any(|item| {
                     !item.is_separator
-                        && explicit_verb(item)
+                        && item
+                            .explicit_verb()
                             .is_some_and(|actual| wanted.eq_ignore_ascii_case(actual))
                 })
             });
             (rule, supplied)
         })
-        .collect();
-    let mut resolved = Sections::default();
-    let mut groups = HashMap::new();
+        .collect()
+}
+
+/// Rules matching an original snapshot row, in application order. Indices
+/// include separators and precede all reordering, renaming and grouping.
+/// A hidden ancestor prevents any rules on its descendants from running.
+pub fn matching_native_rules<'a>(
+    config: &'a AremConfig,
+    ctx: &MenuContext,
+    path: &[usize],
+) -> Vec<&'a NativeItemRule> {
+    if !config.enabled || !config.behavior.show_native_items || path.is_empty() {
+        return Vec::new();
+    }
+    let rules = active_native_rules(config, ctx);
+    let mut parents = Vec::new();
+    let mut items = ctx.native_items.as_slice();
+    for (depth, &index) in path.iter().enumerate() {
+        let Some(item) = items.get(index).filter(|item| !item.is_separator) else {
+            return Vec::new();
+        };
+        let title = item.display_title();
+        let mut matched = Vec::new();
+        for (rule, supplied) in level_rules(items, &rules, &parents) {
+            if native_matches(rule, item, &title, supplied) {
+                matched.push(rule);
+                if rule.operation == NativeOperation::Hide {
+                    break;
+                }
+            }
+        }
+        if depth + 1 == path.len() {
+            return matched;
+        }
+        if matched
+            .last()
+            .is_some_and(|rule| rule.operation == NativeOperation::Hide)
+        {
+            return Vec::new();
+        }
+        parents.push(item);
+        items = &item.children;
+    }
+    Vec::new()
+}
+
+struct NativeRow<'a> {
+    index: usize,
+    placement: NativePlacement<'a>,
+    entry: ResolvedEntry,
+    keep: bool,
+    separator: Option<SeparatorPosition>,
+}
+
+struct RelativeMove<'a> {
+    order: usize,
+    source: usize,
+    title: &'a str,
+    after: bool,
+}
+
+fn has_unique_button(action: &ResolvedAction, buttons: &[ResolvedQuickAction]) -> bool {
+    // QuickCommands verifies that the original ID is unique in the snapshot,
+    // including hidden/disabled rows. Also reject duplicate button bindings.
+    action.enabled
+        && buttons
+            .iter()
+            .filter(|button| button.enabled && button.origin.as_ref() == Some(&action.origin))
+            .count()
+            == 1
+}
+
+fn entry_enabled(entry: &ResolvedEntry) -> bool {
+    match entry {
+        ResolvedEntry::Action(action) => action.enabled,
+        ResolvedEntry::SubMenu(submenu) => submenu.enabled,
+        ResolvedEntry::Separator => false,
+    }
+}
+
+/// Resolve against original sibling labels, then move the already resolved
+/// rows. A changed or ambiguous menu must not redirect a saved placement.
+fn apply_moves(
+    items: &[NativeMenuItem],
+    rows: &mut Vec<NativeRow<'_>>,
+    mut moves: Vec<RelativeMove<'_>>,
+) {
+    if moves.is_empty() {
+        return;
+    }
+    let unique_index = |title: &str| {
+        let mut found = items.iter().enumerate().filter(|(_, item)| {
+            !item.is_separator && title_matches(title, item, &item.display_title())
+        });
+        let (index, _) = found.next()?;
+        found.next().is_none().then_some(index)
+    };
+    moves.sort_unstable_by_key(|m| m.order);
+    for matching in moves.chunk_by(|a, b| a.order == b.order) {
+        // A verb rule could select multiple rows even with distinct labels.
+        let &[
+            RelativeMove {
+                source,
+                title,
+                after,
+                ..
+            },
+        ] = matching
+        else {
+            continue;
+        };
+        let Some(anchor) = unique_index(title) else {
+            continue;
+        };
+        if source == anchor || unique_index(&items[source].display_title()) != Some(source) {
+            continue;
+        }
+        let position = |index| {
+            rows.iter()
+                .position(|row| row.index == index && entry_enabled(&row.entry))
+        };
+        let (Some(from), Some(to)) = (position(source), position(anchor)) else {
+            continue;
+        };
+        let (NativePlacement::Section(a), NativePlacement::Section(b)) =
+            (&rows[from].placement, &rows[to].placement)
+        else {
+            continue;
+        };
+        if a != b {
+            continue;
+        }
+        rows[from].keep = true;
+        rows[to].keep = true;
+        let row = rows.remove(from);
+        rows.insert(to - usize::from(from < to) + usize::from(after), row);
+    }
+}
+
+fn append_native(
+    entries: &mut Vec<ResolvedEntry>,
+    entry: ResolvedEntry,
+    separator: Option<SeparatorPosition>,
+) {
+    use SeparatorPosition::{After, Before, Both};
+    if matches!(separator, Some(Before | Both)) {
+        entries.push(ResolvedEntry::Separator);
+    }
+    entries.push(entry);
+    if matches!(separator, Some(After | Both)) {
+        entries.push(ResolvedEntry::Separator);
+    }
+}
+
+fn resolve_native<'a>(
+    items: &'a [NativeMenuItem],
+    rules: &[&NativeItemRule],
+    parents: &mut Vec<&'a NativeMenuItem>,
+    parent_enabled: bool,
+    compact: &[ResolvedQuickAction],
+    fill: &impl Fn(&str) -> String,
+) -> Sections {
+    let level_rules = level_rules(items, rules, parents);
+    let mut rows = Vec::with_capacity(items.len());
+    let mut moves = Vec::new();
     'items: for (index, item) in items.iter().enumerate() {
         if item.is_separator {
-            resolved.middle.push(ResolvedEntry::Separator);
+            rows.push(NativeRow {
+                index,
+                placement: NativePlacement::Section(MenuPosition::Middle),
+                entry: ResolvedEntry::Separator,
+                keep: true,
+                separator: None,
+            });
             continue;
         }
         let base_title = item.display_title();
         let mut title = base_title.clone();
         let mut icon = None;
         let mut placement = NativePlacement::Section(MenuPosition::Middle);
-        for (rule, _) in level_rules
+        let mut keep = item.checked;
+        let mut separator = None;
+        for (order, (rule, _)) in level_rules
             .iter()
-            .filter(|(rule, supplied)| native_matches(rule, item, &base_title, *supplied))
+            .enumerate()
+            .filter(|(_, (rule, supplied))| native_matches(rule, item, &base_title, *supplied))
         {
             match &rule.operation {
                 NativeOperation::Hide => continue 'items,
@@ -351,6 +546,7 @@ fn resolve_native<'a>(
                     new_title,
                     new_icon,
                 } => {
+                    keep = true;
                     title = fill(new_title);
                     if let Some(new_icon) = new_icon {
                         icon = Some(fill(new_icon));
@@ -370,6 +566,18 @@ fn resolve_native<'a>(
                 }
                 NativeOperation::PinToBottom => {
                     placement = NativePlacement::Section(MenuPosition::Bottom)
+                }
+                NativeOperation::PlaceBefore { title } | NativeOperation::PlaceAfter { title } => {
+                    moves.push(RelativeMove {
+                        order,
+                        source: index,
+                        title,
+                        after: matches!(rule.operation, NativeOperation::PlaceAfter { .. }),
+                    })
+                }
+                NativeOperation::AddSeparator { position } => {
+                    keep = true;
+                    separator = Some(*position);
                 }
             }
         }
@@ -392,7 +600,7 @@ fn resolve_native<'a>(
         } else {
             parents.push(item);
             let children =
-                resolve_native(&item.children, rules, parents, enabled, fill).into_entries();
+                resolve_native(&item.children, rules, parents, enabled, &[], fill).into_entries();
             parents.pop();
             if children.is_empty() && deferred_index.is_none() {
                 continue;
@@ -407,8 +615,33 @@ fn resolve_native<'a>(
                 children,
             })
         };
+        rows.push(NativeRow {
+            index,
+            entry,
+            placement,
+            keep,
+            separator,
+        });
+    }
+
+    apply_moves(items, &mut rows, moves);
+    let mut resolved = Sections::default();
+    let mut groups = HashMap::new();
+    for NativeRow {
+        entry,
+        placement,
+        keep,
+        separator,
+        ..
+    } in rows
+    {
         match placement {
-            NativePlacement::Section(position) => resolved.section(position).push(entry),
+            NativePlacement::Section(position) => match entry {
+                ResolvedEntry::Action(action) if !keep && has_unique_button(&action, compact) => {
+                    resolved.compacted_actions.push(action)
+                }
+                _ => append_native(resolved.section(position), entry, separator),
+            },
             NativePlacement::Group { title, icon } => {
                 let title = fill(title);
                 let group = *groups.entry(title.to_lowercase()).or_insert_with(|| {
@@ -427,13 +660,24 @@ fn resolve_native<'a>(
                     index
                 });
                 if let ResolvedEntry::SubMenu(submenu) = &mut resolved.middle[group] {
-                    submenu.enabled |= enabled;
+                    submenu.enabled |= entry_enabled(&entry);
                     if submenu.icon.is_none() {
                         submenu.icon = icon.map(fill);
                     }
-                    submenu.children.push(entry);
+                    append_native(&mut submenu.children, entry, separator);
                 }
             }
+        }
+    }
+    // Synthetic groups bypass Sections::into_entries, so normalize them here too.
+    for index in groups.into_values() {
+        if let ResolvedEntry::SubMenu(submenu) = &mut resolved.middle[index]
+            && submenu
+                .children
+                .iter()
+                .any(|entry| matches!(entry, ResolvedEntry::Separator))
+        {
+            submenu.children = join_sections([std::mem::take(&mut submenu.children)]);
         }
     }
     resolved
@@ -454,17 +698,6 @@ fn title_matches(wanted: &str, item: &NativeMenuItem, display: &str) -> bool {
             || (wanted.contains('&') && wanted == native_title_key(&item.raw_title)))
 }
 
-fn verb_name(verb: &str) -> &str {
-    verb.split('\t').next().unwrap_or_default().trim()
-}
-
-fn explicit_verb(item: &NativeMenuItem) -> Option<&str> {
-    item.verb
-        .as_deref()
-        .map(verb_name)
-        .filter(|v| !v.is_empty())
-}
-
 fn parent_path_matches(path: &[String], parents: &[&NativeMenuItem]) -> bool {
     path.len() == parents.len()
         && path.iter().zip(parents).all(|(segment, parent)| {
@@ -474,8 +707,8 @@ fn parent_path_matches(path: &[String], parents: &[&NativeMenuItem]) -> bool {
             {
                 let verb = verb_name(verb);
                 !verb.is_empty()
-                    && explicit_verb(parent)
-                        .or_else(|| infer_verb(&parent.display_title()))
+                    && parent
+                        .effective_verb()
                         .is_some_and(|actual| verb.eq_ignore_ascii_case(actual))
             } else {
                 title_matches(segment, parent, &parent.display_title())
@@ -495,7 +728,7 @@ fn native_matches(
         .map(verb_name)
         .filter(|v| !v.is_empty())
     {
-        if let Some(actual) = explicit_verb(item) {
+        if let Some(actual) = item.explicit_verb() {
             return wanted.eq_ignore_ascii_case(actual);
         }
         if supplied {
@@ -542,11 +775,10 @@ impl<'a> QuickCommands<'a> {
             if !item.is_command() {
                 continue;
             }
-            let explicit = explicit_verb(item);
-            let Some(verb) = explicit.or_else(|| infer_verb(&item.display_title())) else {
+            let Some(verb) = item.effective_verb() else {
                 continue;
             };
-            let rank = (explicit.is_some(), root);
+            let rank = (item.explicit_verb().is_some(), root);
             let unique = Some((item, enabled));
             self.by_verb
                 .entry(verb.to_ascii_lowercase())
@@ -836,6 +1068,373 @@ mod tests {
     }
 
     #[test]
+    fn inspector_reports_only_reached_rules_on_the_original_path() {
+        let mut config = AremConfig::from_toml_str(
+            r#"
+            [[native_rules]]
+            id = "inactive"
+            condition = { where_expr = "key.shift" }
+            verb = "copy"
+            operation = { type = "hide" }
+            [[native_rules]]
+            id = "disabled"
+            enabled = false
+            verb = "copy"
+            operation = { type = "hide" }
+            [[native_rules]]
+            id = "first"
+            parent_path = ["verb:openwith"]
+            verb = "copy"
+            title = "Duplicate"
+            operation = { type = "rename", new_title = "First" }
+            [[native_rules]]
+            id = "last"
+            title = "Copy"
+            operation = { type = "hide" }
+            [[native_rules]]
+            id = "unreachable"
+            verb = "copy"
+            operation = { type = "pin_to_bottom" }
+        "#,
+        )
+        .unwrap();
+        let ctx = MenuContext {
+            native_items: vec![NativeMenuItem {
+                children: vec![
+                    native(1, "Duplicate", None),
+                    NativeMenuItem {
+                        is_separator: true,
+                        ..Default::default()
+                    },
+                    native(2, "&Copy", Some("COPY")),
+                ],
+                ..native(0, "打开方式(&H)", None)
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            matching_native_rules(&config, &ctx, &[0, 2])
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "last"]
+        );
+        for path in [&[][..], &[0, 0], &[0, 1], &[0, 3], &[1]] {
+            assert!(matching_native_rules(&config, &ctx, path).is_empty());
+        }
+        assert_eq!(
+            MenuEngine::resolve(&config, &ctx, None).filter_flat("")[0].id,
+            "native:1"
+        );
+        config
+            .native_rules
+            .push(native_rule("openwith", NativeOperation::Hide));
+        assert!(matching_native_rules(&config, &ctx, &[0, 2]).is_empty());
+        config.behavior.show_native_items = false;
+        assert!(matching_native_rules(&config, &ctx, &[0]).is_empty());
+    }
+
+    #[test]
+    fn place_before_uses_original_labels_and_keeps_invocation_and_deferred_indices() {
+        let mut config = AremConfig::from_toml_str(
+            r#"
+            [[native_rules]]
+            id = "rename"
+            title = "Alpha"
+            operation = { type = "rename", new_title = "First" }
+            [[native_rules]]
+            id = "move-submenu"
+            verb = "sendto"
+            operation = { type = "place_before", title = "Alpha" }
+            [[native_rules]]
+            id = "move-item"
+            title = "Beta"
+            operation = { type = "place_before", title = "发送到" }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            AremConfig::from_toml_str(&config.to_toml_pretty().unwrap()).unwrap(),
+            config
+        );
+        let ctx = MenuContext {
+            native_items: vec![
+                native(81, "&Alpha…", None),
+                native(82, "Beta", None),
+                NativeMenuItem {
+                    deferred: true,
+                    ..native(0, "发送到(&N)", None)
+                },
+            ],
+            ..Default::default()
+        };
+        let menu = MenuEngine::resolve(&config, &ctx, None);
+        assert!(matches!(&menu.entries[..], [
+            ResolvedEntry::Action(beta),
+            ResolvedEntry::SubMenu(send),
+            ResolvedEntry::Action(alpha),
+        ] if beta.id == "native:82" && send.deferred_index == Some(2) && alpha.title == "First"));
+        config.native_rules.remove(1);
+        let menu = MenuEngine::resolve(&config, &ctx, None);
+        assert!(matches!(&menu.entries[0], ResolvedEntry::Action(alpha) if alpha.title == "First"));
+    }
+
+    #[test]
+    fn place_after_works_in_both_directions_and_obeys_snapshot_conditions() {
+        let mut config = AremConfig::from_toml_str(
+            r#"
+            [[native_rules]]
+            id = "after"
+            title = "A"
+            parent_path = []
+            condition = { selection = "single", extensions = ["txt"], where_expr = "key.shift" }
+            operation = { type = "place_after", title = "C" }
+        "#,
+        )
+        .unwrap();
+        let mut ctx = MenuContext {
+            native_items: vec![
+                native(1, "A", None),
+                native(2, "B", None),
+                native(3, "C", None),
+            ],
+            paths: vec![r"C:\demo.TXT".into()],
+            ..Default::default()
+        };
+        let titles = |config: &AremConfig, ctx: &MenuContext| {
+            MenuEngine::resolve(config, ctx, None)
+                .filter_flat("")
+                .into_iter()
+                .map(|a| a.title)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(titles(&config, &ctx), ["A", "B", "C"]);
+        ctx.shift_down = true;
+        assert_eq!(titles(&config, &ctx), ["B", "C", "A"]);
+        ctx.paths.push(r"C:\more.txt".into());
+        assert_eq!(titles(&config, &ctx), ["A", "B", "C"]);
+        ctx.paths = vec![r"C:\demo.pdf".into()];
+        assert_eq!(titles(&config, &ctx), ["A", "B", "C"]);
+        ctx.paths = vec![r"C:\demo.txt".into()];
+        config.native_rules[0].title = Some("C".into());
+        config.native_rules[0].operation = NativeOperation::PlaceAfter { title: "A".into() };
+        assert_eq!(titles(&config, &ctx), ["A", "C", "B"]);
+        ctx.native_items.push(native(4, "A", None));
+        assert_eq!(titles(&config, &ctx), ["A", "B", "C", "A"]);
+    }
+
+    #[test]
+    fn separators_follow_their_command_and_collapse_at_group_edges() {
+        let mut config = AremConfig::from_toml_str(
+            r#"
+            [[native_rules]]
+            id = "frame"
+            title = "B"
+            operation = { type = "add_separator", position = "both" }
+        "#,
+        )
+        .unwrap();
+        assert_eq!(
+            AremConfig::from_toml_str(&config.to_toml_pretty().unwrap()).unwrap(),
+            config
+        );
+        let ctx = MenuContext {
+            native_items: vec![
+                native(1, "A", Some("a")),
+                native(2, "B", Some("b")),
+                native(3, "C", Some("c")),
+            ],
+            ..Default::default()
+        };
+        use ResolvedEntry::{Action, Separator, SubMenu};
+        assert!(
+            matches!(&MenuEngine::resolve(&config,&ctx,None).entries[..],
+            [Action(_),Separator,Action(b),Separator,Action(_)] if b.id=="native:2")
+        );
+        for (verb, position) in [
+            ("a", SeparatorPosition::After),
+            ("c", SeparatorPosition::Before),
+        ] {
+            config.native_rules.push(native_rule(
+                verb,
+                NativeOperation::AddSeparator { position },
+            ));
+        }
+        for verb in ["a", "b", "c"] {
+            config.native_rules.push(native_rule(
+                verb,
+                NativeOperation::MoveToSubmenu {
+                    submenu_title: "Tools".into(),
+                    submenu_icon: None,
+                },
+            ));
+        }
+        let menu = MenuEngine::resolve(&config, &ctx, None);
+        assert!(
+            matches!(&menu.entries[..], [SubMenu(sub)] if matches!(&sub.children[..],
+            [Action(_),Separator,Action(_),Separator,Action(_)]))
+        );
+        config
+            .native_rules
+            .push(native_rule("a", NativeOperation::Hide));
+        config
+            .native_rules
+            .push(native_rule("c", NativeOperation::Hide));
+        let menu = MenuEngine::resolve(&config, &ctx, None);
+        assert!(
+            matches!(&menu.entries[..], [SubMenu(sub)] if matches!(&sub.children[..],[Action(b)] if b.id=="native:2"))
+        );
+    }
+
+    #[test]
+    fn place_before_skips_ambiguous_disabled_hidden_and_cross_section_moves() {
+        let config = AremConfig {
+            native_rules: vec![native_rule(
+                "source",
+                NativeOperation::PlaceBefore {
+                    title: "Target".into(),
+                },
+            )],
+            ..Default::default()
+        };
+        let ctx = MenuContext {
+            native_items: vec![
+                native(1, "Target", Some("target")),
+                native(2, "Middle", None),
+                native(3, "Source", Some("source")),
+            ],
+            ..Default::default()
+        };
+        let unchanged = |config: &AremConfig, ctx: &MenuContext| {
+            let mut baseline = config.clone();
+            baseline.native_rules.remove(0);
+            assert_eq!(
+                MenuEngine::resolve(config, ctx, None),
+                MenuEngine::resolve(&baseline, ctx, None)
+            );
+        };
+        for index in [0, 2] {
+            let mut disabled = ctx.clone();
+            disabled.native_items[index].enabled = false;
+            unchanged(&config, &disabled);
+        }
+        for extra in [
+            native(4, "&Target…", None),
+            native(5, "Source(&S)", None),
+            native(6, "Another", Some("source")),
+        ] {
+            let mut ambiguous = ctx.clone();
+            ambiguous.native_items.push(extra);
+            unchanged(&config, &ambiguous);
+        }
+        for operation in [
+            NativeOperation::Hide,
+            NativeOperation::PinToBottom,
+            NativeOperation::MoveToSubmenu {
+                submenu_title: "Group".into(),
+                submenu_icon: None,
+            },
+        ] {
+            let mut modified = config.clone();
+            modified.native_rules.push(native_rule("target", operation));
+            unchanged(&modified, &ctx);
+        }
+    }
+
+    #[test]
+    fn compact_preserves_edits_and_nested_commands_and_restores_search_results() {
+        let mut config = crate::default_nilesoft_config();
+        config.items.clear();
+        config.native_rules = vec![
+            native_rule(
+                "cut",
+                NativeOperation::Rename {
+                    new_title: "Clip".into(),
+                    new_icon: None,
+                },
+            ),
+            native_rule(
+                "copy",
+                NativeOperation::MoveToSubmenu {
+                    submenu_title: "Tools".into(),
+                    submenu_icon: None,
+                },
+            ),
+            native_rule(
+                "rename",
+                NativeOperation::PlaceBefore {
+                    title: "Delete".into(),
+                },
+            ),
+        ];
+        let mut ctx = MenuContext::sample_file();
+        ctx.native_items.push(NativeMenuItem {
+            children: vec![native(55, "Paste", Some("paste"))],
+            ..native(0, "More", None)
+        });
+        let menu = MenuEngine::resolve(&config, &ctx, None);
+        assert!(menu.quick_actions.iter().all(|action| action.enabled));
+        assert_clean(&menu.entries);
+        assert_eq!(menu.compacted_actions.len(), 1);
+        assert_eq!(menu.compacted_actions[0].title, "Properties");
+        assert_eq!(menu.filter_flat("propeRTies"), menu.compacted_actions);
+        let visible: Vec<_> = menu
+            .filter_flat("")
+            .iter()
+            .map(ResolvedAction::path_label)
+            .collect();
+        for name in ["Clip", "Tools › Copy", "More › Paste", "Rename", "Delete"] {
+            assert!(visible.iter().any(|title| title == name));
+        }
+        assert!(!visible.iter().any(|title| title == "Properties"));
+    }
+
+    #[test]
+    fn compact_requires_one_active_native_button_with_a_unique_command_id() {
+        let mut config = crate::default_nilesoft_config();
+        config.items.clear();
+        config.native_rules.clear();
+        config
+            .quick_actions
+            .retain(|quick| quick.id == "quick-copy");
+        let mut ctx = MenuContext {
+            native_items: vec![native(1, "Copy", None)],
+            ..Default::default()
+        };
+        assert!(MenuEngine::resolve(&config, &ctx, None).entries.is_empty());
+        let remains = |config: &AremConfig, ctx: &MenuContext| {
+            let menu = MenuEngine::resolve(config, ctx, None);
+            assert!(menu.compacted_actions.is_empty());
+            assert!(
+                matches!(&menu.entries[0], ResolvedEntry::Action(action) if action.id == "native:1")
+            );
+        };
+        let check = |change: fn(&mut AremConfig)| {
+            let mut changed = config.clone();
+            change(&mut changed);
+            remains(&changed, &ctx);
+        };
+        check(|c| c.enabled = false);
+        check(|c| c.behavior.compact_quick_actions = false);
+        check(|c| c.behavior.show_quick_actions = false);
+        check(|c| c.quick_actions.clear());
+        check(|c| c.quick_actions[0].enabled = false);
+        check(|c| c.quick_actions[0].condition.where_expr = Some("key.shift".into()));
+        check(|c| {
+            c.quick_actions[0].target = QuickActionTarget::Custom(ItemAction::CopyText {
+                template: "Copy".into(),
+            })
+        });
+        check(|c| c.quick_actions.push(c.quick_actions[0].clone()));
+        ctx.native_items.push(NativeMenuItem {
+            enabled: false,
+            children: vec![native(1, "Another", None)],
+            ..native(0, "Other", None)
+        });
+        remains(&config, &ctx);
+    }
+
+    #[test]
     fn resolves_unc_selections_without_merging_arguments_or_leaking_single_file_rules() {
         let mut batch = custom("batch", "@sel.count in @sel.dir", RuleKind::Item);
         batch.condition = MatchCondition {
@@ -909,8 +1508,15 @@ mod tests {
             command.enabled = enabled;
             ctx.native_items = vec![command];
             let quick = rename(&ctx);
-            let actions = MenuEngine::resolve(&config, &ctx, None).filter_flat("");
+            let menu = MenuEngine::resolve(&config, &ctx, None);
             let original = native_origin(&ctx.native_items[0]);
+            assert_eq!(
+                menu.filter_flat("")
+                    .iter()
+                    .any(|row| row.origin == original),
+                !enabled
+            );
+            let actions = menu.filter_flat(&ctx.native_items[0].display_title());
             let row = actions.iter().find(|row| row.origin == original).unwrap();
             assert_eq!(quick.origin.as_ref(), Some(&row.origin), "{title}");
             assert_eq!(quick.enabled, enabled, "{title}");
@@ -989,7 +1595,12 @@ mod tests {
                 .unwrap();
             assert_eq!(copy.origin, Some(native_origin(&ctx.native_items[3])));
             let rows = menu.filter_flat("");
-            for original in &ctx.native_items {
+            assert_eq!(menu.compacted_actions.len(), 1);
+            assert_eq!(
+                menu.compacted_actions[0].origin,
+                native_origin(&ctx.native_items[3])
+            );
+            for original in &ctx.native_items[..3] {
                 assert!(
                     rows.iter()
                         .any(|r| r.enabled && r.origin == native_origin(original))

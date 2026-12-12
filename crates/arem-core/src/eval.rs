@@ -90,7 +90,40 @@ fn has_target(ctx: &MenuContext, kind: TargetKind) -> bool {
         || ctx.targets.contains(&kind)
 }
 
+fn same_extension(ctx: &MenuContext) -> bool {
+    if ctx.paths.len() < 2
+        || !ctx.targets.contains(&TargetKind::File)
+        || ctx
+            .targets
+            .iter()
+            .any(|target| !matches!(target, TargetKind::File | TargetKind::Multiple))
+    {
+        return false;
+    }
+    let first = extension(&ctx.paths[0]).to_lowercase();
+    !first.is_empty()
+        && ctx.paths[1..]
+            .iter()
+            .all(|path| extension(path).to_lowercase() == first)
+}
+
 pub fn matches_condition(cond: &MatchCondition, ctx: &MenuContext) -> bool {
+    matches_selection(cond, ctx) && expression_matches(cond, ctx).unwrap_or(false)
+}
+
+/// Studio needs expression errors even when the current selection does not match.
+pub fn preview_condition(cond: &MatchCondition, ctx: &MenuContext) -> Result<bool, EvalError> {
+    Ok(expression_matches(cond, ctx)? && matches_selection(cond, ctx))
+}
+
+fn expression_matches(cond: &MatchCondition, ctx: &MenuContext) -> Result<bool, EvalError> {
+    match cond.where_expr.as_deref() {
+        Some(expr) if !expr.trim().is_empty() => eval_where(expr, ctx),
+        _ => Ok(true),
+    }
+}
+
+fn matches_selection(cond: &MatchCondition, ctx: &MenuContext) -> bool {
     if !cond.targets.is_empty() && !cond.targets.iter().any(|kind| has_target(ctx, *kind)) {
         return false;
     }
@@ -98,6 +131,7 @@ pub fn matches_condition(cond: &MatchCondition, ctx: &MenuContext) -> bool {
         SelectionMode::Any => true,
         SelectionMode::Single => ctx.paths.len() == 1 && !has_target(ctx, TargetKind::Multiple),
         SelectionMode::Multiple => has_target(ctx, TargetKind::Multiple),
+        SelectionMode::SameExtension => same_extension(ctx),
     };
     if !selection_matches {
         return false;
@@ -113,9 +147,7 @@ pub fn matches_condition(cond: &MatchCondition, ctx: &MenuContext) -> bool {
     {
         return false;
     }
-    cond.where_expr
-        .as_deref()
-        .is_none_or(|expr| expr.trim().is_empty() || eval_where(expr, ctx) == Ok(true))
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Error)]
@@ -442,6 +474,41 @@ fn compare(left: Value, right: Value, op: Spanned<'_>) -> Result<bool, EvalError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_reports_invalid_expressions_even_when_selection_does_not_match() {
+        let cond = MatchCondition {
+            selection: SelectionMode::SameExtension,
+            where_expr: Some("sel.count >".into()),
+            ..Default::default()
+        };
+        let ctx = MenuContext::default();
+        assert!(preview_condition(&cond, &ctx).is_err());
+        assert!(!matches_condition(&cond, &ctx));
+    }
+
+    #[test]
+    fn same_extension_requires_multiple_files_with_a_nonempty_shared_suffix() {
+        let condition = MatchCondition {
+            selection: SelectionMode::SameExtension,
+            ..Default::default()
+        };
+        let mut ctx = MenuContext {
+            paths: vec!["a.TXT".into(), "b.v2.txt".into()],
+            targets: vec![TargetKind::File, TargetKind::Multiple],
+            ..Default::default()
+        };
+        assert!(matches_condition(&condition, &ctx));
+        ctx.targets.push(TargetKind::Directory);
+        assert!(!matches_condition(&condition, &ctx));
+        ctx.targets.pop();
+        ctx.paths[1] = "b.md".into();
+        assert!(!matches_condition(&condition, &ctx));
+        ctx.paths.pop();
+        assert!(!matches_condition(&condition, &ctx));
+        ctx.paths = vec![".env".into(), "LICENSE".into()];
+        assert!(!matches_condition(&condition, &ctx));
+    }
 
     #[test]
     fn expands_selection_clipboard_and_environment() {

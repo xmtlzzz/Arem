@@ -1,4 +1,5 @@
 mod diagnostics;
+mod inspector;
 mod items_tab;
 mod native_tab;
 mod system_tab;
@@ -34,15 +35,28 @@ use theme_tab::ThemeControls;
 enum Tab {
     Items,
     Native,
+    Inspect,
     Theme,
     System,
 }
 
 impl Tab {
-    const ALL: [Self; 4] = [Self::Items, Self::Native, Self::Theme, Self::System];
+    const ALL: [Self; 5] = [
+        Self::Items,
+        Self::Native,
+        Self::Inspect,
+        Self::Theme,
+        Self::System,
+    ];
 
     fn metadata(self) -> (&'static str, Text, Text, IconName) {
         match self {
+            Self::Inspect => (
+                "inspector",
+                Text::InspectorTab,
+                Text::InspectorDescription,
+                IconName::Search,
+            ),
             Self::Items => (
                 "items",
                 Text::ItemsTab,
@@ -77,16 +91,18 @@ pub(crate) enum PreviewContext {
     Folder,
     Background,
     Multiple,
+    SameExtension,
     ShiftFile,
     Taskbar,
 }
 
 impl PreviewContext {
-    const OPTIONS: [(Self, Text); 6] = [
+    const OPTIONS: [(Self, Text); 7] = [
         (Self::File, Text::File),
         (Self::Folder, Text::Folder),
         (Self::Background, Text::Background),
         (Self::Multiple, Text::Multiple),
+        (Self::SameExtension, Text::SameExtension),
         (Self::ShiftFile, Text::ShiftFile),
         (Self::Taskbar, Text::Taskbar),
     ];
@@ -98,12 +114,23 @@ pub(crate) fn sample_context(kind: PreviewContext, locale: UiLocale) -> MenuCont
         PreviewContext::Folder => MenuContext::sample_folder_for(locale),
         PreviewContext::Background => MenuContext::sample_background_for(locale),
         PreviewContext::Multiple => MenuContext::sample_multi_select_for(locale),
+        PreviewContext::SameExtension => {
+            let mut ctx = MenuContext::sample_multi_select_for(locale);
+            if let Some(path) = ctx.paths.get_mut(1) {
+                *path = std::path::Path::new(path)
+                    .with_file_name("lib.rs")
+                    .to_string_lossy()
+                    .into_owned();
+            }
+            ctx
+        }
         PreviewContext::ShiftFile => MenuContext::sample_shift_file_for(locale),
         PreviewContext::Taskbar => return crate::taskbar::context(),
     };
     if kind != PreviewContext::Background {
         let sample = |id, title: &str| NativeMenuItem {
             command_id: id,
+            verb: arem_core::context::infer_verb(title).map(str::to_owned),
             title: title.into(),
             raw_title: title.into(),
             ..Default::default()
@@ -118,7 +145,17 @@ pub(crate) fn sample_context(kind: PreviewContext, locale: UiLocale) -> MenuCont
             },
             sample(0x1103, "Git Bash Here"),
             sample(0x1104, "Git GUI Here"),
-            sample(0x1105, Text::GiveAccess.get(locale)),
+            NativeMenuItem {
+                children: vec![sample(
+                    0x1105,
+                    if locale == UiLocale::ZhCn {
+                        "特定用户…"
+                    } else {
+                        "Specific people…"
+                    },
+                )],
+                ..sample(0, Text::GiveAccess.get(locale))
+            },
             sample(0x1106, Text::RestoreVersions.get(locale)),
         ];
         // Keep the illustrative third-party entries ahead of file operations.
@@ -205,6 +242,7 @@ pub(crate) struct StudioView {
     item_level: Vec<usize>,
     selected_item: Option<usize>,
     selected_native: Option<usize>,
+    inspector: inspector::Inspector,
     fields: HashMap<String, Field>,
     areas: HashMap<String, AreaField>,
     theme_controls: ThemeControls,
@@ -238,6 +276,9 @@ impl StudioView {
                 SurfaceMode::Preview,
                 move |activation, _, cx| {
                     let _ = view.update(cx, |view, cx| {
+                        if view.inspecting() {
+                            return;
+                        }
                         let context = sample_context(view.preview_context, view.locale(cx));
                         view.record(activation, context, view.execute_preview, cx);
                     });
@@ -255,14 +296,21 @@ impl StudioView {
                 view.item_level.clear();
                 view.selected_item = Some(0);
                 view.selected_native = Some(0);
+                view.inspector.tab_changed();
                 view.clear_fields();
                 view.item_advanced = false;
                 view.item_list_scroll.scroll_to_item(0);
                 view.theme_controls = ThemeControls::default();
             }
-            if view.preview_revision != revision {
+            let captured = view.inspector.receive();
+            if captured {
+                view.clear_fields();
+                view.execute_preview = false;
+                view.preview_log.clear();
+            }
+            if view.preview_revision != revision || captured {
                 view.preview_revision = revision;
-                view.update_preview(false, window, cx);
+                view.update_preview(captured, window, cx);
             }
             cx.notify();
         });
@@ -277,6 +325,7 @@ impl StudioView {
             item_level: Vec::new(),
             selected_item: Some(0),
             selected_native: Some(0),
+            inspector: inspector::Inspector::default(),
             fields: HashMap::new(),
             areas: HashMap::new(),
             theme_controls: ThemeControls::default(),
@@ -323,10 +372,15 @@ impl StudioView {
     }
 
     fn update_preview(&self, reset: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let model = MenuModel::new(
-            &self.state.read(cx).draft,
-            &sample_context(self.preview_context, self.locale(cx)),
-        );
+        let settings = &self.state.read(cx).draft;
+        let model = if self.inspecting() {
+            MenuModel::from_shell(settings, self.inspector.snapshot.as_ref().unwrap())
+        } else {
+            MenuModel::new(
+                settings,
+                &sample_context(self.preview_context, self.locale(cx)),
+            )
+        };
         self.preview.update(cx, |preview, cx| {
             preview.replace_model(model, reset, window, cx)
         });
@@ -375,6 +429,10 @@ impl StudioView {
     }
 
     fn pop_out(&self, cx: &mut Context<Self>) {
+        // A saved menu snapshot must never re-enter live command dispatch.
+        if self.inspecting() {
+            return;
+        }
         let mut context = sample_context(self.preview_context, self.locale(cx));
         (context.cursor_x, context.cursor_y) = arem_win::cursor_pos();
         let settings = self.state.read(cx).draft.clone();
@@ -530,6 +588,7 @@ impl StudioView {
                     })
                     .child(
                         Button::new("pop-out")
+                            .disabled(self.inspecting())
                             .small()
                             .primary()
                             .icon(IconName::ExternalLink)
@@ -583,12 +642,14 @@ impl StudioView {
                         palette.muted
                     }))
                     .child(label.get(locale))
-                    .on_click(cx.listener(move |studio, _, _, cx| {
+                    .on_click(cx.listener(move |studio, _, window, cx| {
                         if studio.tab == tab {
                             return;
                         }
                         studio.tab = tab;
                         studio.clear_fields();
+                        studio.inspector.tab_changed();
+                        studio.update_preview(true, window, cx);
                         studio.editor_scroll.set_offset(point(px(0.), px(0.)));
                         cx.notify();
                     })),
@@ -743,45 +804,49 @@ impl StudioView {
                         },
                     ),
             )
-            .child(choices(
-                "preview-context",
-                &option_labels(locale, PreviewContext::OPTIONS),
-                self.preview_context,
-                Self::select_preview_context,
-                cx,
+            .when(!self.inspecting(), |p| {
+                p.child(choices(
+                    "preview-context",
+                    &option_labels(locale, PreviewContext::OPTIONS),
+                    self.preview_context,
+                    Self::select_preview_context,
+                    cx,
+                ))
+            })
+            .child(div().text_xs().text_color(palette.muted).truncate().child(
+                if self.inspecting() {
+                    Text::SnapshotPreview.get(locale).to_owned()
+                } else {
+                    description
+                },
             ))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.muted)
-                    .truncate()
-                    .child(description),
-            )
             .child(scene)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .child(Text::PreviewHistory.get(locale)),
-                    )
-                    .child(events)
-                    .child(
-                        Switch::new("run-preview")
-                            .small()
-                            .checked(self.execute_preview)
-                            .color(palette.accent)
-                            .label(Text::ExecutePreview.get(locale))
-                            .on_change(cx.listener(|studio, checked: &bool, _, cx| {
-                                studio.execute_preview = *checked;
-                                cx.notify();
-                            })),
-                    ),
-            )
+            .when(!self.inspecting(), |p| {
+                p.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_semibold()
+                                .child(Text::PreviewHistory.get(locale)),
+                        )
+                        .child(events)
+                        .child(
+                            Switch::new("run-preview")
+                                .small()
+                                .checked(self.execute_preview)
+                                .color(palette.accent)
+                                .label(Text::ExecutePreview.get(locale))
+                                .on_change(cx.listener(|studio, checked: &bool, _, cx| {
+                                    studio.execute_preview = *checked;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
     }
 }
 
@@ -796,6 +861,7 @@ impl Render for StudioView {
         let content = match self.tab {
             Tab::Items => self.items_tab(window, cx),
             Tab::Native => self.native_tab(window, cx),
+            Tab::Inspect => self.inspector_tab(window, cx),
             Tab::Theme => self.theme_tab(window, cx),
             Tab::System => self.system_tab(window, cx),
         };

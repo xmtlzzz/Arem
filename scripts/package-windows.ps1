@@ -1,0 +1,70 @@
+[CmdletBinding()]
+param([switch] $Offline)
+
+$ErrorActionPreference = 'Stop'
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+Push-Location -LiteralPath $root
+try {
+    $options = @('--locked')
+    if ($Offline) { $options += '--offline' }
+    $hostTarget = (rustc -vV | Select-String '^host: ').Line -replace '^host: ', ''
+    if ($hostTarget -ne 'x86_64-pc-windows-msvc') { throw "Expected an x64 Windows MSVC host, got $hostTarget" }
+    $metadata = cargo metadata --no-deps --format-version 1 @options | ConvertFrom-Json
+    if ($LASTEXITCODE) { throw 'Cannot read workspace metadata' }
+    $version = ($metadata.packages | Where-Object name -eq 'arem-app').version
+    if (!$version) { throw 'Cannot determine Arem version' }
+    cargo build --workspace --profile dist @options
+    if ($LASTEXITCODE) { throw 'Distribution build failed' }
+
+    $out = Join-Path $metadata.target_directory 'dist'
+    $name = "Arem-$version-windows-x64"
+    $archive = Join-Path $out "$name.zip"
+    $staging = Join-Path $out ("staging-" + [guid]::NewGuid().ToString('N'))
+    $null = New-Item -ItemType Directory -Path $staging
+    # Only ship a matching pair from this build. Never package a working folder.
+    $files = @('arem-app.exe', 'arem_hook.dll', 'LICENSE', 'PORTABLE.md')
+    foreach ($file in $files) {
+        $source = switch ($file) {
+            'LICENSE' { Join-Path $root 'LICENSE' }
+            'PORTABLE.md' { Join-Path $root 'docs\PORTABLE.md' }
+            default { Join-Path $out $file }
+        }
+        if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing $file" }
+        if ($file -match '\.(exe|dll)$') {
+            $bytes = [IO.File]::ReadAllBytes($source)
+            $header = [BitConverter]::ToInt32($bytes, 60)
+            if ([BitConverter]::ToUInt32($bytes, $header) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, ($header+4)) -ne 0x8664) {
+                throw "Expected an x64 PE file for $file"
+            }
+        }
+        Copy-Item -LiteralPath $source -Destination $staging
+    }
+    $manifest = foreach ($file in $files) {
+        $digest = (Get-FileHash -LiteralPath (Join-Path $staging $file) -Algorithm SHA256).Hash
+        "$digest  $file"
+    }
+    Set-Content -LiteralPath (Join-Path $staging 'SHA256SUMS.txt') -Value $manifest -Encoding ascii
+    $entries = Get-ChildItem -LiteralPath $staging -File
+    Compress-Archive -LiteralPath $entries.FullName -DestinationPath $archive -CompressionLevel Optimal -Force
+    $verify = Join-Path $staging 'Verify from path with spaces'
+    Expand-Archive -LiteralPath $archive -DestinationPath $verify
+    if (@(Get-ChildItem -LiteralPath $verify -Recurse -File).Count -ne $entries.Count) { throw 'Archive contents mismatch' }
+    foreach ($entry in $entries) {
+        $copy = Join-Path $verify $entry.Name
+        if ((Get-FileHash -LiteralPath $copy).Hash -ne (Get-FileHash -LiteralPath $entry.FullName).Hash) {
+            throw "Checksum mismatch for $($entry.Name)"
+        }
+    }
+    $checksum = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+    Set-Content -LiteralPath "$archive.sha256" -Value "$checksum  $name.zip" -Encoding ascii
+    Write-Output "$checksum  $archive"
+    # Delete only the known verified staging files and their now-empty folders.
+    foreach ($entry in $entries) {
+        Remove-Item -LiteralPath (Join-Path $verify $entry.Name)
+        Remove-Item -LiteralPath $entry.FullName
+    }
+    [IO.Directory]::Delete($verify)
+    [IO.Directory]::Delete($staging)
+} finally {
+    Pop-Location
+}

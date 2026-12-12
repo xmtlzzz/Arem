@@ -3,7 +3,7 @@ use std::path::Path;
 
 use arem_core::{
     BuiltinCommand, MatchCondition, MenuItemRule, MenuPosition, RuleKind, SelectionMode, ShellKind,
-    eval_where, join_args_line, split_args_line,
+    eval::preview_condition, join_args_line, split_args_line,
 };
 
 use super::*;
@@ -15,17 +15,24 @@ const POSITIONS: [(MenuPosition, Text); 3] = [
     (MenuPosition::Middle, Text::Middle),
     (MenuPosition::Bottom, Text::Bottom),
 ];
-const SELECTIONS: [(SelectionMode, Text); 3] = [
+const SELECTIONS: [(SelectionMode, Text); 4] = [
     (SelectionMode::Any, Text::AnySelection),
     (SelectionMode::Single, Text::SingleSelection),
     (SelectionMode::Multiple, Text::MultipleSelection),
+    (SelectionMode::SameExtension, Text::SameExtension),
 ];
 const SHELLS: [(ShellKind, &str); 3] = [
     (ShellKind::PowerShell, "PowerShell"),
     (ShellKind::Cmd, "CMD"),
     (ShellKind::WindowsTerminal, "Windows Terminal"),
 ];
-const BUILTINS: [BuiltinCommand; 9] = [
+const BUILTINS: [BuiltinCommand; 15] = [
+    BuiltinCommand::ToggleDesktop,
+    BuiltinCommand::MinimizeAll,
+    BuiltinCommand::UndoMinimizeAll,
+    BuiltinCommand::CascadeWindows,
+    BuiltinCommand::ShowWindowsStacked,
+    BuiltinCommand::ShowWindowsSideBySide,
     BuiltinCommand::OpenStudio,
     BuiltinCommand::ReloadConfig,
     BuiltinCommand::CopyPaths,
@@ -952,7 +959,17 @@ impl StudioView {
         panel
     }
 
-    fn match_editor(
+    fn change_condition(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut MatchCondition)) {
+        match self.tab {
+            Tab::Items => self.change_item(cx, |rule| change(&mut rule.condition)),
+            Tab::Native | Tab::Inspect => {
+                self.change_native(cx, |rule| change(&mut rule.condition))
+            }
+            Tab::System | Tab::Theme => {}
+        }
+    }
+
+    pub(super) fn match_editor(
         &mut self,
         condition: &MatchCondition,
         window: &mut Window,
@@ -966,8 +983,8 @@ impl StudioView {
             &condition.targets,
             locale,
             |studio, target, cx| {
-                studio.change_item(cx, |rule| {
-                    toggle_target(&mut rule.condition.targets, target)
+                studio.change_condition(cx, |condition| {
+                    toggle_target(&mut condition.targets, target)
                 });
             },
             cx,
@@ -977,16 +994,23 @@ impl StudioView {
             &option_labels(locale, SELECTIONS),
             condition.selection,
             |studio, selection, _, cx| {
-                studio.change_item(cx, |rule| rule.condition.selection = selection);
+                studio.change_condition(cx, |condition| condition.selection = selection);
             },
             cx,
         );
-        let verdict = match condition
-            .where_expr
-            .as_deref()
-            .filter(|expr| !expr.trim().is_empty())
-        {
-            Some(expr) => match eval_where(expr, &sample_context(self.preview_context, locale)) {
+        let verdict = if condition == &MatchCondition::default() {
+            Tag::secondary()
+                .child(t(Text::WhereUnrestricted))
+                .into_any_element()
+        } else {
+            let sample;
+            let context = if self.inspecting() {
+                self.inspector.snapshot.as_ref().unwrap()
+            } else {
+                sample = sample_context(self.preview_context, locale);
+                &sample
+            };
+            match preview_condition(condition, context) {
                 Ok(true) => Tag::success()
                     .child(t(Text::WhereMatches))
                     .into_any_element(),
@@ -1000,10 +1024,7 @@ impl StudioView {
                     .child(Tag::danger().child(t(Text::WhereInvalid)))
                     .child(note(err.to_string(), cx))
                     .into_any_element(),
-            },
-            None => Tag::secondary()
-                .child(t(Text::WhereUnrestricted))
-                .into_any_element(),
+            }
         };
         div()
             .flex()
@@ -1030,8 +1051,8 @@ impl StudioView {
                     window,
                     cx,
                     |studio, value, cx| {
-                        studio.change_item(cx, |rule| {
-                            rule.condition.extensions = value
+                        studio.change_condition(cx, |condition| {
+                            condition.extensions = value
                                 .split([',', '，', ' ', '\t'])
                                 .filter(|ext| !ext.is_empty())
                                 .map(str::to_owned)
@@ -1042,12 +1063,16 @@ impl StudioView {
             )
             .child(switch(
                 "item-shift",
-                t(Text::ShiftOnly),
+                t(if self.tab == Tab::Items {
+                    Text::ShiftOnly
+                } else {
+                    Text::ShiftRule
+                }),
                 shift,
                 |studio, enabled, _, cx| {
-                    studio.change_item(cx, |rule| {
-                        let (_, expression) = split_shift(rule.condition.where_expr.as_deref());
-                        rule.condition.where_expr = join_shift(enabled, expression);
+                    studio.change_condition(cx, |condition| {
+                        let (_, expression) = split_shift(condition.where_expr.as_deref());
+                        condition.where_expr = join_shift(enabled, expression);
                     });
                 },
                 cx,
@@ -1059,9 +1084,9 @@ impl StudioView {
                     window,
                     cx,
                     |studio, expression, cx| {
-                        studio.change_item(cx, |rule| {
-                            let (shift, _) = split_shift(rule.condition.where_expr.as_deref());
-                            rule.condition.where_expr = join_shift(shift, &expression);
+                        studio.change_condition(cx, |condition| {
+                            let (shift, _) = split_shift(condition.where_expr.as_deref());
+                            condition.where_expr = join_shift(shift, &expression);
                         })
                     },
                 ),

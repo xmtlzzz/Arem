@@ -902,6 +902,44 @@ mod tests {
     }
 
     #[test]
+    fn hiding_share_and_quick_access_preserves_permissions_and_favorites() {
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let access = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe {
+            AppendMenuW(menu.0, MF_STRING, 101, w!("&Share…")).unwrap();
+            AppendMenuW(access.0, MF_STRING, 102, w!("特定用户…")).unwrap();
+            AppendMenuW(
+                menu.0,
+                MF_POPUP,
+                access.0.0 as usize,
+                w!("授予访问权限(&G)"),
+            )
+            .unwrap();
+            std::mem::forget(access);
+            AppendMenuW(menu.0, MF_STRING, 103, w!("固定到快速访问")).unwrap();
+            AppendMenuW(menu.0, MF_STRING, 104, w!("添加到收藏夹")).unwrap();
+        }
+        let ctx = arem_core::MenuContext {
+            native_items: unsafe { capture_hmenu(menu.0, HWND::default()) },
+            ..arem_core::MenuContext::sample_file()
+        };
+        let mut config = arem_core::default_nilesoft_config();
+        config.items.clear();
+        for rule in &mut config.native_rules {
+            if matches!(rule.id.as_str(), "hide-share" | "hide-quick-access-pin") {
+                rule.enabled = true;
+            }
+        }
+        let resolved = arem_core::MenuEngine::resolve(&config, &ctx, None);
+        let rows = resolved.filter_flat("");
+        assert_eq!(
+            rows.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            ["native:102", "native:104"]
+        );
+        assert_eq!(rows[0].path_label(), "授予访问权限(G) › 特定用户…");
+    }
+
+    #[test]
     fn infers_common_explorer_verbs_from_english_and_chinese_titles() {
         for (titles, verb) in [
             (&["Paste", "粘贴(P)", "貼上（P）"][..], "paste"),
@@ -926,14 +964,14 @@ mod tests {
                 "copyaspath",
             ),
             (
-                &[
-                    "Pin to Quick access",
-                    "固定到快速访问",
-                    "釘選到快速存取",
-                    "添加到收藏夹",
-                ][..],
+                &["Pin to Quick access", "固定到快速访问", "釘選到快速存取"][..],
                 "pintohome",
             ),
+            (
+                &["Add to Favorites", "添加到收藏夹", "加入我的最愛"][..],
+                "addtofavorites",
+            ),
+            (&["Share", "共享", "共用"][..], "share"),
             (&["Create shortcut", "创建快捷方式", "建立捷徑"][..], "link"),
             (
                 &["Restore previous versions", "还原以前的版本", "還原舊版"][..],
@@ -941,7 +979,7 @@ mod tests {
             ),
             (
                 &["Give access to", "授予访问权限", "授與存取權"][..],
-                "share",
+                "giveaccessto",
             ),
             (
                 &[

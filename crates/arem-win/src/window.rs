@@ -615,6 +615,11 @@ pub fn execute_action_windows(
             ))?;
             shell_execute(dir, "", None, false, false)?;
         }
+        ExecutionOutcome::BuiltinRequested(command) => {
+            if let Some(window) = crate::taskbar::WindowCommand::from_builtin(*command) {
+                window.run()?;
+            }
+        }
         _ => {}
     }
     Ok(outcome)

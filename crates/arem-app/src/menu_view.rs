@@ -91,6 +91,40 @@ const BREADCRUMB_HEIGHT: f32 = 20.0;
 const BREADCRUMB_MARGIN: f32 = 2.0;
 const SUBMENU_OPEN_DELAY: Duration = Duration::from_millis(150);
 const SUBMENU_COLLAPSE_DELAY: Duration = Duration::from_millis(110);
+const SEARCH_FETCH_DELAY: Duration = Duration::from_millis(120);
+const SEARCH_REFRESH_INTERVAL: Duration = Duration::from_millis(48);
+
+// Match the same breadcrumb labels as filter_flat. Search all eligible
+// branches eventually, but try likely matches before unrelated extensions.
+fn search_branches(entries: &[ResolvedEntry], query: &str) -> Vec<usize> {
+    fn visit(
+        entries: &[ResolvedEntry],
+        terms: &[&str],
+        matched: bool,
+        order: &mut [Vec<usize>; 2],
+    ) {
+        for entry in entries {
+            let ResolvedEntry::SubMenu(menu) = entry else {
+                continue;
+            };
+            if !menu.enabled {
+                continue;
+            }
+            let label = menu.title.to_lowercase();
+            let matched = matched || terms.iter().any(|term| label.contains(term));
+            if let Some(index) = menu.deferred_index {
+                order[usize::from(!matched)].push(index);
+            } else {
+                visit(&menu.children, terms, matched, order);
+            }
+        }
+    }
+    let query = query.to_lowercase();
+    let terms: Vec<_> = query.split_whitespace().collect();
+    let mut order = Default::default();
+    visit(entries, &terms, false, &mut order);
+    order.into_iter().flatten().collect()
+}
 
 fn panel_inset(preview: bool) -> f32 {
     PANEL_INSET + if preview { 1.0 } else { 0.0 }
@@ -109,6 +143,14 @@ pub(crate) struct MenuModel {
 }
 
 impl MenuModel {
+    /// Apply the same local command fallbacks to live menus and captured previews.
+    /// Keep the original Shell snapshot intact for inspection and rule matching.
+    pub fn from_shell(settings: &Settings, context: &MenuContext) -> Self {
+        let mut model = Self::new(settings, context);
+        crate::notepad::resolve_editor(context, &mut model.menu);
+        model
+    }
+
     pub fn new(settings: &Settings, context: &MenuContext) -> Self {
         let scoped;
         let settings = if context.targets == [arem_core::TargetKind::Taskbar] {
@@ -343,6 +385,8 @@ pub(crate) struct ContextMenuSurface {
     search_origin: Option<SearchOrigin>,
     query: String,
     results: Vec<ResolvedEntry>,
+    search_fetch: Option<Task<()>>,
+    search_refresh: Option<Task<()>>,
     branch: Vec<usize>,
     pending_hover: Option<(HoverTarget, Task<()>)>,
     edge_scroll: Option<(bool, Task<()>)>,
@@ -369,7 +413,9 @@ impl ContextMenuSurface {
             cx.subscribe_in(&search, window, |this, search, event, _, cx| match event {
                 InputEvent::Change => {
                     let value = search.read(cx).value().to_string();
-                    this.set_query(value, cx);
+                    if value != this.query {
+                        this.set_query(value, cx);
+                    }
                 }
                 InputEvent::Blur if this.query.is_empty() && this.branch.is_empty() => {
                     this.finish_search(cx);
@@ -384,6 +430,8 @@ impl ContextMenuSurface {
             search_origin: None,
             query: String::new(),
             results: Vec::new(),
+            search_fetch: None,
+            search_refresh: None,
             branch: Vec::new(),
             pending_hover: None,
             edge_scroll: None,
@@ -424,6 +472,7 @@ impl ContextMenuSurface {
         };
         self.edge_scroll = None;
         self.pending_hover = None;
+        self.stop_search_fetch();
         self.query.clear();
         self.results.clear();
         self.root_scroll = origin.scroll;
@@ -519,27 +568,49 @@ impl ContextMenuSurface {
 
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
         self.edge_scroll = None;
-        self.query = query;
-        if self.filtering() && self.model.branches.is_some() {
-            let mut indices = vec![];
-            for item in &self.model.menu.entries {
-                if let ResolvedEntry::SubMenu(submenu) = item {
-                    crate::branches::collect(submenu, &mut indices);
-                }
-            }
-            self.fetch_branches(&indices, cx);
-        }
+        self.stop_search_fetch();
         self.close_submenu(cx);
+        self.query = query;
         self.root_scroll = ScrollHandle::new();
         self.cursor = None;
         self.results.clear();
         if self.filtering() {
             self.refresh_results();
+            if self.model.branches.as_ref().is_some_and(|b| b.can_search()) {
+                let timer = cx.background_executor().timer(SEARCH_FETCH_DELAY);
+                self.search_fetch = Some(cx.spawn(async move |this, cx| {
+                    timer.await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.search_fetch = None;
+                        if this.filtering()
+                            && let Some(source) = &this.model.branches
+                            && source.plan(search_branches(&this.model.menu.entries, &this.query))
+                        {
+                            this.fetch_next(cx);
+                        }
+                        if this.results.is_empty() && !this.searching() {
+                            cx.notify();
+                        }
+                    });
+                }));
+            }
         }
         cx.notify();
     }
 
-    fn refresh_results(&mut self) {
+    fn stop_search_fetch(&mut self) {
+        self.search_fetch = None;
+        if let Some(source) = &self.model.branches {
+            source.clear();
+        }
+        self.resolve_branches();
+    }
+
+    fn searching(&self) -> bool {
+        self.search_fetch.is_some() || self.model.branches.as_ref().is_some_and(|b| b.pending())
+    }
+
+    fn refresh_results(&mut self) -> bool {
         // A deferred branch can insert results above the keyboard selection.
         // Keep the same command selected when it is still present.
         let results = self.model.menu.filter_flat(&self.query);
@@ -551,20 +622,28 @@ impl ContextMenuSurface {
                 item.enabled && item.id == previous.id && item.origin == previous.origin
             })
         });
-        self.results = results.into_iter().map(ResolvedEntry::Action).collect();
+        let results: Vec<_> = results.into_iter().map(ResolvedEntry::Action).collect();
+        if self.results == results {
+            return false;
+        }
+        self.results = results;
+        let previous = self.cursor;
         self.cursor = selected
             .map(|index| Cursor {
                 pane: Pane::Root,
                 index,
             })
             .or_else(|| self.first_enabled(Pane::Root));
-        if let Some(cursor) = self.cursor {
+        if let Some(cursor) = self.cursor
+            && self.cursor != previous
+        {
             self.root_scroll.scroll_to_item(cursor.index);
         }
+        true
     }
 
     fn set_branch(&mut self, branch: Vec<usize>, cx: &mut Context<Self>) {
-        self.waiting = None;
+        self.cancel_waiting();
         self.pending_hover = None;
         if matches!(self.mode, SurfaceMode::Submenu(_)) {
             self.edge_scroll = None;
@@ -773,62 +852,104 @@ impl ContextMenuSurface {
         self.edge_scroll = Some((down, task));
     }
 
-    fn fetch_branches(&self, indices: &[usize], cx: &Context<Self>) -> bool {
-        let Some(source) = &self.model.branches else {
+    fn cancel_waiting(&mut self) {
+        if self.waiting.take().is_some()
+            && let Some(source) = &self.model.branches
+        {
+            source.clear();
+        }
+    }
+
+    fn resolve_branches(&mut self) -> bool {
+        self.search_refresh = None;
+        let Some(mut model) = self
+            .model
+            .branches
+            .as_ref()
+            .and_then(|b| b.resolve_changes())
+        else {
             return false;
         };
-        for &index in indices {
-            let Some(receiver) = source.request(index) else {
-                continue;
-            };
-            let source = source.clone();
-            let executor = cx.background_executor().clone();
-            cx.spawn(async move |this, cx| {
-                let items = loop {
-                    match receiver.try_recv() {
-                        Ok(items) => break items,
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-                        Err(std::sync::mpsc::TryRecvError::Empty) => {
-                            executor.timer(Duration::from_millis(8)).await;
-                        }
-                    }
-                };
-                let _ = this.update(cx, |this, cx| {
-                    // Warm windows are reused. A late reply belongs only to its original popup.
-                    if !this
-                        .model
-                        .branches
-                        .as_ref()
-                        .is_some_and(|active| Rc::ptr_eq(active, &source))
-                    {
-                        return;
-                    }
-                    let mut model = source.merge(index, items);
-                    model.work_size = this.model.work_size;
-                    model.branches = Some(source);
-                    this.model = Rc::new(model);
-                    if this.filtering() {
-                        this.refresh_results();
-                    } else if let Some((index, focus)) = this.waiting.take() {
-                        this.branch.clear();
-                        this.enter_submenu(
-                            Cursor {
-                                pane: Pane::Root,
-                                index,
-                            },
-                            focus,
-                            cx,
-                        );
-                    }
-                    cx.notify();
-                });
-            })
-            .detach();
+        model.work_size = self.model.work_size;
+        model.branches = self.model.branches.clone();
+        self.model = Rc::new(model);
+        true
+    }
+
+    fn update_search(&mut self, cx: &mut Context<Self>) {
+        if self.resolve_branches() && self.filtering() && self.refresh_results() {
+            cx.notify();
         }
-        indices.iter().any(|&index| source.pending(index))
+    }
+
+    fn fetch_next(&self, cx: &Context<Self>) {
+        let Some(source) = self.model.branches.clone() else {
+            return;
+        };
+        let Some((index, receiver)) = source.next() else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let reply = receiver.recv().await;
+            let _ = this.update(cx, |this, cx| {
+                if !this
+                    .model
+                    .branches
+                    .as_ref()
+                    .is_some_and(|active| Rc::ptr_eq(active, &source))
+                {
+                    return;
+                }
+                let Ok(items) = reply else {
+                    source.close();
+                    this.close_submenu(cx);
+                    cx.notify();
+                    return;
+                };
+                if !source.merge(index, items) {
+                    return;
+                }
+                this.fetch_next(cx);
+                if source.pending() {
+                    // Grouped menus need a single rebuild once complete. Search
+                    // also flushes periodically so a slow extension can't hold
+                    // back earlier matches.
+                    if this.filtering() && this.search_refresh.is_none() {
+                        let timer = cx.background_executor().timer(SEARCH_REFRESH_INTERVAL);
+                        this.search_refresh = Some(cx.spawn(async move |this, cx| {
+                            timer.await;
+                            let _ = this.update(cx, |this, cx| this.update_search(cx));
+                        }));
+                    }
+                    return;
+                }
+                this.update_search(cx);
+                if this.filtering() && this.results.is_empty() && !this.searching() {
+                    cx.notify();
+                }
+                if let Some((index, focus)) = this.waiting.take()
+                    && this.branch.first() == Some(&index)
+                    && let SurfaceMode::Popup(on_cascade) = &this.mode
+                {
+                    on_cascade(
+                        Some(SubmenuRequest {
+                            model: this.model.clone(),
+                            index,
+                            row_y: this.trigger_row_y(index),
+                            focus,
+                        }),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
     }
 
     fn enter_submenu(&mut self, cursor: Cursor, select_child: bool, cx: &mut Context<Self>) {
+        // A different group may have been abandoned after receiving only
+        // some of its children. Its cached results are usable immediately.
+        self.resolve_branches();
         let Some(ResolvedEntry::SubMenu(menu)) = self.entries(cursor.pane).get(cursor.index) else {
             return;
         };
@@ -846,8 +967,15 @@ impl ContextMenuSurface {
                 self.set_branch(vec![cursor.index], cx);
             }
             if let SurfaceMode::Popup(on_cascade) = &self.mode {
-                if self.fetch_branches(&indices, cx) {
-                    self.waiting = Some((cursor.index, select_child));
+                if let Some(source) = &self.model.branches
+                    && source.plan(indices)
+                {
+                    self.fetch_next(cx);
+                    if source.pending() {
+                        self.waiting = Some((cursor.index, select_child));
+                    } else {
+                        self.branch.clear();
+                    }
                     if changed {
                         on_cascade(None, cx);
                     }
@@ -876,31 +1004,32 @@ impl ContextMenuSurface {
         }
     }
 
-    fn trigger_row_y(&self, index: usize) -> f32 {
+    fn trigger_bounds(&self, index: usize) -> Option<Bounds<Pixels>> {
         let layout = self.pane_layout(Pane::Root);
-        let item_y = || {
-            PANEL_INSET
-                + self.model.quick_bar_height()
-                + layout.item_y(&self.model.menu.entries, index)
-        };
         if let Some(column) = layout
             .columns
             .iter()
             .position(|range| range.contains(&index))
         {
             let local_index = index - layout.columns[column].start;
-            return self.column_bounds[column]
-                .bounds_for_item(local_index)
-                .map_or_else(item_y, |row| row.top().as_f32());
+            return self.column_bounds[column].bounds_for_item(local_index);
         }
-        self.root_scroll
-            .bounds_for_item(index)
-            .map_or_else(item_y, |row| {
-                let viewport = self.root_scroll.bounds();
-                (row.top() + self.root_scroll.offset().y)
-                    .clamp(viewport.top(), viewport.bottom())
-                    .as_f32()
-            })
+        let mut row = self.root_scroll.bounds_for_item(index)?;
+        row.origin += self.root_scroll.offset();
+        Some(row.intersect(&self.root_scroll.bounds()))
+    }
+
+    fn trigger_row_y(&self, index: usize) -> f32 {
+        self.trigger_bounds(index).map_or_else(
+            || {
+                PANEL_INSET
+                    + self.model.quick_bar_height()
+                    + self
+                        .pane_layout(Pane::Root)
+                        .item_y(&self.model.menu.entries, index)
+            },
+            |row| row.top().as_f32(),
+        )
     }
 
     fn hover_target(
@@ -915,7 +1044,7 @@ impl ContextMenuSurface {
             // but don't let a late reply open an abandoned branch or cancel
             // the next row's timer. Explicit click and key requests survive.
             if target.cancels_fetch(self.waiting) {
-                self.waiting = None;
+                self.cancel_waiting();
                 self.branch.clear();
                 cx.notify();
             }
@@ -950,8 +1079,11 @@ impl ContextMenuSurface {
                     }
                     match target {
                         HoverTarget::Open(index) => {
-                            if this.edge_scroll.is_none()
-                                || this.next_edge_offset(Pane::Root, window).is_none()
+                            if (this.edge_scroll.is_none()
+                                || this.next_edge_offset(Pane::Root, window).is_none())
+                                && this
+                                    .trigger_bounds(index)
+                                    .is_some_and(|bounds| bounds.contains(&window.mouse_position()))
                             {
                                 this.enter_submenu(
                                     Cursor {
@@ -1235,6 +1367,12 @@ impl ContextMenuSurface {
         if layout.columns.is_empty() {
             if !preview {
                 list = list
+                    .on_scroll(cx.listener(move |this, _, _, cx| {
+                        this.cancel_pointer_navigation();
+                        if pane == Pane::Root {
+                            this.close_submenu(cx);
+                        }
+                    }))
                     .on_mouse_move(cx.listener(move |this, _, window, cx| {
                         this.begin_edge_scroll(pane, window, cx);
                     }))
@@ -1260,7 +1398,9 @@ impl ContextMenuSurface {
         if entries.is_empty() {
             list = list.child(
                 div().py_4().px_2().text_sm().text_color(theme.muted).child(
-                    (if self.filtering() {
+                    (if self.filtering() && self.searching() {
+                        Text::Searching
+                    } else if self.filtering() {
                         Text::NoSearchMatches
                     } else {
                         Text::EmptyMenu
@@ -1495,7 +1635,7 @@ impl ContextMenuSurface {
                 };
                 this.hover_target(target, *hovered, window, cx);
             }
-            if *hovered && enabled {
+            if *hovered && enabled && this.cursor != Some(cursor) {
                 this.cursor = Some(cursor);
                 cx.notify();
             }
@@ -1576,6 +1716,43 @@ mod tests {
         Cursor, Duration, HoverTarget, Pane, SUBMENU_COLLAPSE_DELAY, SUBMENU_OPEN_DELAY,
         ScrollHandle, SearchOrigin, point, px,
     };
+
+    #[test]
+    fn search_prefers_matching_breadcrumbs_without_losing_unrelated_branches() {
+        use arem_core::{ResolvedEntry::SubMenu, ResolvedSubMenu};
+        let branch = |name: &str, index, enabled, children| {
+            SubMenu(ResolvedSubMenu {
+                id: name.into(),
+                title: name.into(),
+                icon: None,
+                native_icon: None,
+                deferred_index: index,
+                enabled,
+                children,
+            })
+        };
+        let entries = vec![
+            branch("Archive", Some(0), true, vec![]),
+            branch(
+                "Tools",
+                None,
+                true,
+                vec![
+                    branch("Copy", Some(3), true, vec![]),
+                    branch("Open", Some(4), false, vec![]),
+                ],
+            ),
+            branch("Open with", Some(2), true, vec![]),
+            branch(
+                "Tools",
+                None,
+                false,
+                vec![branch("Send", Some(5), true, vec![])],
+            ),
+        ];
+        assert_eq!(super::search_branches(&entries, "TOOLS open"), [3, 2, 0]);
+        assert_eq!(super::search_branches(&entries, "open"), [2, 0, 3]);
+    }
 
     #[test]
     fn search_preserves_the_original_scroll_and_selection() {

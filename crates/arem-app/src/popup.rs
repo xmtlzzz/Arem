@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -14,7 +14,8 @@ use gpui_kit::*;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, RDW_INVALIDATE,
+    RDW_NOERASE, RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
@@ -157,7 +158,7 @@ impl PopupTicket {
                 if let Ok(response) = receiver.try_recv() {
                     return response;
                 }
-                let _ = fetch.reply.send(load(fetch.index));
+                let _ = fetch.reply.try_send(load(fetch.index));
                 continue;
             }
             let interval = if self.branches.get().is_some() {
@@ -306,6 +307,7 @@ impl NativePopup {
 
 struct PopupSession {
     completion: RefCell<Option<PopupCompletion>>,
+    branches: Weak<crate::branches::Branches>,
     origin: Cell<HWND>,
     root: Rc<NativePopup>,
     submenu: Rc<NativePopup>,
@@ -343,6 +345,9 @@ impl PopupSession {
     }
 
     fn discard(&self) {
+        if let Some(branches) = self.branches.upgrade() {
+            branches.close();
+        }
         drop(self.completion.take());
     }
 
@@ -364,6 +369,9 @@ impl PopupSession {
     }
 
     fn hide_deferred(&self, cx: &App, pending: Option<(MenuActivation, PopupCompletion)>) {
+        if let Some(branches) = self.branches.upgrade() {
+            branches.close();
+        }
         let origin = self.origin.get();
         let windows = [self.submenu.clone(), self.root.clone()];
         for native in &windows {
@@ -494,6 +502,11 @@ impl WarmPopup {
             self.submenu.native.visibility.set(Visibility::Hidden);
             let session = Rc::new(PopupSession {
                 completion: RefCell::new(Some(completion)),
+                branches: model
+                    .branches
+                    .as_ref()
+                    .map(Rc::downgrade)
+                    .unwrap_or_default(),
                 origin: Cell::new(HWND::default()),
                 root: self.root.native.clone(),
                 submenu: self.submenu.native.clone(),
@@ -562,7 +575,13 @@ impl WarmPopup {
                         match event {
                             SubmenuEvent::Back => cx.update(|cx| close_submenu(&root, cx)),
                             SubmenuEvent::Resize(size) => {
-                                if !show_submenu(&session.submenu, anchor.placement(size), false) {
+                                if !show_submenu(
+                                    &session,
+                                    generation,
+                                    anchor.placement(size),
+                                    false,
+                                ) && session.submenu_is_current(generation)
+                                {
                                     cx.update(|cx| close_submenu(&root, cx));
                                 }
                             }
@@ -589,10 +608,9 @@ impl WarmPopup {
                     )
                 })
             });
-            if session.submenu_is_current(generation)
-                && !size.is_some_and(|size| {
-                    show_submenu(&session.submenu, anchor.placement(size), focus)
-                })
+            if !size.is_some_and(|size| {
+                show_submenu(&session, generation, anchor.placement(size), focus)
+            }) && session.submenu_is_current(generation)
             {
                 cx.update(|cx| close_submenu(&popup.root, cx));
             }
@@ -657,13 +675,16 @@ pub(crate) fn open_live(
     cx: &mut App,
 ) {
     let weak = state.downgrade();
-    let mut model = MenuModel::new(settings, &context);
-    crate::notepad::resolve_editor(&context, &mut model.menu);
+    let mut model = MenuModel::from_shell(settings, &context);
+    let recording = state
+        .read(cx)
+        .inspection
+        .begin(Arc::downgrade(&reply.ticket), &context);
     if context.native_items.iter().any(|item| item.deferred) {
         let (send, receive) = mpsc::channel();
         let _ = reply.ticket.branches.set(Mutex::new(receive));
         model.branches = Some(Rc::new(crate::branches::Branches::new(
-            settings, &context, send,
+            settings, &context, send, recording,
         )));
     }
     if model.menu.entries.is_empty()
@@ -1038,28 +1059,65 @@ impl SubmenuAnchor {
     }
 }
 
+fn needs_placement(showing: bool, rect: Option<RECT>, placement: PopupPlacement) -> bool {
+    !showing
+        || rect.is_none_or(|r| {
+            (r.left, r.top, r.right - r.left, r.bottom - r.top)
+                != (placement.x, placement.y, placement.width, placement.height)
+        })
+}
+
 // Call from deferred tasks after updating the GPUI surface.
-fn show_submenu(native: &NativePopup, placement: PopupPlacement, focus: bool) -> bool {
-    if !native.exists() {
+fn show_submenu(
+    session: &PopupSession,
+    generation: u64,
+    placement: PopupPlacement,
+    focus: bool,
+) -> bool {
+    let native = &session.submenu;
+    if !session.submenu_is_current(generation) || !native.exists() {
         return false;
     }
     let hwnd = native.hwnd();
-    if let Err(err) = unsafe {
-        SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            placement.x,
-            placement.y,
-            placement.width,
-            placement.height,
-            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-        )
-    } {
+    let mut rect = RECT::default();
+    let showing = native.visibility.get() == Visibility::Showing
+        && unsafe { IsWindowVisible(hwnd) }.as_bool();
+    let current = unsafe { GetWindowRect(hwnd, &mut rect) }.ok().map(|_| rect);
+    if needs_placement(showing, current, placement)
+        && let Err(err) = unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                placement.x,
+                placement.y,
+                placement.width,
+                placement.height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+        }
+    {
         tracing::warn!(%err, "Could not position the submenu");
         return false;
     }
+    // A resize replaces the swap-chain buffers. Ask GPUI to paint the new
+    // content now, without clearing to a class brush or waiting for vsync.
+    // Both positioning and painting can synchronously dispatch GPUI events.
+    if !session.submenu_is_current(generation) {
+        return false;
+    }
     native.visibility.set(Visibility::Showing);
-    if focus {
+    let _ = unsafe {
+        RedrawWindow(
+            Some(hwnd),
+            None,
+            None,
+            RDW_INVALIDATE | RDW_UPDATENOW | RDW_NOERASE,
+        )
+    };
+    if focus
+        && session.submenu_is_current(generation)
+        && unsafe { GetForegroundWindow() } == session.root.hwnd()
+    {
         let _ = unsafe { SetForegroundWindow(hwnd) };
     }
     true
@@ -1308,6 +1366,39 @@ mod tests {
     use windows::Win32::Foundation::RECT;
 
     #[test]
+    fn a_visible_submenu_in_place_does_not_need_another_native_show() {
+        let frame = RECT {
+            left: -320,
+            top: 50,
+            right: -90,
+            bottom: 350,
+        };
+        let target = PopupPlacement {
+            x: -320,
+            y: 50,
+            width: 230,
+            height: 300,
+            scale_factor: 1.25,
+        };
+        assert!(!super::needs_placement(true, Some(frame), target));
+        assert!(super::needs_placement(false, Some(frame), target));
+        assert!(super::needs_placement(true, None, target));
+        assert!(super::needs_placement(
+            true,
+            Some(frame),
+            PopupPlacement { y: 90, ..target }
+        ));
+        assert!(super::needs_placement(
+            true,
+            Some(frame),
+            PopupPlacement {
+                height: 301,
+                ..target
+            }
+        ));
+    }
+
+    #[test]
     fn converts_negative_physical_origins_at_monitor_scale() {
         let physical = PopupPlacement {
             x: -1800,
@@ -1516,6 +1607,7 @@ mod tests {
             })
         };
         let session = PopupSession {
+            branches: Default::default(),
             origin: Cell::default(),
             deadline: reply.deadline(),
             completion: RefCell::new(Some(PopupCompletion {

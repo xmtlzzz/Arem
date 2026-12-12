@@ -1,14 +1,44 @@
 //! Optional taskbar integration. Only the UI Automation worker queries Explorer.
 //! The input thread never calls COM, opens a pipe, or waits for a UI response.
+mod commands;
+pub(crate) use commands::WindowCommand;
+
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
-use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation, UIA_CONTROLTYPE_ID};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, UIA_AutomationIdPropertyId,
+    UIA_CONTROLTYPE_ID, UIA_ClassNamePropertyId, UIA_ControlTypePropertyId,
+    UIA_ProcessIdPropertyId,
+};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GA_ROOT, GetAncestor, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, WindowFromPoint,
 };
+
+// UIA and low-level mouse events use physical coordinates. Keep the window
+// and work-area queries on both taskbar threads in the same coordinate space.
+struct PhysicalPixels(DPI_AWARENESS_CONTEXT);
+
+impl PhysicalPixels {
+    fn enter() -> Self {
+        Self(unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) })
+    }
+}
+
+impl Drop for PhysicalPixels {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            unsafe {
+                SetThreadDpiAwarenessContext(self.0);
+            }
+        }
+    }
+}
 
 struct Apartment;
 
@@ -25,8 +55,27 @@ impl Drop for Apartment {
     }
 }
 
-fn client() -> windows_core::Result<IUIAutomation> {
-    unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+struct Client {
+    automation: IUIAutomation,
+    properties: IUIAutomationCacheRequest,
+}
+
+fn client() -> windows_core::Result<Client> {
+    let automation: IUIAutomation =
+        unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }?;
+    let properties = unsafe { automation.CreateCacheRequest() }?;
+    for id in [
+        UIA_ControlTypePropertyId,
+        UIA_ClassNamePropertyId,
+        UIA_AutomationIdPropertyId,
+        UIA_ProcessIdPropertyId,
+    ] {
+        unsafe { properties.AddProperty(id) }?;
+    }
+    Ok(Client {
+        automation,
+        properties,
+    })
 }
 
 fn class(hwnd: HWND) -> String {
@@ -80,14 +129,18 @@ struct Element {
     pid: u32,
 }
 
-fn element(client: &IUIAutomation, point: POINT) -> windows_core::Result<Element> {
+fn element(client: &Client, point: POINT) -> windows_core::Result<Element> {
     unsafe {
-        let el = client.ElementFromPoint(point)?;
+        // Batch the four property reads into a single UIA request. Only the
+        // request is reused, never the element or a previous probe's values.
+        let el = client
+            .automation
+            .ElementFromPointBuildCache(point, &client.properties)?;
         Ok(Element {
-            kind: el.CurrentControlType()?,
-            class: el.CurrentClassName()?.to_string(),
-            id: el.CurrentAutomationId()?.to_string(),
-            pid: el.CurrentProcessId()? as u32,
+            kind: el.CachedControlType()?,
+            class: el.CachedClassName()?.to_string(),
+            id: el.CachedAutomationId()?.to_string(),
+            pid: el.CachedProcessId()? as u32,
         })
     }
 }
@@ -137,13 +190,13 @@ fn blank(surface: &Surface, el: &Element) -> bool {
         && el.id == "TaskbarFrame"
 }
 
-fn probe(client: &IUIAutomation, behavior: &BehaviorConfig) -> Option<Hit> {
+fn probe(client: &Client, behavior: &BehaviorConfig) -> Option<Hit> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.ok()?;
     probe_at(client, behavior, point)
 }
 
-fn probe_at(client: &IUIAutomation, behavior: &BehaviorConfig, point: POINT) -> Option<Hit> {
+fn probe_at(client: &Client, behavior: &BehaviorConfig, point: POINT) -> Option<Hit> {
     let at = Instant::now();
     // Ordinary application windows are inside the work area. Do not ask their
     // accessibility providers for anything. Auto-hidden bars fail open.
@@ -302,6 +355,7 @@ impl TaskbarListener {
         thread::Builder::new()
             .name("arem-taskbar-input".into())
             .spawn(move || {
+                let _pixels = PhysicalPixels::enter();
                 let id = unsafe { GetCurrentThreadId() };
                 let mut msg = MSG::default();
                 unsafe {
@@ -314,6 +368,7 @@ impl TaskbarListener {
                 let worker = thread::Builder::new()
                     .name("arem-taskbar-hit-test".into())
                     .spawn(move || {
+                        let _pixels = PhysicalPixels::enter();
                         let Ok(_com) = Apartment::start() else {
                             tracing::warn!("Cannot initialize taskbar COM worker");
                             return;
@@ -483,6 +538,7 @@ mod tests {
     #[test]
     #[ignore = "requires a visible Windows 11 taskbar"]
     fn inspect_taskbar_hit_types() {
+        let _pixels = PhysicalPixels::enter();
         let _apartment = Apartment::start().unwrap();
         let automation = client().unwrap();
         let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap();
@@ -490,6 +546,8 @@ mod tests {
         unsafe { GetWindowRect(hwnd, &mut rect) }.unwrap();
         let mut verified = 0;
         let mut passed = 0;
+        let mut surfaces = 0;
+        let mut errors = 0;
         let behavior = BehaviorConfig {
             taskbar_menu: TaskbarMode::RightClick,
             ..Default::default()
@@ -508,8 +566,16 @@ mod tests {
                 y: rect.top + (rect.bottom - rect.top) / 2,
             };
             let Some(hit) = surface(pt) else { continue };
-            let Ok(info) = element(&automation, pt) else {
-                continue;
+            surfaces += 1;
+            let info = match element(&automation, pt) {
+                Ok(info) => info,
+                Err(err) => {
+                    if errors == 0 {
+                        eprintln!("First taskbar UIA failure: {err}");
+                    }
+                    errors += 1;
+                    continue;
+                }
             };
             input.hit = probe_at(&automation, &behavior, pt);
             if !blank(&hit, &info) {
@@ -532,6 +598,7 @@ mod tests {
                 verified += 1;
             }
         }
+        eprintln!("Taskbar {rect:?}, surface hits: {surfaces}, UIA failures: {errors}");
         eprintln!("Blank locations: {verified}, excluded controls: {passed}");
         assert!(verified > 0 && passed > 0 && rx.try_recv().is_err());
         drop(Listener::arm().expect("listener can be installed and removed"));

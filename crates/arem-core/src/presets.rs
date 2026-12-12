@@ -204,6 +204,10 @@ pub fn default_nilesoft_config_for(locale: UiLocale) -> AremConfig {
     ];
 
     let mut config = AremConfig {
+        behavior: BehaviorConfig {
+            compact_quick_actions: true,
+            ..BehaviorConfig::default()
+        },
         theme: ThemeConfig::from_preset(ThemePreset::NilesoftDark),
         quick_actions,
         items,

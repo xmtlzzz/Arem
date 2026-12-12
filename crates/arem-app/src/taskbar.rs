@@ -1,6 +1,7 @@
 //! Taskbar menus have no selection. Only explicitly scoped top-level items
 //! belong here. A submenu's children inherit its scope and can use predicates.
 use crate::Settings;
+use crate::i18n::builtin_label;
 use arem_core::{
     BuiltinCommand, ItemAction, MatchCondition, MenuContext, MenuItemRule, MenuPosition, RuleKind,
     TargetKind, UiLocale,
@@ -54,15 +55,17 @@ pub(crate) fn for_taskbar(settings: &Settings) -> Settings {
     let settings_url = |page: &str| ItemAction::OpenUrl {
         url: format!("ms-settings:{page}"),
     };
-    let studio = item(
-        "studio",
-        "打开 Arem Studio",
-        "Open Arem Studio",
-        "settings",
-        ItemAction::Builtin {
-            command: BuiltinCommand::OpenStudio,
-        },
-    );
+    let builtin = |id, command, icon| {
+        let label = builtin_label(command);
+        item(
+            id,
+            label.get(UiLocale::ZhCn),
+            label.get(UiLocale::EnUs),
+            icon,
+            ItemAction::Builtin { command },
+        )
+    };
+    let studio = builtin("studio", BuiltinCommand::OpenStudio, "settings");
     let divider = |id: &str| MenuItemRule {
         kind: RuleKind::Separator,
         id: format!("arem.taskbar.{id}"),
@@ -100,9 +103,29 @@ pub(crate) fn for_taskbar(settings: &Settings) -> Settings {
         ],
         ..divider("apps")
     };
+    let window_menu = MenuItemRule {
+        kind: RuleKind::SubMenu,
+        title: if zh { "窗口" } else { "Windows" }.into(),
+        icon: Some("windows".into()),
+        children: vec![
+            builtin("desktop", BuiltinCommand::ToggleDesktop, "desktop"),
+            builtin("minimize", BuiltinCommand::MinimizeAll, "minimize"),
+            builtin("undo-minimize", BuiltinCommand::UndoMinimizeAll, "restore"),
+            divider("arrange"),
+            builtin("cascade", BuiltinCommand::CascadeWindows, "copy"),
+            builtin("stacked", BuiltinCommand::ShowWindowsStacked, "rows"),
+            builtin(
+                "side-by-side",
+                BuiltinCommand::ShowWindowsSideBySide,
+                "columns",
+            ),
+        ],
+        ..divider("windows")
+    };
     core.items.extend([
         divider("tools"),
         apps,
+        window_menu,
         item(
             "settings",
             "Windows 设置",
@@ -133,7 +156,51 @@ pub(crate) fn for_taskbar(settings: &Settings) -> Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arem_core::{MenuEngine, TaskbarMode};
+    use arem_core::{MenuEngine, ResolvedEntry, ResolvedOrigin, TaskbarMode};
+
+    #[test]
+    fn window_menu_resolves_to_six_localized_builtins_only_on_taskbar() {
+        for (locale, title) in [(UiLocale::ZhCn, "窗口"), (UiLocale::EnUs, "Windows")] {
+            let settings = Settings::preset(locale);
+            let scoped = for_taskbar(&settings);
+            let menu = MenuEngine::resolve(&scoped.core, &context(), None);
+            let windows = menu
+                .entries
+                .iter()
+                .find_map(|entry| match entry {
+                    ResolvedEntry::SubMenu(menu) if menu.id == "arem.taskbar.windows" => Some(menu),
+                    _ => None,
+                })
+                .unwrap();
+            assert_eq!(windows.title, title);
+            assert_eq!(windows.children.len(), 7);
+            assert!(matches!(windows.children[3], ResolvedEntry::Separator));
+            for (index, command) in [
+                (0, BuiltinCommand::ToggleDesktop),
+                (1, BuiltinCommand::MinimizeAll),
+                (2, BuiltinCommand::UndoMinimizeAll),
+                (4, BuiltinCommand::CascadeWindows),
+                (5, BuiltinCommand::ShowWindowsStacked),
+                (6, BuiltinCommand::ShowWindowsSideBySide),
+            ] {
+                let ResolvedEntry::Action(action) = &windows.children[index] else {
+                    panic!("missing window action at {index}");
+                };
+                assert_eq!(action.title, builtin_label(command).get(locale));
+                assert_eq!(
+                    action.origin,
+                    ResolvedOrigin::Custom {
+                        rule_id: action.id.clone(),
+                        action: ItemAction::Builtin { command },
+                    }
+                );
+            }
+            let file = MenuEngine::resolve(&settings.core, &MenuContext::sample_file(), None);
+            assert!(!file.entries.iter().any(|entry| matches!(entry,
+                ResolvedEntry::SubMenu(menu) if menu.id == windows.id)));
+        }
+    }
+
     #[test]
     fn legacy_settings_are_off_and_file_actions_stay_out_of_the_taskbar() {
         let mut settings = Settings::preset(UiLocale::EnUs);

@@ -4,6 +4,7 @@ mod branches;
 mod diagnostics;
 mod i18n;
 mod icon_cache;
+mod inspection;
 mod menu_layout;
 mod menu_view;
 mod notepad;
@@ -103,6 +104,7 @@ struct AppState {
     studio: Option<AnyWindowHandle>,
     opening_studio: bool,
     popup: PopupWindows,
+    inspection: inspection::Recorder,
 }
 
 impl AppState {
@@ -125,6 +127,7 @@ impl AppState {
             studio: None,
             opening_studio: false,
             popup: PopupWindows::default(),
+            inspection: inspection::Recorder::default(),
         }
     }
 
@@ -276,6 +279,7 @@ enum UiEvent {
     OpenStudio,
     Reload(mpsc::SyncSender<IpcResponse>),
     Show(MenuContext, PopupReply),
+    MenuClosed(std::sync::Weak<popup::PopupTicket>),
     Taskbar(MenuContext, Instant),
     Tray(TrayEvent),
 }
@@ -447,6 +451,7 @@ fn handle_ipc(
                 );
             }
             let response = ticket.wait_with_submenus(&receiver, stopping, load);
+            bridge.send(UiEvent::MenuClosed(Arc::downgrade(&ticket)));
             sample.finish(ticket.shown_at(), response)
         }
     }
@@ -493,6 +498,11 @@ fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool 
                     tracing::debug!(total_items, with_icons, "Showing Explorer context menu");
                 }
                 popup::open_live(state, &settings, context, reply, cx);
+            }
+        }
+        UiEvent::MenuClosed(ticket) => {
+            if state.read(cx).inspection.finish(&ticket) {
+                state.update(cx, |_, cx| cx.notify());
             }
         }
         UiEvent::Taskbar(context, at) => {

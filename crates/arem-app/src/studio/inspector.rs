@@ -1,0 +1,527 @@
+use super::*;
+use crate::inspection::{self, Capture, Row};
+use arem_core::{NativeItemRule, NativeOperation, menu::matching_native_rules};
+
+#[derive(Default)]
+pub(super) struct Inspector {
+    capture: Option<Capture>,
+    pub(super) snapshot: Option<MenuContext>,
+    selected: Option<usize>,
+    filter: String,
+    editing: Option<String>,
+}
+
+impl Inspector {
+    pub(super) fn receive(&mut self) -> bool {
+        let Some(menu) = self.capture.as_ref().and_then(Capture::take) else {
+            return false;
+        };
+        *self = Self {
+            snapshot: Some(menu),
+            ..Default::default()
+        };
+        true
+    }
+
+    pub(super) fn tab_changed(&mut self) {
+        self.capture = None;
+        self.filter.clear();
+        self.editing = None;
+    }
+}
+
+#[derive(Clone)]
+struct DragEntry {
+    index: usize,
+    title: String,
+}
+
+impl Render for DragEntry {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = StudioPalette::new(cx);
+        div()
+            .px_3()
+            .py_1()
+            .rounded_md()
+            .bg(palette.raised)
+            .text_sm()
+            .text_color(palette.accent)
+            .child(self.title.clone())
+    }
+}
+
+fn rule_for(
+    row: &Row<'_>,
+    ctx: &MenuContext,
+    operation: NativeOperation,
+) -> Option<NativeItemRule> {
+    if !row.unique
+        || row
+            .parents
+            .iter()
+            .any(|s| s.trim().to_ascii_lowercase().starts_with("verb:") || s.trim() == "/")
+    {
+        return None;
+    }
+    let (last, parents) = row.path.split_last()?;
+    let siblings = parents
+        .iter()
+        .try_fold(ctx.native_items.as_slice(), |items, i| {
+            Some(items.get(*i)?.children.as_slice())
+        })?;
+    let verb = row.item.effective_verb().filter(|verb| {
+        !siblings.iter().enumerate().any(|(i, item)| {
+            i != *last
+                && item
+                    .effective_verb()
+                    .is_some_and(|v| v.eq_ignore_ascii_case(verb))
+        })
+    });
+    let title = row.item.display_title();
+    Some(NativeItemRule {
+        id: new_rule_id("inspect"),
+        enabled: true,
+        title: Some(title),
+        verb: verb.map(str::to_owned),
+        parent_path: Some(row.parents.clone()),
+        condition: Default::default(),
+        operation,
+    })
+}
+
+fn section(
+    config: &arem_core::AremConfig,
+    ctx: &MenuContext,
+    row: &Row<'_>,
+) -> Option<arem_core::MenuPosition> {
+    use arem_core::MenuPosition;
+    let mut result = Some(MenuPosition::Middle);
+    for rule in matching_native_rules(config, ctx, &row.path) {
+        match rule.operation {
+            NativeOperation::Hide => return None,
+            NativeOperation::PromoteToTop => result = Some(MenuPosition::Top),
+            NativeOperation::PinToBottom => result = Some(MenuPosition::Bottom),
+            NativeOperation::MoveToSubmenu { .. } => result = None,
+            _ => {}
+        }
+    }
+    result
+}
+
+fn move_rule(
+    config: &arem_core::AremConfig,
+    ctx: &MenuContext,
+    from: usize,
+    to: usize,
+) -> Option<NativeItemRule> {
+    let rows = inspection::rows(ctx);
+    let (src, dst) = (rows.get(from)?, rows.get(to)?);
+    if from == to
+        || !src.item.enabled
+        || !dst.item.enabled
+        || !dst.unique
+        || src.parents != dst.parents
+        || section(config, ctx, src)? != section(config, ctx, dst)?
+    {
+        return None;
+    }
+    rule_for(
+        src,
+        ctx,
+        NativeOperation::PlaceBefore {
+            title: dst.item.display_title(),
+        },
+    )
+}
+
+impl StudioView {
+    pub(super) fn inspecting(&self) -> bool {
+        self.tab == Tab::Inspect && self.inspector.snapshot.is_some()
+    }
+
+    fn reset_capture(&mut self, arm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector = Inspector::default();
+        self.clear_fields();
+        self.execute_preview = false;
+        self.preview_log.clear();
+        self.update_preview(true, window, cx);
+        if arm {
+            self.inspector.capture = Some(self.state.read(cx).inspection.arm());
+            let timer = cx.background_executor().timer(inspection::ARM_TIMEOUT);
+            cx.spawn(async move |view, cx| {
+                timer.await;
+                let _ = view.update(cx, |view, cx| {
+                    if view
+                        .inspector
+                        .capture
+                        .as_ref()
+                        .is_some_and(Capture::expired)
+                    {
+                        view.inspector.capture = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn inspect_edit(&mut self, id: String, cx: &mut Context<Self>) {
+        let rules = &self.state.read(cx).draft.core.native_rules;
+        if let Some(index) = rules.iter().position(|r| r.id == id) {
+            self.inspector.editing = Some(id);
+            self.select_native(index, cx);
+            cx.notify();
+        }
+    }
+
+    fn inspect_add(&mut self, rule: NativeItemRule, cx: &mut Context<Self>) {
+        let existing = self
+            .state
+            .read(cx)
+            .draft
+            .core
+            .native_rules
+            .iter()
+            .enumerate()
+            .find(|(_, r)| {
+                r.parent_path == rule.parent_path
+                    && r.verb == rule.verb
+                    && r.title == rule.title
+                    && r.condition == rule.condition
+                    && r.operation == rule.operation
+            });
+        if let Some((index, existing)) = existing {
+            let id = existing.id.clone();
+            if !existing.enabled {
+                self.edit(cx, |s| s.core.native_rules[index].enabled = true);
+            }
+            self.inspect_edit(id, cx);
+            return;
+        }
+        let id = rule.id.clone();
+        self.edit(cx, |settings| settings.core.native_rules.push(rule));
+        self.inspect_edit(id, cx);
+    }
+
+    pub(super) fn inspector_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let locale = self.locale(cx);
+        let t = |key: Text| key.get(locale);
+        let palette = StudioPalette::new(cx);
+        let armed = self.inspector.capture.is_some();
+        let has_menu = self.inspector.snapshot.is_some();
+        let mut panel = card(t(Text::InspectOriginal), cx).child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(
+                    Button::new("capture-menu")
+                        .small()
+                        .primary()
+                        .label(t(if armed {
+                            Text::CancelCapture
+                        } else {
+                            Text::CaptureNext
+                        }))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.reset_capture(!armed, window, cx)
+                        })),
+                )
+                .when(has_menu, |row| {
+                    row.child(
+                        Button::new("clear-snapshot")
+                            .small()
+                            .ghost()
+                            .label(t(Text::ClearCapture))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.reset_capture(false, window, cx)
+                            })),
+                    )
+                }),
+        );
+        if !has_menu {
+            return panel
+                .when(armed, |p| {
+                    p.child(
+                        div()
+                            .text_sm()
+                            .text_color(palette.accent)
+                            .child(t(Text::CaptureWaiting)),
+                    )
+                })
+                .child(note(t(Text::InspectorHelp), cx));
+        }
+        panel = panel.child(self.form_input(
+            FieldSpec::new(
+                "inspect-filter",
+                t(Text::InspectFilter),
+                &self.inspector.filter,
+            ),
+            window,
+            cx,
+            |view, value, cx| {
+                view.inspector.filter = value;
+                view.inspector.selected = None;
+                view.inspector.editing = None;
+                cx.notify();
+            },
+        ));
+        let snapshot = self.inspector.snapshot.as_ref().unwrap();
+        let rows = inspection::rows(snapshot);
+        let filter = self.inspector.filter.trim().to_lowercase();
+        let mut list = div()
+            .id("captured-list")
+            .max_h(px(248.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1();
+        let mut any = false;
+        for (index, row) in rows.iter().enumerate() {
+            let title = row.item.display_title();
+            let verb = row.item.effective_verb().unwrap_or_default();
+            if !filter.is_empty()
+                && !title.to_lowercase().contains(&filter)
+                && !verb.to_lowercase().contains(&filter)
+            {
+                continue;
+            }
+            any = true;
+            let active = self.inspector.selected == Some(index);
+            let status = if !row.item.enabled {
+                t(Text::InspectDisabled)
+            } else if row.item.deferred && row.item.children.is_empty() {
+                t(Text::InspectUnloaded)
+            } else {
+                verb
+            };
+            let drag = DragEntry {
+                index,
+                title: title.clone(),
+            };
+            let can_drag = row.unique && row.item.enabled;
+            let entry = div()
+                .id(("captured-item", index))
+                .flex()
+                .items_center()
+                .gap_2()
+                .pl(px(9. + row.parents.len() as f32 * 14.))
+                .pr_2()
+                .h(px(30.))
+                .flex_shrink_0()
+                .bg(if active {
+                    palette.accent.opacity(0.14)
+                } else {
+                    palette.base
+                })
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(move |s| s.bg(palette.hover))
+                .when(can_drag, |entry| {
+                    entry
+                        .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
+                        .drag_over::<DragEntry>(move |s, _, _, _| {
+                            s.border_t_2().border_color(palette.accent)
+                        })
+                        .on_drop(cx.listener(move |view, drag: &DragEntry, _, cx| {
+                            let Some(menu) = &view.inspector.snapshot else {
+                                return;
+                            };
+                            if let Some(rule) =
+                                move_rule(&view.state.read(cx).draft.core, menu, drag.index, index)
+                            {
+                                view.inspector.selected = Some(drag.index);
+                                view.inspect_add(rule, cx);
+                            } else {
+                                AppState::report(
+                                    &view.state,
+                                    Text::PlaceBefore,
+                                    Text::InspectDrag,
+                                    true,
+                                    cx,
+                                );
+                            }
+                        }))
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.inspector.selected = Some(index);
+                    view.inspector.editing = None;
+                    view.fields.retain(|key, _| key == "inspect-filter");
+                    view.areas.clear();
+                    cx.notify();
+                }))
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(title))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child(status.to_string()),
+                );
+            list = list.child(entry);
+        }
+        panel = panel
+            .child(list.when(!any, |l| l.child(note(t(Text::InspectNoMatch), cx))))
+            .child(note(t(Text::InspectDrag), cx));
+        let mut content = div().flex().flex_col().gap_3().child(panel);
+        let Some(row) = self.inspector.selected.and_then(|i| rows.get(i)) else {
+            return content;
+        };
+        let title = row.item.display_title();
+        let path = row
+            .parents
+            .iter()
+            .cloned()
+            .chain([title.clone()])
+            .collect::<Vec<_>>()
+            .join("  ›  ");
+        let mut detail = card(path, cx)
+            .child(note(row.item.raw_title.clone(), cx))
+            .child(note(
+                row.item
+                    .effective_verb()
+                    .unwrap_or(t(Text::InspectTitle))
+                    .to_string(),
+                cx,
+            ));
+        let config = &self.state.read(cx).draft.core;
+        let matched = matching_native_rules(config, snapshot, &row.path);
+        if !matched.is_empty() {
+            let mut line = div()
+                .flex()
+                .flex_wrap()
+                .gap_1()
+                .items_center()
+                .child(note(t(Text::InspectRule), cx));
+            for (i, rule) in matched.iter().enumerate() {
+                let id = rule.id.clone();
+                line = line.child(
+                    Button::new(("inspect-edit", i))
+                        .small()
+                        .secondary()
+                        .label(id.clone())
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.inspect_edit(id.clone(), cx)),
+                        ),
+                );
+            }
+            detail = detail.child(line);
+        }
+        if let Some(base) = rule_for(row, snapshot, NativeOperation::Hide) {
+            let choices = [
+                (Text::Hide, NativeOperation::Hide),
+                (
+                    Text::Rename,
+                    NativeOperation::Rename {
+                        new_title: title,
+                        new_icon: None,
+                    },
+                ),
+                (
+                    Text::MoveToSubmenu,
+                    NativeOperation::MoveToSubmenu {
+                        submenu_title: t(Text::Tools).into(),
+                        submenu_icon: Some("folder".into()),
+                    },
+                ),
+                (Text::PinTop, NativeOperation::PromoteToTop),
+                (Text::PinBottom, NativeOperation::PinToBottom),
+                (
+                    Text::Separator,
+                    NativeOperation::AddSeparator {
+                        position: arem_core::SeparatorPosition::Before,
+                    },
+                ),
+            ];
+            let mut actions = div().flex().flex_wrap().gap_1();
+            for (i, (key, operation)) in choices.into_iter().enumerate() {
+                let rule = NativeItemRule {
+                    operation,
+                    ..base.clone()
+                };
+                actions = actions.child(
+                    Button::new(("inspect-add", i))
+                        .small()
+                        .secondary()
+                        .label(t(key))
+                        .on_click(
+                            cx.listener(move |view, _, _, cx| view.inspect_add(rule.clone(), cx)),
+                        ),
+                );
+            }
+            detail = detail.child(actions);
+        } else {
+            detail = detail.child(note(t(Text::InspectAmbiguous), cx));
+        }
+        content = content.child(detail);
+        if let Some((index, rule)) = config
+            .native_rules
+            .iter()
+            .enumerate()
+            .find(|(_, r)| self.inspector.editing.as_ref() == Some(&r.id))
+            .map(|(i, r)| (i, r.clone()))
+        {
+            content = content.child(self.native_detail(&rule, window, cx)).child(
+                Button::new("inspect-remove-rule")
+                    .small()
+                    .ghost()
+                    .label(t(Text::DeleteRule))
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.delete_native(index, cx);
+                        view.inspector.editing = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        content
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inspection, matching_native_rules, move_rule, rule_for};
+    use arem_core::{AremConfig, MenuContext, MenuEngine, NativeMenuItem, NativeOperation};
+    #[test]
+    fn inspection_only_modifies_original_parent_and_can_reorder_siblings() {
+        let leaf = |id, title: &str| NativeMenuItem {
+            command_id: id,
+            title: title.into(),
+            ..Default::default()
+        };
+        let menu = MenuContext {
+            native_items: vec![
+                leaf(1, "Edit"),
+                NativeMenuItem {
+                    title: "Tools".into(),
+                    children: vec![leaf(2, "Edit"), leaf(3, "Run")],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let mut config = AremConfig::default();
+        assert!(move_rule(&config, &menu, 2, 0).is_none());
+        config
+            .native_rules
+            .push(move_rule(&config, &menu, 3, 2).unwrap());
+        let resolved = MenuEngine::resolve(&config, &menu, None);
+        let arem_core::ResolvedEntry::SubMenu(sub) = &resolved.entries[1] else {
+            panic!()
+        };
+        assert!(matches!(&sub.children[0],arem_core::ResolvedEntry::Action(a) if a.title=="Run"));
+        let rows = inspection::rows(&menu);
+        config
+            .native_rules
+            .push(rule_for(&rows[2], &menu, NativeOperation::Hide).unwrap());
+        assert_eq!(matching_native_rules(&config, &menu, &[1, 0]).len(), 1);
+        assert!(matching_native_rules(&config, &menu, &[0]).is_empty());
+        assert_eq!(
+            MenuEngine::resolve(&config, &menu, None)
+                .filter_flat("Edit")
+                .len(),
+            1
+        );
+    }
+}

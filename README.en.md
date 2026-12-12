@@ -13,6 +13,18 @@ Arem lets you arrange File Explorer commands around your workflow. Put “Open i
 
 Arem targets **Windows 11 x64** and is under active development. You can try the preview before enabling Explorer integration.
 
+## Menu Inspector
+
+With Explorer integration enabled, choose **Menu Inspector → Capture next menu**. Within 60 seconds, right-click a file, folder or background in Explorer. Expand any submenus you need and dismiss the menu. Select a captured command to review its original path and matching rules. Drag it onto a sibling in the same section to place it before that item. The original stays on the left. The preview shows the draft without running commands.
+
+Paths and menu contents stay in the Studio window until you clear the snapshot or close Studio. Saving a rule persists its match criteria, which can include personal information in titles. In **Native Menu Rules**, turn on compact mode to hide duplicates of available quick actions. Search still finds these commands. New presets enable this option while existing configurations keep their previous layout.
+
+### Conditional rules
+
+Native and custom entries share selection, extension, Shift and expression filters. Choose **Same extension (multiple)** (`selection = "same_extension"`) for two or more files with a matching nonempty suffix. The extension list applies to every path. Try the two Rust files in the matching preview, then switch to the mixed selection to compare.
+
+In a native rule, use `operation = { type = "place_after", title = "Open with" }` or `place_before` to position a command relative to a unique, enabled sibling in the same section. Always use the original title. To add dividers use `operation = { type = "add_separator", position = "both" }`. Other positions are `before` and `after`. Leading, trailing and duplicate separators are removed.
+
 ## Features
 
 - Match built-in and third-party commands by title, verb, and original parent menu. Hide, rename, regroup, reorder, or change their icons.
@@ -52,6 +64,10 @@ The preview uses a sample file and leaves the Shell extension unregistered on a 
 Open **System Integration → Empty taskbar space**, select **Ctrl + right-click** or **Right-click**, and save. The default is **Off**. Pause briefly over a blank part of the Windows 11 taskbar before clicking. Hold **Ctrl + Shift** to use the original menu. Buttons and the notification area are excluded. Arem passes through clicks when it cannot verify the hit, including on some auto-hidden taskbars.
 
 The resident application handles this menu independently of the Explorer DLL. Add a top-level custom command with the **Taskbar** target and select the taskbar preview in Studio. Ordinary file rules and file quick actions stay out of this menu. Pause or quit Arem to disable it.
+
+The **Windows** submenu includes desktop toggle, minimize all, undo minimize all, cascade and two tiling options. Arranging windows can affect multiple monitors. Undo minimize all does not undo tiling.
+
+Run `./scripts/package-windows.ps1` in PowerShell on Windows x64 to build and verify a portable ZIP and SHA-256 file in `target/dist`. See the [portable guide](docs/PORTABLE.md) for updates and rollback.
 
 ## Example rules
 

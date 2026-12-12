@@ -189,6 +189,19 @@ fn label(title: &str) -> &str {
 }
 
 impl NativeMenuItem {
+    pub(crate) fn explicit_verb(&self) -> Option<&str> {
+        self.verb
+            .as_deref()
+            .map(verb_name)
+            .filter(|v| !v.is_empty())
+    }
+
+    /// Use the supplied identity first, then the same exact label lookup as HMENU.
+    pub fn effective_verb(&self) -> Option<&str> {
+        self.explicit_verb()
+            .or_else(|| infer_verb(&self.display_title()))
+    }
+
     pub fn is_command(&self) -> bool {
         !self.is_separator
             && !self.deferred
@@ -220,6 +233,10 @@ impl NativeMenuItem {
     }
 }
 
+pub(crate) fn verb_name(verb: &str) -> &str {
+    label(verb).trim()
+}
+
 /// For matching only. Keep the original text for display and HMENU validation.
 pub fn native_title_key(title: &str) -> String {
     fn trim_suffix(text: &str) -> &str {
@@ -236,8 +253,9 @@ pub fn native_title_key(title: &str) -> String {
     title.to_lowercase()
 }
 
-/// HMENU provides a label, not a canonical shell verb. Use exact localized
-/// names only and never infer a command from its shortcut or a substring.
+/// Stable Arem rule keys inferred from exact localized HMENU labels. Some
+/// keys have historical names (e.g. eye for View). Never invoke by these
+/// guesses, or infer a command from its shortcut or a substring.
 pub fn infer_verb(display_title: &str) -> Option<&'static str> {
     Some(match native_title_key(display_title).as_str() {
         "cut" | "剪切" | "剪下" | "切り取り" | "잘라내기" | "ausschneiden" | "couper"
@@ -305,44 +323,90 @@ pub fn infer_verb(display_title: &str) -> Option<&'static str> {
         "open file location" | "打开文件所在的位置" | "打开文件位置" | "開啟檔案位置" => {
             "openlocation"
         }
+        "open in new tab" | "open in a new tab" | "在新选项卡中打开" | "在新索引標籤中開啟" => {
+            "opennewtab"
+        }
+        "open in new window" | "open in a new window" | "在新窗口中打开" | "在新視窗中開啟" => {
+            "opennewwindow"
+        }
         "run as administrator" | "以管理员身份运行" | "以系統管理員身分執行" => {
             "runas"
         }
         "copy as path" | "复制文件地址" | "复制为路径" | "複製為路徑" => {
             "copyaspath"
         }
-        "pin to quick access" | "固定到快速访问" | "釘選到快速存取" | "添加到收藏夹" => {
-            "pintohome"
-        }
+        "pin to quick access"
+        | "固定到快速访问"
+        | "固定到“快速访问”"
+        | "釘選到快速存取"
+        | "釘選到「快速存取」" => "pintohome",
+        "unpin from quick access"
+        | "从快速访问取消固定"
+        | "从快速访问中取消固定"
+        | "從快速存取取消釘選" => "unpinfromhome",
+        "add to favorites"
+        | "add to favourites"
+        | "添加到收藏夹"
+        | "添加到“收藏夹”"
+        | "加入我的最愛" => "addtofavorites",
+        "remove from favorites"
+        | "remove from favourites"
+        | "从收藏夹中删除"
+        | "从收藏夹中移除"
+        | "從我的最愛移除" => "removefromfavorites",
         "create shortcut" | "创建快捷方式" | "建立捷徑" => "link",
         "restore previous versions" | "还原以前的版本" | "還原舊版" => "restore",
+        "share" | "共享" | "分享" | "共用" => "share",
         "give access to" | "授予访问权限" | "授與存取權" | "授與存取權限" => {
-            "share"
+            "giveaccessto"
         }
+        "compress to zip file" | "压缩为 zip 文件" | "壓縮成 zip 檔案" => "compresszip",
+        "include in library" | "包含到库中" | "包含至媒體櫃" => "includeinlibrary",
+        "customize this folder" | "自定义此文件夹" | "自訂此資料夾" => {
+            "customizefolder"
+        }
+        "cast to device" | "播放到设备" => "casttodevice",
+        "print" | "打印" | "列印" => "print",
+        "set as desktop background" | "设置为桌面背景" | "設成桌面背景" => {
+            "setasdesktopbackground"
+        }
+        "rotate left" | "向左旋转" | "向左旋轉" => "rotateleft",
+        "rotate right" | "向右旋转" | "向右旋轉" => "rotateright",
+        "map network drive" | "映射网络驱动器" | "連線網路磁碟機" => {
+            "mapnetworkdrive"
+        }
+        "disconnect network drive" | "断开网络驱动器的连接" | "中斷網路磁碟機" => {
+            "disconnectnetworkdrive"
+        }
+        "format" | "格式化" => "format",
+        "eject" | "弹出" => "eject",
         "troubleshoot compatibility" | "兼容性疑难解答" | "相容性疑難排解" => {
             "wrench"
         }
         "refresh" | "刷新" | "重新整理" => "refresh",
         "view" | "查看" | "檢視" => "eye",
+        "sort by" | "排序方式" | "排序依據" => "sortby",
+        "group by" | "分组依据" | "群組依據" => "groupby",
         _ => return None,
     })
 }
 
 // Illustrative command IDs are independent of the IDs Explorer assigns on a live menu.
-fn item(command_id: u32, raw_title: &str, verb: Option<&str>) -> NativeMenuItem {
+fn item(command_id: u32, raw_title: &str) -> NativeMenuItem {
+    let title = native_display_title(raw_title);
     NativeMenuItem {
         command_id,
-        title: native_display_title(raw_title),
+        verb: infer_verb(&title).map(str::to_owned),
+        title,
         raw_title: raw_title.into(),
-        verb: verb.map(str::to_owned),
         ..NativeMenuItem::default()
     }
 }
 
-fn submenu(raw_title: &str, verb: Option<&str>, children: Vec<NativeMenuItem>) -> NativeMenuItem {
+fn submenu(raw_title: &str, children: Vec<NativeMenuItem>) -> NativeMenuItem {
     NativeMenuItem {
         children,
-        ..item(0, raw_title, verb)
+        ..item(0, raw_title)
     }
 }
 
@@ -364,35 +428,18 @@ fn preview_title(locale: UiLocale) -> impl Fn(&'static str, &'static str) -> &'s
 fn file_operations(locale: UiLocale, can_rename: bool) -> Vec<NativeMenuItem> {
     let title = preview_title(locale);
     let mut items = vec![
-        item(
-            0x1020,
-            title("Cu&t\tCtrl+X", "剪切(&T)\tCtrl+X"),
-            Some("cut"),
-        ),
-        item(
-            0x1021,
-            title("&Copy\tCtrl+C", "复制(&C)\tCtrl+C"),
-            Some("copy"),
-        ),
+        item(0x1020, title("Cu&t\tCtrl+X", "剪切(&T)\tCtrl+X")),
+        item(0x1021, title("&Copy\tCtrl+C", "复制(&C)\tCtrl+C")),
     ];
     if can_rename {
-        items.push(item(
-            0x1022,
-            title("Rena&me\tF2", "重命名(&M)\tF2"),
-            Some("rename"),
-        ));
+        items.push(item(0x1022, title("Rena&me\tF2", "重命名(&M)\tF2")));
     }
     items.extend([
-        item(
-            0x1023,
-            title("&Delete\tDel", "删除(&D)\tDel"),
-            Some("delete"),
-        ),
+        item(0x1023, title("&Delete\tDel", "删除(&D)\tDel")),
         separator(),
         item(
             0x1024,
             title("P&roperties\tAlt+Enter", "属性(&R)\tAlt+Enter"),
-            Some("properties"),
         ),
     ]);
     items
@@ -405,7 +452,6 @@ fn copy_as_path(locale: UiLocale) -> NativeMenuItem {
             "Copy as pat&h\tCtrl+Shift+C",
             "复制文件地址(&A)\tCtrl+Shift+C",
         ),
-        Some("copyaspath"),
     )
 }
 
@@ -451,38 +497,28 @@ impl MenuContext {
             vec![format!(r"{directory}\main.rs")],
         );
         ctx.native_items = vec![
-            item(0x1000, title("&Open", "打开(&O)"), Some("open")),
+            item(0x1000, title("&Open", "打开(&O)")),
             submenu(
                 title("Open &with", "打开方式(&H)"),
-                Some("openwith"),
                 vec![
-                    item(0x1001, "Visual Studio Code", None),
-                    item(0x1002, title("Notepad", "记事本"), None),
+                    item(0x1001, "Visual Studio Code"),
+                    item(0x1002, title("Notepad", "记事本")),
                     separator(),
-                    item(0x1003, title("Choose another app", "选择其他应用"), None),
+                    item(0x1003, title("Choose another app", "选择其他应用")),
                 ],
             ),
-            item(0x1004, title("&Share", "共享"), Some("share")),
-            item(
-                0x1005,
-                title("Compress to ZIP file", "压缩为 ZIP 文件"),
-                None,
-            ),
+            item(0x1004, title("&Share", "共享")),
+            item(0x1018, title("Add to Favorites", "添加到收藏夹")),
+            item(0x1005, title("Compress to ZIP file", "压缩为 ZIP 文件")),
             submenu(
                 title("Se&nd to", "发送到(&N)"),
-                Some("sendto"),
                 vec![
                     item(
                         0x1006,
                         title("Compressed (zipped) folder", "压缩(zipped)文件夹"),
-                        None,
                     ),
-                    item(
-                        0x1007,
-                        title("Desktop (create shortcut)", "桌面快捷方式"),
-                        None,
-                    ),
-                    item(0x1008, title("Documents", "文档"), None),
+                    item(0x1007, title("Desktop (create shortcut)", "桌面快捷方式")),
+                    item(0x1008, title("Documents", "文档")),
                 ],
             ),
             separator(),
@@ -500,27 +536,11 @@ impl MenuContext {
             vec![format!(r"{directory}\Arem Studio")],
         );
         ctx.native_items = vec![
-            item(0x1000, title("&Open", "打开(&O)"), Some("open")),
-            item(
-                0x1009,
-                title("Open in new &tab", "在新选项卡中打开(&T)"),
-                Some("opennewtab"),
-            ),
-            item(
-                0x100A,
-                title("Open in new &window", "在新窗口中打开(&W)"),
-                Some("opennewwindow"),
-            ),
-            item(
-                0x100B,
-                title("Pin to Quick access", "固定到快速访问"),
-                Some("pintohome"),
-            ),
-            item(
-                0x100C,
-                title("Open in Terminal", "在终端中打开"),
-                Some("OpenInTerminal"),
-            ),
+            item(0x1000, title("&Open", "打开(&O)")),
+            item(0x1009, title("Open in new &tab", "在新选项卡中打开(&T)")),
+            item(0x100A, title("Open in new &window", "在新窗口中打开(&W)")),
+            item(0x100B, title("Pin to Quick access", "固定到快速访问")),
+            item(0x100C, title("Open in Terminal", "在终端中打开")),
             separator(),
         ];
         ctx.native_items.extend(file_operations(locale, true));
@@ -534,49 +554,38 @@ impl MenuContext {
         ctx.native_items = vec![
             submenu(
                 title("&View", "查看(&V)"),
-                None,
                 vec![
-                    item(0x100D, title("&Large icons", "大图标"), None),
+                    item(0x100D, title("&Large icons", "大图标")),
                     NativeMenuItem {
                         checked: true,
-                        ..item(0x100E, title("&Details", "详细信息"), None)
+                        ..item(0x100E, title("&Details", "详细信息"))
                     },
                 ],
             ),
             submenu(
                 title("Sort &by", "排序方式(&O)"),
-                None,
                 vec![
-                    item(0x100F, title("&Name", "名称"), None),
-                    item(0x1010, title("Date modified", "修改日期"), None),
+                    item(0x100F, title("&Name", "名称")),
+                    item(0x1010, title("Date modified", "修改日期")),
                 ],
             ),
-            item(0x1011, title("R&efresh", "刷新(&E)"), Some("refresh")),
+            item(0x1011, title("R&efresh", "刷新(&E)")),
             separator(),
             NativeMenuItem {
                 enabled: false,
-                ..item(
-                    0x1012,
-                    title("&Paste\tCtrl+V", "粘贴(&P)\tCtrl+V"),
-                    Some("paste"),
-                )
+                ..item(0x1012, title("&Paste\tCtrl+V", "粘贴(&P)\tCtrl+V"))
             },
             submenu(
                 title("Ne&w", "新建(&W)"),
-                Some("new"),
                 vec![
-                    item(0x1013, title("&Folder", "文件夹"), None),
-                    item(0x1014, title("&Shortcut", "快捷方式"), None),
-                    item(0x1015, title("Text Document", "文本文档"), None),
+                    item(0x1013, title("&Folder", "文件夹")),
+                    item(0x1014, title("&Shortcut", "快捷方式")),
+                    item(0x1015, title("Text Document", "文本文档")),
                 ],
             ),
-            item(
-                0x100C,
-                title("Open in Terminal", "在终端中打开"),
-                Some("OpenInTerminal"),
-            ),
+            item(0x100C, title("Open in Terminal", "在终端中打开")),
             separator(),
-            item(0x1024, title("P&roperties", "属性(&R)"), Some("properties")),
+            item(0x1024, title("P&roperties", "属性(&R)")),
         ];
         ctx
     }
@@ -593,12 +602,8 @@ impl MenuContext {
             ],
         );
         ctx.native_items = vec![
-            item(0x1004, title("&Share", "共享"), Some("share")),
-            item(
-                0x1005,
-                title("Compress to ZIP file", "压缩为 ZIP 文件"),
-                None,
-            ),
+            item(0x1004, title("&Share", "共享")),
+            item(0x1005, title("Compress to ZIP file", "压缩为 ZIP 文件")),
             copy_as_path(locale),
             separator(),
         ];
@@ -611,10 +616,8 @@ impl MenuContext {
         let mut ctx = Self::sample_file_for(locale);
         ctx.shift_down = true;
         ctx.native_items.insert(2, copy_as_path(locale));
-        ctx.native_items.insert(
-            3,
-            item(0x1017, title("Edit in &Notepad", "用记事本编辑"), None),
-        );
+        ctx.native_items
+            .insert(3, item(0x1017, title("Edit in &Notepad", "用记事本编辑")));
         ctx
     }
 }
@@ -630,6 +633,46 @@ mod tests {
             "Open & Edit\tCtrl+O"
         );
         assert_eq!(strip_mnemonic("剪&切(&T) &&&More&"), "剪切(T) &More");
+    }
+
+    #[test]
+    fn localized_rule_keys_distinguish_related_actions() {
+        for (verb, english, chinese) in [
+            ("opennewtab", "Open in new tab", "在新选项卡中打开(T)"),
+            ("opennewwindow", "Open in new window", "在新窗口中打开(W)"),
+            ("share", "Share…", "共享"),
+            ("giveaccessto", "Give access to", "授予访问权限(G)"),
+            ("pintohome", "Pin to Quick access", "固定到“快速访问”"),
+            (
+                "unpinfromhome",
+                "Unpin from Quick access",
+                "从快速访问取消固定",
+            ),
+            ("addtofavorites", "Add to Favorites", "添加到收藏夹"),
+            (
+                "removefromfavorites",
+                "Remove from Favorites",
+                "从收藏夹中移除",
+            ),
+            ("sortby", "Sort by", "排序方式(O)"),
+            ("groupby", "Group by", "分组依据(P)"),
+            ("compresszip", "Compress to ZIP file", "压缩为 ZIP 文件"),
+            ("rotateleft", "Rotate left", "向左旋转"),
+            ("rotateright", "Rotate right", "向右旋转"),
+        ] {
+            for title in [english, chinese] {
+                assert_eq!(infer_verb(title), Some(verb), "{title}");
+            }
+        }
+        for title in [
+            "Share via Bluetooth",
+            "共享到",
+            "Quick access",
+            "Favorites",
+            "Print preview",
+        ] {
+            assert_eq!(infer_verb(title), None, "{title}");
+        }
     }
 
     #[test]

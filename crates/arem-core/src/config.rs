@@ -49,6 +49,8 @@ pub struct BehaviorConfig {
     #[serde(skip_serializing_if = "TaskbarMode::is_off")]
     pub taskbar_menu: TaskbarMode,
     pub show_quick_actions: bool,
+    /// Suppress unedited root commands already available in the quick bar.
+    pub compact_quick_actions: bool,
     pub show_native_items: bool,
     pub enable_search: bool,
     /// Executable names, matched against the source process basename.
@@ -66,6 +68,7 @@ impl Default for BehaviorConfig {
             escape_key: EscapeKey::Win,
             taskbar_menu: TaskbarMode::Off,
             show_quick_actions: true,
+            compact_quick_actions: false,
             show_native_items: true,
             enable_search: true,
             excluded_processes: Vec::new(),
@@ -336,6 +339,7 @@ pub enum SelectionMode {
     Any,
     Single,
     Multiple,
+    SameExtension,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -390,6 +394,12 @@ pub enum BuiltinCommand {
     ReloadConfig,
     ToggleHiddenFiles,
     ToggleFileExtensions,
+    ToggleDesktop,
+    MinimizeAll,
+    UndoMinimizeAll,
+    CascadeWindows,
+    ShowWindowsStacked,
+    ShowWindowsSideBySide,
     RestartExplorer,
     CopyPaths,
     CopyPosixPaths,
@@ -429,6 +439,24 @@ pub enum NativeOperation {
     },
     PromoteToTop,
     PinToBottom,
+    /// The original title of a unique sibling in the same section.
+    PlaceBefore {
+        title: String,
+    },
+    PlaceAfter {
+        title: String,
+    },
+    AddSeparator {
+        position: SeparatorPosition,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeparatorPosition {
+    Before,
+    After,
+    Both,
 }
 
 #[derive(Debug, Error)]
@@ -560,6 +588,7 @@ mod tests {
     #[test]
     fn default_preset_round_trips_through_toml() {
         let config = crate::default_nilesoft_config();
+        assert!(config.behavior.compact_quick_actions);
         let text = config.to_toml_pretty().unwrap();
         assert_eq!(AremConfig::from_toml_str(&text).unwrap(), config);
     }
@@ -580,6 +609,7 @@ mod tests {
         let ctx: crate::MenuContext =
             serde_json::from_str(r#"{"source_process":"explorer.exe"}"#).unwrap();
         assert!(ctx.window_class.is_empty());
+        assert!(!config.behavior.compact_quick_actions);
         assert!(!config.behavior.excludes(&ctx));
         assert_eq!(config.native_rules[0].parent_path, None);
         let text = config.to_toml_pretty().unwrap();
