@@ -93,7 +93,6 @@ pub(super) enum StatusTone {
     Success,
     Warning,
     Danger,
-    Accent,
     Muted,
 }
 
@@ -103,7 +102,6 @@ impl StatusTone {
             Self::Success => palette.success,
             Self::Warning => palette.warning,
             Self::Danger => palette.danger,
-            Self::Accent => palette.accent,
             Self::Muted => palette.muted,
         }
     }
@@ -456,26 +454,6 @@ pub(super) fn form_field(id: &str, label: &'static str, content: impl IntoElemen
                 .font_medium(),
         )
         .child(content)
-}
-
-pub(super) fn card(title: impl Into<SharedString>, cx: &App) -> Div {
-    let palette = StudioPalette::new(cx);
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded(px(10.))
-        .bg(palette.raised)
-        .border_1()
-        .border_color(palette.border)
-        .child(
-            div()
-                .text_size(px(13.))
-                .font_semibold()
-                .text_color(palette.text)
-                .child(title.into()),
-        )
 }
 
 pub(super) fn note(text: impl Into<SharedString>, cx: &App) -> Div {

@@ -219,8 +219,6 @@ translations! {
     ClipboardTemplate => ("文本模板", "Text template"),
     ClipboardTemplateExample => ("例如 @sel.posix", "For example, @sel.posix"),
     Url => ("网址", "URL"),
-    ShowAdvanced => ("展开高级设置（位置 / 副标题 / 扩展名 / where 表达式 / 工作目录）", "Show advanced settings (position, subtitle, extensions, where expression, working directory)"),
-    HideAdvanced => ("收起高级设置", "Hide advanced settings"),
     Position => ("位置", "Position"),
     Top => ("顶部", "Top"),
     Middle => ("中部", "Middle"),
@@ -317,7 +315,6 @@ translations! {
     TypeToSearch => ("启用键入搜索", "Enable type-to-search"),
 
     // System settings and feedback
-    IntegrationStatus => ("集成状态", "Integration Status"),
     NamedPipe => ("命名管道 IPC", "Named pipe IPC"),
     SystemTray => ("系统托盘", "System tray"),
     Running => ("运行中", "Running"),
@@ -416,7 +413,6 @@ translations! {
     NavAppearanceGroup => ("外观与体验", "Appearance"),
     NavSystemGroup => ("系统", "System"),
     SearchSettingsPlaceholder => ("搜索设置… (Ctrl+F)", "Search settings… (Ctrl+F)"),
-    ClearSearch => ("清除搜索", "Clear search"),
     NoSettingsFound => ("未找到匹配的设置项", "No matching settings"),
     TogglePreview => ("显示或隐藏实时预览", "Toggle Live Preview"),
     HidePreview => ("收起预览", "Hide preview"),

@@ -21,7 +21,6 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -32,9 +31,8 @@ use crate::{AppState, Settings, dispatch_action, popup};
 use search::SearchTarget;
 use system_tab::SystemPanel;
 use theme_tab::ThemeControls;
-#[allow(unused_imports)]
 use ui::{
-    StatusTone, StudioPalette, card, chip, choices, count_pill, disclosure_group, form_field, note,
+    StatusTone, StudioPalette, chip, choices, count_pill, disclosure_group, form_field, note,
     section_micro_label, segmented_control, setting_block, setting_group,
     setting_group_with_header, setting_row, status_badge, status_line, switch, target_chips,
 };
@@ -352,7 +350,7 @@ impl StudioView {
             search_query: String::new(),
             _search_sub: search_sub,
             preview_override: None,
-            quick_templates_open: true,
+            quick_templates_open: false,
             item_level: Vec::new(),
             selected_item: Some(0),
             selected_native: Some(0),

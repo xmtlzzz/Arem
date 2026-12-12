@@ -41,11 +41,14 @@ impl Render for DragEntry {
         let palette = StudioPalette::new(cx);
         div()
             .px_3()
-            .py_1()
-            .rounded_md()
+            .py(px(5.))
+            .rounded(px(7.))
             .bg(palette.raised)
-            .text_sm()
-            .text_color(palette.accent)
+            .border_1()
+            .border_color(palette.accent)
+            .text_xs()
+            .font_medium()
+            .text_color(palette.text)
             .child(self.title.clone())
     }
 }
@@ -213,74 +216,114 @@ impl StudioView {
         let palette = StudioPalette::new(cx);
         let armed = self.inspector.capture.is_some();
         let has_menu = self.inspector.snapshot.is_some();
-        let mut panel = card(t(Text::InspectOriginal), cx).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap_2()
-                .child(
-                    Button::new("capture-menu")
+
+        let status = if armed {
+            status_badge(t(Text::InspectorStatusArmed), StatusTone::Warning, cx)
+        } else if has_menu {
+            status_badge(t(Text::InspectorStatusCaptured), StatusTone::Success, cx)
+        } else {
+            status_badge(t(Text::InspectorStatusIdle), StatusTone::Muted, cx)
+        };
+
+        let header_controls = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(status)
+            .child(
+                Button::new("capture-menu")
+                    .small()
+                    .primary()
+                    .label(t(if armed {
+                        Text::CancelCapture
+                    } else {
+                        Text::CaptureNext
+                    }))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.reset_capture(!armed, window, cx)
+                    })),
+            )
+            .when(has_menu, |row| {
+                row.child(
+                    Button::new("clear-snapshot")
                         .small()
-                        .primary()
-                        .label(t(if armed {
-                            Text::CancelCapture
-                        } else {
-                            Text::CaptureNext
-                        }))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.reset_capture(!armed, window, cx)
+                        .ghost()
+                        .label(t(Text::ClearCapture))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.reset_capture(false, window, cx)
                         })),
                 )
-                .when(has_menu, |row| {
-                    row.child(
-                        Button::new("clear-snapshot")
-                            .small()
-                            .ghost()
-                            .label(t(Text::ClearCapture))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.reset_capture(false, window, cx)
-                            })),
-                    )
-                }),
-        );
+            });
+
         if !has_menu {
-            return panel
-                .when(armed, |p| {
-                    p.child(
-                        div()
-                            .text_sm()
-                            .text_color(palette.accent)
-                            .child(t(Text::CaptureWaiting)),
-                    )
-                })
-                .child(note(t(Text::InspectorHelp), cx));
+            let empty_body = setting_block(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(armed, |p| {
+                        p.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .px_3()
+                                .py_2()
+                                .rounded(px(8.))
+                                .bg(palette.accent_soft)
+                                .border_1()
+                                .border_color(palette.accent.opacity(0.3))
+                                .text_xs()
+                                .font_medium()
+                                .text_color(palette.accent)
+                                .child(div().size(px(6.)).rounded_full().bg(palette.accent))
+                                .child(t(Text::CaptureWaiting)),
+                        )
+                    })
+                    .child(note(t(Text::InspectorHelp), cx)),
+            );
+            return setting_group_with_header(
+                t(Text::InspectOriginal),
+                None,
+                header_controls,
+                vec![empty_body.into_any_element()],
+                cx,
+            );
         }
-        panel = panel.child(self.form_input(
-            FieldSpec::new(
-                "inspect-filter",
-                t(Text::InspectFilter),
-                &self.inspector.filter,
-            ),
-            window,
-            cx,
-            |view, value, cx| {
-                view.inspector.filter = value;
-                view.inspector.selected = None;
-                view.inspector.editing = None;
-                cx.notify();
-            },
-        ));
+
+        let filter_block = setting_block(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.form_input(
+                    FieldSpec::new(
+                        "inspect-filter",
+                        t(Text::InspectFilter),
+                        &self.inspector.filter,
+                    ),
+                    window,
+                    cx,
+                    |view, value, cx| {
+                        view.inspector.filter = value;
+                        view.inspector.selected = None;
+                        view.inspector.editing = None;
+                        cx.notify();
+                    },
+                ))
+                .child(note(t(Text::InspectDrag), cx)),
+        );
+
         let snapshot = self.inspector.snapshot.as_ref().unwrap();
         let rows = inspection::rows(snapshot);
         let filter = self.inspector.filter.trim().to_lowercase();
         let mut list = div()
             .id("captured-list")
-            .max_h(px(248.))
+            .max_h(px(268.))
             .overflow_y_scroll()
             .flex()
-            .flex_col()
-            .gap_1();
+            .flex_col();
         let mut any = false;
         for (index, row) in rows.iter().enumerate() {
             let title = row.item.display_title();
@@ -299,14 +342,25 @@ impl StudioView {
             {
                 continue;
             }
+            if any {
+                list = list.child(div().w_full().h(px(1.)).bg(palette.divider));
+            }
             any = true;
             let active = self.inspector.selected == Some(index);
-            let status = if !row.item.enabled {
-                t(Text::InspectDisabled)
+            let status_el: Option<AnyElement> = if !row.item.enabled {
+                Some(
+                    status_badge(t(Text::InspectDisabled), StatusTone::Muted, cx)
+                        .into_any_element(),
+                )
             } else if row.item.deferred && row.item.children.is_empty() {
-                t(Text::InspectUnloaded)
+                Some(
+                    status_badge(t(Text::InspectUnloaded), StatusTone::Warning, cx)
+                        .into_any_element(),
+                )
+            } else if !verb.is_empty() {
+                Some(count_pill(verb.to_owned(), active, cx).into_any_element())
             } else {
-                verb
+                None
             };
             let drag = DragEntry {
                 index,
@@ -317,19 +371,24 @@ impl StudioView {
                 .id(("captured-item", index))
                 .flex()
                 .items_center()
-                .gap_2()
-                .pl(px(9. + row.parents.len() as f32 * 14.))
-                .pr_2()
-                .h(px(30.))
+                .gap(px(8.))
+                .pl(px(10. + row.parents.len() as f32 * 14.))
+                .pr_3()
+                .h(px(34.))
                 .flex_shrink_0()
                 .bg(if active {
-                    palette.accent.opacity(0.14)
+                    palette.accent_soft.opacity(0.6)
                 } else {
-                    palette.base
+                    gpui_kit::transparent_black()
                 })
-                .rounded(px(5.))
                 .cursor_pointer()
-                .hover(move |s| s.bg(palette.hover))
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(palette.hover.opacity(0.5))
+                    }
+                })
                 .when(can_drag, |entry| {
                     entry
                         .on_drag(drag, |drag, _, _, cx| cx.new(|_| drag.clone()))
@@ -366,19 +425,47 @@ impl StudioView {
                     view.areas.clear();
                     cx.notify();
                 }))
-                .child(div().flex_1().min_w_0().text_sm().truncate().child(title))
                 .child(
                     div()
-                        .text_xs()
-                        .text_color(palette.muted)
-                        .child(status.to_string()),
-                );
+                        .w(px(3.))
+                        .h(px(15.))
+                        .rounded_full()
+                        .flex_shrink_0()
+                        .bg(if active {
+                            palette.accent
+                        } else {
+                            gpui_kit::transparent_black()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_sm()
+                        .text_color(if row.item.enabled {
+                            palette.text
+                        } else {
+                            palette.muted
+                        })
+                        .truncate()
+                        .child(title),
+                )
+                .when_some(status_el, |row, badge| row.child(badge));
             list = list.child(entry);
         }
-        panel = panel
-            .child(list.when(!any, |l| l.child(note(t(Text::InspectNoMatch), cx))))
-            .child(note(t(Text::InspectDrag), cx));
-        let mut content = div().flex().flex_col().gap_3().child(panel);
+        let list = list.when(!any, |l| {
+            l.child(setting_block(note(t(Text::InspectNoMatch), cx)))
+        });
+
+        let panel = setting_group_with_header(
+            t(Text::InspectOriginal),
+            None,
+            header_controls,
+            vec![filter_block.into_any_element(), list.into_any_element()],
+            cx,
+        );
+
+        let mut content = div().flex().flex_col().gap_5().child(panel);
         let Some(row) = self.inspector.selected.and_then(|i| rows.get(i)) else {
             return content;
         };
@@ -399,9 +486,19 @@ impl StudioView {
             ),
             None => verb.to_owned(),
         };
-        let mut detail = card(path, cx)
-            .child(note(row.item.raw_title.clone(), cx))
-            .child(note(identity, cx));
+
+        let mut detail_rows: Vec<AnyElement> = vec![
+            setting_block(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(note(row.item.raw_title.clone(), cx))
+                    .child(note(identity, cx)),
+            )
+            .into_any_element(),
+        ];
+
         let draft = &self.state.read(cx).draft;
         let config = &draft.core;
         let expanded = draft.expanded();
@@ -410,13 +507,13 @@ impl StudioView {
             let mut line = div()
                 .flex()
                 .flex_wrap()
-                .gap_1()
+                .gap(px(6.))
                 .items_center()
                 .child(note(t(Text::InspectRule), cx));
             for (i, rule) in matched.iter().enumerate() {
                 let id = rule.id.clone();
                 if let Some(source) = draft.rule_source(&id) {
-                    line = line.child(note(format!("{source} / {id}"), cx));
+                    line = line.child(count_pill(format!("{source} / {id}"), false, cx));
                     continue;
                 }
                 line = line.child(
@@ -429,7 +526,7 @@ impl StudioView {
                         ),
                 );
             }
-            detail = detail.child(line);
+            detail_rows.push(setting_block(line).into_any_element());
         }
         if let Some(base) = rule_for(row, snapshot, NativeOperation::Hide) {
             let choices = [
@@ -457,7 +554,7 @@ impl StudioView {
                     },
                 ),
             ];
-            let mut actions = div().flex().flex_wrap().gap_1();
+            let mut actions = div().flex().flex_wrap().gap(px(6.));
             for (i, (key, operation)) in choices.into_iter().enumerate() {
                 let rule = NativeItemRule {
                     operation,
@@ -473,11 +570,12 @@ impl StudioView {
                         ),
                 );
             }
-            detail = detail.child(actions);
+            detail_rows.push(setting_block(actions).into_any_element());
         } else {
-            detail = detail.child(note(t(Text::InspectAmbiguous), cx));
+            detail_rows.push(setting_block(note(t(Text::InspectAmbiguous), cx)).into_any_element());
         }
-        content = content.child(detail);
+
+        content = content.child(setting_group(path, None, detail_rows, cx));
         if let Some((index, rule)) = config
             .native_rules
             .iter()
@@ -485,17 +583,22 @@ impl StudioView {
             .find(|(_, r)| self.inspector.editing.as_ref() == Some(&r.id))
             .map(|(i, r)| (i, r.clone()))
         {
-            content = content.child(self.native_detail(&rule, window, cx)).child(
-                Button::new("inspect-remove-rule")
-                    .small()
-                    .ghost()
-                    .label(t(Text::DeleteRule))
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.delete_native(index, cx);
-                        view.inspector.editing = None;
-                        cx.notify();
-                    })),
-            );
+            content = content
+                .child(self.native_detail(&rule, window, cx))
+                .child(
+                    div().flex().justify_end().child(
+                        Button::new("inspect-remove-rule")
+                            .small()
+                            .ghost()
+                            .icon(IconName::Trash)
+                            .label(t(Text::DeleteRule))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.delete_native(index, cx);
+                                view.inspector.editing = None;
+                                cx.notify();
+                            })),
+                    ),
+                );
         }
         content
     }

@@ -155,85 +155,196 @@ impl StudioView {
         let theme = &settings.core.theme;
         let parsed = ParsedTheme::new(theme, &settings.appearance);
         let palette = StudioPalette::new(cx);
-        let presets = card(t(Text::ThemePresets), cx).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_2()
-                .children(
-                    PRESETS
-                        .into_iter()
-                        .enumerate()
-                        .map(|(index, (preset, label))| {
-                            let active = theme.preset == preset;
-                            let sample = if preset == ThemePreset::Custom {
-                                parsed
+
+        // 1. Visual Theme Preset Gallery
+        let preset_cards = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(10.))
+            .children(
+                PRESETS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (preset, label))| {
+                        let active = theme.preset == preset;
+                        let sample = if preset == ThemePreset::Custom {
+                            parsed
+                        } else {
+                            ParsedTheme::new(
+                                &ThemeConfig::from_preset(preset),
+                                &Appearance::default(),
+                            )
+                        };
+                        div()
+                            .id(("theme-preset", index))
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .w(px(150.))
+                            .p(px(9.))
+                            .rounded(px(9.))
+                            .border_1()
+                            .border_color(if active {
+                                palette.accent
                             } else {
-                                ParsedTheme::new(
-                                    &ThemeConfig::from_preset(preset),
-                                    &Appearance::default(),
-                                )
-                            };
-                            div()
-                                .id(("theme-preset", index))
-                                .flex()
-                                .flex_col()
-                                .gap_2()
-                                .w(px(130.))
-                                .p_2()
-                                .rounded(px(7.))
-                                .border_1()
-                                .border_color(if active {
-                                    palette.accent
-                                } else {
-                                    palette.border
-                                })
-                                .bg(if active {
-                                    palette.accent.opacity(0.12)
-                                } else {
-                                    palette.base
-                                })
-                                .cursor_pointer()
-                                .hover(move |style| style.border_color(palette.accent))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .h(px(32.))
-                                        .px_2()
-                                        .rounded(px(5.))
-                                        .bg(sample.surface)
-                                        .child(
+                                palette.border
+                            })
+                            .bg(if active {
+                                palette.accent_soft
+                            } else {
+                                palette.surface_subtle
+                            })
+                            .cursor_pointer()
+                            .hover(move |style| style.border_color(palette.accent))
+                            .child(
+                                // Miniature Windows 11 context menu thumbnail
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.))
+                                    .p(px(7.))
+                                    .rounded(px(6.))
+                                    .bg(sample.surface)
+                                    .border_1()
+                                    .border_color(sample.border)
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .pb(px(4.))
+                                            .border_b_1()
+                                            .border_color(sample.border)
+                                            .child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded(px(2.))
+                                                    .bg(sample.muted.opacity(0.6)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded(px(2.))
+                                                    .bg(sample.muted.opacity(0.45)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .size(px(6.))
+                                                    .rounded(px(2.))
+                                                    .bg(sample.muted.opacity(0.35)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .px(px(5.))
+                                            .py(px(3.))
+                                            .rounded(px(4.))
+                                            .bg(sample.hover)
+                                            .child(
+                                                div()
+                                                    .w(px(2.))
+                                                    .h(px(10.))
+                                                    .rounded_full()
+                                                    .bg(sample.accent),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(10.))
+                                                    .font_medium()
+                                                    .text_color(sample.text)
+                                                    .child("Aa"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .h(px(3.))
+                                                    .rounded_full()
+                                                    .bg(sample.text.opacity(0.35)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(5.))
+                                            .px(px(5.))
+                                            .child(
+                                                div()
+                                                    .w(px(44.))
+                                                    .h(px(3.))
+                                                    .rounded_full()
+                                                    .bg(sample.muted.opacity(0.45)),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_1()
+                                    .px(px(2.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(if active {
+                                                palette.text
+                                            } else {
+                                                palette.muted
+                                            })
+                                            .truncate()
+                                            .child(t(label)),
+                                    )
+                                    .when(active, |row| {
+                                        row.child(
                                             div()
-                                                .w(px(2.))
-                                                .h(px(14.))
+                                                .size(px(15.))
                                                 .rounded_full()
-                                                .bg(sample.accent),
+                                                .bg(palette.accent)
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .flex_shrink_0()
+                                                .child(
+                                                    Icon::new(IconName::Check)
+                                                        .size(px(10.))
+                                                        .text_color(white()),
+                                                ),
                                         )
-                                        .child(div().text_xs().text_color(sample.text).child("Aa"))
-                                        .child(div().flex_1().h(px(1.)).bg(sample.border)),
-                                )
-                                .child(div().text_xs().font_semibold().child(t(label)))
-                                .on_click(cx.listener(move |studio, _, _, cx| {
-                                    studio.edit(cx, |settings| {
-                                        if preset == ThemePreset::Custom {
-                                            settings.core.theme.preset = preset;
-                                        } else {
-                                            settings.core.theme = ThemeConfig::from_preset(preset);
-                                            settings.appearance = Appearance::default();
-                                        }
-                                    });
-                                    studio.clear_fields();
-                                    studio.theme_controls = ThemeControls::default();
-                                }))
-                        }),
-                ),
+                                    }),
+                            )
+                            .on_click(cx.listener(move |studio, _, _, cx| {
+                                studio.edit(cx, |settings| {
+                                    if preset == ThemePreset::Custom {
+                                        settings.core.theme.preset = preset;
+                                    } else {
+                                        settings.core.theme = ThemeConfig::from_preset(preset);
+                                        settings.appearance = Appearance::default();
+                                    }
+                                });
+                                studio.clear_fields();
+                                studio.theme_controls = ThemeControls::default();
+                            }))
+                    }),
+            );
+
+        let presets = setting_group(
+            t(Text::ThemePresets),
+            Some(t(Text::ThemePresetsDesc).into()),
+            vec![setting_block(preset_cards).into_any_element()],
+            cx,
         );
-        let mut layout = card(t(Text::MaterialAndSize), cx).child(form_field(
-            "theme-window-background",
+
+        // 2. Material & Dimensions
+        let backdrop_row = setting_row(
             t(Text::WindowBackground),
-            choices(
+            None,
+            segmented_control(
                 "menu-backdrop",
                 &option_labels(locale, BACKDROPS),
                 theme.backdrop,
@@ -245,43 +356,64 @@ impl StudioView {
                 },
                 cx,
             ),
-        ));
+            cx,
+        );
+
+        let shadow_row = setting_row(
+            t(Text::Shadow),
+            Some(t(Text::ShadowDesc).into()),
+            Switch::new("theme-shadow")
+                .small()
+                .checked(settings.appearance.shadow)
+                .color(palette.accent)
+                .accessibility_label(t(Text::Shadow))
+                .on_change(cx.listener(|studio, checked: &bool, _, cx| {
+                    studio.edit(cx, |settings| {
+                        settings.appearance.shadow = *checked;
+                        settings.core.theme.preset = ThemePreset::Custom;
+                    });
+                })),
+            cx,
+        );
+
+        let mut sliders = div().flex().flex_col().gap_4();
         for pair in [
             [Metric::Opacity, Metric::Radius],
             [Metric::Min, Metric::Max],
             [Metric::Row, Metric::Font],
         ] {
-            layout = layout.child(div().flex().gap_4().children(pair.map(|metric| {
+            sliders = sliders.child(div().flex().gap_5().children(pair.map(|metric| {
                 div()
                     .flex_1()
                     .min_w_0()
                     .child(self.theme_metric(metric, parsed, window, cx))
             })));
         }
-        layout = layout.child(switch(
-            "theme-shadow",
-            t(Text::Shadow),
-            settings.appearance.shadow,
-            |studio, checked, _, cx| {
-                studio.edit(cx, |settings| {
-                    settings.appearance.shadow = checked;
-                    settings.core.theme.preset = ThemePreset::Custom;
-                });
-            },
-            cx,
-        ));
 
+        let material = setting_group(
+            t(Text::MaterialAndSize),
+            Some(t(Text::MaterialAndSizeDesc).into()),
+            vec![
+                backdrop_row.into_any_element(),
+                shadow_row.into_any_element(),
+                setting_block(sliders).into_any_element(),
+            ],
+            cx,
+        );
+
+        // 3. Menu Colors with live preview swatches
         let swatches =
             div()
                 .flex()
                 .flex_wrap()
-                .gap_2()
+                .items_center()
+                .gap(px(8.))
                 .children(ACCENTS.into_iter().enumerate().map(|(index, (hex, name))| {
                     let active = theme.accent.eq_ignore_ascii_case(hex);
                     let name = t(name);
                     div()
                         .id(("accent-swatch", index))
-                        .size(px(25.))
+                        .size(px(22.))
                         .rounded_full()
                         .cursor_pointer()
                         .border_2()
@@ -298,60 +430,130 @@ impl StudioView {
                             studio.fields.remove("color-accent");
                         }))
                 }));
-        let mut colors = card(t(Text::MenuColors), cx).child(swatches);
+
+        let accent_row = setting_row(t(Text::QuickAccents), None, swatches, cx);
+
+        let mut color_grid = div().flex().flex_col().gap_3();
         for pair in [
             [Color::Surface, Color::Accent],
             [Color::Text, Color::Border],
             [Color::Muted, Color::Hover],
         ] {
-            colors = colors.child(div().flex().gap_3().children(pair.map(|color| {
+            color_grid = color_grid.child(div().flex().gap_4().children(pair.map(|color| {
                 let (key, label, value) = color.properties(theme);
+                let parsed_color = parse_hex(value);
+                let swatch = div()
+                    .size(px(28.))
+                    .mb(px(1.))
+                    .rounded(px(6.))
+                    .flex_shrink_0()
+                    .border_1()
+                    .border_color(palette.border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when_some(parsed_color, |box_el, swatch_color| {
+                        box_el.bg(swatch_color)
+                    })
+                    .when(parsed_color.is_none(), |box_el| {
+                        box_el
+                            .bg(palette.surface_subtle)
+                            .text_xs()
+                            .text_color(palette.warning)
+                            .child("?")
+                    });
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(self.form_input(
-                        FieldSpec::new(key, t(label), value).placeholder("#RRGGBB / #RRGGBBAA"),
-                        window,
-                        cx,
-                        move |studio, value, cx| {
-                            studio.edit(cx, |settings| color.write(&mut settings.core.theme, value))
-                        },
-                    ))
-                    .when(parse_hex(value).is_none(), |field| {
-                        field.child(note(t(Text::HexColorHint), cx))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(swatch)
+                            .child(div().flex_1().min_w_0().child(self.form_input(
+                                FieldSpec::new(key, t(label), value)
+                                    .placeholder("#RRGGBB / #RRGGBBAA"),
+                                window,
+                                cx,
+                                move |studio, value, cx| {
+                                    studio.edit(cx, |settings| {
+                                        color.write(&mut settings.core.theme, value)
+                                    })
+                                },
+                            ))),
+                    )
+                    .when(parsed_color.is_none(), |field| {
+                        field.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.warning)
+                                .child(t(Text::HexColorHint)),
+                        )
                     })
             })));
         }
 
-        let behavior = card(t(Text::MenuBehavior), cx)
-            .child(switch(
-                "theme-quick-bar",
-                t(Text::ShowQuickActions),
-                settings.core.behavior.show_quick_actions,
-                |studio, checked, _, cx| {
-                    studio.edit(cx, |settings| {
-                        settings.core.behavior.show_quick_actions = checked
-                    });
-                },
-                cx,
-            ))
-            .child(switch(
-                "theme-search",
-                t(Text::TypeToSearch),
-                settings.core.behavior.enable_search,
-                |studio, checked, _, cx| {
-                    studio.edit(cx, |settings| {
-                        settings.core.behavior.enable_search = checked
-                    });
-                },
-                cx,
-            ));
+        let colors = setting_group(
+            t(Text::MenuColors),
+            Some(t(Text::MenuColorsDesc).into()),
+            vec![
+                accent_row.into_any_element(),
+                setting_block(color_grid).into_any_element(),
+            ],
+            cx,
+        );
+
+        // 4. Menu Behavior
+        let behavior = setting_group(
+            t(Text::MenuBehavior),
+            Some(t(Text::MenuBehaviorDesc).into()),
+            vec![
+                setting_row(
+                    t(Text::ShowQuickActions),
+                    Some(t(Text::ShowQuickActionsDesc).into()),
+                    Switch::new("theme-quick-bar")
+                        .small()
+                        .checked(settings.core.behavior.show_quick_actions)
+                        .color(palette.accent)
+                        .accessibility_label(t(Text::ShowQuickActions))
+                        .on_change(cx.listener(|studio, checked: &bool, _, cx| {
+                            studio.edit(cx, |settings| {
+                                settings.core.behavior.show_quick_actions = *checked
+                            });
+                        })),
+                    cx,
+                )
+                .into_any_element(),
+                setting_row(
+                    t(Text::TypeToSearch),
+                    Some(t(Text::TypeToSearchDesc).into()),
+                    Switch::new("theme-search")
+                        .small()
+                        .checked(settings.core.behavior.enable_search)
+                        .color(palette.accent)
+                        .accessibility_label(t(Text::TypeToSearch))
+                        .on_change(cx.listener(|studio, checked: &bool, _, cx| {
+                            studio.edit(cx, |settings| {
+                                settings.core.behavior.enable_search = *checked
+                            });
+                        })),
+                    cx,
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_5()
             .child(presets)
-            .child(layout)
+            .child(material)
             .child(colors)
             .child(behavior)
     }
@@ -363,6 +565,7 @@ impl StudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
+        let palette = StudioPalette::new(cx);
         let (key, label, min, max, step, value) = metric.properties(parsed);
         let label = label.get(self.locale(cx));
         let (slider, _) = self.theme_controls.sliders.entry(key).or_insert_with(|| {
@@ -390,18 +593,31 @@ impl StudioView {
         div()
             .flex()
             .flex_col()
-            .gap_1()
+            .gap(px(6.))
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .justify_between()
-                    .gap_1()
+                    .gap_2()
                     .child(
                         Label::new(label)
                             .id(SharedString::from(format!("theme-metric-label-{key}")))
-                            .text_xs(),
+                            .text_xs()
+                            .font_medium(),
                     )
-                    .child(note(text, cx)),
+                    .child(
+                        div()
+                            .px(px(7.))
+                            .py(px(1.))
+                            .rounded(px(5.))
+                            .bg(palette.surface_subtle)
+                            .border_1()
+                            .border_color(palette.border)
+                            .text_size(px(11.))
+                            .text_color(palette.text)
+                            .child(text),
+                    ),
             )
             .child(Slider::new(slider).horizontal())
     }

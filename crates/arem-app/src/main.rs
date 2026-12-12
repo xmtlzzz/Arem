@@ -729,6 +729,7 @@ fn main() {
     }
     let mut daemon = false;
     let mut preview = false;
+    let mut standalone_studio = false;
     for arg in std::env::args_os().skip(1) {
         if arg == "--daemon" {
             daemon = true;
@@ -736,23 +737,30 @@ fn main() {
         if arg == "--preview-popup" {
             preview = true;
         }
+        if arg == "--standalone-studio" {
+            standalone_studio = true;
+        }
     }
     // Reserve the service name before GPUI startup. A busy resident instance
     // can miss a short probe without authorizing a second tray or editor.
-    let listener = match PipeServer::try_bind(PIPE_NAME) {
-        Ok(Some(listener)) => Ok(listener),
-        Ok(None) => {
-            if !daemon || preview {
-                let request = if preview {
-                    IpcRequest::PreviewPopup
-                } else {
-                    IpcRequest::OpenStudio
-                };
-                let _ = arem_win::PipeClient::request(PIPE_NAME, &request, 1_500);
+    let listener = if standalone_studio {
+        None
+    } else {
+        Some(match PipeServer::try_bind(PIPE_NAME) {
+            Ok(Some(listener)) => Ok(listener),
+            Ok(None) => {
+                if !daemon || preview {
+                    let request = if preview {
+                        IpcRequest::PreviewPopup
+                    } else {
+                        IpcRequest::OpenStudio
+                    };
+                    let _ = arem_win::PipeClient::request(PIPE_NAME, &request, 1_500);
+                }
+                return;
             }
-            return;
-        }
-        Err(error) => Err(error),
+            Err(error) => Err(error),
+        })
     };
 
     let default_hook = std::panic::take_hook();
@@ -773,7 +781,11 @@ fn main() {
 
     gpui_kit::application()
         .with_assets(assets::AppAssets)
-        .with_quit_mode(QuitMode::Explicit)
+        .with_quit_mode(if standalone_studio {
+            QuitMode::LastWindowClosed
+        } else {
+            QuitMode::Explicit
+        })
         .run(move |cx| {
             gpui_kit::init(cx);
             let (settings, load_error) = match Settings::load() {
@@ -789,7 +801,9 @@ fn main() {
                 tracing::warn!(error = %err.get(locale), "Using Nilesoft defaults");
                 AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
             }
-            start_services(&state, listener, cx);
+            if let Some(listener) = listener {
+                start_services(&state, listener, cx);
+            }
             state.update(cx, |state, cx| state.refresh_folders(false, cx));
             let quitting = state.clone();
             cx.on_app_quit(move |cx| {
@@ -797,7 +811,7 @@ fn main() {
                 async {}
             })
             .detach();
-            if !daemon || preview {
+            if standalone_studio || !daemon || preview {
                 open_studio(&state, preview, cx);
             }
         });

@@ -3,7 +3,6 @@ use std::time::{Duration, Instant};
 
 use arem_core::{BuiltinCommand, EscapeKey, PIPE_NAME, TaskbarMode, default_config_path};
 use arem_win::{ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSID};
-use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
 
 use super::*;
 use crate::settings::MenuModule;
@@ -112,15 +111,65 @@ impl IntegrationAction {
     }
 }
 
+fn health_tile(
+    title: &'static str,
+    status: &'static str,
+    tone: StatusTone,
+    detail: Option<String>,
+    cx: &App,
+) -> Div {
+    let palette = StudioPalette::new(cx);
+    div()
+        .flex_1()
+        .min_w_0()
+        .p(px(11.))
+        .rounded(px(8.))
+        .bg(palette.surface_subtle)
+        .border_1()
+        .border_color(palette.border)
+        .flex()
+        .flex_col()
+        .gap(px(5.))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text)
+                        .truncate()
+                        .child(title),
+                )
+                .child(status_badge(status, tone, cx)),
+        )
+        .when_some(detail, |tile, text| {
+            tile.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette.subtle)
+                    .truncate()
+                    .child(text),
+            )
+        })
+}
+
 impl StudioView {
     pub(super) fn system_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
-        let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
         let data = self.state.read(cx);
         let escape = data.draft.core.behavior.escape_key;
+        let taskbar_mode = data.draft.core.behavior.taskbar_menu;
         let ipc = data.pipe.is_some();
         let tray = data.tray.is_some();
+        let excluded_count = data.draft.core.behavior.excluded_processes.len()
+            + data.draft.core.behavior.excluded_window_classes.len();
+        let total_modules = data.draft.imports.len();
+        let enabled_modules = data.draft.imports.iter().filter(|m| m.enabled).count();
         let snapshot = self.system.snapshot.as_ref();
         let hook = snapshot.map(|snapshot| &snapshot.hook);
         let com = hook.is_some_and(|hook| hook.com_registered);
@@ -144,103 +193,172 @@ impl StudioView {
             ),
         };
         let sibling_exists = snapshot.is_some_and(|snapshot| snapshot.sibling_exists);
-        let sibling = snapshot.and_then(|snapshot| snapshot.sibling.as_ref());
+        let sibling = snapshot
+            .and_then(|snapshot| snapshot.sibling.as_ref())
+            .map(|p| p.display().to_string());
+        let registered_dll = hook.and_then(|h| h.dll_path.as_deref()).map(|path| {
+            if hook.is_some_and(|h| h.dll_exists_on_disk) {
+                path.to_owned()
+            } else {
+                format!("{path} · {}", t(Text::MissingFile))
+            }
+        });
         let busy = self.system.busy;
+        let needs_register = !com || !handlers;
 
-        let integration = GroupBox::new()
-            .id("integration-status")
-            .outline()
-            .title(Label::new(t(Text::IntegrationStatus)).id("integration-status-title"))
-            .child(status_line(
-                t(Text::NamedPipe),
-                t(if ipc { Text::Listening } else { Text::Offline }),
-                ipc,
-                palette,
-            ))
-            .child(note(PIPE_NAME, cx))
-            .child(status_line(
-                t(Text::SystemTray),
-                t(if tray { Text::Running } else { Text::Offline }),
-                tray,
-                palette,
-            ))
-            .child(status_line(
-                "arem_hook.dll",
-                t(if sibling_exists {
-                    Text::Found
-                } else {
-                    Text::Missing
-                }),
-                sibling_exists,
-                palette,
-            ))
-            .when_some(sibling, |card, path| {
-                card.child(note(path.display().to_string(), cx))
-            })
-            .child(status_line(
-                t(Text::ComRegistration),
-                t(if com {
-                    Text::Registered
-                } else {
-                    Text::Unregistered
-                }),
-                com,
-                palette,
-            ))
-            .when_some(
-                hook.and_then(|hook| hook.dll_path.as_deref()),
-                |card, path| {
-                    let path = if hook.is_some_and(|hook| hook.dll_exists_on_disk) {
-                        path.to_owned()
-                    } else {
-                        format!("{path} · {}", t(Text::MissingFile))
-                    };
-                    card.child(note(path, cx))
-                },
+        // 1. Explorer Integration & Compact 2-Column Health Matrix
+        let mut health_grid = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(health_tile(
+                        t(Text::NamedPipe),
+                        t(if ipc { Text::Listening } else { Text::Offline }),
+                        if ipc {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Warning
+                        },
+                        Some(PIPE_NAME.to_owned()),
+                        cx,
+                    ))
+                    .child(health_tile(
+                        t(Text::SystemTray),
+                        t(if tray { Text::Running } else { Text::Offline }),
+                        if tray {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Muted
+                        },
+                        None,
+                        cx,
+                    )),
             )
-            .child(status_line(
-                "ContextMenuHandlers",
-                t(if handlers {
-                    Text::Registered
-                } else {
-                    Text::IncompleteRegistration
-                }),
-                handlers,
-                palette,
-            ))
-            .child(status_line(
-                t(Text::ClassicMenu),
-                t(classic_label),
-                classic,
-                palette,
-            ))
-            .child(note(
-                format!("HKCU · CLSID\\{WIN11_CLASSIC_MENU_CLSID}"),
-                cx,
-            ))
-            .when_some(hook, |card, status| match status.shared_handlers.as_deref() {
-                Some([]) => card,
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(health_tile(
+                        "arem_hook.dll",
+                        t(if sibling_exists {
+                            Text::Found
+                        } else {
+                            Text::Missing
+                        }),
+                        if sibling_exists {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Danger
+                        },
+                        sibling,
+                        cx,
+                    ))
+                    .child(health_tile(
+                        t(Text::ComRegistration),
+                        t(if com {
+                            Text::Registered
+                        } else {
+                            Text::Unregistered
+                        }),
+                        if com {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Warning
+                        },
+                        registered_dll,
+                        cx,
+                    )),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(health_tile(
+                        "ContextMenuHandlers",
+                        t(if handlers {
+                            Text::Registered
+                        } else {
+                            Text::IncompleteRegistration
+                        }),
+                        if handlers {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Warning
+                        },
+                        None,
+                        cx,
+                    ))
+                    .child(health_tile(
+                        t(Text::ClassicMenu),
+                        t(classic_label),
+                        if classic {
+                            StatusTone::Success
+                        } else if hook.is_none() {
+                            StatusTone::Muted
+                        } else {
+                            StatusTone::Warning
+                        },
+                        Some(format!("HKCU · CLSID\\{WIN11_CLASSIC_MENU_CLSID}")),
+                        cx,
+                    )),
+            );
+
+        if let Some(status) = hook {
+            match status.shared_handlers.as_deref() {
+                Some([]) => {}
                 Some(targets) => {
                     let scopes = targets.join(", ");
                     let message = match locale {
-                        UiLocale::ZhCn => format!("Arem 和 Nilesoft Shell 同时注册了以下范围（{scopes}）。若菜单显示异常，请分别测试两套扩展。"),
-                        UiLocale::EnUs => format!("Arem and Nilesoft Shell are both registered for {scopes}. If menus misbehave, test each extension separately."),
+                        UiLocale::ZhCn => format!(
+                            "Arem 和 Nilesoft Shell 同时注册了以下范围（{scopes}）。若菜单显示异常，请分别测试两套扩展。"
+                        ),
+                        UiLocale::EnUs => format!(
+                            "Arem and Nilesoft Shell are both registered for {scopes}. If menus misbehave, test each extension separately."
+                        ),
                     };
-                    card.child(Alert::warning("shared-handlers", message))
+                    health_grid = health_grid.child(Alert::warning("shared-handlers", message));
                 }
-                None => card.child(note(match locale {
-                    UiLocale::ZhCn => "无法检查与 Nilesoft Shell 的重叠注册。",
-                    UiLocale::EnUs => "Unable to check for overlapping Nilesoft Shell registrations.",
-                },cx)),
-            });
+                None => {
+                    health_grid = health_grid.child(note(
+                        match locale {
+                            UiLocale::ZhCn => "无法检查与 Nilesoft Shell 的重叠注册。",
+                            UiLocale::EnUs => {
+                                "Unable to check for overlapping Nilesoft Shell registrations."
+                            }
+                        },
+                        cx,
+                    ));
+                }
+            }
+        }
 
-        let mut controls = card(t(Text::ExplorerIntegration), cx)
-            .child(note(t(Text::RegistrationHint), cx))
+        let register_btn = {
+            let btn = integration_button(
+                "register-hook",
+                IntegrationAction::Register,
+                busy || !sibling_exists,
+                false,
+                locale,
+                cx,
+            );
+            if needs_register { btn.primary() } else { btn }
+        };
+
+        let mut actions_block = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
             .child(
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap_2()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(register_btn)
                     .child(integration_button(
                         "classic-mode",
                         classic_action,
@@ -253,22 +371,6 @@ impl StudioView {
                         cx,
                     ))
                     .child(integration_button(
-                        "register-hook",
-                        IntegrationAction::Register,
-                        busy || !sibling_exists,
-                        false,
-                        locale,
-                        cx,
-                    ))
-                    .child(integration_button(
-                        "unregister-hook",
-                        IntegrationAction::Unregister,
-                        busy || hook.is_none(),
-                        false,
-                        locale,
-                        cx,
-                    ))
-                    .child(integration_button(
                         "restart-explorer",
                         IntegrationAction::Restart,
                         busy,
@@ -276,19 +378,34 @@ impl StudioView {
                         locale,
                         cx,
                     ))
-                    .child(integration_button(
-                        "refresh-system",
-                        IntegrationAction::Refresh,
-                        busy,
-                        false,
-                        locale,
-                        cx,
-                    )),
+                    .child(
+                        integration_button(
+                            "refresh-system",
+                            IntegrationAction::Refresh,
+                            busy,
+                            false,
+                            locale,
+                            cx,
+                        )
+                        .icon(IconName::RefreshCw),
+                    )
+                    .child(
+                        integration_button(
+                            "unregister-hook",
+                            IntegrationAction::Unregister,
+                            busy || hook.is_none(),
+                            false,
+                            locale,
+                            cx,
+                        )
+                        .ghost(),
+                    ),
             )
+            .child(note(t(Text::RegistrationHint), cx))
             .child(note(t(Text::HookUpdateHint), cx));
 
         if let Some(IntegrationAction::Restart) = self.system.pending {
-            controls = controls.child(confirmation(
+            actions_block = actions_block.child(confirmation(
                 "restart",
                 Text::RestartHint,
                 IntegrationAction::Restart,
@@ -296,22 +413,18 @@ impl StudioView {
                 cx,
             ));
         }
-        let taskbar = card(t(Text::TaskbarBlank), cx)
-            .child(choices(
-                "taskbar-mode",
-                &[
-                    (TaskbarMode::Off, t(Text::TaskbarOff)),
-                    (TaskbarMode::CtrlRightClick, t(Text::CtrlRightClick)),
-                    (TaskbarMode::RightClick, t(Text::RightClick)),
-                ],
-                data.draft.core.behavior.taskbar_menu,
-                |studio, mode, _, cx| {
-                    studio.edit(cx, |settings| settings.core.behavior.taskbar_menu = mode);
-                },
-                cx,
-            ))
-            .child(note(t(Text::TaskbarHint), cx))
-            .child(note(t(Text::TaskbarRules), cx));
+
+        let integration = setting_group(
+            t(Text::ExplorerIntegration),
+            Some(t(Text::IntegrationStatusDesc).into()),
+            vec![
+                setting_block(health_grid).into_any_element(),
+                setting_block(actions_block).into_any_element(),
+            ],
+            cx,
+        );
+
+        // 2. Taskbar & Bypass Shortcuts
         let keys = [
             (EscapeKey::Win, "Win"),
             (EscapeKey::CtrlShift, "Ctrl+Shift"),
@@ -319,141 +432,293 @@ impl StudioView {
             (EscapeKey::Alt, "Alt"),
             (EscapeKey::None, t(Text::NoKey)),
         ];
-        let escape_keys = card(t(Text::BypassKey), cx)
-            .child(choices(
-                "native-bypass",
-                &keys,
-                escape,
-                |studio, key, _, cx| {
-                    studio.edit(cx, |settings| settings.core.behavior.escape_key = key);
-                },
-                cx,
-            ))
-            .child(Alert::info("bypass-tip", t(Text::BypassHint)));
-        let mut config = card(t(Text::ConfigFile), cx)
-            .child(note(default_config_path().display().to_string(), cx))
-            .child(
+
+        let taskbar_and_bypass = setting_group(
+            t(Text::TaskbarAndBypass),
+            Some(t(Text::TaskbarAndBypassDesc).into()),
+            vec![
                 div()
                     .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("open-config-directory")
-                            .small()
-                            .secondary()
-                            .icon(IconName::FolderOpen)
-                            .label(t(Text::OpenConfigDir))
-                            .on_click(cx.listener(|studio, _, _, cx| studio.open_config_dir(cx))),
-                    )
-                    .child(integration_button(
-                        "reset-config",
-                        IntegrationAction::Reset,
-                        false,
-                        true,
-                        locale,
+                    .flex_col()
+                    .child(setting_row(
+                        t(Text::TaskbarBlank),
+                        Some(t(Text::TaskbarHint).into()),
+                        segmented_control(
+                            "taskbar-mode",
+                            &[
+                                (TaskbarMode::Off, t(Text::TaskbarOff)),
+                                (TaskbarMode::CtrlRightClick, t(Text::CtrlRightClick)),
+                                (TaskbarMode::RightClick, t(Text::RightClick)),
+                            ],
+                            taskbar_mode,
+                            |studio, mode, _, cx| {
+                                studio.edit(cx, |settings| {
+                                    settings.core.behavior.taskbar_menu = mode
+                                });
+                            },
+                            cx,
+                        ),
                         cx,
                     ))
-                    .child(
-                        Button::new("export-config")
-                            .small()
-                            .secondary()
-                            .icon(IconName::Copy)
-                            .label(t(Text::CopyToml))
-                            .on_click(cx.listener(|studio, _, _, cx| studio.export_toml(cx))),
+                    .child(div().px_4().pb_3().child(note(t(Text::TaskbarRules), cx)))
+                    .into_any_element(),
+                setting_row(
+                    t(Text::BypassKey),
+                    Some(t(Text::BypassHint).into()),
+                    segmented_control(
+                        "native-bypass",
+                        &keys,
+                        escape,
+                        |studio, key, _, cx| {
+                            studio.edit(cx, |settings| settings.core.behavior.escape_key = key);
+                        },
+                        cx,
                     ),
-            );
-        if let Some(IntegrationAction::Reset) = self.system.pending {
-            config = config.child(confirmation(
-                "reset",
-                Text::ResetHint,
-                IntegrationAction::Reset,
-                locale,
-                cx,
-            ));
-        }
-        let input = self
-            .system
-            .import
-            .get_or_insert_with(|| {
-                cx.new(|cx| {
-                    TextareaState::new(window, cx)
-                        .rows(7)
-                        .placeholder(t(Text::TomlPlaceholder))
-                })
-            })
-            .clone();
-        if input.read(cx).presentation().placeholder().as_str() != t(Text::TomlPlaceholder) {
-            input.update(cx, |input, cx| {
-                input.set_placeholder(t(Text::TomlPlaceholder), window, cx)
-            });
-        }
-        let import = card(t(Text::ImportToml), cx)
-            .child(Textarea::new(&input).aria_label(t(Text::TomlConfig)))
-            .when_some(self.system.import_error.as_ref(), |card, error| {
-                card.child(
-                    div()
-                        .id("import-error-scroll")
-                        .max_h(px(144.))
-                        .overflow_y_scroll()
-                        .child(Alert::error("toml-error", error.get(locale))),
+                    cx,
                 )
-            })
+                .into_any_element(),
+            ],
+            cx,
+        );
+
+        // 3. Configuration & Maintenance
+        let config_actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("fill-toml")
-                            .small()
-                            .secondary()
-                            .label(t(Text::LoadDraft))
-                            .on_click(
-                                cx.listener(|studio, _, window, cx| studio.fill_toml(window, cx)),
-                            ),
-                    )
-                    .child(
-                        Button::new("import-toml")
-                            .small()
-                            .primary()
-                            .label(t(Text::ApplyToDraft))
-                            .on_click(cx.listener(|studio, _, _, cx| studio.import_toml(cx))),
-                    ),
+                Button::new("open-config-directory")
+                    .small()
+                    .secondary()
+                    .icon(IconName::FolderOpen)
+                    .label(t(Text::OpenConfigDir))
+                    .on_click(cx.listener(|studio, _, _, cx| studio.open_config_dir(cx))),
+            )
+            .child(
+                Button::new("export-config")
+                    .small()
+                    .secondary()
+                    .icon(IconName::Copy)
+                    .label(t(Text::CopyToml))
+                    .on_click(cx.listener(|studio, _, _, cx| studio.export_toml(cx))),
+            )
+            .child(
+                integration_button(
+                    "reset-config",
+                    IntegrationAction::Reset,
+                    false,
+                    true,
+                    locale,
+                    cx,
+                )
+                .ghost(),
             );
+
+        let mut config_rows = vec![
+            setting_row(
+                t(Text::ConfigFile),
+                Some(default_config_path().display().to_string().into()),
+                config_actions,
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if let Some(IntegrationAction::Reset) = self.system.pending {
+            config_rows.push(
+                setting_block(confirmation(
+                    "reset",
+                    Text::ResetHint,
+                    IntegrationAction::Reset,
+                    locale,
+                    cx,
+                ))
+                .into_any_element(),
+            );
+        }
+
+        let config = setting_group(
+            t(Text::ConfigAndMaintenance),
+            Some(t(Text::ConfigAndMaintenanceDesc).into()),
+            config_rows,
+            cx,
+        );
+
+        // 4. Collapsible Disclosures for Diagnostics, Modules & TOML Import
+        let diag_open = self.system.show_diagnostics;
+        let diag_body = if diag_open {
+            Some(self.menu_diagnostics(window, cx).into_any_element())
+        } else {
+            None
+        };
+        let diagnostics_disclosure = disclosure_group(
+            "toggle-diagnostics",
+            t(Text::AdvancedDiagnostics),
+            Some(t(Text::AdvancedDiagnosticsDesc).into()),
+            Some(excluded_count.to_string().into()),
+            diag_open,
+            |studio, _, _, cx| {
+                studio.system.show_diagnostics = !studio.system.show_diagnostics;
+                cx.notify();
+            },
+            diag_body,
+            cx,
+        );
+
+        let modules_open = self.system.show_modules;
+        let modules_body = if modules_open {
+            Some(self.module_panel(window, cx).into_any_element())
+        } else {
+            None
+        };
+        let modules_disclosure = disclosure_group(
+            "toggle-modules",
+            t(Text::Modules),
+            Some(t(Text::ModuleHint).into()),
+            Some(format!("{enabled_modules}/{total_modules}").into()),
+            modules_open,
+            |studio, _, _, cx| {
+                studio.system.show_modules = !studio.system.show_modules;
+                cx.notify();
+            },
+            modules_body,
+            cx,
+        );
+
+        let import_open = self.system.show_import || self.system.import_error.is_some();
+        let import_body = if import_open {
+            let input = self
+                .system
+                .import
+                .get_or_insert_with(|| {
+                    cx.new(|cx| {
+                        TextareaState::new(window, cx)
+                            .rows(7)
+                            .placeholder(t(Text::TomlPlaceholder))
+                    })
+                })
+                .clone();
+            if input.read(cx).presentation().placeholder().as_str() != t(Text::TomlPlaceholder) {
+                input.update(cx, |input, cx| {
+                    input.set_placeholder(t(Text::TomlPlaceholder), window, cx)
+                });
+            }
+            Some(
+                setting_block(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(Textarea::new(&input).aria_label(t(Text::TomlConfig)))
+                        .when_some(self.system.import_error.as_ref(), |col, error| {
+                            col.child(
+                                div()
+                                    .id("import-error-scroll")
+                                    .max_h(px(144.))
+                                    .overflow_y_scroll()
+                                    .child(Alert::error("toml-error", error.get(locale))),
+                            )
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(
+                                    Button::new("fill-toml")
+                                        .small()
+                                        .secondary()
+                                        .label(t(Text::LoadDraft))
+                                        .on_click(cx.listener(|studio, _, window, cx| {
+                                            studio.fill_toml(window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("import-toml")
+                                        .small()
+                                        .primary()
+                                        .label(t(Text::ApplyToDraft))
+                                        .on_click(cx.listener(|studio, _, _, cx| {
+                                            studio.import_toml(cx)
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let import_disclosure = disclosure_group(
+            "toggle-import-toml",
+            t(Text::ImportToml),
+            Some(t(Text::ImportTomlDesc).into()),
+            None,
+            import_open,
+            move |studio, _, _, cx| {
+                studio.system.show_import = !import_open;
+                if !studio.system.show_import {
+                    studio.system.import_error = None;
+                }
+                cx.notify();
+            },
+            import_body,
+            cx,
+        );
+
         div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_5()
             .child(integration)
-            .child(controls)
-            .child(taskbar)
-            .child(escape_keys)
-            .child(self.menu_diagnostics(window, cx))
+            .child(taskbar_and_bypass)
             .child(config)
-            .child(self.module_panel(window, cx))
-            .child(import)
+            .child(diagnostics_disclosure)
+            .child(modules_disclosure)
+            .child(import_disclosure)
     }
 
     fn module_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
-        let mut panel = card(t(Text::Modules), cx).child(note(t(Text::ModuleHint), cx));
+        let mut container = div().w_full().flex().flex_col();
         for (i, module) in self.state.read(cx).draft.imports.iter().enumerate() {
             let (items, rules) = module.counts();
             let summary = match locale {
                 UiLocale::ZhCn => format!("{items} 个顶层项目 · {rules} 条原生规则"),
                 UiLocale::EnUs => format!("{items} top-level items · {rules} native rules"),
             };
-            panel = panel.child(
+            if i > 0 {
+                container = container.child(div().w_full().h(px(1.)).bg(palette.divider));
+            }
+            container = container.child(
                 div()
+                    .w_full()
+                    .px_4()
+                    .py_3()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_3()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .child(div().text_sm().truncate().child(module.file.clone()))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(if module.enabled {
+                                        palette.text
+                                    } else {
+                                        palette.muted
+                                    })
+                                    .truncate()
+                                    .child(module.file.clone()),
+                            )
                             .when(module.enabled, |row| row.child(note(summary, cx))),
                     )
                     .child(switch(
@@ -478,68 +743,82 @@ impl StudioView {
                     ),
             );
         }
-        panel
-            .child(
-                self.form_input(
-                    FieldSpec::new(
-                        "module-file",
-                        t(Text::ModuleFile),
-                        self.system.module_file.clone(),
-                    )
-                    .placeholder("batch-copy.toml"),
-                    window,
-                    cx,
-                    |view, file, _| view.system.module_file = file,
-                ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        Button::new("add-module")
-                            .small()
-                            .secondary()
-                            .label(t(Text::AddModule))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                let file = view.system.module_file.trim().to_owned();
-                                if view
-                                    .edit_modules(cx, |modules| modules.push(MenuModule::new(file)))
-                                {
-                                    view.system.module_file.clear();
-                                    view.fields.remove("module-file");
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("create-module-example")
-                            .small()
-                            .secondary()
-                            .label(t(Text::CreateBatchExample))
-                            .on_click(cx.listener(
-                                |view, _, _, cx| match MenuModule::create_example(
-                                    default_config_path().parent().unwrap(),
-                                ) {
-                                    Ok(module) => {
-                                        view.edit_modules(cx, |modules| modules.push(module));
-                                    }
-                                    Err(err) => {
-                                        AppState::report(&view.state, Text::Modules, err, true, cx)
-                                    }
-                                },
-                            )),
-                    )
-                    .child(
-                        Button::new("refresh-modules")
-                            .small()
-                            .secondary()
-                            .label(t(Text::RefreshModules))
-                            .on_click(cx.listener(|view, _, _, cx| {
-                                view.edit_modules(cx, |_| {});
-                            })),
+        if !self.state.read(cx).draft.imports.is_empty() {
+            container = container.child(div().w_full().h(px(1.)).bg(palette.divider));
+        }
+        container.child(setting_block(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    self.form_input(
+                        FieldSpec::new(
+                            "module-file",
+                            t(Text::ModuleFile),
+                            self.system.module_file.clone(),
+                        )
+                        .placeholder("batch-copy.toml"),
+                        window,
+                        cx,
+                        |view, file, _| view.system.module_file = file,
                     ),
-            )
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            Button::new("add-module")
+                                .small()
+                                .secondary()
+                                .icon(IconName::Plus)
+                                .label(t(Text::AddModule))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    let file = view.system.module_file.trim().to_owned();
+                                    if view.edit_modules(cx, |modules| {
+                                        modules.push(MenuModule::new(file))
+                                    }) {
+                                        view.system.module_file.clear();
+                                        view.fields.remove("module-file");
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("create-module-example")
+                                .small()
+                                .secondary()
+                                .label(t(Text::CreateBatchExample))
+                                .on_click(cx.listener(
+                                    |view, _, _, cx| match MenuModule::create_example(
+                                        default_config_path().parent().unwrap(),
+                                    ) {
+                                        Ok(module) => {
+                                            view.edit_modules(cx, |modules| modules.push(module));
+                                        }
+                                        Err(err) => AppState::report(
+                                            &view.state,
+                                            Text::Modules,
+                                            err,
+                                            true,
+                                            cx,
+                                        ),
+                                    },
+                                )),
+                        )
+                        .child(
+                            Button::new("refresh-modules")
+                                .small()
+                                .ghost()
+                                .icon(IconName::RefreshCw)
+                                .label(t(Text::RefreshModules))
+                                .on_click(cx.listener(|view, _, _, cx| {
+                                    view.edit_modules(cx, |_| {});
+                                })),
+                        ),
+                ),
+        ))
     }
 
     fn edit_modules(
