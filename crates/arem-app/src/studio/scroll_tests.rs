@@ -1,7 +1,8 @@
 use super::{
-    App, AppContext, AppState, Bounds, PlatformInput, Rc, ScrollDelta, ScrollEvent, ScrollHandle,
+    App, AppContext, AppState, Bounds, PlatformInput, ScrollDelta, ScrollEvent, ScrollHandle,
     Settings, StudioView, Tab, Window, WindowBounds, WindowOptions, point, px, size,
 };
+use std::rc::Rc;
 
 // Exercise the real GPUI layout and event dispatch without sending desktop
 // input, loading user settings, starting a tray or registering an extension.
@@ -55,7 +56,33 @@ fn studio_nested_rule_scrolling() {
             );
             cx.spawn(async move |cx| {
                 let opened = opening.await;
-                if let Ok((handle, _)) = &opened {
+                let mut narrow_layout_ok = false;
+                if let Ok((handle, view)) = &opened {
+                    // At minimum width the editor should have the space occupied
+                    // by the preview, until the user explicitly opens it.
+                    handle
+                        .update(cx, |_, w, _| w.resize(size(px(940.), px(620.))))
+                        .unwrap();
+                    for _ in 0..50 {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(20))
+                            .await;
+                        narrow_layout_ok = handle
+                            .update(cx, |_, w, cx| {
+                                if w.viewport_size().width >= px(1100.) {
+                                    return false;
+                                }
+                                w.refresh();
+                                w.draw(cx).clear(cx);
+                                let studio = view.read(cx);
+                                !studio.preview_visible(w)
+                                    && studio.editor_scroll.bounds().size.width > px(650.)
+                            })
+                            .unwrap();
+                        if narrow_layout_ok {
+                            break;
+                        }
+                    }
                     handle
                         .update(cx, |_, w, _| w.resize(size(px(1100.), px(720.))))
                         .unwrap();
@@ -64,7 +91,10 @@ fn studio_nested_rule_scrolling() {
                             .timer(std::time::Duration::from_millis(20))
                             .await;
                         if handle
-                            .update(cx, |_, w, _| w.viewport_size().height > px(600.))
+                            .update(cx, |_, w, _| {
+                                w.viewport_size().height > px(600.)
+                                    && w.viewport_size().width >= px(1100.)
+                            })
                             .unwrap()
                         {
                             break;
@@ -73,10 +103,12 @@ fn studio_nested_rule_scrolling() {
                 }
                 cx.update(|cx| {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        assert!(narrow_layout_ok, "preview crowded the narrow editor");
                         let (handle, view) = opened.unwrap();
                         handle
                             .update(cx, |_, window, cx| {
                                 let studio = view.read(cx);
+                                assert!(studio.preview_visible(window));
                                 let editor = studio.editor_scroll.clone();
                                 let items = studio.item_list_scroll.clone();
                                 let children = studio.child_list_scroll.clone();
@@ -126,7 +158,7 @@ fn check_list(list: &ScrollHandle, editor: &ScrollHandle, window: &mut Window, c
         draw(w, cx);
     };
     let parent = editor.offset().y;
-    assert!(list.bounds_for_item(47).unwrap().size.height >= px(33.));
+    assert!(list.bounds_for_item(47).unwrap().size.height >= px(40.));
     wheel(-3., window, cx);
     assert!(list.offset().y < px(0.));
     assert_eq!(editor.offset().y, parent);

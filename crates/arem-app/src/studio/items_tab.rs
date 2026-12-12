@@ -326,43 +326,36 @@ impl StudioView {
             .and_then(|rule| self.state.read(cx).draft.subtitles.get(&rule.id))
             .cloned()
             .unwrap_or_default();
-        let mut list = card(
-            if parents.is_empty() {
-                t(Text::MenuStructure).to_owned()
-            } else {
-                parents.join(" › ")
-            },
-            cx,
-        );
-        if !level.is_empty() {
-            list = list.child(
-                Button::new("item-parent")
-                    .small()
-                    .ghost()
-                    .icon(IconName::ChevronLeft)
-                    .label(t(Text::UpOneLevel))
-                    .on_click(cx.listener(|studio, _, _, cx| {
-                        studio.selected_item = studio.item_level.pop();
-                        studio.child_list_scroll.scroll_to_item(0);
-                        studio.clear_fields();
-                        studio.item_advanced = false;
-                        if let Some(index) = studio.selected_item {
-                            studio.item_list_scroll.scroll_to_item(index);
-                        }
-                        studio.editor_scroll.set_offset(point(px(0.), px(0.)));
-                        cx.notify();
-                    })),
-            );
-        }
         let selected = self.selected_item.filter(|index| *index < entries.len());
         let controls = div()
             .flex()
             .flex_wrap()
-            .gap_1()
+            .items_center()
+            .gap(px(4.))
+            .when(!level.is_empty(), |bar| {
+                bar.child(
+                    Button::new("item-parent")
+                        .small()
+                        .ghost()
+                        .icon(IconName::ChevronLeft)
+                        .label(t(Text::UpOneLevel))
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.selected_item = studio.item_level.pop();
+                            studio.child_list_scroll.scroll_to_item(0);
+                            studio.clear_fields();
+                            studio.item_advanced = false;
+                            if let Some(index) = studio.selected_item {
+                                studio.item_list_scroll.scroll_to_item(index);
+                            }
+                            studio.editor_scroll.set_offset(point(px(0.), px(0.)));
+                            cx.notify();
+                        })),
+                )
+            })
             .child(
                 Button::new("add-rule")
                     .small()
-                    .ghost()
+                    .secondary()
                     .icon(IconName::Plus)
                     .label(t(Text::AddItem))
                     .on_click(cx.listener(|studio, _, _, cx| {
@@ -395,18 +388,29 @@ impl StudioView {
                         }
                     })),
             );
-        list = list
-            .child(controls)
-            .child(self.rule_list(&level, &entries, selected, false, cx));
+        let list = setting_group_with_header(
+            if parents.is_empty() {
+                t(Text::MenuStructure).to_owned()
+            } else {
+                parents.join("  ›  ")
+            },
+            None,
+            controls,
+            vec![
+                self.rule_list(&level, &entries, selected, false, cx)
+                    .into_any_element(),
+            ],
+            cx,
+        );
         let mut content = div()
             .flex()
             .flex_col()
-            .gap_4()
+            .gap_5()
             .when(level.is_empty(), |content| {
-                content.child(self.menu_scene(cx))
+                content.child(self.search_section(SearchTarget::ItemsScene, self.menu_scene(cx)))
             })
-            .child(self.quick_templates(cx))
-            .child(list);
+            .child(self.search_section(SearchTarget::ItemsTemplates, self.quick_templates(cx)))
+            .child(self.search_section(SearchTarget::ItemsStructure, list));
         if let Some(rule) = active {
             content = content.child(self.item_detail(&rule, subtitle, window, cx));
         }
@@ -456,68 +460,108 @@ impl StudioView {
                 "Shift + right-click for the full menu.",
             )
         };
-        card(label("菜单场景", "Menu scene"), cx)
-            .child(choices(
-                "menu-scene",
-                &modes,
-                behavior.menu_scene,
-                |studio, scene, _, cx| {
-                    studio.edit(cx, |settings| settings.core.behavior.menu_scene = scene);
-                },
-                cx,
-            ))
-            .when(behavior.menu_scene != MenuScene::Off, |card| {
-                card.child(note(format!("{description} {shift}"), cx))
-            })
+        let control = segmented_control(
+            "menu-scene",
+            &modes,
+            behavior.menu_scene,
+            |studio, scene, _, cx| {
+                studio.edit(cx, |settings| settings.core.behavior.menu_scene = scene);
+            },
+            cx,
+        );
+        setting_group(
+            Text::MenuScene.get(behavior.locale),
+            None,
+            vec![
+                setting_block(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap_2()
+                        .child(control)
+                        .when(behavior.menu_scene != MenuScene::Off, |block| {
+                            block.child(note(format!("{description} {shift}"), cx))
+                        }),
+                )
+                .into_any_element(),
+            ],
+            cx,
+        )
     }
 
     fn quick_templates(&self, cx: &Context<Self>) -> Div {
         let locale = self.locale(cx);
-        card(Text::QuickTemplates.get(locale), cx).child(
-            div().flex().flex_wrap().gap_1().children(
-                QuickTemplate::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, template)| {
-                        let (label, icon) = template.label_and_icon();
-                        Button::new(("quick-template", index))
-                            .small()
-                            .secondary()
-                            .icon(icon)
-                            .label(label.get(locale))
-                            .disabled(
-                                matches!(
-                                    template,
-                                    QuickTemplate::OpenWith | QuickTemplate::FolderMenu
-                                ) && self.item_browsing,
-                            )
-                            .on_click(cx.listener(move |studio, _, window, cx| {
-                                if matches!(template, QuickTemplate::FolderMenu) {
-                                    studio.add_folder_menu(window, cx);
-                                    return;
-                                }
-                                let rule = template.rule(studio.locale(cx));
-                                if studio.insert_item(&studio.item_level.clone(), rule, cx) {
-                                    match template {
-                                        QuickTemplate::OpenWith => {
-                                            studio.browse_item(BrowseTarget::Program, window, cx)
+        let open = self.quick_templates_open;
+        let body = if open {
+            Some(
+                setting_block(
+                    div().flex().flex_wrap().gap(px(6.)).children(
+                        QuickTemplate::ALL
+                            .into_iter()
+                            .enumerate()
+                            .map(|(index, template)| {
+                                let (label, icon) = template.label_and_icon();
+                                Button::new(("quick-template", index))
+                                    .small()
+                                    .secondary()
+                                    .icon(icon)
+                                    .label(label.get(locale))
+                                    .disabled(
+                                        matches!(
+                                            template,
+                                            QuickTemplate::OpenWith | QuickTemplate::FolderMenu
+                                        ) && self.item_browsing,
+                                    )
+                                    .on_click(cx.listener(move |studio, _, window, cx| {
+                                        if matches!(template, QuickTemplate::FolderMenu) {
+                                            studio.add_folder_menu(window, cx);
+                                            return;
                                         }
-                                        QuickTemplate::Create => studio.select_preview_context(
-                                            PreviewContext::Background,
-                                            window,
-                                            cx,
-                                        ),
-                                        QuickTemplate::FileTools => studio.select_preview_context(
-                                            PreviewContext::Multiple,
-                                            window,
-                                            cx,
-                                        ),
-                                        _ => {}
-                                    }
-                                }
-                            }))
-                    }),
-            ),
+                                        let rule = template.rule(studio.locale(cx));
+                                        if studio.insert_item(&studio.item_level.clone(), rule, cx)
+                                        {
+                                            match template {
+                                                QuickTemplate::OpenWith => studio.browse_item(
+                                                    BrowseTarget::Program,
+                                                    window,
+                                                    cx,
+                                                ),
+                                                QuickTemplate::Create => studio
+                                                    .select_preview_context(
+                                                        PreviewContext::Background,
+                                                        window,
+                                                        cx,
+                                                    ),
+                                                QuickTemplate::FileTools => studio
+                                                    .select_preview_context(
+                                                        PreviewContext::Multiple,
+                                                        window,
+                                                        cx,
+                                                    ),
+                                                _ => {}
+                                            }
+                                        }
+                                    }))
+                            }),
+                    ),
+                )
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+        disclosure_group(
+            "toggle-quick-templates",
+            Text::QuickTemplates.get(locale),
+            Some(Text::QuickTemplatesDesc.get(locale).into()),
+            Some(QuickTemplate::ALL.len().to_string().into()),
+            |studio, _, _, cx| {
+                studio.quick_templates_open = !studio.quick_templates_open;
+                cx.notify();
+            },
+            body,
+            cx,
         )
     }
 
@@ -531,7 +575,7 @@ impl StudioView {
     ) -> impl IntoElement + use<> {
         let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
-        let mut rows = div().flex().flex_col().gap(px(3.));
+        let mut rows = div().flex().flex_col();
         for (index, rule) in items.iter().enumerate() {
             let kind = rule_label(rule.kind).get(locale);
             let title: SharedString = if rule.kind == RuleKind::Separator {
@@ -556,35 +600,78 @@ impl StudioView {
                 .h_full()
                 .flex()
                 .items_center()
-                .gap_2()
+                .gap(px(10.))
                 .cursor_pointer()
                 .on_click(cx.listener(move |studio, _, _, cx| {
                     studio.select_item(&select_path, index, inline, cx)
                 }))
-                .child(Icon::new(icon).size(px(15.)).text_color(if active {
-                    palette.accent
-                } else {
-                    palette.muted
-                }))
-                .child(div().min_w_0().truncate().text_sm().child(title))
                 .child(
-                    Tag::secondary()
+                    div()
+                        .w(px(3.))
+                        .h(px(18.))
                         .rounded_full()
-                        .text_size(px(9.))
-                        .child(kind),
-                );
+                        .flex_shrink_0()
+                        .bg(if active {
+                            palette.accent
+                        } else {
+                            gpui_kit::transparent_black()
+                        }),
+                )
+                .child(
+                    div()
+                        .size(px(26.))
+                        .rounded(px(6.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(if active {
+                            palette.accent_soft
+                        } else {
+                            palette.surface_subtle
+                        })
+                        .child(Icon::new(icon).size(px(14.)).text_color(if active {
+                            palette.accent
+                        } else {
+                            palette.muted
+                        })),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_sm()
+                        .font_medium()
+                        .text_color(if rule.enabled {
+                            palette.text
+                        } else {
+                            palette.muted
+                        })
+                        .child(title),
+                )
+                .child(count_pill(kind, active, cx));
             let mut row = div()
                 .flex()
                 .items_center()
-                .h(px(34.))
+                .h(px(40.))
                 .flex_shrink_0()
+                .when(index > 0, |row| {
+                    row.border_t_1().border_color(palette.divider)
+                })
                 .gap_1()
-                .px_2()
-                .rounded(px(6.))
+                .pl(px(8.))
+                .pr(px(12.))
                 .bg(if active {
-                    palette.accent.opacity(0.12)
+                    palette.accent_soft.opacity(0.6)
                 } else {
-                    palette.base
+                    gpui_kit::transparent_black()
+                })
+                .hover(move |s| {
+                    if active {
+                        s
+                    } else {
+                        s.bg(palette.hover.opacity(0.5))
+                    }
                 })
                 .child(select)
                 .child(
@@ -649,16 +736,16 @@ impl StudioView {
             rows = rows.child(row);
         }
         if items.is_empty() {
-            rows = rows.child(note(Text::EmptyLevel.get(locale), cx));
+            rows = rows.child(setting_block(note(Text::EmptyLevel.get(locale), cx)));
         }
         if inline {
-            rule_list_viewport("inline-children", rows, &self.child_list_scroll, px(176.))
+            rule_list_viewport("inline-children", rows, &self.child_list_scroll, px(200.))
         } else {
-            rule_list_viewport("custom-rule-list", rows, &self.item_list_scroll, px(220.))
+            rule_list_viewport("custom-rule-list", rows, &self.item_list_scroll, px(240.))
         }
     }
 
-    fn select_item(
+    pub(super) fn select_item(
         &mut self,
         level: &[usize],
         index: usize,
@@ -814,25 +901,30 @@ impl StudioView {
     ) -> Div {
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
-        let mut basic = card(t(Text::BasicInfo), cx);
+        let mut basic_rows: Vec<AnyElement> = Vec::new();
         if rule.kind != RuleKind::Separator {
-            basic = basic
-                .child(self.form_input(
-                    FieldSpec::new("item-title", t(Text::ItemName), &rule.title),
-                    window,
-                    cx,
-                    |studio, title, cx| studio.change_item(cx, |rule| rule.title = title),
-                ))
-                .child(self.icon_picker(rule, window, cx));
+            basic_rows.push(
+                setting_block(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(self.form_input(
+                            FieldSpec::new("item-title", t(Text::ItemName), &rule.title),
+                            window,
+                            cx,
+                            |studio, title, cx| studio.change_item(cx, |rule| rule.title = title),
+                        ))
+                        .child(self.icon_picker(rule, window, cx)),
+                )
+                .into_any_element(),
+            );
         }
-        let content = div()
-            .flex()
-            .flex_col()
-            .gap_4()
-            .child(basic.child(form_field(
-                "item-scope-label",
+        basic_rows.push(
+            setting_row(
                 t(Text::AppliesTo),
-                choices(
+                None,
+                segmented_control(
                     "item-scope",
                     &option_labels(locale, TargetScope::OPTIONS),
                     TargetScope::from_targets(&rule.condition.targets),
@@ -846,47 +938,45 @@ impl StudioView {
                     },
                     cx,
                 ),
-            )));
-        let mut content = match rule.kind {
+                cx,
+            )
+            .into_any_element(),
+        );
+        let basic = setting_group(
+            t(Text::BasicInfo),
+            Some(t(Text::BasicInfoDesc).into()),
+            basic_rows,
+            cx,
+        );
+
+        let content = div().flex().flex_col().gap_5().child(basic);
+        let content = match rule.kind {
             RuleKind::Item => content.child(self.action_editor(rule.action.as_ref(), window, cx)),
             RuleKind::SubMenu => content.child(self.submenu_editor(rule, cx)),
             RuleKind::Separator => content,
         };
         let advanced = self.item_advanced;
-        let label = t(if advanced {
-            Text::HideAdvanced
+        let adv_body = if advanced {
+            Some(
+                self.advanced_editor(rule, subtitle, window, cx)
+                    .into_any_element(),
+            )
         } else {
-            Text::ShowAdvanced
-        });
-        content = content.child(
-            Button::new("item-advanced")
-                .small()
-                .secondary()
-                .w_full()
-                .h(px(if advanced { 30. } else { 44. }))
-                .icon(if advanced {
-                    IconName::ChevronUp
-                } else {
-                    IconName::ChevronDown
-                })
-                .accessibility_label(label)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .whitespace_normal()
-                        .text_left()
-                        .child(label),
-                )
-                .on_click(cx.listener(|studio, _, _, cx| {
-                    studio.item_advanced = !studio.item_advanced;
-                    cx.notify();
-                })),
+            None
+        };
+        let section = disclosure_group(
+            "item-advanced",
+            t(Text::AdvancedSettings),
+            Some(t(Text::AdvancedSettingsDesc).into()),
+            None,
+            |studio, _, _, cx| {
+                studio.item_advanced = !studio.item_advanced;
+                cx.notify();
+            },
+            adv_body,
+            cx,
         );
-        if advanced {
-            content = content.child(self.advanced_editor(rule, subtitle, window, cx));
-        }
-        content
+        content.child(self.search_section(SearchTarget::ItemsAdvanced, section))
     }
 
     fn submenu_editor(&self, rule: &MenuItemRule, cx: &Context<Self>) -> Div {
@@ -899,30 +989,34 @@ impl StudioView {
             (RuleKind::SubMenu, Text::AddChildSubmenu),
             (RuleKind::Separator, Text::AddChildSeparator),
         ];
-        card(Text::SubmenuContents.get(locale), cx)
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(
-                        additions
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, (kind, label))| {
-                                let path = path.clone();
-                                Button::new(("add-menu-child", index))
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Plus)
-                                    .label(label.get(locale))
-                                    .on_click(cx.listener(move |studio, _, _, cx| {
-                                        studio.add_item(&path, kind, cx)
-                                    }))
-                            }),
-                    ),
-            )
-            .child(children)
+        let buttons =
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(4.))
+                .children(
+                    additions
+                        .into_iter()
+                        .enumerate()
+                        .map(|(index, (kind, label))| {
+                            let path = path.clone();
+                            Button::new(("add-menu-child", index))
+                                .small()
+                                .ghost()
+                                .icon(IconName::Plus)
+                                .label(label.get(locale))
+                                .on_click(cx.listener(move |studio, _, _, cx| {
+                                    studio.add_item(&path, kind, cx)
+                                }))
+                        }),
+                );
+        setting_group_with_header(
+            Text::SubmenuContents.get(locale),
+            None,
+            buttons,
+            vec![children.into_any_element()],
+            cx,
+        )
     }
 
     fn icon_picker(&self, rule: &MenuItemRule, window: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -948,7 +1042,7 @@ impl StudioView {
             .flex()
             .flex_wrap()
             .items_center()
-            .gap_1()
+            .gap(px(5.))
             .child(
                 chip(id, label.get(locale), auto, cx)
                     .when_some(image, |chip, image| chip.child(menu_icon(image)))
@@ -961,9 +1055,9 @@ impl StudioView {
                 let active = selected == Some(key);
                 let style = ButtonCustomVariant::new(cx)
                     .color(if active {
-                        palette.accent.opacity(0.18)
+                        palette.accent_soft
                     } else {
-                        palette.base
+                        palette.surface_subtle
                     })
                     .foreground(if active {
                         palette.accent
@@ -997,19 +1091,11 @@ impl StudioView {
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
         let palette = StudioPalette::new(cx);
-        let mut panel = div()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_4()
-            .rounded(px(10.))
-            .bg(palette.raised)
-            .border_1()
-            .border_color(palette.border)
-            .child(form_field(
-                "item-position-label",
+        let mut rows: Vec<AnyElement> = vec![
+            setting_row(
                 t(Text::Position),
-                choices(
+                None,
+                segmented_control(
                     "item-position",
                     &option_labels(locale, POSITIONS),
                     rule.position,
@@ -1018,44 +1104,58 @@ impl StudioView {
                     },
                     cx,
                 ),
-            ));
+                cx,
+            )
+            .into_any_element(),
+        ];
         if rule.kind != RuleKind::Separator {
             let id = rule.id.clone();
-            panel = panel
-                .child(
-                    self.form_input(
-                        FieldSpec::new("item-subtitle", t(Text::Subtitle), subtitle)
-                            .placeholder(t(Text::SubtitleExample)),
-                        window,
-                        cx,
-                        move |studio, subtitle, cx| {
-                            studio.edit(cx, |settings| {
-                                if let Some(subtitle) = optional(subtitle) {
-                                    settings.subtitles.insert(id.clone(), subtitle);
-                                } else {
-                                    settings.subtitles.remove(&id);
-                                }
-                            })
-                        },
-                    ),
-                )
-                .child(
-                    self.form_input(
-                        FieldSpec::new(
-                            "item-icon-key",
-                            t(Text::IconKey),
-                            rule.icon.as_deref().unwrap_or_default(),
+            rows.push(
+                setting_block(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                self.form_input(
+                                    FieldSpec::new("item-subtitle", t(Text::Subtitle), subtitle)
+                                        .placeholder(t(Text::SubtitleExample)),
+                                    window,
+                                    cx,
+                                    move |studio, subtitle, cx| {
+                                        studio.edit(cx, |settings| {
+                                            if let Some(subtitle) = optional(subtitle) {
+                                                settings.subtitles.insert(id.clone(), subtitle);
+                                            } else {
+                                                settings.subtitles.remove(&id);
+                                            }
+                                        })
+                                    },
+                                ),
+                            ),
                         )
-                        .placeholder(t(Text::IconKeyExample)),
-                        window,
-                        cx,
-                        |studio, icon, cx| {
-                            studio.change_item(cx, |rule| rule.icon = optional(icon))
-                        },
-                    ),
-                );
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                self.form_input(
+                                    FieldSpec::new(
+                                        "item-icon-key",
+                                        t(Text::IconKey),
+                                        rule.icon.as_deref().unwrap_or_default(),
+                                    )
+                                    .placeholder(t(Text::IconKeyExample)),
+                                    window,
+                                    cx,
+                                    |studio, icon, cx| {
+                                        studio.change_item(cx, |rule| rule.icon = optional(icon))
+                                    },
+                                ),
+                            ),
+                        ),
+                )
+                .into_any_element(),
+            );
         }
-        panel = panel.child(self.match_editor(&rule.condition, window, cx));
+        rows.push(setting_block(self.match_editor(&rule.condition, window, cx)).into_any_element());
         if let Some(ItemAction::Launch {
             working_dir,
             hidden,
@@ -1074,33 +1174,43 @@ impl StudioView {
                 window,
                 cx,
             );
-            panel = panel
-                .child(browse_row(
+            rows.push(
+                setting_block(browse_row(
                     field,
                     self.browse_button(BrowseTarget::WorkingDirectory, cx),
                 ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .child(action_toggle(
-                            "launch-hidden",
-                            t(Text::HiddenWindow),
-                            *hidden,
-                            ActionToggle::Hidden,
-                            cx,
-                        ))
-                        .child(action_toggle(
-                            "launch-each",
-                            t(Text::ForEach),
-                            *for_each,
-                            ActionToggle::Each,
-                            cx,
-                        )),
-                );
+                .into_any_element(),
+            );
+            rows.push(
+                setting_row(
+                    t(Text::HiddenWindow),
+                    None,
+                    action_toggle("launch-hidden", "", *hidden, ActionToggle::Hidden, cx)
+                        .accessibility_label(t(Text::HiddenWindow)),
+                    cx,
+                )
+                .into_any_element(),
+            );
+            rows.push(
+                setting_row(
+                    t(Text::ForEach),
+                    None,
+                    action_toggle("launch-each", "", *for_each, ActionToggle::Each, cx)
+                        .accessibility_label(t(Text::ForEach)),
+                    cx,
+                )
+                .into_any_element(),
+            );
         }
-        panel
+
+        let mut container = div().w_full().flex().flex_col();
+        for (i, row) in rows.into_iter().enumerate() {
+            if i > 0 {
+                container = container.child(div().w_full().h(px(1.)).bg(palette.divider));
+            }
+            container = container.child(row);
+        }
+        container
     }
 
     fn change_condition(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut MatchCondition)) {
@@ -1133,7 +1243,7 @@ impl StudioView {
             },
             cx,
         );
-        let selection = choices(
+        let selection = segmented_control(
             "item-selection",
             &option_labels(locale, SELECTIONS),
             condition.selection,
@@ -1143,9 +1253,7 @@ impl StudioView {
             cx,
         );
         let verdict = if condition == &MatchCondition::default() {
-            Tag::secondary()
-                .child(t(Text::WhereUnrestricted))
-                .into_any_element()
+            status_badge(t(Text::WhereUnrestricted), StatusTone::Muted, cx).into_any_element()
         } else {
             let sample;
             let context = if self.inspecting() {
@@ -1155,17 +1263,17 @@ impl StudioView {
                 &sample
             };
             match preview_condition(condition, context) {
-                Ok(true) => Tag::success()
-                    .child(t(Text::WhereMatches))
-                    .into_any_element(),
-                Ok(false) => Tag::warning()
-                    .child(t(Text::WhereDoesNotMatch))
+                Ok(true) => {
+                    status_badge(t(Text::WhereMatches), StatusTone::Success, cx).into_any_element()
+                }
+                Ok(false) => status_badge(t(Text::WhereDoesNotMatch), StatusTone::Warning, cx)
                     .into_any_element(),
                 Err(err) => div()
                     .flex()
                     .flex_wrap()
+                    .items_center()
                     .gap_2()
-                    .child(Tag::danger().child(t(Text::WhereInvalid)))
+                    .child(status_badge(t(Text::WhereInvalid), StatusTone::Danger, cx))
                     .child(note(err.to_string(), cx))
                     .into_any_element(),
             }
@@ -1185,57 +1293,75 @@ impl StudioView {
                 selection,
             ))
             .child(
-                self.form_input(
-                    FieldSpec::new(
-                        "item-extensions",
-                        t(Text::Extensions),
-                        condition.extensions.join(", "),
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            self.form_input(
+                                FieldSpec::new(
+                                    "item-extensions",
+                                    t(Text::Extensions),
+                                    condition.extensions.join(", "),
+                                )
+                                .placeholder("rs, toml, txt"),
+                                window,
+                                cx,
+                                |studio, value, cx| {
+                                    studio.change_condition(cx, |condition| {
+                                        condition.extensions = value
+                                            .split([',', '，', ' ', '\t'])
+                                            .filter(|ext| !ext.is_empty())
+                                            .map(str::to_owned)
+                                            .collect();
+                                    })
+                                },
+                            ),
+                        ),
                     )
-                    .placeholder("rs, toml, txt"),
-                    window,
-                    cx,
-                    |studio, value, cx| {
-                        studio.change_condition(cx, |condition| {
-                            condition.extensions = value
-                                .split([',', '，', ' ', '\t'])
-                                .filter(|ext| !ext.is_empty())
-                                .map(str::to_owned)
-                                .collect();
-                        })
-                    },
-                ),
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            self.form_input(
+                                FieldSpec::new("item-where", t(Text::WhereExpression), expression)
+                                    .placeholder("sel.count > 0 && !key.ctrl"),
+                                window,
+                                cx,
+                                |studio, expression, cx| {
+                                    studio.change_condition(cx, |condition| {
+                                        let (shift, _) =
+                                            split_shift(condition.where_expr.as_deref());
+                                        condition.where_expr = join_shift(shift, &expression);
+                                    })
+                                },
+                            ),
+                        ),
+                    ),
             )
-            .child(switch(
-                "item-shift",
-                t(if self.tab == Tab::Items {
-                    Text::ShiftOnly
-                } else {
-                    Text::ShiftRule
-                }),
-                shift,
-                |studio, enabled, _, cx| {
-                    studio.change_condition(cx, |condition| {
-                        let (_, expression) = split_shift(condition.where_expr.as_deref());
-                        condition.where_expr = join_shift(enabled, expression);
-                    });
-                },
-                cx,
-            ))
             .child(
-                self.form_input(
-                    FieldSpec::new("item-where", t(Text::WhereExpression), expression)
-                        .placeholder("sel.count > 0 && !key.ctrl"),
-                    window,
-                    cx,
-                    |studio, expression, cx| {
-                        studio.change_condition(cx, |condition| {
-                            let (shift, _) = split_shift(condition.where_expr.as_deref());
-                            condition.where_expr = join_shift(shift, &expression);
-                        })
-                    },
-                ),
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(switch(
+                        "item-shift",
+                        t(if self.tab == Tab::Items {
+                            Text::ShiftOnly
+                        } else {
+                            Text::ShiftRule
+                        }),
+                        shift,
+                        |studio, enabled, _, cx| {
+                            studio.change_condition(cx, |condition| {
+                                let (_, expression) = split_shift(condition.where_expr.as_deref());
+                                condition.where_expr = join_shift(enabled, expression);
+                            });
+                        },
+                        cx,
+                    ))
+                    .child(verdict),
             )
-            .child(verdict)
     }
 
     fn action_editor(
@@ -1247,20 +1373,24 @@ impl StudioView {
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
         let action_kind = action.map(ActionKind::of);
-        let card = card(t(Text::Action), cx).child(choices(
-            "item-action-kind",
-            &option_labels(locale, ActionKind::OPTIONS),
-            action_kind,
-            move |studio, kind, _, cx| {
-                if action_kind != kind {
-                    studio.change_item(cx, |rule| rule.action = kind.map(ActionKind::empty));
-                    studio.clear_action_fields();
-                }
-            },
-            cx,
-        ));
+        let mut rows: Vec<AnyElement> = vec![
+            setting_block(segmented_control(
+                "item-action-kind",
+                &option_labels(locale, ActionKind::OPTIONS),
+                action_kind,
+                move |studio, kind, _, cx| {
+                    if action_kind != kind {
+                        studio.change_item(cx, |rule| rule.action = kind.map(ActionKind::empty));
+                        studio.clear_action_fields();
+                    }
+                },
+                cx,
+            ))
+            .into_any_element(),
+        ];
         let Some(action) = action else {
-            return card.child(note(t(Text::ChooseAction), cx));
+            rows.push(setting_block(note(t(Text::ChooseAction), cx)).into_any_element());
+            return setting_group(t(Text::Action), None, rows, cx);
         };
         match action {
             ItemAction::BrowseFolder { path } => {
@@ -1270,25 +1400,40 @@ impl StudioView {
                     window,
                     cx,
                 );
-                card.child(browse_row(
-                    input,
-                    self.browse_button(BrowseTarget::FolderMenu, cx),
-                ))
-                .child(note(t(Text::FolderMenuHint), cx))
-                .child(
-                    Button::new("refresh-folders")
-                        .small()
-                        .secondary()
-                        .label(t(Text::FolderMenuRefresh))
-                        .on_click(cx.listener(|studio, _, _, cx| {
-                            studio
-                                .state
-                                .update(cx, |state, cx| state.refresh_folders(true, cx))
-                        })),
-                )
+                rows.push(
+                    setting_block(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(browse_row(
+                                input,
+                                self.browse_button(BrowseTarget::FolderMenu, cx),
+                            ))
+                            .child(note(t(Text::FolderMenuHint), cx))
+                            .child(
+                                div().child(
+                                    Button::new("refresh-folders")
+                                        .small()
+                                        .secondary()
+                                        .icon(IconName::RefreshCw)
+                                        .label(t(Text::FolderMenuRefresh))
+                                        .on_click(cx.listener(|studio, _, _, cx| {
+                                            studio.state.update(cx, |state, cx| {
+                                                state.refresh_folders(true, cx)
+                                            })
+                                        })),
+                                ),
+                            ),
+                    )
+                    .into_any_element(),
+                );
             }
             ItemAction::CreateFile { name, .. } | ItemAction::CreateFolder { name } => {
-                let mut card = card
+                let mut col = div()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
                     .child(self.action_text(
                         FieldSpec::new("action-name", t(Text::CreateName), name),
                         false,
@@ -1296,21 +1441,21 @@ impl StudioView {
                         cx,
                     ))
                     .child(note(t(Text::CreateHelp), cx));
-                card = match arem_core::create::example_name(name) {
+                col = match arem_core::create::example_name(name) {
                     Ok(example) => {
-                        card.child(note(format!("{} · {example}", t(Text::CreateSample)), cx))
+                        col.child(note(format!("{} · {example}", t(Text::CreateSample)), cx))
                     }
-                    Err(error) => card.child(Alert::warning("invalid-create-name", error)),
+                    Err(error) => col.child(Alert::warning("invalid-create-name", error)),
                 };
                 if let ItemAction::CreateFile { content, .. } = action {
-                    card = card.child(self.action_text(
+                    col = col.child(self.action_text(
                         FieldSpec::new("action-content", t(Text::CreateContent), content),
                         true,
                         window,
                         cx,
                     ));
                 }
-                card
+                rows.push(setting_block(col).into_any_element());
             }
             ItemAction::Launch {
                 program,
@@ -1340,106 +1485,165 @@ impl StudioView {
                 } else {
                     arguments
                 };
-                card.child(browse_row(
-                    program_field,
-                    self.browse_button(BrowseTarget::Program, cx),
-                ))
-                .child(arguments)
-                .child(self.variable_chips("launch-args", cx))
-                .child(action_toggle(
-                    "launch-admin",
-                    t(Text::Administrator),
-                    *admin,
-                    ActionToggle::Admin,
-                    cx,
-                ))
+                rows.push(
+                    setting_block(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(browse_row(
+                                program_field,
+                                self.browse_button(BrowseTarget::Program, cx),
+                            ))
+                            .child(arguments)
+                            .child(self.variable_chips("launch-args", cx)),
+                    )
+                    .into_any_element(),
+                );
+                rows.push(
+                    setting_row(
+                        t(Text::Administrator),
+                        None,
+                        action_toggle("launch-admin", "", *admin, ActionToggle::Admin, cx)
+                            .accessibility_label(t(Text::Administrator)),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
             }
             ItemAction::ShellCommand {
                 script,
                 shell,
                 keep_open,
                 admin,
-            } => card
-                .child(form_field(
-                    "item-shell-label",
-                    t(Text::Shell),
-                    choices(
-                        "item-shell",
-                        &SHELLS,
-                        *shell,
-                        |studio, choice, _, cx| {
+            } => {
+                rows.push(
+                    setting_row(
+                        t(Text::Shell),
+                        None,
+                        segmented_control(
+                            "item-shell",
+                            &SHELLS,
+                            *shell,
+                            |studio, choice, _, cx| {
+                                studio.change_item(cx, |rule| {
+                                    if let Some(ItemAction::ShellCommand { shell, .. }) =
+                                        &mut rule.action
+                                    {
+                                        *shell = choice;
+                                    }
+                                });
+                            },
+                            cx,
+                        ),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                rows.push(
+                    setting_block(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                self.action_text(
+                                    FieldSpec::new("action-script", t(Text::Script), script)
+                                        .placeholder(t(Text::ScriptPlaceholder)),
+                                    true,
+                                    window,
+                                    cx,
+                                ),
+                            )
+                            .child(self.variable_chips("action-script", cx)),
+                    )
+                    .into_any_element(),
+                );
+                rows.push(
+                    setting_row(
+                        t(Text::Administrator),
+                        None,
+                        action_toggle("shell-admin", "", *admin, ActionToggle::Admin, cx)
+                            .accessibility_label(t(Text::Administrator)),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+                rows.push(
+                    setting_row(
+                        t(Text::KeepOpen),
+                        None,
+                        action_toggle("shell-keep", "", *keep_open, ActionToggle::Keep, cx)
+                            .accessibility_label(t(Text::KeepOpen)),
+                        cx,
+                    )
+                    .into_any_element(),
+                );
+            }
+            ItemAction::CopyText { template } => {
+                rows.push(
+                    setting_block(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                self.action_text(
+                                    FieldSpec::new(
+                                        "action-copy",
+                                        t(Text::ClipboardTemplate),
+                                        template,
+                                    )
+                                    .placeholder(t(Text::ClipboardTemplateExample)),
+                                    true,
+                                    window,
+                                    cx,
+                                ),
+                            )
+                            .child(self.variable_chips("action-copy", cx)),
+                    )
+                    .into_any_element(),
+                );
+            }
+            ItemAction::OpenUrl { url } => {
+                rows.push(
+                    setting_block(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .child(
+                                self.action_text(
+                                    FieldSpec::new("action-url", t(Text::Url), url)
+                                        .placeholder("https://…"),
+                                    false,
+                                    window,
+                                    cx,
+                                ),
+                            )
+                            .child(self.variable_chips("action-url", cx)),
+                    )
+                    .into_any_element(),
+                );
+            }
+            ItemAction::Builtin { command } => {
+                rows.push(
+                    setting_block(choices(
+                        "built-in-command",
+                        &BUILTINS.map(|command| (command, t(i18n::builtin_label(command)))),
+                        *command,
+                        |studio, command, _, cx| {
                             studio.change_item(cx, |rule| {
-                                if let Some(ItemAction::ShellCommand { shell, .. }) =
-                                    &mut rule.action
-                                {
-                                    *shell = choice;
-                                }
+                                rule.action = Some(ItemAction::Builtin { command })
                             });
                         },
                         cx,
-                    ),
-                ))
-                .child(
-                    self.action_text(
-                        FieldSpec::new("action-script", t(Text::Script), script)
-                            .placeholder(t(Text::ScriptPlaceholder)),
-                        true,
-                        window,
-                        cx,
-                    ),
-                )
-                .child(self.variable_chips("action-script", cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_3()
-                        .child(action_toggle(
-                            "shell-admin",
-                            t(Text::Administrator),
-                            *admin,
-                            ActionToggle::Admin,
-                            cx,
-                        ))
-                        .child(action_toggle(
-                            "shell-keep",
-                            t(Text::KeepOpen),
-                            *keep_open,
-                            ActionToggle::Keep,
-                            cx,
-                        )),
-                ),
-            ItemAction::CopyText { template } => card
-                .child(
-                    self.action_text(
-                        FieldSpec::new("action-copy", t(Text::ClipboardTemplate), template)
-                            .placeholder(t(Text::ClipboardTemplateExample)),
-                        true,
-                        window,
-                        cx,
-                    ),
-                )
-                .child(self.variable_chips("action-copy", cx)),
-            ItemAction::OpenUrl { url } => card
-                .child(self.action_text(
-                    FieldSpec::new("action-url", t(Text::Url), url).placeholder("https://…"),
-                    false,
-                    window,
-                    cx,
-                ))
-                .child(self.variable_chips("action-url", cx)),
-            ItemAction::Builtin { command } => card.child(choices(
-                "built-in-command",
-                &BUILTINS.map(|command| (command, t(i18n::builtin_label(command)))),
-                *command,
-                |studio, command, _, cx| {
-                    studio.change_item(cx, |rule| {
-                        rule.action = Some(ItemAction::Builtin { command })
-                    });
-                },
-                cx,
-            )),
+                    ))
+                    .into_any_element(),
+                );
+            }
         }
+        setting_group(t(Text::Action), None, rows, cx)
     }
 
     fn clear_action_fields(&mut self) {

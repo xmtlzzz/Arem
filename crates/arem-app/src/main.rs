@@ -663,10 +663,10 @@ fn open_studio(state: &Entity<AppState>, preview_after_open: bool, cx: &mut App)
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1260.), px(820.)),
+            size(px(1320.), px(840.)),
             cx,
         ))),
-        window_min_size: Some(size(px(960.), px(640.))),
+        window_min_size: Some(size(px(940.), px(620.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Arem Studio".into()),
             ..TitleBar::title_bar_options()
@@ -827,6 +827,7 @@ fn main() {
     }
     let mut daemon = false;
     let mut preview = false;
+    let mut standalone_studio = false;
     for arg in std::env::args_os().skip(1) {
         if arg == "--daemon" {
             daemon = true;
@@ -834,23 +835,30 @@ fn main() {
         if arg == "--preview-popup" {
             preview = true;
         }
+        if arg == "--standalone-studio" {
+            standalone_studio = true;
+        }
     }
     // Reserve the service name before GPUI startup. A busy resident instance
     // can miss a short probe without authorizing a second tray or editor.
-    let listener = match PipeServer::try_bind(PIPE_NAME) {
-        Ok(Some(listener)) => Ok(listener),
-        Ok(None) => {
-            if !daemon || preview {
-                let request = if preview {
-                    IpcRequest::PreviewPopup
-                } else {
-                    IpcRequest::OpenStudio
-                };
-                let _ = arem_win::PipeClient::request(PIPE_NAME, &request, 1_500);
+    let listener = if standalone_studio {
+        None
+    } else {
+        Some(match PipeServer::try_bind(PIPE_NAME) {
+            Ok(Some(listener)) => Ok(listener),
+            Ok(None) => {
+                if !daemon || preview {
+                    let request = if preview {
+                        IpcRequest::PreviewPopup
+                    } else {
+                        IpcRequest::OpenStudio
+                    };
+                    let _ = arem_win::PipeClient::request(PIPE_NAME, &request, 1_500);
+                }
+                return;
             }
-            return;
-        }
-        Err(error) => Err(error),
+            Err(error) => Err(error),
+        })
     };
 
     let default_hook = std::panic::take_hook();
@@ -880,11 +888,15 @@ fn main() {
         Err(err) => (Settings::default(), Some(err)),
     };
     let mut service = AppState::new(settings);
-    let (events, failures) = start_services(&mut service, listener);
+    let services = listener.map(|listener| start_services(&mut service, listener));
     // The tray, taskbar and pipe own their message loops. A tray-only launch
     // can answer probes and bypass requests without a GPU or a GPUI executor.
     // Keep the first event (including its original deadline) across startup.
-    let first = if daemon && !preview && failures.is_empty() {
+    let first = if daemon
+        && !preview
+        && let Some((events, failures)) = &services
+        && failures.is_empty()
+    {
         match events.recv() {
             Ok(UiEvent::Tray(TrayEvent::Exit)) | Err(_) => return,
             Ok(event) => Some(event),
@@ -894,7 +906,11 @@ fn main() {
     };
     gpui_kit::application()
         .with_assets(assets::AppAssets)
-        .with_quit_mode(QuitMode::Explicit)
+        .with_quit_mode(if standalone_studio {
+            QuitMode::LastWindowClosed
+        } else {
+            QuitMode::Explicit
+        })
         .run(move |cx| {
             gpui_kit::init(cx);
             let locale = service.applied.core.behavior.locale;
@@ -906,7 +922,9 @@ fn main() {
                 tracing::warn!(error = %err.get(locale), "Using Nilesoft defaults");
                 AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
             }
-            start_dispatch(&state, events, failures, cx);
+            if let Some((events, failures)) = services {
+                start_dispatch(&state, events, failures, cx);
+            }
             state.update(cx, |state, cx| state.refresh_folders(false, cx));
             let quitting = state.clone();
             cx.on_app_quit(move |cx| {
@@ -916,7 +934,7 @@ fn main() {
             .detach();
             if let Some(first) = first {
                 handle_event(&state, first, cx);
-            } else if !daemon || preview {
+            } else if standalone_studio || !daemon || preview {
                 open_studio(&state, preview, cx);
             }
         });

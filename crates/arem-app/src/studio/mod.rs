@@ -4,11 +4,12 @@ mod items_tab;
 mod native_tab;
 #[cfg(test)]
 mod scroll_tests;
+mod search;
 mod system_tab;
 mod theme_tab;
+mod ui;
 
 use std::collections::{HashMap, VecDeque};
-use std::rc::Rc;
 use std::sync::Arc;
 
 use arem_core::{
@@ -22,19 +23,24 @@ use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, Textar
 use gpui_kit::component::label::Label;
 use gpui_kit::component::scroll::{ScrollableElement, ScrollableMask};
 use gpui_kit::component::switch::Switch;
-use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, Theme, TitleBar};
+use gpui_kit::component::{Disableable, Icon, Sizable, StyledExt, TitleBar};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{self, Message, Text, option_labels};
 use crate::menu_view::{ContextMenuSurface, MenuActivation, MenuModel, SurfaceMode};
 use crate::{AppState, Settings, dispatch_action, popup};
+use search::SearchTarget;
 use system_tab::SystemPanel;
 use theme_tab::ThemeControls;
+use ui::{
+    StatusTone, StudioPalette, chip, choices, count_pill, disclosure_group, form_field, note,
+    section_micro_label, segmented_control, setting_block, setting_group,
+    setting_group_with_header, setting_row, status_badge, status_line, switch, target_chips,
+};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Tab {
     Items,
     Native,
     Inspect,
@@ -43,14 +49,6 @@ enum Tab {
 }
 
 impl Tab {
-    const ALL: [Self; 5] = [
-        Self::Items,
-        Self::Native,
-        Self::Inspect,
-        Self::Theme,
-        Self::System,
-    ];
-
     fn metadata(self) -> (&'static str, Text, Text, IconName) {
         match self {
             Self::Inspect => (
@@ -250,7 +248,14 @@ struct AreaField {
 pub(crate) struct StudioView {
     state: Entity<AppState>,
     app_icon: Arc<Image>,
+    focus_handle: FocusHandle,
     tab: Tab,
+    search_input: Entity<InputState>,
+    search_query: String,
+    search_jump: Option<(SearchTarget, ScrollAnchor)>,
+    _search_sub: Subscription,
+    preview_override: Option<bool>,
+    quick_templates_open: bool,
     item_level: Vec<usize>,
     selected_item: Option<usize>,
     selected_native: Option<usize>,
@@ -277,12 +282,10 @@ pub(crate) struct StudioView {
 impl StudioView {
     pub fn new(state: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let data = state.read(cx);
+        let locale = data.draft.core.behavior.locale;
         let generation = data.generation;
         let preview_revision = data.revision;
-        let model = MenuModel::new(
-            &data.draft,
-            &sample_context(PreviewContext::File, data.draft.core.behavior.locale),
-        );
+        let model = MenuModel::new(&data.draft, &sample_context(PreviewContext::File, locale));
         let view = cx.weak_entity();
         let preview = cx.new(|cx| {
             ContextMenuSurface::new(
@@ -300,6 +303,15 @@ impl StudioView {
                 window,
                 cx,
             )
+        });
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(Text::SearchSettingsPlaceholder.get(locale))
+        });
+        let search_sub = cx.subscribe_in(&search_input, window, |studio, input, event, _, cx| {
+            if let InputEvent::Change = event {
+                studio.search_query = input.read(cx).value().to_string();
+                cx.notify();
+            }
         });
         let observer = cx.observe_in(&state, window, |view, state, window, cx| {
             let data = state.read(cx);
@@ -337,7 +349,14 @@ impl StudioView {
                 ImageFormat::Png,
                 include_bytes!("../../../../assets/arem-taskbar.png").to_vec(),
             )),
+            focus_handle: cx.focus_handle(),
             tab: Tab::Items,
+            search_input,
+            search_query: String::new(),
+            search_jump: None,
+            _search_sub: search_sub,
+            preview_override: None,
+            quick_templates_open: false,
             item_level: Vec::new(),
             selected_item: Some(0),
             selected_native: Some(0),
@@ -395,6 +414,89 @@ impl StudioView {
         for key in ["item-title", "native-title", "native-operation-title"] {
             self.fields.remove(key);
         }
+    }
+
+    fn preview_visible(&self, window: &Window) -> bool {
+        self.inspecting()
+            || self
+                .preview_override
+                .unwrap_or(self.tab != Tab::System && window.viewport_size().width >= px(1100.))
+    }
+
+    fn toggle_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.inspecting() {
+            return;
+        }
+        let next = !self.preview_visible(window);
+        self.preview_override = Some(next);
+        cx.notify();
+    }
+
+    fn switch_tab(&mut self, tab: Tab, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tab == tab {
+            return;
+        }
+        self.tab = tab;
+        self.clear_fields();
+        self.inspector.tab_changed();
+        self.update_preview(true, window, cx);
+        self.editor_scroll.set_offset(point(px(0.), px(0.)));
+        cx.notify();
+    }
+
+    fn clear_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.search_query.is_empty() {
+            return;
+        }
+        self.search_query.clear();
+        self.search_input
+            .update(cx, |input, cx| input.set_value("", window, cx));
+        cx.notify();
+    }
+
+    fn jump_to_search(
+        &mut self,
+        target: SearchTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.switch_tab(target.tab(), window, cx);
+        match target {
+            SearchTarget::ItemsScene if !self.item_level.is_empty() => {
+                let parent = self.item_level[0];
+                self.select_item(&[], parent, true, cx);
+            }
+            SearchTarget::ItemsTemplates => self.quick_templates_open = true,
+            SearchTarget::ItemsAdvanced => self.item_advanced = true,
+            SearchTarget::SystemDiagnostics => self.system.show_diagnostics = true,
+            SearchTarget::SystemModules => self.system.show_modules = true,
+            SearchTarget::SystemImportToml => self.system.show_import = true,
+            _ => {}
+        }
+        self.editor_scroll.set_offset(point(px(0.), px(0.)));
+        let section = if target == SearchTarget::SystemBypass {
+            SearchTarget::SystemTaskbar
+        } else {
+            target
+        };
+        self.search_jump = Some((
+            section,
+            ScrollAnchor::for_handle(self.editor_scroll.clone()),
+        ));
+        self.clear_search(window, cx);
+        self.focus_handle.focus(window, cx);
+        cx.notify();
+    }
+
+    fn search_section(&self, target: SearchTarget, section: Div) -> impl IntoElement + use<> {
+        let anchor = self
+            .search_jump
+            .as_ref()
+            .filter(|(pending, _)| *pending == target)
+            .map(|(_, anchor)| anchor.clone());
+        section
+            .id(("settings-section", target as usize))
+            .anchor_scroll(anchor)
     }
 
     fn clear_fields(&mut self) {
@@ -567,28 +669,73 @@ impl StudioView {
         form_field(key, label, Textarea::new(&field.input).aria_label(label))
     }
 
-    fn heading(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn heading(&self, preview_open: bool, cx: &Context<Self>) -> impl IntoElement {
         let palette = StudioPalette::new(cx);
         let data = self.state.read(cx);
         let locale = self.locale(cx);
         let dirty = data.draft != data.applied;
+        let preview_btn_style = ButtonCustomVariant::new(cx)
+            .color(if preview_open {
+                palette.accent_soft
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .foreground(if preview_open {
+                palette.accent
+            } else {
+                palette.muted
+            })
+            .hover(palette.hover)
+            .active(palette.accent.opacity(0.22))
+            .shadow(false);
+
+        let save_btn = {
+            let btn = Button::new("save-config")
+                .small()
+                .icon(IconName::Save)
+                .label(Text::SaveConfig.get(locale))
+                .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, AppState::save)));
+            if dirty {
+                btn.primary()
+            } else {
+                btn.secondary()
+            }
+        };
+
         TitleBar::new()
-            .h(px(54.))
-            .bg(palette.raised)
+            .h(px(46.))
+            .bg(palette.sidebar)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .flex_1()
                     .min_w_0()
-                    .gap_2()
-                    .child(img(self.app_icon.clone()).size(px(28.)).flex_shrink_0())
+                    .gap(px(10.))
+                    .child(img(self.app_icon.clone()).size(px(22.)).flex_shrink_0())
                     .child(
                         div()
                             .font_semibold()
-                            .text_size(px(15.))
+                            .text_size(px(14.))
+                            .text_color(palette.text)
                             .child("Arem Studio"),
-                    ),
+                    )
+                    .child(status_badge(
+                        Text::get(
+                            if data.runtime_enabled {
+                                Text::StatusEnabled
+                            } else {
+                                Text::StatusPaused
+                            },
+                            locale,
+                        ),
+                        if data.runtime_enabled {
+                            StatusTone::Success
+                        } else {
+                            StatusTone::Muted
+                        },
+                        cx,
+                    )),
             )
             .child(
                 div()
@@ -597,8 +744,20 @@ impl StudioView {
                     .occlude()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap(px(8.))
                     .pr_3()
+                    .child(
+                        Button::new("toggle-preview")
+                            .small()
+                            .compact()
+                            .disabled(self.inspecting())
+                            .custom(preview_btn_style)
+                            .icon(IconName::Columns2)
+                            .tooltip(Text::TogglePreview.get(locale))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.toggle_preview(window, cx)),
+                            ),
+                    )
                     .child(
                         chip("studio-locale", "中文 / EN", locale == UiLocale::EnUs, cx)
                             .rounded(px(99.))
@@ -606,6 +765,7 @@ impl StudioView {
                             .tooltip(Text::SwitchLanguage.get(locale))
                             .on_click(cx.listener(|this, _, _, cx| this.toggle_locale(cx))),
                     )
+                    .child(div().w(px(1.)).h(px(16.)).bg(palette.border).mx(px(2.)))
                     .child(
                         Switch::new("global-enabled")
                             .small()
@@ -618,132 +778,290 @@ impl StudioView {
                             })),
                     )
                     .when(dirty, |cluster| {
-                        cluster.child(
-                            Tag::warning()
-                                .rounded_full()
-                                .child(Text::Unsaved.get(locale)),
-                        )
+                        cluster.child(status_badge(
+                            Text::Unsaved.get(locale),
+                            StatusTone::Warning,
+                            cx,
+                        ))
                     })
                     .child(
                         Button::new("pop-out")
                             .disabled(self.inspecting())
                             .small()
-                            .primary()
+                            .secondary()
                             .icon(IconName::ExternalLink)
                             .label(Text::PopOut.get(locale))
                             .tooltip(Text::PopOut.get(locale))
                             .on_click(cx.listener(|this, _, _, cx| this.pop_out(cx))),
                     )
-                    .child(
-                        Button::new("save-config")
-                            .small()
-                            .secondary()
-                            .icon(IconName::Save)
-                            .label(Text::SaveConfig.get(locale))
-                            .on_click(
-                                cx.listener(|this, _, _, cx| this.state.update(cx, AppState::save)),
-                            ),
-                    ),
+                    .child(save_btn),
             )
     }
 
     fn sidebar(&self, width: f32, cx: &Context<Self>) -> Div {
         let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
-        let mut navigation = div().flex().flex_col().gap(px(4.));
-        for tab in Tab::ALL {
-            let (id, label, _, icon) = tab.metadata();
-            let active = self.tab == tab;
-            navigation = navigation.child(
-                div()
-                    .id(id)
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h(px(39.))
-                    .px_3()
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .text_sm()
-                    .when(active, |item| {
-                        item.text_color(palette.accent)
-                            .bg(palette.accent.opacity(0.12))
-                            .font_semibold()
-                    })
-                    .when(!active, |item| {
-                        item.text_color(palette.text)
-                            .hover(move |style| style.bg(palette.hover))
-                    })
-                    .child(Icon::new(icon).size(px(16.)).text_color(if active {
-                        palette.accent
-                    } else {
-                        palette.muted
-                    }))
-                    .child(label.get(locale))
-                    .on_click(cx.listener(move |studio, _, window, cx| {
-                        if studio.tab == tab {
-                            return;
-                        }
-                        studio.tab = tab;
-                        studio.clear_fields();
-                        studio.inspector.tab_changed();
-                        studio.update_preview(true, window, cx);
-                        studio.editor_scroll.set_offset(point(px(0.), px(0.)));
-                        cx.notify();
-                    })),
-            );
-        }
-        let hook = self.system.snapshot.as_ref().is_some_and(|snapshot| {
+        let data = self.state.read(cx);
+        let items_count = data.draft.core.items.len();
+        let native_count = data.draft.core.native_rules.len();
+        let hook_ok = self.system.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.hook.com_registered && snapshot.hook.handlers_registered
         });
+        let ipc_ok = data.pipe.is_some();
+
+        let search_box = div().w_full().pb_2().child(
+            Input::new(&self.search_input)
+                .small()
+                .prefix(
+                    Icon::new(IconName::Search)
+                        .size(px(13.))
+                        .text_color(palette.subtle),
+                )
+                .cleanable(true)
+                .aria_label(Text::SearchSettingsPlaceholder.get(locale)),
+        );
+
+        let nav_body = if !self.search_query.trim().is_empty() {
+            let matches = search::search_settings(&self.search_query);
+            let mut results = div()
+                .id("sidebar-search-results")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(3.));
+            if matches.is_empty() {
+                results = results.child(
+                    div()
+                        .px_2()
+                        .py_6()
+                        .text_xs()
+                        .text_center()
+                        .text_color(palette.muted)
+                        .child(Text::NoSettingsFound.get(locale)),
+                );
+            } else {
+                for entry in matches {
+                    let target = entry.target;
+                    results = results.child(
+                        div()
+                            .id(entry.id)
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .px(px(10.))
+                            .py(px(7.))
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(palette.hover))
+                            .on_click(cx.listener(move |studio, _, window, cx| {
+                                studio.jump_to_search(target, window, cx)
+                            }))
+                            .child(
+                                Icon::new(entry.icon)
+                                    .size(px(14.))
+                                    .text_color(palette.accent)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(1.))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(palette.text)
+                                            .truncate()
+                                            .child(entry.title.get(locale)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(10.))
+                                            .text_color(palette.subtle)
+                                            .truncate()
+                                            .child(entry.tab_label.get(locale)),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            results
+        } else {
+            let groups: [(Text, &[Tab]); 3] = [
+                (Text::NavMenuGroup, &[Tab::Items, Tab::Native, Tab::Inspect]),
+                (Text::NavAppearanceGroup, &[Tab::Theme]),
+                (Text::NavSystemGroup, &[Tab::System]),
+            ];
+            let mut nav = div()
+                .id("sidebar-nav")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.));
+            for (group_index, (group_label, tabs)) in groups.into_iter().enumerate() {
+                let heading = section_micro_label(group_label.get(locale), cx)
+                    .when(group_index == 0, |el| el.pt_1());
+                nav = nav.child(heading);
+                for &tab in tabs {
+                    let (id, label, _, icon) = tab.metadata();
+                    let active = self.tab == tab;
+                    let trailing: Option<AnyElement> = match tab {
+                        Tab::Items => {
+                            Some(count_pill(items_count.to_string(), active, cx).into_any_element())
+                        }
+                        Tab::Native => Some(
+                            count_pill(native_count.to_string(), active, cx).into_any_element(),
+                        ),
+                        Tab::Inspect if self.inspector.capture.is_some() => Some(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(palette.warning)
+                                .into_any_element(),
+                        ),
+                        Tab::Inspect if self.inspector.snapshot.is_some() => Some(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(palette.success)
+                                .into_any_element(),
+                        ),
+                        Tab::System if self.system.snapshot.is_some() => Some(
+                            div()
+                                .size(px(7.))
+                                .rounded_full()
+                                .bg(if hook_ok {
+                                    palette.success
+                                } else {
+                                    palette.warning
+                                })
+                                .into_any_element(),
+                        ),
+                        _ => None,
+                    };
+                    nav = nav.child(
+                        div()
+                            .id(id)
+                            .flex()
+                            .items_center()
+                            .gap(px(9.))
+                            .h(px(34.))
+                            .pl(px(6.))
+                            .pr(px(10.))
+                            .rounded(px(7.))
+                            .cursor_pointer()
+                            .when(active, |item| {
+                                item.bg(if palette.is_dark {
+                                    palette.active
+                                } else {
+                                    palette.raised
+                                })
+                                .border_1()
+                                .border_color(palette.border)
+                                .text_color(palette.text)
+                                .font_semibold()
+                            })
+                            .when(!active, |item| {
+                                item.border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .text_color(palette.muted)
+                                    .hover(move |style| {
+                                        style.bg(palette.hover).text_color(palette.text)
+                                    })
+                            })
+                            .child(
+                                div()
+                                    .w(px(3.))
+                                    .h(px(15.))
+                                    .rounded_full()
+                                    .flex_shrink_0()
+                                    .bg(if active {
+                                        palette.accent
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    }),
+                            )
+                            .child(Icon::new(icon).size(px(15.)).flex_shrink_0().text_color(
+                                if active {
+                                    palette.accent
+                                } else {
+                                    palette.muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(13.))
+                                    .truncate()
+                                    .child(label.get(locale)),
+                            )
+                            .when_some(trailing, |item, badge| item.child(badge))
+                            .on_click(cx.listener(move |studio, _, window, cx| {
+                                studio.switch_tab(tab, window, cx)
+                            })),
+                    );
+                }
+            }
+            nav
+        };
+
+        let footer = div()
+            .mt_3()
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(palette.raised)
+            .border_1()
+            .border_color(palette.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(status_line(
+                Text::ExplorerHook.get(locale),
+                (if self.system.snapshot.is_none() {
+                    Text::Checking
+                } else if hook_ok {
+                    Text::Registered
+                } else {
+                    Text::PendingRegistration
+                })
+                .get(locale),
+                hook_ok,
+                palette,
+            ))
+            .child(status_line(
+                "IPC",
+                (if ipc_ok {
+                    Text::Listening
+                } else {
+                    Text::Offline
+                })
+                .get(locale),
+                ipc_ok,
+                palette,
+            ));
+
         div()
             .w(px(width))
             .flex_shrink_0()
             .h_full()
             .flex()
             .flex_col()
-            .justify_between()
-            .bg(palette.raised)
+            .bg(palette.sidebar)
             .border_r_1()
             .border_color(palette.border)
             .p_3()
-            .pt_5()
-            .child(navigation)
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(palette.border)
-                    .pt_3()
-                    .pl_2()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .pb_1()
-                    .child(status_line(
-                        Text::ExplorerHook.get(locale),
-                        (if self.system.snapshot.is_none() {
-                            Text::Checking
-                        } else if hook {
-                            Text::Registered
-                        } else {
-                            Text::PendingRegistration
-                        })
-                        .get(locale),
-                        hook,
-                        palette,
-                    ))
-                    .child(status_line(
-                        "IPC",
-                        (if self.state.read(cx).pipe.is_some() {
-                            Text::Listening
-                        } else {
-                            Text::Offline
-                        })
-                        .get(locale),
-                        self.state.read(cx).pipe.is_some(),
-                        palette,
-                    )),
-            )
+            .child(search_box)
+            .child(nav_body)
+            .child(footer)
     }
 
     fn preview_panel(&self, width: f32, cx: &Context<Self>) -> Div {
@@ -774,7 +1092,7 @@ impl StudioView {
             .bg(linear_gradient(
                 145.,
                 linear_color_stop(palette.preview, 0.),
-                linear_color_stop(palette.raised, 1.),
+                linear_color_stop(palette.preview_bottom, 1.),
             ))
             .child(
                 div()
@@ -786,18 +1104,24 @@ impl StudioView {
             );
         let mut events = div()
             .id("preview-events")
-            .h(px(67.))
+            .h(px(64.))
             .overflow_y_scroll()
+            .px_2()
+            .py_1()
+            .rounded(px(8.))
+            .bg(palette.raised)
+            .border_1()
+            .border_color(palette.border)
             .text_xs()
             .text_color(palette.muted);
         if self.preview_log.is_empty() {
-            events = events.child(Text::PreviewHint.get(locale));
+            events = events.child(div().py_1().child(Text::PreviewHint.get(locale)));
         } else {
             events = events.children(self.preview_log.iter().map(|event| {
                 div()
                     .py(px(3.))
                     .border_b_1()
-                    .border_color(palette.border)
+                    .border_color(palette.divider)
                     .child(event.get(locale))
             }));
         }
@@ -808,9 +1132,9 @@ impl StudioView {
             .h_full()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap(px(10.))
             .p_4()
-            .bg(palette.raised)
+            .bg(palette.sidebar)
             .border_l_1()
             .border_color(palette.border)
             .child(
@@ -818,32 +1142,55 @@ impl StudioView {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
-                            .text_size(px(17.))
+                            .text_size(px(14.))
                             .font_semibold()
+                            .text_color(palette.text)
                             .child(Text::LivePreview.get(locale)),
                     )
-                    .when(
-                        settings.core.enabled && settings.core.behavior.enable_search,
-                        |header| {
-                            header.child(
-                                Button::new("preview-search")
-                                    .small()
-                                    .ghost()
-                                    .icon(IconName::Search)
-                                    .tooltip(Text::PreviewSearch.get(locale))
-                                    .on_click(cx.listener(|studio, _, window, cx| {
-                                        studio.preview.update(cx, |preview, cx| {
-                                            preview.focus_search(window, cx)
-                                        })
-                                    })),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .when(
+                                settings.core.enabled && settings.core.behavior.enable_search,
+                                |actions| {
+                                    actions.child(
+                                        Button::new("preview-search")
+                                            .small()
+                                            .compact()
+                                            .ghost()
+                                            .icon(IconName::Search)
+                                            .tooltip(Text::PreviewSearch.get(locale))
+                                            .on_click(cx.listener(|studio, _, window, cx| {
+                                                studio.preview.update(cx, |preview, cx| {
+                                                    preview.focus_search(window, cx)
+                                                })
+                                            })),
+                                    )
+                                },
                             )
-                        },
+                            .when(!self.inspecting(), |actions| {
+                                actions.child(
+                                    Button::new("collapse-preview")
+                                        .small()
+                                        .compact()
+                                        .ghost()
+                                        .icon(IconName::ChevronRight)
+                                        .tooltip(Text::HidePreview.get(locale))
+                                        .on_click(cx.listener(|studio, _, _, cx| {
+                                            studio.preview_override = Some(false);
+                                            cx.notify();
+                                        })),
+                                )
+                            }),
                     ),
             )
             .when(!self.inspecting(), |p| {
-                p.child(choices(
+                p.child(segmented_control(
                     "preview-context",
                     &option_labels(locale, PreviewContext::OPTIONS),
                     self.preview_context,
@@ -851,7 +1198,7 @@ impl StudioView {
                     cx,
                 ))
             })
-            .child(div().text_xs().text_color(palette.muted).truncate().child(
+            .child(div().text_xs().text_color(palette.subtle).truncate().child(
                 if self.inspecting() {
                     Text::SnapshotPreview.get(locale).to_owned()
                 } else {
@@ -864,11 +1211,12 @@ impl StudioView {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_2()
+                        .gap(px(6.))
                         .child(
                             div()
                                 .text_xs()
                                 .font_semibold()
+                                .text_color(palette.muted)
                                 .child(Text::PreviewHistory.get(locale)),
                         )
                         .child(events)
@@ -892,9 +1240,23 @@ impl Render for StudioView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
+        let search_placeholder = Text::SearchSettingsPlaceholder.get(locale);
+        if self
+            .search_input
+            .read(cx)
+            .presentation()
+            .placeholder()
+            .as_str()
+            != search_placeholder
+        {
+            self.search_input.update(cx, |input, cx| {
+                input.set_placeholder(search_placeholder, window, cx)
+            });
+        }
         let viewport = window.viewport_size().width.as_f32();
-        let rail_width = if viewport < 1080. { 166. } else { 196. };
-        let preview_width = if viewport < 1080. { 324. } else { 382. };
+        let rail_width = if viewport < 1120. { 202. } else { 228. };
+        let preview_width = if viewport < 1160. { 348. } else { 392. };
+        let show_preview = self.preview_visible(window);
         let (_, title, subtitle, _) = self.tab.metadata();
         let content = match self.tab {
             Tab::Items => self.items_tab(window, cx),
@@ -903,6 +1265,11 @@ impl Render for StudioView {
             Tab::Theme => self.theme_tab(window, cx),
             Tab::System => self.system_tab(window, cx),
         };
+        // Wait for the newly opened section to be laid out before scrolling.
+        if let Some((_, anchor)) = self.search_jump.take() {
+            anchor.scroll_to(window, cx);
+            window.request_animation_frame();
+        }
         let status = self.state.read(cx).status.as_ref().map(|status| {
             let alert = if status.error {
                 Alert::error("studio-status", status.text.get(locale))
@@ -924,10 +1291,30 @@ impl Render for StudioView {
             .min_h_0()
             .flex()
             .flex_col()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|studio, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.modifiers.control
+                    && event.keystroke.key.eq_ignore_ascii_case("f")
+                {
+                    studio.search_input.update(cx, |input, cx| {
+                        input.focus_handle(cx).focus(window, cx);
+                    });
+                    cx.stop_propagation();
+                } else if event.keystroke.modifiers.control
+                    && event.keystroke.key.eq_ignore_ascii_case("s")
+                {
+                    studio.state.update(cx, AppState::save);
+                    cx.stop_propagation();
+                } else if event.keystroke.key == "escape" && !studio.search_query.is_empty() {
+                    studio.clear_search(window, cx);
+                    studio.focus_handle.focus(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .font_family("Segoe UI")
             .text_color(palette.text)
             .bg(palette.base)
-            .child(self.heading(cx))
+            .child(self.heading(show_preview, cx))
             .child(div().h(px(1.)).bg(palette.border))
             .when_some(status, |root, alert| {
                 root.child(
@@ -950,123 +1337,56 @@ impl Render for StudioView {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.editor_scroll)
-                            .vertical_scrollbar(&self.editor_scroll)
+                            .relative()
                             .child(
                                 div()
-                                    .w_full()
-                                    .px_5()
-                                    .pt_5()
-                                    .pb_6()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_4()
+                                    .id("editor-content")
+                                    .size_full()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.editor_scroll)
                                     .child(
                                         div()
+                                            .w_full()
+                                            .max_w(px(900.))
+                                            .mx_auto()
+                                            .px(px(if viewport < 1160. { 16. } else { 28. }))
+                                            .pt_6()
+                                            .pb_8()
                                             .flex()
                                             .flex_col()
-                                            .gap_1()
+                                            .gap_5()
                                             .child(
                                                 div()
-                                                    .text_size(px(24.))
-                                                    .font_semibold()
-                                                    .child(title.get(locale)),
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(4.))
+                                                    .pb_3()
+                                                    .border_b_1()
+                                                    .border_color(palette.divider)
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(22.))
+                                                            .font_semibold()
+                                                            .text_color(palette.text)
+                                                            .child(title.get(locale)),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_sm()
+                                                            .text_color(palette.muted)
+                                                            .child(subtitle.get(locale)),
+                                                    ),
                                             )
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .text_color(palette.muted)
-                                                    .child(subtitle.get(locale)),
-                                            ),
-                                    )
-                                    .child(content),
-                            ),
+                                            .child(content),
+                                    ),
+                            )
+                            .vertical_scrollbar(&self.editor_scroll),
                     )
-                    .child(self.preview_panel(preview_width, cx)),
+                    .when(show_preview, |row| {
+                        row.child(self.preview_panel(preview_width, cx))
+                    }),
             )
     }
-}
-
-#[derive(Clone, Copy)]
-struct StudioPalette {
-    base: Hsla,
-    raised: Hsla,
-    preview: Hsla,
-    hover: Hsla,
-    border: Hsla,
-    text: Hsla,
-    muted: Hsla,
-    accent: Hsla,
-    success: Hsla,
-}
-
-impl StudioPalette {
-    fn new(cx: &App) -> Self {
-        let theme = Theme::global(cx);
-        if theme.is_dark() {
-            Self {
-                base: rgb(0x161a22).into(),
-                raised: rgb(0x1b202b).into(),
-                preview: rgb(0x28354b).into(),
-                hover: rgb(0x282f3d).into(),
-                border: rgb(0x333c4c).into(),
-                text: rgb(0xf0f4fc).into(),
-                muted: rgb(0xa4afc1).into(),
-                accent: rgb(0x9bb9ff).into(),
-                success: rgb(0x77d7ac).into(),
-            }
-        } else {
-            Self {
-                base: rgb(0xf7f8fc).into(),
-                raised: rgb(0xffffff).into(),
-                preview: rgb(0xdce6fb).into(),
-                hover: rgb(0xe8edf8).into(),
-                border: rgb(0xd8dfec).into(),
-                text: rgb(0x1c273a).into(),
-                muted: rgb(0x53627a).into(),
-                accent: rgb(0x315daa).into(),
-                success: rgb(0x24775a).into(),
-            }
-        }
-    }
-}
-
-struct FieldSpec<'a> {
-    key: &'a str,
-    label: &'static str,
-    value: String,
-    placeholder: &'static str,
-}
-
-impl<'a> FieldSpec<'a> {
-    fn new(key: &'a str, label: &'static str, value: impl Into<String>) -> Self {
-        Self {
-            key,
-            label,
-            value: value.into(),
-            placeholder: "",
-        }
-    }
-
-    fn placeholder(mut self, placeholder: &'static str) -> Self {
-        self.placeholder = placeholder;
-        self
-    }
-}
-
-fn form_field(id: &str, label: &'static str, content: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(5.))
-        .min_w_0()
-        .child(
-            Label::new(label)
-                .id(SharedString::from(format!("field-label-{id}")))
-                .text_sm(),
-        )
-        .child(content)
 }
 
 // Keep the mask and thumb stationary while rows move. The mask consumes the
@@ -1092,137 +1412,27 @@ fn rule_list_viewport(
         .vertical_scrollbar(handle)
 }
 
-fn card(title: impl Into<SharedString>, cx: &App) -> Div {
-    let palette = StudioPalette::new(cx);
-    div()
-        .flex()
-        .flex_col()
-        .gap_3()
-        .p_4()
-        .rounded(px(10.))
-        .bg(palette.raised)
-        .border_1()
-        .border_color(palette.border)
-        .child(div().text_sm().font_semibold().child(title.into()))
-}
-
-fn note(text: impl Into<SharedString>, cx: &App) -> Div {
-    div()
-        .text_xs()
-        .text_color(StudioPalette::new(cx).muted)
-        .child(text.into())
-}
-
-fn status_line(label: &'static str, value: &'static str, ok: bool, palette: StudioPalette) -> Div {
-    div()
-        .flex()
-        .items_center()
-        .gap_2()
-        .text_xs()
-        .child(div().size(px(6.)).rounded_full().bg(if ok {
-            palette.success
-        } else {
-            palette.muted.opacity(0.62)
-        }))
-        .child(div().text_color(palette.muted).child(label))
-        .child(
-            div()
-                .flex_1()
-                .text_color(if ok { palette.success } else { palette.muted })
-                .child(value),
-        )
-}
-
-fn chip(id: impl Into<ElementId>, label: &'static str, selected: bool, cx: &App) -> Button {
-    let palette = StudioPalette::new(cx);
-    let style = ButtonCustomVariant::new(cx)
-        .color(if selected {
-            palette.accent.opacity(0.16)
-        } else {
-            palette.base
-        })
-        .foreground(if selected {
-            palette.accent
-        } else {
-            palette.muted
-        })
-        .hover(palette.hover)
-        .active(palette.accent.opacity(0.22))
-        .shadow(false);
-    Button::new(id).small().compact().custom(style).label(label)
-}
-
-fn choices<T: Copy + PartialEq + 'static>(
-    id: &'static str,
-    values: &[(T, &'static str)],
-    selected: T,
-    change: impl Fn(&mut StudioView, T, &mut Window, &mut Context<StudioView>) + 'static,
-    cx: &Context<StudioView>,
-) -> Div {
-    let change = Rc::new(change);
-    div()
-        .flex()
-        .flex_wrap()
-        .gap(px(5.))
-        .children(values.iter().enumerate().map(|(index, &(value, label))| {
-            let change = change.clone();
-            chip((id, index), label, value == selected, cx).on_click(
-                cx.listener(move |studio, _, window, cx| change(studio, value, window, cx)),
-            )
-        }))
-}
-
-fn switch(
-    id: impl Into<ElementId>,
+struct FieldSpec<'a> {
+    key: &'a str,
     label: &'static str,
-    checked: bool,
-    change: impl Fn(&mut StudioView, bool, &mut Window, &mut Context<StudioView>) + 'static,
-    cx: &Context<StudioView>,
-) -> Switch {
-    Switch::new(id)
-        .small()
-        .checked(checked)
-        .label(label)
-        .color(StudioPalette::new(cx).accent)
-        .on_change(
-            cx.listener(move |studio, value: &bool, window, cx| change(studio, *value, window, cx)),
-        )
+    value: String,
+    placeholder: &'static str,
 }
 
-fn target_chips(
-    id: &'static str,
-    targets: &[TargetKind],
-    locale: UiLocale,
-    change: impl Fn(&mut StudioView, TargetKind, &mut Context<StudioView>) + 'static,
-    cx: &Context<StudioView>,
-) -> Div {
-    let options = [
-        (TargetKind::Any, Text::AnyTarget),
-        (TargetKind::File, Text::File),
-        (TargetKind::Directory, Text::Folder),
-        (TargetKind::Background, Text::Background),
-        (TargetKind::Desktop, Text::Desktop),
-        (TargetKind::Taskbar, Text::Taskbar),
-        (TargetKind::Drive, Text::Drive),
-        (TargetKind::Multiple, Text::Multiple),
-    ];
-    let change = Rc::new(change);
-    div()
-        .flex()
-        .flex_wrap()
-        .gap(px(5.))
-        .children(
-            options
-                .into_iter()
-                .enumerate()
-                .map(|(index, (target, label))| {
-                    let selected = targets.contains(&target)
-                        || (target == TargetKind::Any && targets.is_empty());
-                    let change = change.clone();
-                    chip((id, index), label.get(locale), selected, cx)
-                        .on_click(cx.listener(move |studio, _, _, cx| change(studio, target, cx)))
-                }),
-        )
+impl<'a> FieldSpec<'a> {
+    fn new(key: &'a str, label: &'static str, value: impl Into<String>) -> Self {
+        Self {
+            key,
+            label,
+            value: value.into(),
+            placeholder: "",
+        }
+    }
+
+    fn placeholder(mut self, placeholder: &'static str) -> Self {
+        self.placeholder = placeholder;
+        self
+    }
 }
 
 fn toggle_target(targets: &mut Vec<TargetKind>, target: TargetKind) {

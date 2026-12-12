@@ -87,47 +87,81 @@ impl StudioView {
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
         let config = &self.state.read(cx).draft.core;
-        let mut quick = card(t(Text::QuickActions), cx).child(switch(
-            "enable-quick-bar",
-            t(Text::ShowQuickActions),
-            config.behavior.show_quick_actions,
-            |studio, value, _, cx| {
-                studio.edit(cx, |settings| {
-                    settings.core.behavior.show_quick_actions = value
-                });
-            },
-            cx,
-        ));
-        quick = quick.child(switch(
-            "compact-quick-actions",
-            t(Text::CompactQuick),
-            config.behavior.compact_quick_actions,
-            |studio, checked, _, cx| {
-                studio.edit(cx, |settings| {
-                    settings.core.behavior.compact_quick_actions = checked
-                });
-            },
-            cx,
-        ));
+
+        // 1. Quick Actions
+        let mut quick_rows: Vec<AnyElement> = vec![
+            setting_row(
+                t(Text::ShowQuickActions),
+                Some(t(Text::ShowQuickActionsDesc).into()),
+                Switch::new("enable-quick-bar")
+                    .small()
+                    .checked(config.behavior.show_quick_actions)
+                    .color(palette.accent)
+                    .accessibility_label(t(Text::ShowQuickActions))
+                    .on_change(cx.listener(|studio, value: &bool, _, cx| {
+                        studio.edit(cx, |settings| {
+                            settings.core.behavior.show_quick_actions = *value
+                        });
+                    })),
+                cx,
+            )
+            .into_any_element(),
+            setting_row(
+                t(Text::CompactQuick),
+                None,
+                Switch::new("compact-quick-actions")
+                    .small()
+                    .checked(config.behavior.compact_quick_actions)
+                    .color(palette.accent)
+                    .accessibility_label(t(Text::CompactQuick))
+                    .on_change(cx.listener(|studio, checked: &bool, _, cx| {
+                        studio.edit(cx, |settings| {
+                            settings.core.behavior.compact_quick_actions = *checked
+                        });
+                    })),
+                cx,
+            )
+            .into_any_element(),
+        ];
+
         for (index, action) in config.quick_actions.iter().enumerate() {
             let row = div()
+                .w_full()
+                .px_4()
+                .py(px(8.))
                 .flex()
                 .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded(px(6.))
-                .bg(palette.base)
+                .gap(px(10.))
                 .child(
-                    Icon::new(semantic_icon(action.icon.as_deref()))
-                        .size(px(16.))
-                        .text_color(palette.accent),
+                    div()
+                        .size(px(26.))
+                        .rounded(px(6.))
+                        .bg(palette.surface_subtle)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .child(
+                            Icon::new(semantic_icon(action.icon.as_deref()))
+                                .size(px(14.))
+                                .text_color(if action.enabled {
+                                    palette.accent
+                                } else {
+                                    palette.muted
+                                }),
+                        ),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .text_sm()
+                        .font_medium()
+                        .text_color(if action.enabled {
+                            palette.text
+                        } else {
+                            palette.muted
+                        })
                         .truncate()
                         .child(action.title.clone()),
                 )
@@ -172,31 +206,43 @@ impl StudioView {
                         })),
                 )
             });
-            quick = quick.child(row);
+            quick_rows.push(row.into_any_element());
         }
         if config.quick_actions.is_empty() {
-            quick = quick.child(
-                Button::new("restore-quick-actions")
-                    .small()
-                    .ghost()
-                    .label(t(Text::RestoreQuickActions))
-                    .on_click(cx.listener(|studio, _, _, cx| {
-                        studio.edit(cx, |settings| {
-                            settings.core.quick_actions = arem_core::default_nilesoft_config_for(
-                                settings.core.behavior.locale,
-                            )
-                            .quick_actions;
-                        })
-                    })),
+            quick_rows.push(
+                setting_block(
+                    Button::new("restore-quick-actions")
+                        .small()
+                        .secondary()
+                        .label(t(Text::RestoreQuickActions))
+                        .on_click(cx.listener(|studio, _, _, cx| {
+                            studio.edit(cx, |settings| {
+                                settings.core.quick_actions =
+                                    arem_core::default_nilesoft_config_for(
+                                        settings.core.behavior.locale,
+                                    )
+                                    .quick_actions;
+                            })
+                        })),
+                )
+                .into_any_element(),
             );
         }
 
+        let quick = setting_group(
+            t(Text::QuickActions),
+            Some(t(Text::QuickActionsDesc).into()),
+            quick_rows,
+            cx,
+        );
+
+        // 2. Native Menu Rules
         let selected = self
             .selected_native
             .and_then(|index| config.native_rules.get(index))
             .cloned();
         let count = config.native_rules.len();
-        let mut list = div().flex().flex_col().gap_1();
+        let mut list = div().flex().flex_col();
         for (index, rule) in config.native_rules.iter().enumerate() {
             let active = self.selected_native == Some(index);
             let mut title = rule
@@ -221,15 +267,25 @@ impl StudioView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
-                    .px_2()
-                    .h(px(34.))
+                    .gap(px(10.))
+                    .pl(px(8.))
+                    .pr(px(12.))
+                    .h(px(40.))
                     .flex_shrink_0()
-                    .rounded(px(6.))
+                    .when(index > 0, |row| {
+                        row.border_t_1().border_color(palette.divider)
+                    })
                     .bg(if active {
-                        palette.accent.opacity(0.12)
+                        palette.accent_soft.opacity(0.6)
                     } else {
-                        palette.base
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(move |s| {
+                        if active {
+                            s
+                        } else {
+                            s.bg(palette.hover.opacity(0.5))
+                        }
                     })
                     .child(
                         div()
@@ -239,19 +295,43 @@ impl StudioView {
                             .h_full()
                             .flex()
                             .items_center()
-                            .gap_2()
+                            .gap(px(10.))
                             .cursor_pointer()
                             .on_click(
                                 cx.listener(move |studio, _, _, cx| {
                                     studio.select_native(index, cx)
                                 }),
                             )
-                            .child(div().min_w_0().text_sm().truncate().child(title))
                             .child(
-                                Tag::secondary()
+                                div()
+                                    .w(px(3.))
+                                    .h(px(18.))
                                     .rounded_full()
-                                    .child(t(Operation::of(&rule.operation).label())),
-                            ),
+                                    .flex_shrink_0()
+                                    .bg(if active {
+                                        palette.accent
+                                    } else {
+                                        gpui_kit::transparent_black()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .font_medium()
+                                    .text_color(if rule.enabled {
+                                        palette.text
+                                    } else {
+                                        palette.muted
+                                    })
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(count_pill(
+                                t(Operation::of(&rule.operation).label()),
+                                active,
+                                cx,
+                            )),
                     )
                     .child(
                         Switch::new(("enable-native", index))
@@ -270,126 +350,147 @@ impl StudioView {
             );
         }
         if count == 0 {
-            list = list.child(note(t(Text::AddRuleHint), cx));
+            list = list.child(setting_block(note(t(Text::AddRuleHint), cx)));
         }
         let active = self.selected_native.filter(|index| *index < count);
-        let rules = card(t(Text::NativeMenus), cx)
-            .child(self.check_panel(cx))
-            .child(switch(
-                "show-native-items",
-                t(Text::ShowNativeItems),
-                config.behavior.show_native_items,
-                |studio, checked, _, cx| {
-                    studio.edit(cx, |settings| {
-                        settings.core.behavior.show_native_items = checked
-                    });
-                },
-                cx,
-            ))
+        let rules_header = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .child(
-                        Button::new("add-native-rule")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Plus)
-                            .label(t(Text::AddRule))
-                            .on_click(cx.listener(|studio, _, _, cx| studio.add_native(cx))),
-                    )
-                    .child(
-                        Button::new("delete-native-rule")
-                            .small()
-                            .ghost()
-                            .icon(IconName::Trash)
-                            .label(t(Text::DeleteRule))
-                            .disabled(active.is_none())
-                            .on_click(cx.listener(move |studio, _, _, cx| {
-                                if let Some(index) = active {
-                                    studio.delete_native(index, cx);
-                                }
-                            })),
-                    ),
+                Button::new("add-native-rule")
+                    .small()
+                    .secondary()
+                    .icon(IconName::Plus)
+                    .label(t(Text::AddRule))
+                    .on_click(cx.listener(|studio, _, _, cx| studio.add_native(cx))),
             )
-            .child(rule_list_viewport(
-                "native-rule-list",
-                list,
-                &self.native_list_scroll,
-                px(237.),
-            ));
-        let presets = card(t(Text::RulePresets), cx).child(
-            div()
-                .flex()
-                .flex_wrap()
-                .gap_1()
-                .child(
-                    Button::new("preset-third-party")
+            .child(
+                Button::new("delete-native-rule")
+                    .small()
+                    .ghost()
+                    .icon(IconName::Trash)
+                    .label(t(Text::DeleteRule))
+                    .disabled(active.is_none())
+                    .on_click(cx.listener(move |studio, _, _, cx| {
+                        if let Some(index) = active {
+                            studio.delete_native(index, cx);
+                        }
+                    })),
+            );
+        let rules = setting_group_with_header(
+            t(Text::NativeMenus),
+            Some(t(Text::NativeMenusDesc).into()),
+            rules_header,
+            vec![
+                setting_block(self.check_panel(cx)).into_any_element(),
+                setting_row(
+                    t(Text::ShowNativeItems),
+                    None,
+                    Switch::new("show-native-items")
                         .small()
-                        .secondary()
-                        .label(if locale == UiLocale::ZhCn {
-                            "按类别收纳第三方命令"
-                        } else {
-                            "Group third-party commands by category"
-                        })
-                        .tooltip(if locale == UiLocale::ZhCn {
-                            "仅收纳根菜单中的压缩、编辑器、传输与云盘、安全和开发工具。每组可单独修改或关闭。"
-                        } else {
-                            "Group root commands for archives, editors, transfers and cloud, security and development. Edit or disable each group separately."
-                        })
-                        .on_click(cx.listener(|studio, _, _, cx| {
-                            let mut first = None;
-                            studio.edit(cx, |settings| first = third_party::apply(settings));
-                            if let Some(index) = first {
-                                // Inserting before manual rules can change the row at index 0.
-                                studio.clear_fields();
-                                studio.select_native(index, cx);
-                            }
-                        })),
-                )
-                .child(
-                    Button::new("preset-less-common")
-                        .small()
-                        .secondary()
-                        .label(if locale == UiLocale::ZhCn {
-                            "收纳低频系统命令"
-                        } else {
-                            "Group less-used system commands"
-                        })
-                        .on_click(cx.listener(|studio, _, _, cx| {
-                            let mut first = None;
+                        .checked(config.behavior.show_native_items)
+                        .color(palette.accent)
+                        .accessibility_label(t(Text::ShowNativeItems))
+                        .on_change(cx.listener(|studio, checked: &bool, _, cx| {
                             studio.edit(cx, |settings| {
-                                first = group_system_commands(&mut settings.core)
+                                settings.core.behavior.show_native_items = *checked
                             });
-                            if let Some(index) = first {
-                                studio.select_native(index, cx);
-                            }
                         })),
+                    cx,
                 )
-                .child(preset_button(
-                    "preset-sharing",
-                    t(Text::HideSharingPreset),
-                    &["授予访问权限", "Give access to"],
-                    Operation::Hide,
-                    cx,
-                ))
-                .child(preset_button(
-                    "preset-restore",
-                    t(Text::HideVersionsPreset),
-                    &["还原以前的版本", "Restore previous versions"],
-                    Operation::Hide,
-                    cx,
-                ))
-                .child(preset_button(
-                    "preset-tools",
-                    t(Text::GroupToolsPreset),
-                    &["7-Zip", "Git Bash Here", "Git GUI Here"],
-                    Operation::Group,
-                    cx,
-                )),
+                .into_any_element(),
+                rule_list_viewport("native-rule-list", list, &self.native_list_scroll, px(240.))
+                    .into_any_element(),
+            ],
+            cx,
         );
-        let mut content = div().flex().flex_col().gap_4().child(quick).child(rules);
+
+        let presets = setting_group(
+            t(Text::RulePresets),
+            None,
+            vec![
+                setting_block(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(6.))
+                        .child(
+                            Button::new("preset-third-party")
+                                .small()
+                                .secondary()
+                                .label(if locale == UiLocale::ZhCn {
+                                    "按类别收纳第三方命令"
+                                } else {
+                                    "Group third-party commands by category"
+                                })
+                                .tooltip(if locale == UiLocale::ZhCn {
+                                    "仅收纳根菜单中的压缩、编辑器、传输与云盘、安全和开发工具。每组可单独修改或关闭。"
+                                } else {
+                                    "Group root commands for archives, editors, transfers and cloud, security and development. Edit or disable each group separately."
+                                })
+                                .on_click(cx.listener(|studio, _, _, cx| {
+                                    let mut first = None;
+                                    studio.edit(cx, |settings| first = third_party::apply(settings));
+                                    if let Some(index) = first {
+                                        // Inserting before manual rules can change the row at index 0.
+                                        studio.clear_fields();
+                                        studio.select_native(index, cx);
+                                    }
+                                })),
+                        )
+                        .child(
+                            Button::new("preset-less-common")
+                                .small()
+                                .secondary()
+                                .label(if locale == UiLocale::ZhCn {
+                                    "收纳低频系统命令"
+                                } else {
+                                    "Group less-used system commands"
+                                })
+                                .on_click(cx.listener(|studio, _, _, cx| {
+                                    let mut first = None;
+                                    studio.edit(cx, |settings| {
+                                        first = group_system_commands(&mut settings.core)
+                                    });
+                                    if let Some(index) = first {
+                                        studio.select_native(index, cx);
+                                    }
+                                })),
+                        )
+                        .child(preset_button(
+                            "preset-sharing",
+                            t(Text::HideSharingPreset),
+                            &["授予访问权限", "Give access to"],
+                            Operation::Hide,
+                            cx,
+                        ))
+                        .child(preset_button(
+                            "preset-restore",
+                            t(Text::HideVersionsPreset),
+                            &["还原以前的版本", "Restore previous versions"],
+                            Operation::Hide,
+                            cx,
+                        ))
+                        .child(preset_button(
+                            "preset-tools",
+                            t(Text::GroupToolsPreset),
+                            &["7-Zip", "Git Bash Here", "Git GUI Here"],
+                            Operation::Group,
+                            cx,
+                        )),
+                )
+                .into_any_element(),
+            ],
+            cx,
+        );
+
+        let mut content = div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(self.search_section(SearchTarget::NativeQuickActions, quick))
+            .child(self.search_section(SearchTarget::NativeRules, rules));
         if let Some(rule) = selected {
             content = content.child(self.native_detail(&rule, window, cx));
         }
@@ -452,8 +553,10 @@ impl StudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        self.native_operation_editor(rule, window, cx)
-            .child(self.match_editor(&rule.condition, window, cx))
+        let locale = self.locale(cx);
+        let mut rows = self.native_operation_editor(rule, window, cx);
+        rows.push(setting_block(self.match_editor(&rule.condition, window, cx)).into_any_element());
+        setting_group(Text::RuleDetails.get(locale), None, rows, cx)
     }
 
     fn native_operation_editor(
@@ -461,10 +564,11 @@ impl StudioView {
         rule: &NativeItemRule,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> Div {
+    ) -> Vec<AnyElement> {
+        let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
-        let controls = choices(
+        let controls = segmented_control(
             "native-operation",
             &Operation::ALL.map(|op| (op, t(op.label()))),
             Operation::of(&rule.operation),
@@ -492,78 +596,115 @@ impl StudioView {
             cx,
         );
         let zh = locale == UiLocale::ZhCn;
-        let mut details = card(t(Text::RuleDetails), cx)
-            .child(
-                self.form_input(
+
+        let match_fields = setting_block(
+            div()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .flex()
+                        .gap_3()
+                        .child(div().flex_1().min_w_0().child(self.form_input(
+                            FieldSpec::new(
+                                "native-title",
+                                t(Text::MatchTitle),
+                                rule.title.as_deref().unwrap_or_default(),
+                            )
+                            .placeholder(t(Text::MatchTitleExample)),
+                            window,
+                            cx,
+                            |studio, title, cx| {
+                                studio.change_native(cx, |rule| rule.title = optional(title))
+                            },
+                        )))
+                        .child(div().flex_1().min_w_0().child(self.form_input(
+                            FieldSpec::new(
+                                "native-verb",
+                                t(Text::Verb),
+                                rule.verb.as_deref().unwrap_or_default(),
+                            )
+                            .placeholder(t(Text::VerbExample)),
+                            window,
+                            cx,
+                            |studio, verb, cx| {
+                                studio.change_native(cx, |rule| rule.verb = optional(verb))
+                            },
+                        ))),
+                )
+                .child(self.form_area(
                     FieldSpec::new(
-                        "native-title",
-                        t(Text::MatchTitle),
-                        rule.title.as_deref().unwrap_or_default(),
+                        "native-find",
+                        if zh {
+                            "标题通配符（find，可选）"
+                        } else {
+                            "Title patterns (find, optional)"
+                        },
+                        rule.find.join("\n"),
                     )
-                    .placeholder(t(Text::MatchTitleExample)),
+                    .placeholder(if zh {
+                        "压缩为“*.zip”\n!*备份*"
+                    } else {
+                        "Compress to \"*.zip\"\n!*backup*"
+                    }),
                     window,
                     cx,
-                    |studio, title, cx| {
-                        studio.change_native(cx, |rule| rule.title = optional(title))
+                    |studio, value, cx| {
+                        studio.change_native(cx, |rule| rule.find = parse_lines(&value))
                     },
-                ),
-            )
-            .child(
-                self.form_input(
-                    FieldSpec::new(
-                        "native-verb",
-                        t(Text::Verb),
-                        rule.verb.as_deref().unwrap_or_default(),
+                ))
+                .child(note(
+                    if zh {
+                        "每行一个模式，匹配完整原始标题，不区分大小写。* 匹配任意长度，? 匹配单个字符，行首 ! 排除。仅用通配符时请清空标题和动词，否则还须满足原有匹配条件。"
+                    } else {
+                        "One pattern per line, matching the whole original title regardless of case. * matches any text, ? one character and a leading ! excludes. Clear title and verb to use patterns alone. Otherwise both filters must match."
+                    },
+                    cx,
+                ))
+                .when(arem_core::validate_native_find(&rule.find).is_err(), |col| {
+                    col.child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.warning)
+                            .child(if zh {
+                                "无效模式，规则不会生效。至少填写一个包含模式，每行需有有效内容，最多 64 行、共 4096 个 UTF-8 字节。"
+                            } else {
+                                "Invalid patterns. This rule will not match. Include a positive pattern and use up to 64 nonempty patterns totaling at most 4096 UTF-8 bytes."
+                            }),
                     )
-                    .placeholder(t(Text::VerbExample)),
+                })
+                .child(self.form_area(
+                    FieldSpec::new(
+                        "native-parent-path",
+                        if zh { "父菜单路径" } else { "Parent menu path" },
+                        display_parent(rule.parent_path.as_deref()),
+                    )
+                    .placeholder("verb:openwith"),
                     window,
                     cx,
-                    |studio, verb, cx| studio.change_native(cx, |rule| rule.verb = optional(verb)),
-                ),
-            )
-            .child(self.form_area(
-                FieldSpec::new(
-                    "native-find",
-                    if zh { "标题通配符（find，可选）" } else { "Title patterns (find, optional)" },
-                    rule.find.join("\n"),
-                ).placeholder(if zh { "压缩为“*.zip”\n!*备份*" } else { "Compress to \"*.zip\"\n!*backup*" }),
-                window, cx,
-                |studio, value, cx| studio.change_native(cx, |rule| rule.find = parse_lines(&value)),
-            ))
-            .child(note(if zh {
-                "每行一个模式，匹配完整原始标题，不区分大小写。* 匹配任意长度，? 匹配单个字符，行首 ! 排除。仅用通配符时请清空标题和动词，否则还须满足原有匹配条件。"
-            } else {
-                "One pattern per line, matching the whole original title regardless of case. * matches any text, ? one character and a leading ! excludes. Clear title and verb to use patterns alone. Otherwise both filters must match."
-            }, cx))
-            .when(arem_core::validate_native_find(&rule.find).is_err(), |details| {
-                details.child(note(if zh {
-                    "无效模式，规则不会生效。至少填写一个包含模式，每行需有有效内容，最多 64 行、共 4096 个 UTF-8 字节。"
-                } else {
-                    "Invalid patterns. This rule will not match. Include a positive pattern and use up to 64 nonempty patterns totaling at most 4096 UTF-8 bytes."
-                }, cx).text_color(StudioPalette::new(cx).accent))
-            })
-            .child(self.form_area(
-                FieldSpec::new(
-                    "native-parent-path",
-                    if zh { "父菜单路径" } else { "Parent menu path" },
-                    display_parent(rule.parent_path.as_deref()),
-                ).placeholder("verb:openwith"),
-                window, cx,
-                |studio, value, cx| studio.change_native(cx, |rule| rule.parent_path = parse_parent(&value)),
-            ))
-            .child(note(if zh {
-                "留空匹配所有层级，单独填 / 仅匹配根菜单。指定路径时，从外到内每行填写一层原始标题或 verb:openwith 这样的动词。"
-            } else {
-                "Leave blank for all levels or use / for the root. Enter one original title or verb such as verb:openwith per line, starting at the outermost menu."
-            }, cx))
-            .child(form_field(
-                "native-rule-operation",
-                t(Text::Operation),
-                controls,
-            ));
+                    |studio, value, cx| {
+                        studio.change_native(cx, |rule| rule.parent_path = parse_parent(&value))
+                    },
+                ))
+                .child(note(
+                    if zh {
+                        "留空匹配所有层级，单独填 / 仅匹配根菜单。指定路径时，从外到内每行填写一层原始标题或 verb:openwith 这样的动词。"
+                    } else {
+                        "Leave blank for all levels or use / for the root. Enter one original title or verb such as verb:openwith per line, starting at the outermost menu."
+                    },
+                    cx,
+                )),
+        );
+
+        let mut op_col = div().flex().flex_col().gap_3().child(form_field(
+            "native-rule-operation",
+            t(Text::Operation),
+            controls,
+        ));
         if let NativeOperation::AddSeparator { position } = &rule.operation {
             use SeparatorPosition::{After, Before, Both};
-            return details.child(choices(
+            op_col = op_col.child(segmented_control(
                 "native-separator",
                 &[
                     (Before, t(Text::SeparatorBefore)),
@@ -578,11 +719,10 @@ impl StudioView {
                 },
                 cx,
             ));
-        }
-        if let NativeOperation::PlaceBefore { title } | NativeOperation::PlaceAfter { title } =
-            &rule.operation
+        } else if let NativeOperation::PlaceBefore { title }
+        | NativeOperation::PlaceAfter { title } = &rule.operation
         {
-            return details.child(self.form_input(
+            op_col = op_col.child(self.form_input(
                 FieldSpec::new("native-operation-title", t(Text::AnchorTitle), title),
                 window,
                 cx,
@@ -596,52 +736,62 @@ impl StudioView {
                     });
                 },
             ));
-        }
-        let (title, icon, operation_name) = match &rule.operation {
+        } else if let Some((title, icon, operation_name)) = match &rule.operation {
             NativeOperation::Rename {
                 new_title,
                 new_icon,
-            } => (new_title, new_icon, Text::NewTitle),
+            } => Some((new_title, new_icon, Text::NewTitle)),
             NativeOperation::MoveToSubmenu {
                 submenu_title,
                 submenu_icon,
-            } => (submenu_title, submenu_icon, Text::SubmenuTitle),
-            _ => return details,
-        };
-        details = details
-            .child(self.form_input(
-                FieldSpec::new("native-operation-title", t(operation_name), title),
-                window,
-                cx,
-                |studio, value, cx| {
-                    studio.change_native(cx, |rule| match &mut rule.operation {
-                        NativeOperation::Rename { new_title, .. } => *new_title = value,
-                        NativeOperation::MoveToSubmenu { submenu_title, .. } => {
-                            *submenu_title = value
-                        }
-                        _ => {}
-                    })
-                },
-            ))
-            .child(self.form_input(
-                FieldSpec::new(
-                    "native-operation-icon",
-                    t(Text::OptionalIconKey),
-                    icon.as_deref().unwrap_or_default(),
-                ),
-                window,
-                cx,
-                |studio, value, cx| {
-                    studio.change_native(cx, |rule| match &mut rule.operation {
-                        NativeOperation::Rename { new_icon, .. } => *new_icon = optional(value),
-                        NativeOperation::MoveToSubmenu { submenu_icon, .. } => {
-                            *submenu_icon = optional(value)
-                        }
-                        _ => {}
-                    })
-                },
-            ));
-        details
+            } => Some((submenu_title, submenu_icon, Text::SubmenuTitle)),
+            _ => None,
+        } {
+            op_col = op_col.child(
+                div()
+                    .flex()
+                    .gap_3()
+                    .child(div().flex_1().min_w_0().child(self.form_input(
+                        FieldSpec::new("native-operation-title", t(operation_name), title),
+                        window,
+                        cx,
+                        |studio, value, cx| {
+                            studio.change_native(cx, |rule| match &mut rule.operation {
+                                NativeOperation::Rename { new_title, .. } => *new_title = value,
+                                NativeOperation::MoveToSubmenu { submenu_title, .. } => {
+                                    *submenu_title = value
+                                }
+                                _ => {}
+                            })
+                        },
+                    )))
+                    .child(div().flex_1().min_w_0().child(self.form_input(
+                        FieldSpec::new(
+                            "native-operation-icon",
+                            t(Text::OptionalIconKey),
+                            icon.as_deref().unwrap_or_default(),
+                        ),
+                        window,
+                        cx,
+                        |studio, value, cx| {
+                            studio.change_native(cx, |rule| match &mut rule.operation {
+                                NativeOperation::Rename { new_icon, .. } => {
+                                    *new_icon = optional(value)
+                                }
+                                NativeOperation::MoveToSubmenu { submenu_icon, .. } => {
+                                    *submenu_icon = optional(value)
+                                }
+                                _ => {}
+                            })
+                        },
+                    ))),
+            );
+        }
+
+        vec![
+            match_fields.into_any_element(),
+            setting_block(op_col).into_any_element(),
+        ]
     }
 }
 

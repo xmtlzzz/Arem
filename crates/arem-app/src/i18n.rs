@@ -108,6 +108,7 @@ translations! {
     Custom => ("自定义", "Custom"),
 
     // Custom menu builder
+    MenuScene => ("菜单场景", "Menu scene"),
     QuickTemplates => ("快速添加模板", "Quick Templates"),
     QuickCreate => ("快速新建", "Quick Create"),
     CopyTools => ("复制工具", "Copy tools"),
@@ -219,8 +220,6 @@ translations! {
     ClipboardTemplate => ("文本模板", "Text template"),
     ClipboardTemplateExample => ("例如 @sel.posix", "For example, @sel.posix"),
     Url => ("网址", "URL"),
-    ShowAdvanced => ("展开高级设置（位置 / 副标题 / 扩展名 / where 表达式 / 工作目录）", "Show advanced settings (position, subtitle, extensions, where expression, working directory)"),
-    HideAdvanced => ("收起高级设置", "Hide advanced settings"),
     Position => ("位置", "Position"),
     Top => ("顶部", "Top"),
     Middle => ("中部", "Middle"),
@@ -317,7 +316,6 @@ translations! {
     TypeToSearch => ("启用键入搜索", "Enable type-to-search"),
 
     // System settings and feedback
-    IntegrationStatus => ("集成状态", "Integration Status"),
     NamedPipe => ("命名管道 IPC", "Named pipe IPC"),
     SystemTray => ("系统托盘", "System tray"),
     Running => ("运行中", "Running"),
@@ -418,6 +416,42 @@ translations! {
     CopyPaths => ("复制完整路径", "Copy Full Paths"),
     CopyPosixPaths => ("复制 POSIX 路径", "Copy POSIX Paths"),
     CopyFileNames => ("复制文件名", "Copy File Names"),
+
+    // Argus / Arke redesigned Studio shell & section descriptions
+    NavMenuGroup => ("菜单配置", "Menu"),
+    NavAppearanceGroup => ("外观与体验", "Appearance"),
+    NavSystemGroup => ("系统", "System"),
+    SearchSettingsPlaceholder => ("搜索设置… (Ctrl+F)", "Search settings… (Ctrl+F)"),
+    NoSettingsFound => ("未找到匹配的设置项", "No matching settings"),
+    TogglePreview => ("显示或隐藏实时预览", "Toggle Live Preview"),
+    HidePreview => ("收起预览", "Hide preview"),
+    StatusEnabled => ("运行中", "Active"),
+    StatusPaused => ("已暂停", "Paused"),
+    ThemePresetsDesc => ("选择预设风格，或继续微调下方色彩与材质。", "Pick a starting look, or customize material and colors below."),
+    MaterialAndSizeDesc => ("调整弹出菜单的窗口材质、阴影、圆角与排版尺寸。", "Configure popup backdrop material, shadow, radius, and sizing."),
+    ShadowDesc => ("在弹出菜单周围显示柔和的系统投影。", "Render a subtle elevation shadow around the popup menu."),
+    MenuColorsDesc => ("点选推荐强调色，或输入十六进制值精细定制界面色彩。", "Choose an accent preset or enter hex values to fine-tune colors."),
+    QuickAccents => ("快捷强调色", "Quick accents"),
+    MenuBehaviorDesc => ("控制右键弹出菜单的快捷图标栏与即时搜索行为。", "Control quick actions and instant search inside the context menu."),
+    ShowQuickActionsDesc => ("在菜单顶部显示剪切、复制、粘贴等常用图标按钮。", "Show cut, copy, paste, and common icon actions at the top."),
+    TypeToSearchDesc => ("打开右键菜单后直接键入关键词即可过滤菜单项。", "Start typing while the menu is open to filter items instantly."),
+    IntegrationStatusDesc => ("检查当前用户的资源管理器 Hook、经典菜单及后台服务状态。", "Inspect current-user Explorer Hook, classic menu, and background services."),
+    TaskbarAndBypass => ("任务栏与绕过快捷键", "Taskbar & Bypass"),
+    TaskbarAndBypassDesc => ("配置任务栏空白处右键接管及临时回退原生菜单的快捷键。", "Configure empty-taskbar takeover and native menu bypass shortcuts."),
+    ConfigAndMaintenance => ("配置文件与维护", "Configuration & Maintenance"),
+    ConfigAndMaintenanceDesc => ("打开配置目录、导出备份或恢复 Nilesoft 默认预设。", "Open the config folder, export TOML, or restore defaults."),
+    AdvancedDiagnostics => ("排除列表与响应统计", "Exclusions & Diagnostics"),
+    AdvancedDiagnosticsDesc => ("排除特定进程或窗口类名，并查看最近菜单响应耗时。", "Exclude specific processes or window classes and inspect recent menu timings."),
+    ImportTomlDesc => ("粘贴或载入当前草稿的 TOML 配置以批量编辑。", "Paste or load the current draft TOML for bulk editing."),
+    QuickTemplatesDesc => ("一键插入常用自定义命令、子菜单或批量文件工具。", "Insert common commands, submenus, or batch file tools in one click."),
+    BasicInfoDesc => ("设置菜单项名称、图标与适用上下文范围。", "Configure the item title, icon, and target context."),
+    AdvancedSettings => ("高级条件与选项", "Advanced Conditions & Options"),
+    AdvancedSettingsDesc => ("位置、副标题、目标类型、扩展名与 where 表达式。", "Position, subtitle, target types, extensions, and where expression."),
+    QuickActionsDesc => ("管理菜单顶部的快捷图标栏及排重选项。", "Manage the top quick-action icon bar and deduplication."),
+    NativeMenusDesc => ("隐藏、重命名、分组或重排资源管理器和第三方右键项。", "Hide, rename, group, or reorder Explorer and third-party menu items."),
+    InspectorStatusIdle => ("未捕获快照", "No snapshot"),
+    InspectorStatusArmed => ("等待右键菜单…", "Waiting for menu…"),
+    InspectorStatusCaptured => ("已捕获快照", "Snapshot ready"),
 }
 
 #[derive(Debug)]
