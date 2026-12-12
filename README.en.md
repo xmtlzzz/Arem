@@ -44,7 +44,7 @@ Run `arem-app.exe --check-config <config.toml>` to parse the file and its enable
 - Match built-in and third-party commands by title, verb, and original parent menu. Hide, rename, regroup, reorder, or change their icons.
 - Filter custom actions by file type, extension, or selection count. Launch programs, copy text, open URLs, or run scripts.
 - Type to search across submenus. Use the quick action bar for cut, copy, paste, rename, delete, and properties.
-- Fit long menus to the monitor’s work area. Arem tries a single column, tighter spacing, then two columns. Hover over the top or bottom edge to scroll if the list still overflows.
+- Fit long menus to the monitor’s work area. When the list still overflows, use the wheel, hover over the top or bottom edge, or press Page Up or Page Down. The menu keeps the scrollbar hidden.
 - Preview themes, opacity, fonts, and spacing in Studio. The interface supports English and Simplified Chinese.
 
 ## Build and preview

@@ -12,7 +12,6 @@ use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::input::{
     Enter, Escape, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp,
 };
-use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Disableable, Icon, Sizable};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -1452,7 +1451,8 @@ impl ContextMenuSurface {
             }
         }
         if layout.columns.is_empty() {
-            return panel.child(list.vertical_scrollbar(self.scroll(pane)));
+            // The list owns scrolling. Do not overlay a thumb on submenu arrows.
+            return panel.child(list);
         }
         let mut columns = div()
             .flex()
