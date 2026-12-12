@@ -13,6 +13,10 @@ Arem lets you arrange File Explorer commands around your workflow. Put “Open i
 
 Arem targets **Windows 11 x64** and is under active development. You can try the preview before enabling Explorer integration.
 
+## Quick Create
+
+In **Custom Menu → Quick Templates**, select **Quick Create** and save. Right-click a folder or desktop background to create date, timestamp or GUID folders and TXT, Markdown, JSON, XML or HTML files. Edit each entry to customize its name using `{date}`, `{time}` and `{guid}`. File contents are literal UTF-8 text. Collisions get numbered names. Previewing these actions never writes to disk.
+
 ## Menu Inspector
 
 With Explorer integration enabled, choose **Menu Inspector → Capture next menu**. Within 60 seconds, right-click a file, folder or background in Explorer. Expand any submenus you need and dismiss the menu. Select a captured command to review its original path and matching rules. Drag it onto a sibling in the same section to place it before that item. The original stays on the left. The preview shows the draft without running commands.

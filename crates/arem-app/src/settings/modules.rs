@@ -126,7 +126,7 @@ fn valid_filename(file: &str) -> bool {
         })
 }
 
-fn items_in<'a>(
+pub(super) fn items_in<'a>(
     items: &'a [MenuItemRule],
     visit: &mut impl FnMut(&'a MenuItemRule) -> Result<(), String>,
 ) -> Result<(), String> {
@@ -206,6 +206,11 @@ impl Settings {
                 }
                 if i.kind == RuleKind::Item && i.action.is_none() {
                     return Err(format!("{}: missing action for {}", module.file, i.id));
+                }
+                if let Some(action) = &i.action {
+                    action
+                        .validate_creation()
+                        .map_err(|e| format!("{} / {}: {e}", module.file, i.id))?;
                 }
                 validate(&i.id, &i.condition)
             })?;

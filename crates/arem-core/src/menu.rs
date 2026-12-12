@@ -106,6 +106,10 @@ impl MenuEngine {
                 .quick_actions
                 .iter()
                 .filter(|quick| quick.enabled && matches_condition(&quick.condition, ctx))
+                .filter(|quick| {
+                    !matches!(&quick.target, QuickActionTarget::Custom(action)
+                    if action.is_creation() && crate::create::destination(ctx).is_none())
+                })
                 .map(|quick| {
                     let (origin, enabled) = match &quick.target {
                         QuickActionTarget::Custom(action) => (
@@ -278,6 +282,9 @@ fn resolve_custom(
             RuleKind::Separator => ResolvedEntry::Separator,
             RuleKind::Item => {
                 let Some(action) = &rule.action else { continue };
+                if action.is_creation() && crate::create::destination(ctx).is_none() {
+                    continue;
+                }
                 ResolvedEntry::Action(ResolvedAction {
                     id: rule.id.clone(),
                     title: fill(&rule.title),

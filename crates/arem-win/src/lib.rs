@@ -11,6 +11,7 @@ use thiserror::Error;
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
+mod create;
 pub mod dialog;
 pub mod icon;
 pub mod pipe;

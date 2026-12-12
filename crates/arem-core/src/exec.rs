@@ -38,6 +38,7 @@ impl CommandPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExecutionOutcome {
+    CreateRequested(crate::create::Creation),
     Launched(String),
     CopyRequested(String),
     OpenUrlRequested(String),
@@ -46,6 +47,8 @@ pub enum ExecutionOutcome {
 
 #[derive(Debug, Error)]
 pub enum ExecutionError {
+    #[error("{0}")]
+    InvalidCreation(&'static str),
     #[error("the launch program is empty")]
     EmptyProgram,
     #[error("{0} requires an elevated launch via the platform dispatcher")]
@@ -340,6 +343,12 @@ pub fn execute_custom_action_with<E: From<ExecutionError>>(
 ) -> Result<ExecutionOutcome, E> {
     let expand = |text: &str| expand_template(text, ctx, clipboard);
     match action {
+        ItemAction::CreateFile { name, content } => Ok(ExecutionOutcome::CreateRequested(
+            crate::create::Creation::new(ctx, name, Some(content))?,
+        )),
+        ItemAction::CreateFolder { name } => Ok(ExecutionOutcome::CreateRequested(
+            crate::create::Creation::new(ctx, name, None)?,
+        )),
         ItemAction::Launch { .. } | ItemAction::ShellCommand { .. } => {
             let plans = build_command_plan(action, ctx, clipboard)?;
             let program = plans

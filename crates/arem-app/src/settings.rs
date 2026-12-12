@@ -184,6 +184,21 @@ impl Settings {
 }
 
 fn validate_rules(core: &AremConfig) -> Result<(), String> {
+    modules::items_in(&core.items, &mut |item| {
+        if let Some(action) = &item.action {
+            action
+                .validate_creation()
+                .map_err(|e| format!("{} / {}: {e}", item.id, item.title))?;
+        }
+        Ok(())
+    })?;
+    for quick in &core.quick_actions {
+        if let arem_core::QuickActionTarget::Custom(action) = &quick.target {
+            action
+                .validate_creation()
+                .map_err(|e| format!("{}: {e}", quick.id))?;
+        }
+    }
     for rule in &core.native_rules {
         arem_core::validate_native_find(&rule.find)
             .map_err(|e| format!("{} / find: {e}", rule.id))?;

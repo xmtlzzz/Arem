@@ -560,7 +560,9 @@ pub fn execute_action_windows(
         ItemAction::CopyText { template } => template.contains("@clipboard"),
         ItemAction::OpenUrl { url } => url.contains("@clipboard"),
         ItemAction::ShellCommand { script, .. } => script.contains("@clipboard"),
-        ItemAction::Builtin { .. } => false,
+        ItemAction::Builtin { .. }
+        | ItemAction::CreateFile { .. }
+        | ItemAction::CreateFolder { .. } => false,
     };
     let clipboard = uses_clipboard.then(get_clipboard_text).flatten();
     let outcome = execute_custom_action_with(
@@ -584,6 +586,9 @@ pub fn execute_action_windows(
     )?;
 
     match &outcome {
+        ExecutionOutcome::CreateRequested(request) => {
+            crate::create::create(request)?;
+        }
         ExecutionOutcome::CopyRequested(text) => set_clipboard_text(text)?,
         ExecutionOutcome::OpenUrlRequested(url) => {
             let scheme = url.split_once(':').map_or("", |(scheme, _)| scheme);

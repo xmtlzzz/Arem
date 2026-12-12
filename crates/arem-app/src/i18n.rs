@@ -109,6 +109,14 @@ translations! {
 
     // Custom menu builder
     QuickTemplates => ("快速添加模板", "Quick Templates"),
+    QuickCreate => ("快速新建", "Quick Create"),
+    CreateFile => ("新建文件", "Create File"),
+    CreateFolder => ("新建文件夹", "Create Folder"),
+    CreateName => ("名称模板", "Name pattern"),
+    CreateContent => ("初始内容（UTF-8 原文）", "Initial content (literal UTF-8)"),
+    CreateHelp => ("仅在文件夹或桌面空白处可用。名称支持 {date}、{time}、{guid}。重名自动编号，预览不会写入磁盘。", "Available on folder and desktop backgrounds. Use {date}, {time} or {guid}. Existing names get a number. Preview never writes to disk."),
+    CreateSample => ("名称示例", "Example name"),
+    CreatePreview => ("仅预览", "Preview only"),
     OpenWithApp => ("用软件打开", "Open with App"),
     TerminalHere => ("在此打开终端", "Open Terminal Here"),
     RunScript => ("运行脚本", "Run Script"),

@@ -180,6 +180,15 @@ pub(crate) fn describe_activation(activation: &MenuActivation, context: &MenuCon
         }),
         MenuActivation::Custom { title, action, .. } => {
             let detail = match action {
+                ItemAction::CreateFile { name, .. } | ItemAction::CreateFolder { name } => {
+                    Message::bilingual(|locale| {
+                        format!(
+                            "{} · {}",
+                            Text::CreatePreview.get(locale),
+                            arem_core::create::example_name(name).unwrap_or_else(str::to_owned)
+                        )
+                    })
+                }
                 ItemAction::Launch { .. } | ItemAction::ShellCommand { .. } => {
                     match build_command_plan(action, context, None) {
                         Ok(plans) if plans.is_empty() => Text::NoSelectedPaths.into(),
@@ -411,7 +420,10 @@ impl StudioView {
         cx: &mut Context<Self>,
     ) {
         self.log(describe_activation(&activation, &context), cx);
-        if execute && let MenuActivation::Custom { title, action, .. } = activation {
+        if execute
+            && let MenuActivation::Custom { title, action, .. } = activation
+            && !action.is_creation()
+        {
             let result = dispatch_action(&self.state, action, context, cx);
             cx.spawn(async move |view, cx| {
                 let outcome = match result.await {

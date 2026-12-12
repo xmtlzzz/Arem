@@ -46,6 +46,26 @@ impl Drop for Fixture {
 }
 
 #[test]
+fn unsafe_creation_names_fail_in_main_and_imported_submenus() {
+    let f = Fixture::new();
+    let invalid = r#"
+        [[items]]
+        id = "templates"
+        kind = "submenu"
+        [[items.children]]
+        id = "new-file"
+        action = {type="create_file", name="../escape.txt"}
+    "#;
+    let valid = invalid.replace("../escape.txt", "{date}.txt");
+    assert!(f.parse(&valid).is_ok());
+    assert!(f.parse(invalid).is_err());
+    f.write("batch-copy.toml", &valid);
+    assert!(f.parse(CONFIG).is_ok());
+    f.write("batch-copy.toml", invalid);
+    assert!(f.parse(CONFIG).is_err());
+}
+
+#[test]
 fn invalid_title_patterns_cannot_replace_a_working_configuration() {
     let f = Fixture::new();
     let valid = r#"

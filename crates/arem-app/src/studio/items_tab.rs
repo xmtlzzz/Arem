@@ -10,6 +10,8 @@ use super::*;
 use crate::icon_cache::{ExecutableIcon, automatic_icon, executable_icon, menu_icon};
 use crate::theme::semantic_icon;
 
+mod create;
+
 const POSITIONS: [(MenuPosition, Text); 3] = [
     (MenuPosition::Top, Text::Top),
     (MenuPosition::Middle, Text::Middle),
@@ -88,6 +90,8 @@ fn rule_label(kind: RuleKind) -> Text {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActionKind {
+    CreateFile,
+    CreateFolder,
     Launch,
     Shell,
     Copy,
@@ -96,16 +100,20 @@ enum ActionKind {
 }
 
 impl ActionKind {
-    const OPTIONS: [(Option<Self>, Text); 5] = [
+    const OPTIONS: [(Option<Self>, Text); 7] = [
         (Some(Self::Launch), Text::Launch),
         (Some(Self::Shell), Text::ShellCommand),
         (Some(Self::Copy), Text::CopyToClipboard),
         (Some(Self::Url), Text::OpenUrl),
         (Some(Self::Builtin), Text::BuiltinCommand),
+        (Some(Self::CreateFile), Text::CreateFile),
+        (Some(Self::CreateFolder), Text::CreateFolder),
     ];
 
     fn of(action: &ItemAction) -> Self {
         match action {
+            ItemAction::CreateFile { .. } => Self::CreateFile,
+            ItemAction::CreateFolder { .. } => Self::CreateFolder,
             ItemAction::Launch { .. } => Self::Launch,
             ItemAction::ShellCommand { .. } => Self::Shell,
             ItemAction::CopyText { .. } => Self::Copy,
@@ -116,6 +124,13 @@ impl ActionKind {
 
     fn empty(self) -> ItemAction {
         match self {
+            Self::CreateFile => ItemAction::CreateFile {
+                name: "{date}-{time}.txt".into(),
+                content: String::new(),
+            },
+            Self::CreateFolder => ItemAction::CreateFolder {
+                name: "{date}".into(),
+            },
             Self::Launch => launch("", &[]),
             Self::Shell => ItemAction::ShellCommand {
                 script: String::new(),
@@ -136,6 +151,7 @@ impl ActionKind {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum QuickTemplate {
+    Create,
     OpenWith,
     Terminal,
     Script,
@@ -147,13 +163,14 @@ enum QuickTemplate {
 }
 
 impl QuickTemplate {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::OpenWith,
         Self::Terminal,
         Self::Script,
         Self::CopyPath,
         Self::Jump,
         Self::Search,
+        Self::Create,
         Self::Submenu,
         Self::Separator,
     ];
@@ -166,6 +183,7 @@ impl QuickTemplate {
             Self::CopyPath => (Text::CopyPath, IconName::Copy),
             Self::Jump => (Text::JumpToFolder, IconName::Folder),
             Self::Search => (Text::WebSearch, IconName::Search),
+            Self::Create => (Text::QuickCreate, IconName::Plus),
             Self::Submenu => (Text::Submenu, IconName::ListTree),
             Self::Separator => (Text::Separator, IconName::Minus),
         }
@@ -176,6 +194,7 @@ impl QuickTemplate {
 
         let title = self.label_and_icon().0.get(locale);
         let (icon, targets, action) = match self {
+            Self::Create => return create::preset(locale),
             Self::OpenWith => ("auto", vec![File], launch("", &["@sel.path"])),
             Self::Terminal => ("auto", vec![Any], launch("wt.exe", &["-d", "@sel.dir"])),
             Self::Script => (
@@ -374,10 +393,18 @@ impl StudioView {
                             .disabled(template == QuickTemplate::OpenWith && self.item_browsing)
                             .on_click(cx.listener(move |studio, _, window, cx| {
                                 let rule = template.rule(studio.locale(cx));
-                                if studio.insert_item(&studio.item_level.clone(), rule, cx)
-                                    && template == QuickTemplate::OpenWith
-                                {
-                                    studio.browse_item(BrowseTarget::Program, window, cx);
+                                if studio.insert_item(&studio.item_level.clone(), rule, cx) {
+                                    match template {
+                                        QuickTemplate::OpenWith => {
+                                            studio.browse_item(BrowseTarget::Program, window, cx)
+                                        }
+                                        QuickTemplate::Create => studio.select_preview_context(
+                                            PreviewContext::Background,
+                                            window,
+                                            cx,
+                                        ),
+                                        _ => {}
+                                    }
                                 }
                             }))
                     }),
@@ -1125,6 +1152,31 @@ impl StudioView {
             return card.child(note(t(Text::ChooseAction), cx));
         };
         match action {
+            ItemAction::CreateFile { name, .. } | ItemAction::CreateFolder { name } => {
+                let mut card = card
+                    .child(self.action_text(
+                        FieldSpec::new("action-name", t(Text::CreateName), name),
+                        false,
+                        window,
+                        cx,
+                    ))
+                    .child(note(t(Text::CreateHelp), cx));
+                card = match arem_core::create::example_name(name) {
+                    Ok(example) => {
+                        card.child(note(format!("{} · {example}", t(Text::CreateSample)), cx))
+                    }
+                    Err(error) => card.child(Alert::warning("invalid-create-name", error)),
+                };
+                if let ItemAction::CreateFile { content, .. } = action {
+                    card = card.child(self.action_text(
+                        FieldSpec::new("action-content", t(Text::CreateContent), content),
+                        true,
+                        window,
+                        cx,
+                    ));
+                }
+                card
+            }
             ItemAction::Launch {
                 program,
                 args,
@@ -1291,6 +1343,11 @@ impl StudioView {
             ("action-script", Some(ItemAction::ShellCommand { script, .. })) => *script = value,
             ("action-copy", Some(ItemAction::CopyText { template })) => *template = value,
             ("action-url", Some(ItemAction::OpenUrl { url })) => *url = value,
+            (
+                "action-name",
+                Some(ItemAction::CreateFile { name, .. } | ItemAction::CreateFolder { name }),
+            ) => *name = value,
+            ("action-content", Some(ItemAction::CreateFile { content, .. })) => *content = value,
             _ => {}
         });
     }
