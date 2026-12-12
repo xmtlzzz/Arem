@@ -590,10 +590,10 @@ fn open_studio(state: &Entity<AppState>, preview_after_open: bool, cx: &mut App)
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1260.), px(820.)),
+            size(px(1320.), px(840.)),
             cx,
         ))),
-        window_min_size: Some(size(px(960.), px(640.))),
+        window_min_size: Some(size(px(940.), px(620.))),
         titlebar: Some(TitlebarOptions {
             title: Some("Arem Studio".into()),
             ..TitleBar::title_bar_options()

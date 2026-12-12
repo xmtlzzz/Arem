@@ -4,7 +4,7 @@ use arem_core::{NativeItemRule, NativeOperation, menu::matching_native_rules};
 
 #[derive(Default)]
 pub(super) struct Inspector {
-    capture: Option<Capture>,
+    pub(super) capture: Option<Capture>,
     pub(super) snapshot: Option<MenuContext>,
     selected: Option<usize>,
     filter: String,

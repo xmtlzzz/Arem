@@ -15,6 +15,9 @@ pub(super) struct SystemPanel {
     import: Option<Entity<TextareaState>>,
     import_error: Option<Message>,
     module_file: String,
+    pub(super) show_diagnostics: bool,
+    pub(super) show_modules: bool,
+    pub(super) show_import: bool,
     _monitor: Task<()>,
 }
 
@@ -63,6 +66,9 @@ impl SystemPanel {
             import: None,
             import_error: None,
             module_file: String::new(),
+            show_diagnostics: false,
+            show_modules: false,
+            show_import: false,
             _monitor: monitor,
         }
     }
