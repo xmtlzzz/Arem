@@ -25,6 +25,20 @@ Native and custom entries share selection, extension, Shift and expression filte
 
 In a native rule, use `operation = { type = "place_after", title = "Open with" }` or `place_before` to position a command relative to a unique, enabled sibling in the same section. Always use the original title. To add dividers use `operation = { type = "add_separator", position = "both" }`. Other positions are `before` and `after`. Leading, trailing and duplicate separators are removed.
 
+## Menu modules
+
+In **System Integration → Menu modules**, choose **Create batch copy example**. Select the multiple selection preview to see the [new submenu](examples/batch-copy.toml), then save to apply. It copies names, stems, full paths or forward-slash paths, one per line. The included example uses Chinese labels you can edit in the file.
+
+Place trusted TOML files in `%APPDATA%\Arem\imports` and add them by filename. Each file can provide `[[items]]` with children and `[[native_rules]]`. Arem appends them after the main rules in declaration order. Refresh modules after external edits. Saving or exporting the main configuration preserves references only. Copy the imports directory when moving your configuration.
+
+```toml
+[[imports]]
+file = "batch-copy.toml"
+enabled = true
+```
+
+Run `arem-app.exe --check-config <config.toml>` to parse the file and its enabled modules without connecting to the running app. Exit codes are 0 for success, 1 for a load error and 2 for incorrect usage. This check does not execute commands or validate installed applications.
+
 ## Features
 
 - Match built-in and third-party commands by title, verb, and original parent menu. Hide, rename, regroup, reorder, or change their icons.

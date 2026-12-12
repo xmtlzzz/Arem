@@ -73,6 +73,20 @@ cargo build --locked --workspace
 
 Studio 的 **保存配置** 会将设置写入 `%APPDATA%\Arem\config.toml`。手动编辑前请先保存草稿，编辑完成后使用 **重新加载配置**。配置可以启动外部程序或执行脚本，请先检查来源和内容。
 
+### 分文件管理菜单
+
+在 **系统集成 → 菜单模块** 点击「创建批量复制示例」。Studio 会创建 [batch-copy.toml](examples/batch-copy.toml) 并将引用加入草稿。如果文件已存在，直接输入文件名并点击「添加模块」。切换到「多项」预览，展开「批量复制」，确认后保存。单选时这组命令会自动隐藏。
+
+模块放在 `%APPDATA%\Arem\imports`。可以在 Studio 启用、停用或移除引用，也可以在主配置中添加以下内容。外部修改模块后先点「刷新模块」核对草稿。保存和导出主配置时只保留引用，迁移时请一起复制 `imports` 目录。仅加载可信模块。
+
+```toml
+[[imports]]
+file = "batch-copy.toml"
+enabled = true
+```
+
+支持 `[[items]]` 及其子项和 `[[native_rules]]`。模块按声明顺序追加到主配置之后，不允许递归导入。详见[模块示例、限制与检查命令](docs/phase-7-modules.md)。
+
 ### 复制不含扩展名的文件名
 
 下面的命令只在单选文件时显示。右键 `report.pdf` 并点击它，剪贴板中就会得到 `report`。

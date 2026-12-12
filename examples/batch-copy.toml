@@ -1,0 +1,28 @@
+# Arem • 仅多选时显示。复制结果按选择顺序排列，每行一项。
+[[items]]
+id = "batch-copy"
+title = "批量复制（@sel.count 项）"
+icon = "copy"
+kind = "submenu"
+condition = { selection = "multiple" }
+
+[[items.children]]
+id = "batch-copy-names"
+title = "复制文件名"
+action = { type = "copy_text", template = "@sel.names_lines" }
+
+[[items.children]]
+id = "batch-copy-stems"
+title = "复制文件名（不含扩展名）"
+condition = { targets = ["file"], where_expr = "!sel.is_dir && !sel.is_drive" }
+action = { type = "copy_text", template = "@sel.stems_lines" }
+
+[[items.children]]
+id = "batch-copy-paths"
+title = "复制完整路径"
+action = { type = "copy_text", template = "@sel.paths_lines" }
+
+[[items.children]]
+id = "batch-copy-posix"
+title = "复制正斜杠路径"
+action = { type = "copy_text", template = "@sel.posix_lines" }

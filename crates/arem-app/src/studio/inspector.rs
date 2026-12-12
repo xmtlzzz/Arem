@@ -330,9 +330,12 @@ impl StudioView {
                             let Some(menu) = &view.inspector.snapshot else {
                                 return;
                             };
-                            if let Some(rule) =
-                                move_rule(&view.state.read(cx).draft.core, menu, drag.index, index)
-                            {
+                            if let Some(rule) = move_rule(
+                                &view.state.read(cx).draft.expanded().core,
+                                menu,
+                                drag.index,
+                                index,
+                            ) {
                                 view.inspector.selected = Some(drag.index);
                                 view.inspect_add(rule, cx);
                             } else {
@@ -386,8 +389,10 @@ impl StudioView {
                     .to_string(),
                 cx,
             ));
-        let config = &self.state.read(cx).draft.core;
-        let matched = matching_native_rules(config, snapshot, &row.path);
+        let draft = &self.state.read(cx).draft;
+        let config = &draft.core;
+        let expanded = draft.expanded();
+        let matched = matching_native_rules(&expanded.core, snapshot, &row.path);
         if !matched.is_empty() {
             let mut line = div()
                 .flex()
@@ -397,6 +402,10 @@ impl StudioView {
                 .child(note(t(Text::InspectRule), cx));
             for (i, rule) in matched.iter().enumerate() {
                 let id = rule.id.clone();
+                if let Some(source) = draft.rule_source(&id) {
+                    line = line.child(note(format!("{source} / {id}"), cx));
+                    continue;
+                }
                 line = line.child(
                     Button::new(("inspect-edit", i))
                         .small()

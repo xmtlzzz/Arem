@@ -40,16 +40,23 @@ pub fn expand_template(template: &str, ctx: &MenuContext, clipboard: Option<&str
                     .join(" "),
             ),
             "sel.paths_lines" => output.push_str(&ctx.paths.join("\n")),
+            "sel.names_lines" | "sel.stems_lines" | "sel.posix_lines" => {
+                for (index, path) in ctx.paths.iter().enumerate() {
+                    if index > 0 {
+                        output.push('\n');
+                    }
+                    match name {
+                        "sel.names_lines" => output.push_str(file_name(path)),
+                        "sel.stems_lines" => output.push_str(stem(path)),
+                        _ => output.push_str(&path.replace('\\', "/")),
+                    }
+                }
+            }
             "sel.posix" => output.push_str(&selected_path(ctx).replace('\\', "/")),
             "sel.dir" => output.push_str(selected_directory(ctx)),
             "sel.root" => output.push_str(selected_root(ctx)),
             "sel.name" => output.push_str(file_name(selected_path(ctx))),
-            "sel.stem" => output.push_str(
-                Path::new(file_name(selected_path(ctx)))
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .unwrap_or_default(),
-            ),
+            "sel.stem" => output.push_str(stem(selected_path(ctx))),
             "sel.ext" => output.push_str(extension(selected_path(ctx))),
             "sel.count" => output.push_str(&ctx.paths.len().to_string()),
             "clipboard" => output.push_str(clipboard.unwrap_or_default()),
@@ -75,6 +82,13 @@ fn identifier_len(text: &str) -> usize {
 
 fn selected_path(ctx: &MenuContext) -> &str {
     ctx.paths.first().map_or("", String::as_str)
+}
+
+fn stem(path: &str) -> &str {
+    Path::new(file_name(path))
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
 }
 
 fn extension(path: &str) -> &str {
@@ -474,6 +488,34 @@ fn compare(left: Value, right: Value, op: Spanned<'_>) -> Result<bool, EvalError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selection_lines_preserve_order_unicode_and_literal_variables() {
+        let ctx = MenuContext {
+            paths: vec![
+                r"C:\资料\a b.tar.gz".into(),
+                r"\\host\docs\.env".into(),
+                r"D:\@sel.name.txt".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            expand_template("@sel.names_lines", &ctx, None),
+            "a b.tar.gz\n.env\n@sel.name.txt"
+        );
+        assert_eq!(
+            expand_template("@sel.stems_lines", &ctx, None),
+            "a b.tar\n.env\n@sel.name"
+        );
+        assert_eq!(
+            expand_template("@sel.posix_lines", &ctx, None),
+            "C:/资料/a b.tar.gz\n//host/docs/.env\nD:/@sel.name.txt"
+        );
+        assert_eq!(
+            expand_template("@sel.names_lines", &MenuContext::default(), None),
+            ""
+        );
+    }
 
     #[test]
     fn preview_reports_invalid_expressions_even_when_selection_does_not_match() {

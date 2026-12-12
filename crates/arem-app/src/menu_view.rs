@@ -152,6 +152,8 @@ impl MenuModel {
     }
 
     pub fn new(settings: &Settings, context: &MenuContext) -> Self {
+        let expanded = settings.expanded();
+        let settings = expanded.as_ref();
         let scoped;
         let settings = if context.targets == [arem_core::TargetKind::Taskbar] {
             scoped = crate::taskbar::for_taskbar(settings);

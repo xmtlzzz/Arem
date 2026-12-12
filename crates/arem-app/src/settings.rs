@@ -10,9 +10,12 @@ use arem_core::{
 use serde::{Deserialize, Serialize};
 
 use crate::i18n::{Message, Text};
+mod modules;
+pub(crate) use modules::MenuModule;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Settings {
+    pub imports: Vec<MenuModule>,
     pub core: AremConfig,
     pub appearance: Appearance,
     pub subtitles: BTreeMap<String, String>,
@@ -43,6 +46,7 @@ impl Default for Appearance {
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct AppFields {
+    imports: Vec<MenuModule>,
     #[serde(rename = "theme")]
     appearance: Appearance,
     subtitles: BTreeMap<String, String>,
@@ -68,16 +72,24 @@ impl Settings {
         set_app_icons(&mut core.items);
         Self {
             core,
+            imports: Vec::new(),
             appearance: Appearance::default(),
             subtitles: BTreeMap::new(),
         }
     }
 
     pub fn load() -> Result<Self, Message> {
-        let path = default_config_path();
-        match fs::read_to_string(&path) {
-            Ok(text) => Self::from_toml(&text),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+        Self::read_file(&default_config_path(), true)
+    }
+
+    pub fn read_file(path: &std::path::Path, allow_missing: bool) -> Result<Self, Message> {
+        match fs::read_to_string(path) {
+            Ok(text) => {
+                Self::from_toml_in(&text, path.parent().unwrap_or(std::path::Path::new(".")))
+            }
+            Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => {
+                Ok(Self::default())
+            }
             Err(err) => Err(err.to_string().into()),
         }
         .map_err(|err| {
@@ -86,6 +98,10 @@ impl Settings {
     }
 
     pub fn from_toml(text: &str) -> Result<Self, Message> {
+        Self::from_toml_in(text, default_config_path().parent().unwrap())
+    }
+
+    fn from_toml_in(text: &str, root: &std::path::Path) -> Result<Self, Message> {
         let core = AremConfig::from_toml_str(text).map_err(|err| err.to_string())?;
         let fields: AppFields = toml::from_str(text).map_err(|err| err.to_string())?;
         let appearance = fields.appearance;
@@ -103,16 +119,22 @@ impl Settings {
         {
             return Err(Text::InvalidThemeNumbers.into());
         }
-        Ok(Self {
+        let mut settings = Self {
             core,
+            imports: fields.imports,
             appearance,
             subtitles: fields.subtitles,
-        })
+        };
+        settings.load_modules(root)?;
+        Ok(settings)
     }
 
     pub fn to_toml(&self) -> Result<String, toml::ser::Error> {
         // The existing core reader ignores the Studio fields in the same document.
         let mut config = toml::Table::try_from(&self.core)?;
+        if !self.imports.is_empty() {
+            config.insert("imports".into(), toml::Value::try_from(&self.imports)?);
+        }
         if let Some(toml::Value::Table(theme)) = config.get_mut("theme") {
             theme.extend(toml::Table::try_from(&self.appearance)?);
         }
@@ -123,13 +145,17 @@ impl Settings {
     }
 
     pub fn save(&self) -> Result<(), String> {
+        self.save_at(&default_config_path())
+    }
+
+    fn save_at(&self, path: &std::path::Path) -> Result<(), String> {
         static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
         let text = self.to_toml().map_err(|err| err.to_string())?;
-        let path = default_config_path();
         let parent = path
             .parent()
             .expect("default config has a parent directory");
+        self.check_modules_before_save(parent)?;
         let save = || -> io::Result<()> {
             fs::create_dir_all(parent)?;
             let (temp, mut file) = loop {
@@ -145,7 +171,7 @@ impl Settings {
                 .write_all(text.as_bytes())
                 .and_then(|()| file.sync_all());
             drop(file);
-            let result = written.and_then(|()| fs::rename(&temp, &path));
+            let result = written.and_then(|()| fs::rename(&temp, path));
             if result.is_err() {
                 let _ = fs::remove_file(temp);
             }

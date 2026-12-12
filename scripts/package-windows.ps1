@@ -55,6 +55,22 @@ try {
             throw "Checksum mismatch for $($entry.Name)"
         }
     }
+    # Validate the extracted executable without touching a running Studio or its settings.
+    $probe = Join-Path $verify 'config.toml'
+    $imports = Join-Path $verify 'imports'
+    $null = New-Item -ItemType Directory -Path $imports
+    $example = Join-Path $imports 'batch-copy.toml'
+    Copy-Item -LiteralPath (Join-Path $root 'examples\batch-copy.toml') -Destination $example
+    foreach ($case in @(
+        @{ File = 'batch-copy.toml'; Expected = 0 }
+        @{ File = 'missing.toml'; Expected = 1 }
+    )) {
+        Set-Content -LiteralPath $probe -Value "imports = [{ file = '$($case.File)' }]" -Encoding ascii
+        $proc = Start-Process -FilePath (Join-Path $verify 'arem-app.exe') -WindowStyle Hidden -PassThru -Wait -ArgumentList @('--check-config', ('"' + $probe + '"'))
+        if ($proc.ExitCode -ne $case.Expected) { throw "Configuration probe $($case.File) returned $($proc.ExitCode)" }
+    }
+    Remove-Item -LiteralPath $probe, $example
+    [IO.Directory]::Delete($imports)
     $checksum = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
     Set-Content -LiteralPath "$archive.sha256" -Value "$checksum  $name.zip" -Encoding ascii
     Write-Output "$checksum  $archive"

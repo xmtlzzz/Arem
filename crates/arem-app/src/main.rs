@@ -88,6 +88,7 @@ impl MenuPolicy {
 }
 
 struct AppState {
+    config_load_failed: bool,
     draft: Settings,
     applied: Settings,
     runtime_enabled: bool,
@@ -111,6 +112,7 @@ impl AppState {
     fn new(settings: Settings) -> Self {
         let policy = Arc::new(Mutex::new(MenuPolicy::new(&settings)));
         Self {
+            config_load_failed: false,
             runtime_enabled: settings.core.enabled,
             applied: settings.clone(),
             draft: settings,
@@ -211,6 +213,10 @@ impl AppState {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.config_load_failed {
+            self.set_status(Text::SaveFailed, Text::FixConfigBeforeSave, true, cx);
+            return;
+        }
         match self.draft.save() {
             Ok(()) => {
                 self.applied = self.draft.clone();
@@ -231,6 +237,7 @@ impl AppState {
                 return Err(err);
             }
         };
+        self.config_load_failed = false;
         let dirty = self.draft != self.applied;
         self.runtime_enabled = loaded.core.enabled;
         self.applied = loaded.clone();
@@ -491,7 +498,7 @@ fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool 
             if let Some(reason) = current.runtime_policy().fallback(&context) {
                 reply.fallback(reason);
             } else if Instant::now() < reply.deadline() {
-                let mut settings = current.applied.clone();
+                let mut settings = current.applied.expanded().into_owned();
                 settings.core.enabled = current.runtime_enabled;
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     let (total_items, with_icons) = count_native_icons(&context.native_items);
@@ -511,7 +518,7 @@ fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool 
                 && at.elapsed() < Duration::from_millis(500)
                 && current.runtime_policy().fallback(&context).is_none()
             {
-                let mut settings = current.applied.clone();
+                let mut settings = current.applied.expanded().into_owned();
                 settings.core.enabled = true;
                 popup::open_taskbar(state, &settings, context, cx);
             }
@@ -660,6 +667,29 @@ fn dispatch_action(
 }
 
 fn main() {
+    // Keep validation independent of the resident instance, tray and Explorer.
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--check-config")) {
+        let (Some(path), None) = (args.next(), args.next()) else {
+            eprintln!("Usage: arem-app.exe --check-config <config.toml>");
+            std::process::exit(2);
+        };
+        match Settings::read_file(std::path::Path::new(&path), false) {
+            Ok(settings) => {
+                let expanded = settings.expanded();
+                println!(
+                    "OK: {} top-level items, {} native rules",
+                    expanded.core.items.len(),
+                    expanded.core.native_rules.len()
+                );
+                return;
+            }
+            Err(error) => {
+                eprintln!("{}", error.get(arem_core::UiLocale::EnUs));
+                std::process::exit(1);
+            }
+        }
+    }
     let mut daemon = false;
     let mut preview = false;
     for arg in std::env::args_os().skip(1) {
@@ -718,6 +748,7 @@ fn main() {
             theme::sync_gpui_theme(&settings.core.theme, cx);
             let state = cx.new(|_| AppState::new(settings));
             if let Some(err) = load_error {
+                state.update(cx, |s, _| s.config_load_failed = true);
                 tracing::warn!(error = %err.get(locale), "Using Nilesoft defaults");
                 AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
             }

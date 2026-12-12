@@ -51,6 +51,12 @@ const VARIABLES: [(&str, Text); 6] = [
     ("@sel.posix", Text::SelectedPosixTip),
     ("@sel.paths", Text::SelectedPathsTip),
 ];
+const COPY_VARIABLES: [(&str, Text); 4] = [
+    ("@sel.paths_lines", Text::PathLines),
+    ("@sel.names_lines", Text::NameLines),
+    ("@sel.stems_lines", Text::StemLines),
+    ("@sel.posix_lines", Text::PosixLines),
+];
 const ICONS: [(&str, Text); 18] = [
     ("terminal", Text::TerminalIcon),
     ("code", Text::CodeIcon),
@@ -1291,17 +1297,23 @@ impl StudioView {
 
     fn variable_chips(&self, key: &'static str, cx: &Context<Self>) -> Div {
         let locale = self.locale(cx);
-        div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .children(VARIABLES.into_iter().map(|(variable, tip)| {
-                chip(variable, variable, false, cx)
-                    .tooltip(tip.get(locale))
-                    .on_click(cx.listener(move |studio, _, window, cx| {
-                        studio.insert_variable(key, variable, window, cx);
-                    }))
-            }))
+        let extra = if key == "action-copy" {
+            &COPY_VARIABLES[..]
+        } else {
+            &[]
+        };
+        div().flex().flex_wrap().gap_1().children(
+            VARIABLES
+                .into_iter()
+                .chain(extra.iter().copied())
+                .map(|(variable, tip)| {
+                    chip(variable, variable, false, cx)
+                        .tooltip(tip.get(locale))
+                        .on_click(cx.listener(move |studio, _, window, cx| {
+                            studio.insert_variable(key, variable, window, cx);
+                        }))
+                }),
+        )
     }
 
     fn insert_variable(

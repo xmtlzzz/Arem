@@ -6,6 +6,7 @@ use arem_win::{ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSI
 use gpui_kit::component::group_box::{GroupBox, GroupBoxVariants};
 
 use super::*;
+use crate::settings::MenuModule;
 
 pub(super) struct SystemPanel {
     pub snapshot: Option<SystemSnapshot>,
@@ -13,6 +14,7 @@ pub(super) struct SystemPanel {
     pending: Option<IntegrationAction>,
     import: Option<Entity<TextareaState>>,
     import_error: Option<Message>,
+    module_file: String,
     _monitor: Task<()>,
 }
 
@@ -60,6 +62,7 @@ impl SystemPanel {
             pending: None,
             import: None,
             import_error: None,
+            module_file: String::new(),
             _monitor: monitor,
         }
     }
@@ -406,7 +409,139 @@ impl StudioView {
             .child(escape_keys)
             .child(self.menu_diagnostics(window, cx))
             .child(config)
+            .child(self.module_panel(window, cx))
             .child(import)
+    }
+
+    fn module_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let locale = self.locale(cx);
+        let t = |text: Text| text.get(locale);
+        let mut panel = card(t(Text::Modules), cx).child(note(t(Text::ModuleHint), cx));
+        for (i, module) in self.state.read(cx).draft.imports.iter().enumerate() {
+            let (items, rules) = module.counts();
+            let summary = match locale {
+                UiLocale::ZhCn => format!("{items} 个顶层项目 · {rules} 条原生规则"),
+                UiLocale::EnUs => format!("{items} top-level items · {rules} native rules"),
+            };
+            panel = panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(div().text_sm().truncate().child(module.file.clone()))
+                            .when(module.enabled, |row| row.child(note(summary, cx))),
+                    )
+                    .child(switch(
+                        ("module-enabled", i),
+                        t(Text::ModuleEnabled),
+                        module.enabled,
+                        move |view, enabled, _, cx| {
+                            view.edit_modules(cx, |modules| modules[i].enabled = enabled);
+                        },
+                        cx,
+                    ))
+                    .child(
+                        Button::new(("detach-module", i))
+                            .small()
+                            .ghost()
+                            .label(t(Text::DetachModule))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.edit_modules(cx, |modules| {
+                                    modules.remove(i);
+                                });
+                            })),
+                    ),
+            );
+        }
+        panel
+            .child(
+                self.form_input(
+                    FieldSpec::new(
+                        "module-file",
+                        t(Text::ModuleFile),
+                        self.system.module_file.clone(),
+                    )
+                    .placeholder("batch-copy.toml"),
+                    window,
+                    cx,
+                    |view, file, _| view.system.module_file = file,
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        Button::new("add-module")
+                            .small()
+                            .secondary()
+                            .label(t(Text::AddModule))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                let file = view.system.module_file.trim().to_owned();
+                                if view
+                                    .edit_modules(cx, |modules| modules.push(MenuModule::new(file)))
+                                {
+                                    view.system.module_file.clear();
+                                    view.fields.remove("module-file");
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("create-module-example")
+                            .small()
+                            .secondary()
+                            .label(t(Text::CreateBatchExample))
+                            .on_click(cx.listener(
+                                |view, _, _, cx| match MenuModule::create_example(
+                                    default_config_path().parent().unwrap(),
+                                ) {
+                                    Ok(module) => {
+                                        view.edit_modules(cx, |modules| modules.push(module));
+                                    }
+                                    Err(err) => {
+                                        AppState::report(&view.state, Text::Modules, err, true, cx)
+                                    }
+                                },
+                            )),
+                    )
+                    .child(
+                        Button::new("refresh-modules")
+                            .small()
+                            .secondary()
+                            .label(t(Text::RefreshModules))
+                            .on_click(cx.listener(|view, _, _, cx| {
+                                view.edit_modules(cx, |_| {});
+                            })),
+                    ),
+            )
+    }
+
+    fn edit_modules(
+        &mut self,
+        cx: &mut Context<Self>,
+        change: impl FnOnce(&mut Vec<MenuModule>),
+    ) -> bool {
+        let draft = &self.state.read(cx).draft;
+        let mut imports = draft.imports.clone();
+        change(&mut imports);
+        match draft.with_modules(imports) {
+            Ok(next) => {
+                self.state.update(cx, |state, cx| {
+                    state.edit(|settings| settings.imports = next.imports, cx);
+                    state.set_status(Text::Modules, Text::ReviewAndSave, false, cx);
+                });
+                true
+            }
+            Err(err) => {
+                AppState::report(&self.state, Text::Modules, err, true, cx);
+                false
+            }
+        }
     }
 
     fn accept_system_snapshot(&mut self, snapshot: SystemSnapshot, cx: &mut Context<Self>) {
