@@ -6,7 +6,8 @@ use crate::config::{TargetKind, UiLocale};
 
 mod commands;
 pub use commands::{
-    NATIVE_COMMANDS, NativeCategory, NativeCommand, native_command, native_command_by_title,
+    NATIVE_COMMANDS, NativeCategory, NativeCommand, native_child_command, native_command,
+    native_command_by_title,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -213,6 +214,12 @@ impl NativeMenuItem {
             .or_else(|| infer_verb(&self.display_title()))
     }
 
+    /// Additional identities scoped to the original parent for display rules.
+    pub fn rule_verb(&self, parent: Option<&Self>) -> Option<&str> {
+        self.explicit_verb()
+            .or_else(|| infer_rule_verb(parent, &self.display_title()))
+    }
+
     pub fn is_command(&self) -> bool {
         !self.is_separator
             && !self.deferred
@@ -267,6 +274,15 @@ pub fn native_title_key(title: &str) -> String {
 /// Infer a stable rule key from a decoded HMENU label for matching only.
 pub fn infer_verb(display_title: &str) -> Option<&'static str> {
     native_command_by_title(display_title).map(|command| command.verb)
+}
+
+pub(crate) fn infer_rule_verb(
+    parent: Option<&NativeMenuItem>,
+    title: &str,
+) -> Option<&'static str> {
+    infer_verb(title).or_else(|| {
+        native_child_command(parent?.effective_verb()?, title).map(|command| command.verb)
+    })
 }
 
 // Illustrative command IDs are independent of the IDs Explorer assigns on a live menu.

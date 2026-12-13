@@ -1,6 +1,108 @@
 use super::*;
 
 #[test]
+fn host_and_path_functions_keep_missing_values_and_never_probe() {
+    let mut ctx = MenuContext {
+        source_process: r"C:\Windows\Explorer.EXE".into(),
+        window_class: "CabinetWClass".into(),
+        paths: vec![
+            r"C:\src\main.rs".into(),
+            r"\\srv\docs\报告 10.tar.gz".into(),
+        ],
+        ..Default::default()
+    };
+    let e = Evaluation::new(&ctx);
+    assert_eq!(e.evaluate("process.is('explorer.exe') && window.is('cabinetwclass') && !process.is(sel.name) && path.is_unc(sel.item(1)) && path.is_absolute(sel.item(0))"), Ok(Value::Bool(true)));
+    assert_eq!(
+        e.expand_template(
+            "@process.name|@window.class|@sys.os|@sys.arch|@sys.is_64bit",
+            None
+        ),
+        format!(
+            "Explorer.EXE|CabinetWClass|{}|{}|{}",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            cfg!(target_pointer_width = "64")
+        )
+    );
+    assert_eq!(e.expand_template("@expr(path.root(sel.item(1)))|@expr(path.name(sel.item(1)))|@expr(path.ext(sel.item(1)))|@expr(path.stem(sel.item(1)))", None),
+        r"\\srv\docs|报告 10.tar.gz|gz|报告 10.tar");
+    assert_eq!(e.expand_template("@expr(path.uri(path.join(path.parent(sel.path), 'x y/a.md')))|@expr(path.posix(sel.path))", None),
+        "file:///C:/src/x%20y/a.md|C:/src/main.rs");
+    for expr in [
+        "!path.is_unc(sel.item(-1))",
+        "defined(sel.item(2))",
+        "defined(path.join(sel.root, '../escape'))",
+        "defined(path.join(sel.root, 'D:/escape'))",
+        "defined(path.uri('relative'))",
+    ] {
+        assert_eq!(eval_where(expr, &ctx), Ok(false), "{expr}");
+    }
+    assert_eq!(
+        e.evaluate("!path.is_unc(sel.item(-1))"),
+        Ok(Value::Missing(Kind::Bool))
+    );
+    assert!(e.metadata.get().is_none());
+    ctx.window_class.clear();
+    assert_eq!(eval_where("!window.is('x')", &ctx), Ok(false));
+    assert_eq!(eval_where("!defined(window.class)", &ctx), Ok(true));
+}
+
+#[test]
+fn menu_predicate_checks_the_original_root_even_for_disabled_virtual_commands() {
+    let ctx = MenuContext {
+        native_items: vec![crate::NativeMenuItem {
+            title: "回收站属性".into(),
+            enabled: false,
+            children: vec![crate::NativeMenuItem {
+                title: "Restore".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert_eq!(
+        eval_where(
+            "menu.has_verb('RecycleBinProperties') && !menu.has_verb('undelete')",
+            &ctx
+        ),
+        Ok(true)
+    );
+}
+
+#[test]
+fn regex_validates_literals_and_bounds_work() {
+    let ctx = MenuContext::sample_file();
+    let e = Evaluation::new(&ctx);
+    assert_eq!(
+        e.evaluate(r"regex.match(sel.name, '(?i)^MAIN\\.RS$')"),
+        Ok(Value::Bool(true))
+    );
+    assert_eq!(e.expand_template(r"@expr(regex.find(trim(' 日期 123 '), '\\d+'))|@expr(coalesce(regex.find(sel.name, 'z'), '无'))", None), "123|无");
+    for expr in [
+        "regex.match(sel.name, sel.name)",
+        "true || regex.match(sel.name, '[')",
+        "regex.match(1, 'x')",
+        "regex.find('x', true)",
+        "path.join(sel.root, 1)",
+        "sel.item(true)",
+        "window.is(1)",
+    ] {
+        assert!(e.evaluate(expr).is_err(), "{expr}");
+    }
+    assert!(
+        e.evaluate(&format!("regex.match('a', '{}')", "a".repeat(513)))
+            .is_err()
+    );
+    assert_eq!(
+        e.evaluate(&format!("regex.match('{}', 'a')", "a".repeat(16385))),
+        Ok(Value::Missing(Kind::Bool))
+    );
+    assert!(e.metadata.get().is_none());
+}
+
+#[test]
 fn functions_share_where_and_single_pass_templates() {
     let ctx = MenuContext::sample_shift_file();
     assert_eq!(

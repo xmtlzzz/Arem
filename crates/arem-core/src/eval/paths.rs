@@ -46,8 +46,26 @@ pub fn drive_root(path: &str) -> Option<&str> {
     }
 }
 
-fn path_root(path: &str) -> Option<&str> {
+pub(super) fn path_root(path: &str) -> Option<&str> {
     drive_root(path).or_else(|| unc_root(path))
+}
+
+/// Join a relative descendant without replacing the drive or walking up.
+/// This is formatting only, never an authorization check on a filesystem path.
+pub(super) fn join(base: &str, child: &str) -> Option<String> {
+    if path_root(base).is_none()
+        || child.contains([':', '\0'])
+        || child
+            .split(SEPS)
+            .any(|part| matches!(part, "" | "." | ".."))
+    {
+        return None;
+    }
+    Some(format!(
+        r"{}\{}",
+        base.trim_end_matches(SEPS),
+        child.replace('/', "\\")
+    ))
 }
 
 /// Containing directory of an item. A drive or share root is its own working directory.

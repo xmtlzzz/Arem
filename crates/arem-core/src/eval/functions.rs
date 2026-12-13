@@ -1,6 +1,7 @@
 //! Functions share the predicate parser, including argument types and depth limits.
 use super::{
-    EvalError, Kind, Parser, Spanned, Token, Value, compare, extension, metadata, selected_path,
+    EvalError, Kind, Parser, Spanned, Token, Value, compare, extension, metadata, paths, patterns,
+    selected_path, stem,
 };
 
 /// Find the matching ')' in a template, ignoring parentheses in quoted strings.
@@ -79,6 +80,94 @@ impl Parser<'_, '_> {
                 }
             }
             "defined" => Value::Bool(!matches!(first, Value::Missing(_))),
+            "menu.has_verb" if first.kind() == Kind::Text => match first {
+                Value::Text(key) if active => {
+                    Value::Bool(self.evaluation.ctx.native_items.iter().any(|item| {
+                        !item.is_separator
+                            && item
+                                .effective_verb()
+                                .is_some_and(|v| v.eq_ignore_ascii_case(&key))
+                    }))
+                }
+                _ => Value::Missing(Kind::Bool),
+            },
+            "sel.item" if first.kind() == Kind::Integer => match first {
+                Value::Integer(index) if active => usize::try_from(index)
+                    .ok()
+                    .and_then(|i| self.evaluation.ctx.paths.get(i))
+                    .cloned()
+                    .map_or(Value::Missing(Kind::Text), Value::Text),
+                _ => Value::Missing(Kind::Text),
+            },
+            "regex.match" | "regex.find" if first.kind() == Kind::Text => {
+                self.expect(Token::Comma, "expected ','")?;
+                // Do not compile a pattern controlled by a file name or captured menu text.
+                let literal = self.advance()?;
+                let Token::Literal(Value::Text(pattern)) = literal.kind else {
+                    return Err(EvalError::new(
+                        literal.offset,
+                        "expected a literal regex pattern",
+                    ));
+                };
+                patterns::evaluate(name, first, &pattern, literal.offset, active)?
+            }
+            "path.join" if first.kind() == Kind::Text => {
+                self.expect(Token::Comma, "expected ','")?;
+                let second = self.parse_or(depth)?;
+                if second.kind() != Kind::Text {
+                    return Err(error());
+                }
+                match (first, second) {
+                    (Value::Text(base), Value::Text(child)) if active => {
+                        paths::join(&base, &child).map_or(Value::Missing(Kind::Text), Value::Text)
+                    }
+                    _ => Value::Missing(Kind::Text),
+                }
+            }
+            "process.is" | "window.is" if first.kind() == Kind::Text => {
+                let property = if name == "process.is" {
+                    "process.name"
+                } else {
+                    "window.class"
+                };
+                match (self.evaluation.host_property(property), first) {
+                    (Some(Value::Text(host)), Value::Text(wanted)) => {
+                        Value::Bool(host.eq_ignore_ascii_case(&wanted))
+                    }
+                    _ => Value::Missing(Kind::Bool),
+                }
+            }
+            "path.is_unc" | "path.is_absolute" if first.kind() == Kind::Text => match first {
+                Value::Text(path) => Value::Bool(if name == "path.is_unc" {
+                    paths::unc_root(&path).is_some()
+                } else {
+                    paths::path_root(&path).is_some()
+                }),
+                _ => Value::Missing(Kind::Bool),
+            },
+            "path.name" | "path.stem" | "path.ext" | "path.parent" | "path.root" | "path.uri"
+            | "path.posix" | "trim"
+                if first.kind() == Kind::Text =>
+            {
+                match first {
+                    Value::Text(path) if active => match name {
+                        "path.name" => Value::Text(paths::file_name(&path).into()),
+                        "path.stem" => Value::Text(stem(&path).into()),
+                        "path.ext" => Value::Text(extension(&path).into()),
+                        "path.parent" => paths::path_directory(&path)
+                            .map_or(Value::Missing(Kind::Text), |s| Value::Text(s.into())),
+                        "path.root" => paths::path_root(&path)
+                            .map_or(Value::Missing(Kind::Text), |s| Value::Text(s.into())),
+                        "path.posix" => Value::Text(path.replace('\\', "/")),
+                        "path.uri" if paths::path_root(&path).is_some() => {
+                            Value::Text(paths::file_uri(&path))
+                        }
+                        "trim" => Value::Text(path.trim().into()),
+                        _ => Value::Missing(Kind::Text),
+                    },
+                    _ => Value::Missing(Kind::Text),
+                }
+            }
             "contains" | "starts_with" | "ends_with" => {
                 self.expect(Token::Comma, "expected ','")?;
                 let second = self.parse_or(depth)?;

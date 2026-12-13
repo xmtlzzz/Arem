@@ -1,6 +1,6 @@
 //! Index explicit roots off the UI thread. Each live menu keeps the same
 //! immutable directory snapshot, including while Explorer adds native rows.
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::os::windows::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
@@ -21,6 +21,37 @@ pub type Index = BTreeMap<String, Vec<String>>;
 const MAX_ROOTS: usize = 12;
 const MAX_CHILDREN: usize = 32;
 const MAX_ENTRIES: usize = 512;
+const MAX_DEPTH: usize = 3;
+const MAX_SCANS: usize = 64;
+const MAX_NAMES: usize = 384;
+
+// Breadth first so one deep root cannot crowd out other configured roots.
+fn snapshot(paths: BTreeSet<String>, scan: impl Fn(&str) -> Vec<String>) -> Index {
+    let mut queue: VecDeque<_> = paths.into_iter().take(MAX_ROOTS).map(|p| (p, 1)).collect();
+    let mut index = Index::new();
+    let mut remaining = MAX_NAMES;
+    while let Some((path, depth)) = queue.pop_front() {
+        if index.len() >= MAX_SCANS || remaining == 0 {
+            break;
+        }
+        if index.contains_key(&path) {
+            continue;
+        }
+        let mut names = scan(&path);
+        names.truncate(remaining.min(MAX_CHILDREN));
+        remaining -= names.len();
+        if depth < MAX_DEPTH {
+            queue.extend(names.iter().map(|n| {
+                (
+                    Path::new(&path).join(n).to_string_lossy().into_owned(),
+                    depth + 1,
+                )
+            }));
+        }
+        index.insert(path, names);
+    }
+    index
+}
 
 pub fn validate(action: &ItemAction) -> Result<(), &'static str> {
     if let ItemAction::BrowseFolder { path } = action
@@ -118,15 +149,9 @@ impl AppState {
             self.install_folders(Index::default(), cx);
             return;
         }
-        let work = cx.background_executor().spawn(async move {
-            paths
-                .into_iter()
-                .map(|path| {
-                    let names = scan(&path);
-                    (path, names)
-                })
-                .collect()
-        });
+        let work = cx
+            .background_executor()
+            .spawn(async move { snapshot(paths, scan) });
         self.folder_refresh = Some(cx.spawn(async move |this, cx| {
             let index = work.await;
             let _ = this.update(cx, |state, cx| {
@@ -148,9 +173,21 @@ impl AppState {
 }
 
 pub fn populate(entries: &mut [ResolvedEntry], settings: &Settings, custom: &mut BTreeSet<String>) {
+    expand(entries, settings, custom, 0);
+}
+
+fn expand(
+    entries: &mut [ResolvedEntry],
+    settings: &Settings,
+    custom: &mut BTreeSet<String>,
+    depth: usize,
+) {
+    if depth >= MAX_DEPTH {
+        return;
+    }
     for entry in entries {
         match entry {
-            ResolvedEntry::SubMenu(group) => populate(&mut group.children, settings, custom),
+            ResolvedEntry::SubMenu(group) => expand(&mut group.children, settings, custom, depth),
             ResolvedEntry::Action(row) => {
                 let ResolvedOrigin::Custom {
                     action: ItemAction::BrowseFolder { path },
@@ -160,6 +197,9 @@ pub fn populate(entries: &mut [ResolvedEntry], settings: &Settings, custom: &mut
                     continue;
                 };
                 let names = settings.folders.get(path);
+                if depth > 0 && names.is_none_or(Vec::is_empty) {
+                    continue;
+                }
                 let mut open = row.clone();
                 let zh = settings.core.behavior.locale == UiLocale::ZhCn;
                 open.title = if zh {
@@ -189,6 +229,7 @@ pub fn populate(entries: &mut [ResolvedEntry], settings: &Settings, custom: &mut
                             },
                         }));
                     }
+                    expand(&mut children[2..], settings, custom, depth + 1);
                 }
                 custom.insert(row.id.clone());
                 *entry = ResolvedEntry::SubMenu(ResolvedSubMenu {
@@ -212,6 +253,18 @@ mod tests {
     use crate::menu_view::MenuModel;
     use arem_core::{ExecutionOutcome, MenuContext, execute_custom_action};
     use std::fs;
+
+    #[test]
+    fn nested_snapshot_bounds_depth_and_total_work() {
+        let paths = BTreeSet::from([r"C:\Root".to_owned(), r"D:\Other".to_owned()]);
+        let index = snapshot(paths.clone(), |_| vec!["next".into()]);
+        assert_eq!(index.len(), 2 * MAX_DEPTH);
+        assert!(index.contains_key(r"C:\Root\next\next"));
+        let wide = snapshot(paths, |_| (0..100).map(|n| n.to_string()).collect());
+        assert_eq!(wide[r"D:\Other"].len(), MAX_CHILDREN);
+        assert_eq!(wide.values().map(Vec::len).sum::<usize>(), MAX_NAMES);
+        assert!(wide.len() <= MAX_SCANS);
+    }
 
     #[test]
     fn folder_paths_reject_relative_network_and_device_targets() {
@@ -250,11 +303,13 @@ mod tests {
         )
         .unwrap();
         settings.core.items[0].action = Some(ItemAction::BrowseFolder { path: root.clone() });
-        settings.folders = Arc::new(Index::from([(root.clone(), original)]));
+        fs::create_dir_all(dir.join("Alpha").join("middle").join("leaf")).unwrap();
+        settings.folders = Arc::new(snapshot(BTreeSet::from([root.clone()]), scan));
         let saved = settings.to_toml().unwrap();
         assert!(!saved.contains("Alpha"));
         let ctx = MenuContext::sample_file();
         let old = MenuModel::new(&settings, &ctx);
+        assert_eq!(old.menu.filter_flat("Projects Alpha middle leaf").len(), 1);
         let action = old.menu.filter_flat("Projects @env.PATH").pop().unwrap();
         assert_eq!(action.title, "@env.PATH");
         let ResolvedOrigin::Custom { action, .. } = action.origin else {
@@ -264,6 +319,8 @@ mod tests {
             execute_custom_action(&action, &ctx, None).unwrap(),
             ExecutionOutcome::FolderRequested(dir.join("@env.PATH").to_string_lossy().into_owned())
         );
+        fs::remove_dir(dir.join("Alpha").join("middle").join("leaf")).unwrap();
+        fs::remove_dir(dir.join("Alpha").join("middle")).unwrap();
         fs::remove_dir(dir.join("Alpha")).unwrap();
         settings.folders = Arc::new(Index::from([(root.clone(), scan(&root))]));
         assert!(
@@ -272,7 +329,7 @@ mod tests {
                 .filter_flat("Projects Alpha")
                 .is_empty()
         );
-        assert_eq!(old.menu.filter_flat("Projects Alpha").len(), 1);
+        assert_eq!(old.menu.filter_flat("Projects Alpha").len(), 3);
         fs::remove_file(dir.join("file.txt")).unwrap();
         for name in ["zulu", "@env.PATH"] {
             fs::remove_dir(dir.join(name)).unwrap();

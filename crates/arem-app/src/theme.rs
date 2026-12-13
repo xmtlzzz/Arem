@@ -3,7 +3,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Rgba, rgb, white};
 
-use crate::settings::Appearance;
+use crate::settings::{Appearance, IconVariant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ParsedTheme {
@@ -17,6 +17,7 @@ pub(crate) struct ParsedTheme {
     pub corner_radius: f32,
     pub item_height: f32,
     pub font_size: f32,
+    pub icon_size: f32,
     pub min_width: f32,
     pub max_width: f32,
     pub backdrop: BackdropStyle,
@@ -60,6 +61,7 @@ impl ParsedTheme {
             ),
             item_height: metric(appearance.item_height, 32.0, 26.0, 56.0),
             font_size: metric(theme.font_size, preset.font_size, 10.0, 24.0),
+            icon_size: appearance.icon_size.clamp(12, 20) as f32,
             min_width,
             max_width: metric(appearance.menu_max_width, 432.0, min_width, 700.0),
             backdrop: theme.backdrop,
@@ -91,6 +93,14 @@ impl ParsedTheme {
 
     pub fn is_dark(self) -> bool {
         self.surface.l < 0.55
+    }
+
+    pub fn dark_icons(self, variant: IconVariant) -> bool {
+        match variant {
+            IconVariant::Auto => self.is_dark(),
+            IconVariant::Dark => true,
+            IconVariant::Light => false,
+        }
     }
 
     pub fn dwm_border_rgb(self) -> u32 {

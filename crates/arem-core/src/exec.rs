@@ -580,6 +580,15 @@ mod tests {
         for command in [
             BuiltinCommand::ChangeExtension,
             BuiltinCommand::AddFilePrefix,
+            BuiltinCommand::AddFileSuffix,
+            BuiltinCommand::ReplaceFileText,
+            BuiltinCommand::NumberFiles,
+            BuiltinCommand::CopyToFolder,
+            BuiltinCommand::MoveToFolder,
+            BuiltinCommand::OpenShortcutLocation,
+            BuiltinCommand::FileSha256,
+            BuiltinCommand::SelectAll,
+            BuiltinCommand::SelectNone,
             BuiltinCommand::InvertSelection,
         ] {
             assert_eq!(

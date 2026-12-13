@@ -56,6 +56,22 @@ impl Render for DragEntry {
     }
 }
 
+fn unique_verb<'a>(
+    siblings: &'a [NativeMenuItem],
+    index: usize,
+    parent: Option<&NativeMenuItem>,
+) -> Option<&'a str> {
+    let verb = siblings.get(index)?.rule_verb(parent)?;
+    (!siblings.iter().enumerate().any(|(i, item)| {
+        i != index
+            && !item.is_separator
+            && item
+                .rule_verb(parent)
+                .is_some_and(|v| v.eq_ignore_ascii_case(verb))
+    }))
+    .then_some(verb)
+}
+
 fn rule_for(
     row: &Row<'_>,
     ctx: &MenuContext,
@@ -70,19 +86,21 @@ fn rule_for(
         return None;
     }
     let (last, parents) = row.path.split_last()?;
-    let siblings = parents
-        .iter()
-        .try_fold(ctx.native_items.as_slice(), |items, i| {
-            Some(items.get(*i)?.children.as_slice())
-        })?;
-    let verb = row.item.effective_verb().filter(|verb| {
-        !siblings.iter().enumerate().any(|(i, item)| {
-            i != *last
-                && item
-                    .effective_verb()
-                    .is_some_and(|v| v.eq_ignore_ascii_case(verb))
-        })
-    });
+    let mut siblings = ctx.native_items.as_slice();
+    let mut parent = None;
+    let mut parent_path = Vec::with_capacity(parents.len());
+    for &i in parents {
+        let ancestor = siblings.get(i)?;
+        // Parent selectors use only global verbs. Do not infer generic
+        // captions like "Folder" independently of the surrounding menu.
+        parent_path.push(match unique_verb(siblings, i, None) {
+            Some(verb) => format!("verb:{verb}"),
+            None => ancestor.display_title(),
+        });
+        parent = Some(ancestor);
+        siblings = &ancestor.children;
+    }
+    let verb = unique_verb(siblings, *last, parent);
     let title = row.item.display_title();
     Some(NativeItemRule {
         id: new_rule_id("inspect"),
@@ -90,10 +108,40 @@ fn rule_for(
         title: Some(title),
         verb: verb.map(str::to_owned),
         find: Vec::new(),
-        parent_path: Some(row.parents.clone()),
+        parent_path: Some(parent_path),
         condition: Default::default(),
         operation,
     })
+}
+
+fn rule_identity<'a>(row: &Row<'a>, ctx: &'a MenuContext) -> Option<&'a str> {
+    let (_, parents) = row.path.split_last()?;
+    let mut siblings = ctx.native_items.as_slice();
+    let mut parent = None;
+    for &i in parents {
+        let ancestor = siblings.get(i)?;
+        parent = Some(ancestor);
+        siblings = &ancestor.children;
+    }
+    row.item.rule_verb(parent)
+}
+
+fn match_hint(rule: Option<&NativeItemRule>, locale: UiLocale) -> &'static str {
+    let (zh, en) = match rule {
+        None => (
+            "标题或路径不明确，无法生成唯一规则。",
+            "Ambiguous title or path. No unique rule is available.",
+        ),
+        Some(rule) if rule.verb.is_some() => (
+            "本层命令键唯一。资源管理器中的命令键由标题推断，无法确认扩展来源。",
+            "Unique key at this level. Explorer keys are inferred from captions and cannot identify the publisher.",
+        ),
+        Some(_) => (
+            "仅按本层标题匹配。语言或文件名变化可能导致规则失效。",
+            "Title only at this level. A different language or file name may break the rule.",
+        ),
+    };
+    if locale == UiLocale::ZhCn { zh } else { en }
 }
 
 fn section(
@@ -331,7 +379,7 @@ impl StudioView {
         let mut any = false;
         for (index, row) in rows.iter().enumerate() {
             let title = row.item.display_title();
-            let verb = row.item.effective_verb().unwrap_or_default();
+            let verb = rule_identity(row, snapshot).unwrap_or_default();
             if !filter.is_empty()
                 && !title.to_lowercase().contains(&filter)
                 && !verb.to_lowercase().contains(&filter)
@@ -481,7 +529,8 @@ impl StudioView {
             .chain([title.clone()])
             .collect::<Vec<_>>()
             .join("  ›  ");
-        let verb = row.item.effective_verb().unwrap_or(t(Text::InspectTitle));
+        let verb = rule_identity(row, snapshot).unwrap_or(t(Text::InspectTitle));
+        let base_rule = rule_for(row, snapshot, NativeOperation::Hide);
         let identity = match arem_core::context::native_command(verb) {
             Some(command) => format!(
                 "{}  ›  {}  ·  {verb}",
@@ -498,7 +547,8 @@ impl StudioView {
                     .flex_col()
                     .gap(px(4.))
                     .child(note(row.item.raw_title.clone(), cx))
-                    .child(note(identity, cx)),
+                    .child(note(identity, cx))
+                    .child(note(match_hint(base_rule.as_ref(), locale), cx)),
             )
             .into_any_element(),
         ];
@@ -532,7 +582,7 @@ impl StudioView {
             }
             detail_rows.push(setting_block(line).into_any_element());
         }
-        if let Some(base) = rule_for(row, snapshot, NativeOperation::Hide) {
+        if let Some(base) = base_rule {
             let choices = [
                 (Text::Hide, NativeOperation::Hide),
                 (
@@ -610,6 +660,30 @@ impl StudioView {
 mod tests {
     use super::{inspection, matching_native_rules, move_rule, rule_for};
     use arem_core::{AremConfig, MenuContext, MenuEngine, NativeMenuItem, NativeOperation};
+    #[test]
+    fn scoped_rule_survives_localization_and_duplicate_keys_use_titles() {
+        let mut menu = MenuContext::sample_background();
+        let rule = rule_for(&inspection::rows(&menu)[1], &menu, NativeOperation::Hide).unwrap();
+        assert_eq!(rule.verb.as_deref(), Some("view.large"));
+        assert_eq!(rule.parent_path.as_ref().unwrap(), &["verb:eye"]);
+        let mut config = AremConfig::default();
+        config.native_rules.push(rule);
+        let zh = MenuContext::sample_background_for(arem_core::UiLocale::ZhCn);
+        assert_eq!(matching_native_rules(&config, &zh, &[0, 0]).len(), 1);
+        assert!(matching_native_rules(&config, &zh, &[0, 1]).is_empty());
+        let mut other = menu.native_items[0].clone();
+        other.title = "Other".into();
+        menu.native_items.push(other);
+        let rows = inspection::rows(&menu);
+        let rule = rule_for(&rows[1], &menu, NativeOperation::Hide).unwrap();
+        assert_eq!(rule.parent_path.unwrap(), ["View"]);
+        assert_eq!(
+            rule_for(&rows[0], &menu, NativeOperation::Hide)
+                .unwrap()
+                .verb,
+            None
+        );
+    }
     #[test]
     fn inspection_only_modifies_original_parent_and_can_reorder_siblings() {
         let leaf = |id, title: &str| NativeMenuItem {

@@ -73,7 +73,28 @@ pub fn native_command(verb: &str) -> Option<&'static NativeCommand> {
     let verb = verb_name(verb);
     NATIVE_COMMANDS
         .iter()
+        .chain(CHILD_COMMANDS.iter().map(|(_, command)| command))
         .find(|cmd| cmd.verb.eq_ignore_ascii_case(verb))
+}
+
+/// Some labels ("Name", "Folder") are too generic outside their own submenu.
+/// They may select display rules, but are never guessed for quick-action dispatch.
+pub fn native_child_command(parent: &str, title: &str) -> Option<&'static NativeCommand> {
+    static INDEX: LazyLock<HashMap<String, HashMap<String, &NativeCommand>>> =
+        LazyLock::new(|| {
+            let mut index = HashMap::new();
+            for (parent, command) in CHILD_COMMANDS {
+                let labels = index.entry(parent.to_string()).or_insert_with(HashMap::new);
+                for label in command.labels() {
+                    labels.insert(native_title_key(label), command);
+                }
+            }
+            index
+        });
+    INDEX
+        .get(&parent.to_ascii_lowercase())?
+        .get(&native_title_key(title))
+        .copied()
 }
 
 /// Match a decoded display label exactly. Never infer from shortcuts, numeric
@@ -162,6 +183,12 @@ pub static NATIVE_COMMANDS: &[NativeCommand] = &[
     command(File, "print", "printer", "Print", "打印", &["列印", "印刷", "Drucken", "Imprimer"]),
     command(File, "undo", "undo", "Undo", "撤销", &["復原"]),
     command(File, "redo", "redo", "Redo", "重做", &["やり直し"]),
+    command(File, "copytofolder", "copy", "Copy to folder", "复制到文件夹", &["複製到資料夾"]),
+    command(File, "movetofolder", "folder", "Move to folder", "移动到文件夹", &["移動到資料夾"]),
+    command(File, "deletepermanently", "trash", "Delete permanently", "永久删除", &["永久刪除"]),
+    command(File, "scanwithdefender", "shield", "Scan with Microsoft Defender", "使用 Microsoft Defender 扫描", &[
+        "Scan with Windows Defender", "使用 Windows Defender 扫描", "使用 Microsoft Defender 掃描",
+    ]),
 
     command(Open, "open", "folder-open", "Open", "打开", &[
         "開く", "열기", "öffnen", "ouvrir", "abrir", "apri", "открыть", "打開", "開啟",
@@ -197,6 +224,9 @@ pub static NATIVE_COMMANDS: &[NativeCommand] = &[
     command(Open, "install", "download", "Install", "安装", &["安裝", "インストール"]),
     command(Open, "installallusers", "users", "Install for all users", "为所有用户安装", &["為所有使用者安裝"]),
     command(Open, "uninstall", "trash", "Uninstall", "卸载", &["解除安裝", "アンインストール"]),
+    command(Open, "openasportable", "folder-open", "Open as portable device", "作为便携设备打开", &["以可攜式裝置開啟"]),
+    command(Open, "openwithpowershell", "terminal", "Run with PowerShell", "使用 PowerShell 运行", &["用 PowerShell 运行", "使用 PowerShell 執行"]),
+    command(Open, "runwithgraphics", "desktop", "Run with graphics processor", "用图形处理器运行", &["使用图形处理器运行"]),
 
     command(Organize, "pintohome", "star", "Pin to Quick access", "固定到快速访问", &[
         "固定到“快速访问”", "釘選到快速存取", "釘選到「快速存取」", "クイック アクセスにピン留めする",
@@ -244,6 +274,9 @@ pub static NATIVE_COMMANDS: &[NativeCommand] = &[
     ]),
     command(Sharing, "freeupspace", "cloud", "Free up space", "释放空间", &["釋放空間"]),
     command(Sharing, "viewonline", "globe", "View online", "在线查看", &["線上檢視"]),
+    command(Sharing, "versionhistory", "refresh", "Version history", "版本历史记录", &["版本历史", "版本歷程記錄"]),
+    command(Sharing, "manageaccess", "users", "Manage access", "管理访问权限", &["管理存取權"]),
+    command(Sharing, "copylink", "link", "Copy link", "复制链接", &["複製連結"]),
 
     command(Media, "casttodevice", "desktop", "Cast to Device", "播放到设备", &[]),
     command(Media, "setasdesktopbackground", "desktop", "Set as desktop background", "设置为桌面背景", &[
@@ -253,6 +286,10 @@ pub static NATIVE_COMMANDS: &[NativeCommand] = &[
     command(Media, "rotateright", "rotate-cw", "Rotate right", "向右旋转", &["向右旋轉", "右に回転"]),
     command(Media, "play", "play", "Play", "播放", &["再生"]),
     command(Media, "preview", "eye", "Preview", "预览", &["預覽", "プレビュー"]),
+    command(Media, "slideshow", "eye", "Slide show", "幻灯片放映", &["Slideshow", "投影片放映"]),
+    command(Media, "editwithpaint", "palette", "Edit with Paint", "使用画图编辑", &["用画图编辑", "在画图中编辑", "Edit in Paint"]),
+    command(Media, "playwithwmp", "desktop", "Play with Windows Media Player", "使用 Windows Media Player 播放", &["用 Windows Media Player 播放"]),
+    command(Media, "addtowmp", "plus", "Add to Windows Media Player list", "添加到 Windows Media Player 列表", &[]),
 
     command(Background, "refresh", "refresh", "Refresh", "刷新", &[
         "重新整理", "最新の情報に更新", "새로 고침", "Aktualisieren", "Actualiser", "Actualizar", "Atualizar", "Aggiorna", "Обновить",
@@ -293,6 +330,9 @@ pub static NATIVE_COMMANDS: &[NativeCommand] = &[
     command(Drive, "burnimage", "drive", "Burn disc image", "刻录光盘映像", &["燒錄光碟映像"]),
     command(Drive, "turnonbitlocker", "shield", "Turn on BitLocker", "启用 BitLocker", &["開啟 BitLocker"]),
     command(Drive, "managebitlocker", "shield", "Manage BitLocker", "管理 BitLocker", &[]),
+    command(Drive, "unlockdrive", "shield", "Unlock Drive", "解锁驱动器", &["解除磁碟機鎖定"]),
+    command(Drive, "changebitlockerpassword", "shield", "Change BitLocker password", "更改 BitLocker 密码", &["變更 BitLocker 密碼"]),
+    command(Drive, "openautoplay", "drive", "Open AutoPlay", "打开自动播放", &["打开“自动播放”", "開啟自動播放"]),
 
     command(Virtual, "manage", "settings", "Manage", "管理", &["Verwalten", "Gérer", "Administrar"]),
     command(Virtual, "addnetworklocation", "network", "Add a network location", "添加一个网络位置", &[
@@ -304,6 +344,38 @@ pub static NATIVE_COMMANDS: &[NativeCommand] = &[
     command(Virtual, "undelete", "undo", "Restore", "还原", &["還原", "Wiederherstellen", "Restaurer"]),
     command(Virtual, "restoreall", "undo", "Restore all items", "还原所有项目", &["還原所有項目", "すべての項目を元に戻す"]),
     command(Virtual, "restoreselected", "undo", "Restore the selected items", "还原选定的项目", &["還原選取的項目"]),
+    command(Virtual, "recyclebinproperties", "info", "Recycle Bin properties", "回收站属性", &["資源回收筒內容"]),
+    command(Virtual, "systemproperties", "info", "System properties", "系统属性", &["系統內容"]),
+    command(Virtual, "opencontrolpanel", "settings", "Open Control Panel", "打开控制面板", &["开启控制面板", "開啟控制台"]),
+    command(Virtual, "opensettings", "settings", "Open Settings", "打开设置", &["打开“设置”", "開啟設定"]),
+    command(Virtual, "showondesktop", "desktop", "Show on desktop", "在桌面上显示", &["顯示於桌面"]),
+    command(Virtual, "restoredefaultlibraries", "refresh", "Restore default libraries", "还原默认库", &["還原預設媒體櫃"]),
+    command(Virtual, "emptyrecent", "trash", "Clear recent items list", "清除最近使用的项目列表", &["清除最近使用的項目清單"]),
+];
+
+#[rustfmt::skip]
+static CHILD_COMMANDS: &[(&str, NativeCommand)] = &[
+    ("new", command(File, "new.folder", "folder-plus", "Folder", "文件夹", &["資料夾", "フォルダー"])),
+    ("new", command(File, "new.shortcut", "link", "Shortcut", "快捷方式", &["捷徑", "ショートカット"])),
+    ("new", command(File, "new.text", "edit", "Text Document", "文本文档", &["文字文件", "テキスト ドキュメント"])),
+    ("new", command(File, "new.zip", "archive", "Compressed (zipped) Folder", "压缩(zipped)文件夹", &["压缩(zipped) 文件夹", "壓縮的 (zipped) 資料夾"])),
+    ("sendto", command(File, "sendto.zip", "archive", "Compressed (zipped) Folder", "压缩(zipped)文件夹", &["压缩(zipped) 文件夹", "壓縮的 (zipped) 資料夾"])),
+    ("sendto", command(File, "sendto.desktop", "desktop", "Desktop (create shortcut)", "桌面快捷方式", &["桌面 (建立捷徑)"])),
+    ("sendto", command(File, "sendto.mail", "link", "Mail recipient", "邮件接收者", &["郵件收件者"])),
+    ("eye", command(Background, "view.extra_large", "eye", "Extra large icons", "超大图标", &["特大圖示"])),
+    ("eye", command(Background, "view.large", "eye", "Large icons", "大图标", &["大圖示"])),
+    ("eye", command(Background, "view.medium", "eye", "Medium icons", "中等图标", &["中圖示"])),
+    ("eye", command(Background, "view.small", "eye", "Small icons", "小图标", &["小圖示"])),
+    ("eye", command(Background, "view.details", "eye", "Details", "详细信息", &["詳細資料"])),
+    ("eye", command(Background, "view.list", "eye", "List", "列表", &["清單"])),
+    ("eye", command(Background, "view.tiles", "eye", "Tiles", "平铺", &["並排"])),
+    ("eye", command(Background, "view.content", "eye", "Content", "内容", &[])),
+    ("sortby", command(Background, "sort.name", "sort", "Name", "名称", &["名稱"])),
+    ("sortby", command(Background, "sort.modified", "sort", "Date modified", "修改日期", &[])),
+    ("sortby", command(Background, "sort.type", "sort", "Type", "类型", &["類型"])),
+    ("sortby", command(Background, "sort.size", "sort", "Size", "大小", &[])),
+    ("sortby", command(Background, "sort.asc", "sort", "Ascending", "递增", &["升序", "遞增"])),
+    ("sortby", command(Background, "sort.desc", "sort", "Descending", "递减", &["降序", "遞減"])),
 ];
 
 #[cfg(test)]
@@ -311,6 +383,19 @@ mod tests {
     use super::*;
     use crate::context::{NativeMenuItem, infer_verb, native_display_title};
     use std::collections::HashSet;
+
+    #[test]
+    fn scoped_commands_round_trip_only_below_their_parent() {
+        for (parent, command) in CHILD_COMMANDS {
+            assert!(native_command(parent).is_some());
+            assert_eq!(native_command(command.verb), Some(command));
+            for label in command.labels() {
+                assert_eq!(native_child_command(parent, label), Some(command));
+                assert_eq!(native_child_command("vendor", label), None);
+                assert_eq!(infer_verb(label), None);
+            }
+        }
+    }
 
     #[test]
     fn every_verb_and_localized_caption_round_trips_without_collisions() {

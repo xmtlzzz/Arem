@@ -286,7 +286,7 @@ dependencies = [
 
 [[package]]
 name = "arem-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arem-core",
  "arem-win",
@@ -303,9 +303,10 @@ dependencies = [
 
 [[package]]
 name = "arem-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs 6.0.0",
+ "regex",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -315,7 +316,7 @@ dependencies = [
 
 [[package]]
 name = "arem-hook"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arem-core",
  "arem-win",
@@ -326,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "arem-win"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "arem-core",
  "serde",

@@ -7,6 +7,7 @@ mod folders;
 mod i18n;
 mod icon_cache;
 mod inspection;
+mod lifecycle;
 mod menu_layout;
 mod menu_view;
 mod notepad;
@@ -92,6 +93,8 @@ impl MenuPolicy {
 }
 
 struct AppState {
+    actions: Arc<()>,
+    notify_resident: bool,
     folder_refresh: Option<Task<()>>,
     folder_due: Option<Instant>,
     config_load_failed: bool,
@@ -119,6 +122,8 @@ impl AppState {
     fn new(settings: Settings) -> Self {
         let policy = Arc::new(Mutex::new(MenuPolicy::new(&settings)));
         Self {
+            actions: Arc::new(()),
+            notify_resident: false,
             folder_refresh: None,
             folder_due: None,
             config_load_failed: false,
@@ -249,6 +254,9 @@ impl AppState {
                 self.runtime_enabled = self.applied.core.enabled;
                 self.refresh_folders(false, cx);
                 self.publish_policy();
+                if self.notify_resident {
+                    lifecycle::notify_resident(cx);
+                }
                 if let Some(error) = warning {
                     self.set_status(Text::BackupFailed, error, true, cx);
                 } else {
@@ -481,7 +489,7 @@ fn handle_ipc(
                 diagnostics::record_bypass(reason);
             } else if prepare {
                 // Let the main thread start GPUI while Explorer collects menu
-                // rows. Never wait for the GPU or create a window on a probe.
+                // rows. The pipe thread never waits for the GPU.
                 bridge.graphics.call_once(|| {
                     bridge.send(UiEvent::PrepareGraphics);
                 });
@@ -564,7 +572,7 @@ fn wait_for_ui(
 
 fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool {
     match event {
-        UiEvent::PrepareGraphics => {}
+        UiEvent::PrepareGraphics => popup::prepare(state, cx),
         UiEvent::OpenStudio | UiEvent::Tray(TrayEvent::OpenStudio) => open_studio(state, false, cx),
         UiEvent::Reload(sender) => {
             reload_config(state, cx);
@@ -748,11 +756,15 @@ fn dispatch_action(
         ItemAction::Builtin {
             command: BuiltinCommand::ReloadConfig,
         } => Task::ready(state.update(cx, AppState::reload)),
-        action => cx.background_executor().spawn(async move {
-            arem_win::execute_action_windows(&action, &context)
-                .map(|_| ())
-                .map_err(|err| err.to_string())
-        }),
+        action => {
+            let guard = state.read(cx).actions.clone();
+            cx.background_executor().spawn(async move {
+                let _running = guard;
+                arem_win::execute_action_windows(&action, &context)
+                    .map(|_| ())
+                    .map_err(|err| err.to_string())
+            })
+        }
     }
 }
 
@@ -826,11 +838,16 @@ fn main() {
         }
     }
     let mut daemon = false;
+    let mut editor = false;
     let mut preview = false;
     let mut standalone_studio = false;
     for arg in std::env::args_os().skip(1) {
-        if arg == "--daemon" {
+        if arg == "--daemon" || arg == "--runtime" {
             daemon = true;
+        }
+        if arg == "--edit" {
+            standalone_studio = true;
+            editor = true;
         }
         if arg == "--preview-popup" {
             preview = true;
@@ -838,6 +855,9 @@ fn main() {
         if arg == "--standalone-studio" {
             standalone_studio = true;
         }
+    }
+    if daemon && !lifecycle::wait_for_previous() {
+        return;
     }
     // Reserve the service name before GPUI startup. A busy resident instance
     // can miss a short probe without authorizing a second tray or editor.
@@ -883,11 +903,12 @@ fn main() {
         .with(tracing_subscriber::fmt::layer().with_target(false))
         .try_init();
 
-    let (settings, load_error) = match Settings::load() {
+    let (settings, mut load_error) = match Settings::load() {
         Ok(settings) => (settings, None),
         Err(err) => (Settings::default(), Some(err)),
     };
     let mut service = AppState::new(settings);
+    service.notify_resident = editor;
     let services = listener.map(|listener| start_services(&mut service, listener));
     // The tray, taskbar and pipe own their message loops. A tray-only launch
     // can answer probes and bypass requests without a GPU or a GPUI executor.
@@ -897,10 +918,11 @@ fn main() {
         && let Some((events, failures)) = &services
         && failures.is_empty()
     {
-        match events.recv() {
-            Ok(UiEvent::Tray(TrayEvent::Exit)) | Err(_) => return,
-            Ok(event) => Some(event),
-        }
+        let Some(event) = lifecycle::wait_for_graphics(&mut service, events, &mut load_error)
+        else {
+            return;
+        };
+        Some(event)
     } else {
         None
     };
@@ -923,6 +945,9 @@ fn main() {
                 AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
             }
             if let Some((events, failures)) = services {
+                if !preview && failures.is_empty() {
+                    lifecycle::watch_idle(&state, cx);
+                }
                 start_dispatch(&state, events, failures, cx);
             }
             state.update(cx, |state, cx| state.refresh_folders(false, cx));

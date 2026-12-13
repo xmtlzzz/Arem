@@ -27,6 +27,10 @@ pub(crate) struct Settings {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Appearance {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub icon_pack: String,
+    pub icon_variant: IconVariant,
+    pub icon_size: u8,
     pub opacity: Option<f32>,
     pub corner_radius: Option<f32>,
     pub item_height: f32,
@@ -34,9 +38,21 @@ pub(crate) struct Appearance {
     pub shadow: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum IconVariant {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
 impl Default for Appearance {
     fn default() -> Self {
         Self {
+            icon_pack: String::new(),
+            icon_variant: IconVariant::Auto,
+            icon_size: 16,
             opacity: None,
             corner_radius: None,
             item_height: 32.0,
@@ -245,6 +261,9 @@ mod tests {
         settings.appearance.opacity = Some(0.81);
         settings.appearance.corner_radius = Some(0.0);
         settings.appearance.menu_max_width = 510.0;
+        settings.appearance.icon_pack = "Ocean".into();
+        settings.appearance.icon_variant = IconVariant::Light;
+        settings.appearance.icon_size = 18;
         settings
             .subtitles
             .insert("terminal-here".into(), "@sel.dir".into());

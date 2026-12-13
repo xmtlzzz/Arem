@@ -30,7 +30,7 @@ const SHELLS: [(ShellKind, &str); 3] = [
     (ShellKind::Cmd, "CMD"),
     (ShellKind::WindowsTerminal, "Windows Terminal"),
 ];
-const BUILTINS: [BuiltinCommand; 18] = [
+const BUILTINS: [BuiltinCommand; 27] = [
     BuiltinCommand::ToggleDesktop,
     BuiltinCommand::MinimizeAll,
     BuiltinCommand::UndoMinimizeAll,
@@ -44,6 +44,15 @@ const BUILTINS: [BuiltinCommand; 18] = [
     BuiltinCommand::CopyFileNames,
     BuiltinCommand::ChangeExtension,
     BuiltinCommand::AddFilePrefix,
+    BuiltinCommand::AddFileSuffix,
+    BuiltinCommand::ReplaceFileText,
+    BuiltinCommand::NumberFiles,
+    BuiltinCommand::CopyToFolder,
+    BuiltinCommand::MoveToFolder,
+    BuiltinCommand::OpenShortcutLocation,
+    BuiltinCommand::FileSha256,
+    BuiltinCommand::SelectAll,
+    BuiltinCommand::SelectNone,
     BuiltinCommand::InvertSelection,
     BuiltinCommand::OpenConfigDir,
     BuiltinCommand::ToggleHiddenFiles,
@@ -170,6 +179,7 @@ impl ActionKind {
 enum QuickTemplate {
     FolderMenu,
     FileTools,
+    InstalledTools,
     CopyTools,
     Places,
     Create,
@@ -184,8 +194,9 @@ enum QuickTemplate {
 }
 
 impl QuickTemplate {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 14] = [
         Self::OpenWith,
+        Self::InstalledTools,
         Self::Terminal,
         Self::Script,
         Self::CopyPath,
@@ -210,6 +221,7 @@ impl QuickTemplate {
             Self::Search => (Text::WebSearch, IconName::Search),
             Self::Create => (Text::QuickCreate, IconName::Plus),
             Self::FileTools => (Text::FileTools, IconName::Folder),
+            Self::InstalledTools => (Text::InstalledTools, IconName::Search),
             Self::CopyTools => (Text::CopyTools, IconName::Copy),
             Self::Places => (Text::Places, IconName::FolderOpen),
             Self::FolderMenu => (Text::FolderMenu, IconName::Folder),
@@ -225,6 +237,7 @@ impl QuickTemplate {
         let (icon, targets, action) = match self {
             Self::Create => return create::preset(locale),
             Self::FileTools => return file_tools::preset(locale),
+            Self::InstalledTools => return file_tools::installed(locale),
             Self::CopyTools => return locations::copy_tools(locale),
             Self::Places => return locations::places(locale),
             Self::FolderMenu => ("folder", vec![Any], ActionKind::BrowseFolder.empty()),
@@ -519,6 +532,18 @@ impl StudioView {
                                             return;
                                         }
                                         let rule = template.rule(studio.locale(cx));
+                                        if template == QuickTemplate::InstalledTools
+                                            && rule.children.is_empty()
+                                        {
+                                            AppState::report(
+                                                &studio.state,
+                                                Text::InstalledTools,
+                                                Text::NoTools.get(studio.locale(cx)).to_owned(),
+                                                false,
+                                                cx,
+                                            );
+                                            return;
+                                        }
                                         if studio.insert_item(&studio.item_level.clone(), rule, cx)
                                         {
                                             match template {

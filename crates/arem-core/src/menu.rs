@@ -12,8 +12,8 @@ use crate::config::{
     QuickActionTarget, RuleKind, SeparatorPosition,
 };
 use crate::context::{
-    MenuContext, MenuIconData, NativeMenuItem, infer_verb, native_display_title, native_title_key,
-    verb_name,
+    MenuContext, MenuIconData, NativeMenuItem, infer_rule_verb, infer_verb, native_display_title,
+    native_title_key, verb_name,
 };
 use crate::eval::Evaluation;
 
@@ -419,7 +419,7 @@ pub fn matching_native_rules<'a>(
         let title = item.display_title();
         let mut matched = Vec::new();
         for (active, supplied) in level_rules(items, &rules, &parents) {
-            if native_matches(active, item, &title, supplied) {
+            if native_matches(active, item, &title, supplied, parents.last().copied()) {
                 matched.push(active.rule);
                 if active.rule.operation == NativeOperation::Hide {
                     break;
@@ -577,10 +577,19 @@ fn resolve_native<'a>(
         let mut placement = NativePlacement::Section(MenuPosition::Middle);
         let mut keep = item.checked;
         let mut separator = None;
-        for (order, (active, _)) in level_rules
-            .iter()
-            .enumerate()
-            .filter(|(_, (active, supplied))| native_matches(active, item, &base_title, *supplied))
+        for (order, (active, _)) in
+            level_rules
+                .iter()
+                .enumerate()
+                .filter(|(_, (active, supplied))| {
+                    native_matches(
+                        active,
+                        item,
+                        &base_title,
+                        *supplied,
+                        parents.last().copied(),
+                    )
+                })
         {
             let rule = active.rule;
             match &rule.operation {
@@ -764,6 +773,7 @@ fn native_matches(
     item: &NativeMenuItem,
     base_title: &str,
     supplied: bool,
+    parent: Option<&NativeMenuItem>,
 ) -> bool {
     let rule = active.rule;
     let wanted = rule
@@ -786,7 +796,9 @@ fn native_matches(
         if supplied {
             return false;
         }
-        if infer_verb(base_title).is_some_and(|actual| wanted.eq_ignore_ascii_case(actual)) {
+        if infer_rule_verb(parent, base_title)
+            .is_some_and(|actual| wanted.eq_ignore_ascii_case(actual))
+        {
             return true;
         }
     }
@@ -1095,6 +1107,31 @@ mod tests {
         assert_eq!(results[1].path_label(), "Other › Edit… › Copy");
         assert!(results[1].enabled);
         assert_eq!(results[2].path_label(), "Edit… › Copy");
+    }
+
+    #[test]
+    fn scoped_identity_does_not_escape_its_original_submenu() {
+        let mut config = AremConfig::default();
+        config
+            .native_rules
+            .push(native_rule("sendto.zip", NativeOperation::Hide));
+        for locale in [crate::UiLocale::EnUs, crate::UiLocale::ZhCn] {
+            let mut ctx = MenuContext::sample_file_for(locale);
+            let zip = ctx.native_items[5].children[0].clone();
+            ctx.native_items[1].children.push(zip.clone());
+            ctx.native_items.push(zip.clone());
+            assert_eq!(matching_native_rules(&config, &ctx, &[5, 0]).len(), 1);
+            assert!(matching_native_rules(&config, &ctx, &[1, 4]).is_empty());
+            assert!(matching_native_rules(&config, &ctx, &[ctx.native_items.len() - 1]).is_empty());
+            assert_eq!(
+                MenuEngine::resolve(&config, &ctx, None)
+                    .filter_flat(&zip.title)
+                    .len(),
+                2
+            );
+            ctx.native_items[5].children[0].verb = Some("vendor.zip".into());
+            assert!(matching_native_rules(&config, &ctx, &[5, 0]).is_empty());
+        }
     }
 
     #[test]

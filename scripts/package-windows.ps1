@@ -4,6 +4,7 @@ param([switch] $Offline)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 Push-Location -LiteralPath $root
+$previousFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
     $options = @('--locked')
     if ($Offline) { $options += '--offline' }
@@ -16,6 +17,16 @@ try {
     if (($metadata.packages | Where-Object name -eq 'arem-hook').version -ne $version) {
         throw 'The app and hook must use the same version'
     }
+    # Keep developer paths out of panic locations embedded by rustc.
+    if ($env:RUSTFLAGS -and !$previousFlags) {
+        throw 'Use CARGO_ENCODED_RUSTFLAGS instead of RUSTFLAGS when packaging'
+    }
+    $flags = @()
+    if ($previousFlags) { $flags += $previousFlags }
+    $flags += "--remap-path-prefix=$env:USERPROFILE=/home/builder"
+    $flags += "--remap-path-prefix=$root=/src/arem"
+    $flags += "--remap-path-prefix=$($metadata.target_directory)=/build"
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags -join [char]31
     cargo build --workspace --profile dist @options
     if ($LASTEXITCODE) { throw 'Distribution build failed' }
 
@@ -36,6 +47,9 @@ try {
         if (!(Test-Path -LiteralPath $source -PathType Leaf)) { throw "Missing $file" }
         if ($file -match '\.(exe|dll)$') {
             $bytes = [IO.File]::ReadAllBytes($source)
+            if ([Text.Encoding]::UTF8.GetString($bytes).IndexOf($env:USERPROFILE, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "Unmapped user profile in $file"
+            }
             $header = [BitConverter]::ToInt32($bytes, 60)
             if ([BitConverter]::ToUInt32($bytes, $header) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes, ($header+4)) -ne 0x8664) {
                 throw "Expected an x64 PE file for $file"
@@ -89,5 +103,6 @@ try {
     [IO.Directory]::Delete($verify)
     [IO.Directory]::Delete($staging)
 } finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $previousFlags
     Pop-Location
 }

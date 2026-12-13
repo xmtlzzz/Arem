@@ -8,6 +8,9 @@ use gpui_kit::{
     px,
 };
 
+mod pack;
+pub(crate) use pack::IconPack;
+
 type PixelKey = (u32, u32, u64);
 
 #[derive(Default)]
@@ -91,7 +94,7 @@ pub(crate) fn executable_icon(
         .flatten()
 }
 
-pub(crate) fn menu_icon(image: Arc<Image>) -> Img {
+pub(crate) fn menu_icon(image: impl Into<gpui_kit::ImageSource>) -> Img {
     img(image)
         .size(px(16.))
         .object_fit(ObjectFit::Contain)

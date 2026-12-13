@@ -94,7 +94,11 @@ fn late_conflict_preserves_newcomer_and_rolls_back_prior_changes() {
 
 #[test]
 fn no_desktop_or_foreground_fallback() {
+    let invert_selection =
+        |ctx: &MenuContext| selection::select(ctx, BuiltinCommand::InvertSelection);
     let mut ctx = MenuContext::sample_background();
+    assert!(selection::select(&ctx, BuiltinCommand::SelectNone).is_err());
+    assert!(selection::select(&ctx, BuiltinCommand::SelectAll).is_err());
     assert!(invert_selection(&ctx).is_err());
     assert!(rename(&ctx, Edit::Extension).is_err());
     ctx.capture = Some(Box::default());
@@ -102,4 +106,96 @@ fn no_desktop_or_foreground_fallback() {
     ctx.source_process = "other.exe".into();
     ctx.capture.as_mut().unwrap().explorer_view = 1;
     assert!(invert_selection(&ctx).is_err());
+}
+
+#[test]
+fn suffix_replace_and_number_preserve_last_extension_and_order() {
+    let dir = Scratch::new();
+    let files = [dir.create("图-图.tar.gz"), dir.create("无扩展名")];
+    let batch = plan(&files, Edit::Suffix, "-新").unwrap();
+    assert_eq!(batch[0].to, dir.0.join("图-图.tar-新.gz"));
+    assert_eq!(batch[1].to, dir.0.join("无扩展名-新"));
+    drop(batch);
+    let batch = plan(&files, Edit::Replace, "图|A").unwrap();
+    assert_eq!(batch.len(), 1);
+    assert_eq!(batch[0].to, dir.0.join("A-A.tar.gz"));
+    drop(batch);
+    assert!(plan(&files, Edit::Replace, "gz|pdf").unwrap().is_empty());
+    for (edit, bad) in [
+        (Edit::Number, "1234567890"),
+        (Edit::Number, "-1"),
+        (Edit::Replace, "|abc"),
+        (Edit::Replace, "x|y|z"),
+        (Edit::Replace, "x|..\\"),
+        (Edit::Suffix, "|"),
+    ] {
+        assert!(plan(&files, edit, bad).is_err());
+    }
+    let collisions = [dir.create("a.txt"), dir.create("aa.txt")];
+    assert!(plan(&collisions, Edit::Replace, "aa|a").is_err());
+    apply(&plan(&files, Edit::Number, "009").unwrap()).unwrap();
+    assert_eq!(dir.read("009-图-图.tar.gz"), "图-图.tar.gz");
+    assert_eq!(dir.read("010-无扩展名"), "无扩展名");
+}
+
+#[test]
+fn sha256_streams_multiple_blocks_and_handles_empty_files() {
+    let dir = Scratch::new();
+    let path = dir.create("abc");
+    assert_eq!(
+        hash::sha256(&path).unwrap(),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    fs::write(&path, b"").unwrap();
+    assert_eq!(
+        hash::sha256(&path).unwrap(),
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    );
+    fs::write(&path, vec![b'a'; 1_000_000]).unwrap();
+    assert_eq!(
+        hash::sha256(&path).unwrap(),
+        "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+    );
+}
+
+#[test]
+fn native_transfer_copies_then_moves_in_scratch_directories() {
+    use windows::Win32::UI::Shell::FOF_NO_UI;
+    let _sta = crate::dialog::StaApartment::initialize().unwrap();
+    let source = Scratch::new();
+    let dest = Scratch::new();
+    let moved = Scratch::new();
+    let files = [source.create("一.txt"), source.create("two 2.txt")];
+    shell::transfer(&files, dest.0.to_str().unwrap(), false, FOF_NO_UI).unwrap();
+    assert_eq!(source.read("一.txt"), "一.txt");
+    assert_eq!(dest.read("two 2.txt"), "two 2.txt");
+    shell::transfer(&files, moved.0.to_str().unwrap(), true, FOF_NO_UI).unwrap();
+    assert_eq!(moved.read("一.txt"), "一.txt");
+    assert_eq!(moved.read("two 2.txt"), "two 2.txt");
+    assert!(!Path::new(&files[0]).exists());
+}
+
+#[test]
+fn reads_shortcut_without_running_target() {
+    use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, IPersistFile};
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use windows_core::{Interface, PCWSTR};
+    let _sta = crate::dialog::StaApartment::initialize().unwrap();
+    let dir = Scratch::new();
+    let target = dir.create("测试 文件.txt");
+    let path = dir.0.join("target.lnk");
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).unwrap();
+        link.SetPath(PCWSTR(wide(&target).unwrap().as_ptr()))
+            .unwrap();
+        link.cast::<IPersistFile>()
+            .unwrap()
+            .Save(PCWSTR(wide(&path).unwrap().as_ptr()), true)
+            .unwrap();
+    }
+    assert_eq!(
+        shell::shortcut_target(&[path.to_str().unwrap().to_owned()]).unwrap(),
+        target
+    );
+    assert!(shell::shortcut_target(&[target]).is_err());
 }

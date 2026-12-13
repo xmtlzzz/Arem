@@ -19,7 +19,7 @@ impl Evaluation<'_> {
             }
             "sel.exists" | "sel.readonly" | "sel.hidden" | "sel.system" | "sel.archive"
             | "sel.reparse" => Kind::Bool,
-            _ => return None,
+            _ => return self.host_property(name),
         };
         if !active {
             return Some(Value::Missing(kind));

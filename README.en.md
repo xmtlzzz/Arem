@@ -11,7 +11,9 @@
 
 Arem lets you arrange File Explorer commands around your workflow. Put “Open in Terminal” at the top, move rarely used commands into a submenu, or show a tool only for certain file types. Edit rules in **Arem Studio**, try them in the live preview, and save to apply.
 
-Arem targets **Windows 11 x64** and is under active development. You can try the preview before enabling Explorer integration.
+Arem targets **Windows 11 x64**. [Download the portable release](https://github.com/xmtlzzz/Arem/releases/latest) or read the [installation and update guide](docs/PORTABLE.md). You can try the preview before enabling Explorer integration.
+
+Version 0.2 adds [local icon packs](docs/icon-packs.md), [native command identification](docs/native-identities.md), [expression functions](docs/expressions.md) and [file tools](docs/file-tools.md). Run `arem-app.exe --runtime` for the tray service and `arem-app.exe --edit` for a separate editor that requests a reload on save. Use the regular Studio window for live inspection.
 
 ## Quick Create
 
@@ -23,7 +25,7 @@ Add these optional presets in **Custom Menu → Quick Templates** and save. Exis
 
 - **Copy tools** offers paths, unique containing folders, file URIs and Markdown links for selections. On a folder background it offers the current folder and its parent.
 - **Go to** adds nine shell locations and four Windows Settings shortcuts. Each entry can be edited or removed.
-- **Folder menu** indexes one level of a folder on a fixed local drive in the background. Each menu shows up to 32 child folders and an action to open the root. Use **Refresh folder preview** to request an update.
+- **Folder menu** indexes up to three levels on a fixed local drive in the background. Each menu shows up to 32 child folders and an action to open the current folder. Use **Refresh folder preview** to request an update.
 
 See the [comparison and test results](docs/phase-11-13-review.md), [core benchmarks](docs/bench.md) and [portable update and rollback guide](docs/PORTABLE.md).
 

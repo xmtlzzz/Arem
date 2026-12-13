@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use arem_core::MenuContext;
+use arem_core::{BuiltinCommand, MenuContext};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -19,7 +19,19 @@ fn class(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..n.max(0) as usize])
 }
 
-pub(crate) fn invert_selection(ctx: &MenuContext) -> Result<(), WinError> {
+pub(super) fn select(ctx: &MenuContext, command: BuiltinCommand) -> Result<(), WinError> {
+    const ALL: usize = 0x7021;
+    const INVERT: usize = 0x7022;
+    match command {
+        BuiltinCommand::InvertSelection => send(ctx, INVERT),
+        BuiltinCommand::SelectAll => send(ctx, ALL),
+        // Revalidate the original view before each command.
+        BuiltinCommand::SelectNone => send(ctx, ALL).and_then(|_| send(ctx, INVERT)),
+        _ => Err(WinError::InvalidInput("Invalid selection command")),
+    }
+}
+
+fn send(ctx: &MenuContext, id: usize) -> Result<(), WinError> {
     let missing = || WinError::Unavailable("The original Explorer view is unavailable");
     let raw = ctx
         .capture
@@ -61,12 +73,11 @@ pub(crate) fn invert_selection(ctx: &MenuContext) -> Result<(), WinError> {
     }
     // Undocumented DefView command (Wine shlobj.h). No global shortcuts,
     // foreground-window fallback, or retry on timeout (this is a toggle).
-    const FCIDM_SHVIEW_INVERTSELECTION: usize = 0x7022;
     let sent = unsafe {
         SendMessageTimeoutW(
             view,
             WM_COMMAND,
-            WPARAM(FCIDM_SHVIEW_INVERTSELECTION),
+            WPARAM(id),
             LPARAM(0),
             SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT,
             1500,

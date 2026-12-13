@@ -16,6 +16,18 @@
 
 在「系统集成 → 菜单模块」创建批量复制示例，在「多项」预览检查后保存。示例写入 `%APPDATA%\Arem\imports\batch-copy.toml`，不会覆盖同名文件。主配置只保存引用，备份时请同时复制 `imports` 目录。模块可包含外部命令，只加载可信文件。使用 `arem-app.exe --check-config <config.toml>` 可单独检查配置和启用的模块，退出码 0 表示读取成功。
 
+## 运行模式和登录启动
+
+双击主程序可打开带检查器的 Studio。`arem-app.exe --runtime` 只启动托盘和菜单服务，首次符合接管条件的探测才准备图形窗口。`arem-app.exe --edit` 单独启动编辑器，保存时尝试通知常驻服务重载。需要检查真实菜单和响应时间时请用常驻服务的托盘打开 Studio。同时编辑同一配置会以后一次保存为准。
+
+关闭窗口后，应用先释放隐藏菜单。窗口全部释放且空闲约两分钟后，常驻进程会交接给新的托盘实例，内存中的撤销历史和响应统计随之重置。存在未保存草稿、配置读取错误或执行中的文件任务时暂缓交接。交接期间右键可能短暂回到系统菜单。
+
+从已验证的便携目录运行以下命令。登录启动只使用当前用户的 Run 项，不会自动注册 Explorer 扩展。将 `Status` 改为 `Enable` 开启或 `Disable` 关闭，脚本拒绝覆盖其他路径的同名项。
+
+```powershell
+.\Update-Arem.ps1 -InstallDir $PWD.Path -Startup Status
+```
+
 ## 升级、回退和卸载
 
 1. 保存 Studio 草稿，另行备份整个 `%APPDATA%\Arem`（含 `imports`）。如已注册 Hook，在旧版「系统集成」注销，完成文件操作后重启资源管理器，再从托盘退出。回退前也要执行这一步。
@@ -24,13 +36,21 @@
 
 ```powershell
 $dir = 'D:\Portable Apps\Arem'
-$zip = 'D:\Downloads\Arem-0.1.0-windows-x64.zip'
+$zip = 'D:\Downloads\Arem-0.2.0-windows-x64.zip'
 .\Update-Arem.ps1 -InstallDir $dir -Package $zip -VerifyOnly
 $update = .\Update-Arem.ps1 -InstallDir $dir -Package $zip
 $update.Backup
 ```
 
-检查覆盖 ZIP 哈希、清单内每个文件的 SHA-256、x64 EXE 和 DLL 类型，以及新包文件名与 `AREM-VERSION.txt` 的版本。旧版五文件包显示为 `legacy`。允许安装同版本的新构建。脚本需要目标目录和上级目录可写。仅检查时会创建并清理临时文件，不替换程序，也不测试独占写入。
+首次安装可执行 `.\Update-Arem.ps1 -InstallDir $dir -Package $zip -Install`，目标目录必须尚不存在，上级目录必须存在。检查覆盖 ZIP 哈希、清单内每个文件的 SHA-256、x64 EXE 和 DLL 类型，以及新包文件名与 `AREM-VERSION.txt` 的版本。旧版五文件包显示为 `legacy`。允许安装同版本的新构建。脚本需要目标目录和上级目录可写。仅检查时会创建并清理临时文件，不替换程序，也不测试独占写入。
+
+已有完整便携包时可按需从 GitHub 获取最新稳定版。以下三条命令分别用于查询、下载校验、下载校验并更新。没有更高版本时不下载。只访问项目的正式发布资产，核对 GitHub 返回的 SHA-256、同名校验文件和包内清单。不会定期联网，也不会运行下载包中的脚本。
+
+```powershell
+.\Update-Arem.ps1 -InstallDir $dir -Latest -CheckOnly
+.\Update-Arem.ps1 -InstallDir $dir -Latest -VerifyOnly
+.\Update-Arem.ps1 -InstallDir $dir -Latest
+```
 
 更新将旧包文件移到同级 `Arem.backup-日期时间-标识` 目录，保留安装目录中的其他文件。脚本不会修改用户配置、注册表或运行中的进程。文件被占用时先关闭占用程序再重试。替换出错会尝试恢复，断电或强制中断后可能需要从备份手动恢复，切勿混用不同构建的 EXE 和 DLL。
 
@@ -40,7 +60,7 @@ $update.Backup
 .\Update-Arem.ps1 -InstallDir $dir -RollbackFrom $update.Backup
 ```
 
-完成更新或回退后，打开 Studio 检查预览，按需重新注册 Hook 并重启资源管理器。卸载时先注销 Hook、重启资源管理器并退出托盘，再移除程序目录。个人配置可以保留。如使用其他菜单扩展，请同时核对经典菜单设置。
+完成更新或回退后，打开 Studio 检查预览，按需重新注册 Hook 并重启资源管理器。卸载时先禁用本路径的登录启动、注销 Hook、重启资源管理器并退出托盘，再执行 `.\Update-Arem.ps1 -InstallDir $dir -Uninstall`。脚本将清单内文件移入同级备份目录，保留个人配置和其他文件。确认无误后可手动清理备份。如使用其他菜单扩展，请同时核对经典菜单设置。
 
 ## Quick start
 

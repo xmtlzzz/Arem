@@ -136,6 +136,7 @@ pub(crate) struct MenuModel {
     pub branches: Option<Rc<crate::branches::Branches>>,
     pub work_size: Option<(f32, f32)>,
     pub theme: ParsedTheme,
+    icon_pack: Option<icon_cache::IconPack>,
     pub locale: UiLocale,
     subtitles: BTreeMap<String, String>,
     shortcuts: BTreeMap<u32, String>,
@@ -236,11 +237,13 @@ impl MenuModel {
         let evaluation = Evaluation::new(context);
         let mut menu = MenuEngine::resolve_with(&settings.core, &evaluation, clipboard);
         crate::folders::populate(&mut menu.entries, settings, &mut custom_submenus);
+        let theme = ParsedTheme::new(&settings.core.theme, &settings.appearance);
         Self {
             menu,
             branches: None,
             work_size: None,
-            theme: ParsedTheme::new(&settings.core.theme, &settings.appearance),
+            theme,
+            icon_pack: icon_cache::IconPack::new(&settings.appearance, theme),
             locale: settings.core.behavior.locale,
             subtitles: settings
                 .subtitles
@@ -255,6 +258,7 @@ impl MenuModel {
     pub fn empty(theme: ParsedTheme, locale: UiLocale) -> Self {
         Self {
             menu: ResolvedMenu::default(),
+            icon_pack: None,
             branches: None,
             work_size: None,
             theme,
@@ -263,6 +267,14 @@ impl MenuModel {
             shortcuts: BTreeMap::new(),
             custom_submenus: BTreeSet::new(),
         }
+    }
+
+    fn pack_icon(&self, key: Option<&str>, window: &mut Window, cx: &mut App) -> Option<Img> {
+        let pack = self.icon_pack.as_ref()?;
+        if icon_cache::automatic_icon(key) {
+            return None;
+        }
+        pack.icon(key?, window, cx)
     }
 
     fn subtitle(&self, action: &ResolvedAction) -> Option<&str> {
@@ -287,13 +299,16 @@ impl MenuModel {
             .map(|entry| match entry {
                 ResolvedEntry::Separator => 0.0,
                 ResolvedEntry::SubMenu(menu) => {
-                    76.0 + Self::text_width(&menu.title, self.theme.font_size)
+                    60.0 + self.theme.icon_size
+                        + Self::text_width(&menu.title, self.theme.font_size)
                 }
                 ResolvedEntry::Action(action) => {
                     let subtitle = self.subtitle(action).map_or(0.0, |label| {
                         12.0 + Self::text_width(label, (self.theme.font_size - 2.0).max(10.0))
                     });
-                    56.0 + subtitle + Self::text_width(&action.title, self.theme.font_size)
+                    40.0 + self.theme.icon_size
+                        + subtitle
+                        + Self::text_width(&action.title, self.theme.font_size)
                 }
             })
             .fold(0.0, f32::max)
@@ -1288,15 +1303,28 @@ impl ContextMenuSurface {
                     .accessibility_label(title.clone())
                     .tooltip(label)
                     .disabled(!action.enabled);
-                let image = activation.as_ref().and_then(|origin| {
-                    icon_cache::launch_icon(origin, action.icon.as_deref(), window, cx)
-                });
+                let image = self
+                    .model
+                    .pack_icon(action.icon.as_deref(), window, cx)
+                    .or_else(|| {
+                        icon_cache::launch_icon(
+                            activation.as_ref()?,
+                            action.icon.as_deref(),
+                            window,
+                            cx,
+                        )
+                        .map(menu_icon)
+                    });
                 button = if let Some(image) = image {
-                    button.child(menu_icon(image).when(!action.enabled, |image| image.opacity(0.5)))
+                    button.child(
+                        image
+                            .size(px(theme.icon_size))
+                            .when(!action.enabled, |image| image.opacity(0.5)),
+                    )
                 } else {
                     button.icon(
                         Icon::new(semantic_icon(action.icon.as_deref()))
-                            .size(px(16.))
+                            .size(px(theme.icon_size))
                             .text_color(if action.enabled {
                                 theme.accent
                             } else {
@@ -1520,16 +1548,25 @@ impl ContextMenuSurface {
                     ResolvedOrigin::Native { verb, .. } => verb.as_deref(),
                     _ => None,
                 };
-                let image = action
-                    .native_icon
-                    .as_ref()
-                    .and_then(|data| icon_cache::native_icon(data, cx))
-                    .or_else(|| {
-                        icon_cache::launch_icon(&action.origin, action.icon.as_deref(), window, cx)
-                    });
+                let key = action.icon.as_deref().or(native_verb);
+                let image = self.model.pack_icon(key, window, cx).or_else(|| {
+                    action
+                        .native_icon
+                        .as_ref()
+                        .and_then(|data| icon_cache::native_icon(data, cx))
+                        .or_else(|| {
+                            icon_cache::launch_icon(
+                                &action.origin,
+                                action.icon.as_deref(),
+                                window,
+                                cx,
+                            )
+                        })
+                        .map(menu_icon)
+                });
                 (
                     action.path_label(),
-                    semantic_icon(action.icon.as_deref().or(native_verb)),
+                    semantic_icon(key),
                     image,
                     action.enabled,
                     action.checked,
@@ -1548,9 +1585,9 @@ impl ContextMenuSurface {
             }) => (
                 title.clone(),
                 semantic_icon(icon.as_deref().or(Some("folder"))),
-                native_icon
-                    .as_ref()
-                    .and_then(|data| icon_cache::native_icon(data, cx)),
+                self.model
+                    .pack_icon(icon.as_deref().or(Some("folder")), window, cx)
+                    .or_else(|| icon_cache::native_icon(native_icon.as_ref()?, cx).map(menu_icon)),
                 *enabled,
                 false,
                 true,
@@ -1563,12 +1600,13 @@ impl ContextMenuSurface {
         let title: SharedString = title.into();
         let check_after_title = checked && image.is_some();
         let glyph = if let Some(image) = image {
-            menu_icon(image)
+            image
+                .size(px(theme.icon_size))
                 .when(!enabled, |image| image.opacity(0.5))
                 .into_any_element()
         } else {
             Icon::new(if checked { IconName::Check } else { icon })
-                .size(px(16.))
+                .size(px(theme.icon_size))
                 .text_color(if !enabled {
                     theme.muted.opacity(0.5)
                 } else if checked || custom {

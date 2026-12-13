@@ -25,8 +25,26 @@ fn mode() -> SurfaceMode {
 }
 
 #[test]
-#[ignore = "requires a Windows graphics device, run alone for process measurements"]
+#[ignore = "requires a Windows graphics device"]
 fn stress_hidden_menu_frames() {
+    // GPUI + AccessKit own process-global state. Isolate both the metrics
+    // and the HWND lifetime when running all ignored tests together.
+    const CHILD: &str = "AREM_TEST_ISOLATED_FRAMES";
+    if std::env::var_os(CHILD).is_none() {
+        let thread = std::thread::current();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                thread.name().unwrap(),
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated frame test failed: {status}");
+        return;
+    }
     let done = Rc::new(Cell::new(false));
     let passed = done.clone();
     gpui_kit::application()

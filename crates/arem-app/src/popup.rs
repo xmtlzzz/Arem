@@ -258,6 +258,12 @@ pub(crate) struct PopupWindows {
     cleanup: Option<Task<()>>,
 }
 
+impl PopupWindows {
+    pub fn idle(&self) -> bool {
+        self.warm.is_none() && self.pending.is_none() && !self.opening
+    }
+}
+
 #[derive(Clone)]
 struct WarmPopup {
     root: WarmWindow,
@@ -686,6 +692,23 @@ pub(crate) fn shutdown(state: &Entity<AppState>, cx: &mut App) {
     }
 }
 
+// A single eligible Explorer probe may race the complete menu. Start only
+// hidden surfaces here. The real request owns placement, visibility and focus.
+pub(crate) fn prepare(state: &Entity<AppState>, cx: &mut App) {
+    let current = state.read(cx);
+    if !current.popup.idle() || !current.runtime_enabled || current.stopping.load(Ordering::Acquire)
+    {
+        return;
+    }
+    let settings = &current.applied;
+    let model = MenuModel::empty(
+        ParsedTheme::new(&settings.core.theme, &settings.appearance),
+        settings.core.behavior.locale,
+    );
+    schedule_cleanup(state, cx);
+    create_warm_windows(state, &model, arem_win::cursor_pos(), cx);
+}
+
 pub(crate) fn open_live(
     state: &Entity<AppState>,
     settings: Settings,
@@ -699,7 +722,12 @@ pub(crate) fn open_live(
     let _ = reply.ticket.build_time.set(crate::diagnostics::BuildTime {
         start,
         end: Instant::now(),
-        cold: state.read(cx).popup.warm.is_none(),
+        cold: state
+            .read(cx)
+            .popup
+            .warm
+            .as_ref()
+            .is_none_or(|pair| pair.session.borrow().is_none()),
     });
     let recording = state
         .read(cx)

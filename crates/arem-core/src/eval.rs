@@ -14,6 +14,7 @@ mod expression_tests;
 mod functions;
 mod metadata;
 mod paths;
+mod patterns;
 pub use paths::{common_directory, drive_root, unc_root};
 use paths::{directory_lines, file_uri, locations, selected_parent, selected_root};
 pub(crate) use paths::{file_name, path_directory, selected_directory};
@@ -85,15 +86,15 @@ fn expand(template: &str, evaluation: &Evaluation<'_>, clipboard: Option<&str>) 
             rest = after;
             continue;
         }
-        let end = if let Some(name) = variable
-            .strip_prefix("sel.")
-            .or_else(|| variable.strip_prefix("env."))
-        {
-            4 + identifier_len(name)
-        } else if let Some(name) = variable.strip_prefix("time.") {
-            5 + identifier_len(name)
+        let (prefix, tail) = variable.split_at(identifier_len(variable));
+        let end = if let Some(name) = tail.strip_prefix('.')
+            && matches!(
+                prefix,
+                "sel" | "env" | "time" | "sys" | "process" | "window"
+            ) {
+            prefix.len() + 1 + identifier_len(name)
         } else {
-            identifier_len(variable)
+            prefix.len()
         };
         let (name, after) = variable.split_at(end);
         match name {
@@ -281,6 +282,22 @@ pub fn eval_where(expr: &str, ctx: &MenuContext) -> Result<bool, EvalError> {
 }
 
 impl Evaluation<'_> {
+    fn host_property(&self, name: &str) -> Option<Value> {
+        let text = match name {
+            "sys.os" => std::env::consts::OS,
+            "sys.arch" => std::env::consts::ARCH,
+            "sys.is_64bit" => return Some(Value::Bool(cfg!(target_pointer_width = "64"))),
+            "process.name" => file_name(&self.ctx.source_process),
+            "window.class" => &self.ctx.window_class,
+            _ => return None,
+        };
+        Some(if text.is_empty() {
+            Value::Missing(Kind::Text)
+        } else {
+            Value::Text(text.to_owned())
+        })
+    }
+
     fn evaluate(&self, expr: &str) -> Result<Value, EvalError> {
         let mut lexer = Lexer {
             input: expr,

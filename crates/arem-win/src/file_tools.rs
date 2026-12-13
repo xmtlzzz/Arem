@@ -6,7 +6,7 @@ use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 
-use arem_core::{MenuContext, TargetKind, create::validate_leaf, eval::drive_root};
+use arem_core::{BuiltinCommand, MenuContext, TargetKind, create::validate_leaf, eval::drive_root};
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
@@ -17,20 +17,43 @@ use windows::Win32::Storage::FileSystem::{
 use crate::{WinError, wide};
 
 mod dialog;
+mod hash;
 mod selection;
+mod shell;
 #[cfg(test)]
 mod tests;
-pub(super) use selection::invert_selection;
 
 #[derive(Clone, Copy)]
-pub(super) enum Edit {
+enum Edit {
     Extension,
     Prefix,
+    Suffix,
+    Replace,
+    Number,
 }
 
 const MAX_BATCH: usize = 512;
 
-pub(super) fn rename(ctx: &MenuContext, edit: Edit) -> Result<(), WinError> {
+pub(super) fn execute(ctx: &MenuContext, command: BuiltinCommand) -> Result<(), WinError> {
+    use BuiltinCommand::*;
+    let result = match command {
+        ChangeExtension => rename(ctx, Edit::Extension),
+        AddFilePrefix => rename(ctx, Edit::Prefix),
+        AddFileSuffix => rename(ctx, Edit::Suffix),
+        ReplaceFileText => rename(ctx, Edit::Replace),
+        NumberFiles => rename(ctx, Edit::Number),
+        CopyToFolder | MoveToFolder | OpenShortcutLocation => shell::run(ctx, command),
+        FileSha256 => validate_files(ctx).and_then(|_| hash::show(&ctx.paths)),
+        InvertSelection | SelectAll | SelectNone => selection::select(ctx, command),
+        _ => return Ok(()),
+    };
+    if let Err(error) = &result {
+        dialog::error(&error.to_string());
+    }
+    result
+}
+
+fn validate_files(ctx: &MenuContext) -> Result<(), WinError> {
     if !(1..=MAX_BATCH).contains(&ctx.paths.len())
         || !ctx.targets.contains(&TargetKind::File)
         || ctx
@@ -42,14 +65,12 @@ pub(super) fn rename(ctx: &MenuContext, edit: Edit) -> Result<(), WinError> {
             "Select 1–512 files / 请选择 1–512 个文件",
         ));
     }
-    let result = run_dialog(&ctx.paths, edit);
-    if let Err(error) = &result {
-        dialog::error(&error.to_string());
-    }
-    result
+    Ok(())
 }
 
-fn run_dialog(paths: &[String], edit: Edit) -> Result<(), WinError> {
+fn rename(ctx: &MenuContext, edit: Edit) -> Result<(), WinError> {
+    validate_files(ctx)?;
+    let paths = &ctx.paths;
     let Some(input) = dialog::input(edit)? else {
         return Ok(());
     };
@@ -79,40 +100,80 @@ struct Change {
     file: File,
 }
 
+fn validate_source(path: &str) -> Result<(), WinError> {
+    let root = drive_root(path).ok_or(WinError::InvalidInput(
+        "Select drive paths / 仅支持盘符路径",
+    ))?;
+    for part in path[root.len()..].split(['\\', '/']) {
+        validate_leaf(part).map_err(WinError::InvalidInput)?;
+    }
+    Ok(())
+}
+
 fn plan(paths: &[String], edit: Edit, input: &str) -> Result<Vec<Change>, WinError> {
     let input = match edit {
         Edit::Extension => input.strip_prefix('.').unwrap_or(input),
-        Edit::Prefix => input,
+        _ => input,
+    };
+    let replacement = if matches!(edit, Edit::Replace) {
+        Some(
+            input
+                .split_once('|')
+                .filter(|(find, to)| !find.is_empty() && !to.contains('|'))
+                .ok_or(WinError::InvalidInput(
+                    "Use old|new to replace text / 请按 原文字|新文字 输入",
+                ))?,
+        )
+    } else {
+        None
+    };
+    let start = if matches!(edit, Edit::Number) {
+        if input.len() > 9 || !input.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(WinError::InvalidInput("Use 1–9 digits / 请输入 1–9 位数字"));
+        }
+        input
+            .parse::<u64>()
+            .map_err(|_| WinError::InvalidInput("Missing number / 缺少起始编号"))?
+    } else {
+        0
     };
     if input.is_empty()
         || input.trim() != input
-        || input.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|'])
+        || input.contains(['/', '\\', ':', '*', '?', '"', '<', '>'])
+        || (replacement.is_none() && input.contains('|'))
         || input.chars().any(|c| {
             c.is_control() || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
         })
         || (matches!(edit, Edit::Extension) && input.split('.').any(str::is_empty))
     {
         return Err(WinError::InvalidInput(
-            "Invalid extension or prefix / 扩展名或前缀无效",
+            "Invalid filename input / 文件名输入无效",
         ));
     }
     let mut targets = HashSet::new();
     let mut changes = Vec::new();
-    for path in paths {
+    for (index, path) in paths.iter().enumerate() {
         let from = Path::new(path);
-        let root = drive_root(path).ok_or(WinError::InvalidInput(
-            "Select drive paths / 仅支持盘符路径",
-        ))?;
-        for part in path[root.len()..].split(['\\', '/']) {
-            validate_leaf(part).map_err(WinError::InvalidInput)?;
-        }
+        validate_source(path)?;
         let name = from
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or(WinError::InvalidInput("Missing filename"))?;
+        let stem = from.file_stem().unwrap().to_string_lossy();
+        let ext = &name[stem.len()..];
         let leaf = match edit {
-            Edit::Extension => format!("{}.{input}", from.file_stem().unwrap().to_string_lossy()),
+            Edit::Extension => format!("{stem}.{input}"),
             Edit::Prefix => format!("{input}{name}"),
+            Edit::Suffix => format!("{stem}{input}{ext}"),
+            Edit::Replace => {
+                let (old, new) = replacement.unwrap();
+                format!("{}{ext}", stem.replace(old, new))
+            }
+            Edit::Number => format!(
+                "{:0width$}-{name}",
+                start + index as u64,
+                width = input.len()
+            ),
         };
         validate_leaf(&leaf).map_err(WinError::InvalidInput)?;
         let to = from.with_file_name(&leaf);

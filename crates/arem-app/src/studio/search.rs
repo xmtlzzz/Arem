@@ -129,8 +129,8 @@ const ENTRIES: &[SearchEntry] = &[
         title: Text::ThemePresets,
         tab_label: Text::ThemeTab,
         icon: IconName::Palette,
-        keywords_zh: "主题 预设 深色 浅色 fluent nilesoft 午夜玻璃 外观",
-        keywords_en: "theme preset dark light fluent nilesoft midnight glass appearance",
+        keywords_zh: "主题 预设 深色 浅色 fluent nilesoft 午夜玻璃 外观 图标包 图标大小 svg png ico",
+        keywords_en: "theme preset dark light fluent nilesoft midnight glass appearance icon pack size svg png ico",
     },
     SearchEntry {
         id: "search-theme-material",

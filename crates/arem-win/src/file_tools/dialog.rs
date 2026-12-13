@@ -12,13 +12,20 @@ pub(super) fn input(edit: Edit) -> Result<Option<String>, WinError> {
     let title = match edit {
         Edit::Extension => "新扩展名 / New extension (txt, .md, tar.gz)",
         Edit::Prefix => "文件名前缀 / Filename prefix",
+        Edit::Suffix => "扩展名前的后缀 / Filename suffix",
+        Edit::Replace => "替换 原文字|新文字 / Replace old|new",
+        Edit::Number => "起始编号 / Start number (001 → 001-…)",
     };
-    show(title, None)
+    show(title, None, "预览 / Preview")
 }
 
 pub(super) fn confirm(preview: &str, count: usize, skipped: usize) -> Result<bool, WinError> {
     let title = format!("重命名 / Rename {count}  ·  跳过 / Skip {skipped}");
-    Ok(show(&title, Some(preview))?.is_some())
+    Ok(show(&title, Some(preview), "重命名 / Rename")?.is_some())
+}
+
+pub(super) fn review_hashes(text: &str) -> Result<bool, WinError> {
+    Ok(show("SHA-256", Some(text), "复制 / Copy")?.is_some())
 }
 
 pub(super) fn error(message: &str) {
@@ -34,7 +41,7 @@ pub(super) fn error(message: &str) {
     }
 }
 
-fn show(title: &str, preview: Option<&str>) -> Result<Option<String>, WinError> {
+fn show(title: &str, preview: Option<&str>, accept: &str) -> Result<Option<String>, WinError> {
     let review = preview.is_some();
     let (width, height) = if review { (340, 196) } else { (238, 60) };
     // Standard DLGTEMPLATE followed by three DWORD-aligned DLGITEMTEMPLATEs.
@@ -95,11 +102,7 @@ fn show(title: &str, preview: Option<&str>) -> Result<Option<String>, WinError> 
         IDOK.0 as u16,
         [width - 158, height - 26, 74, 18],
         if review { 0 } else { BS_DEFPUSHBUTTON as u32 },
-        if review {
-            "重命名 / Rename"
-        } else {
-            "预览 / Preview"
-        },
+        accept,
     );
     control(
         0x80,
@@ -119,7 +122,7 @@ fn show(title: &str, preview: Option<&str>) -> Result<Option<String>, WinError> 
         .collect();
     let mut state = State {
         preview: wide(preview.unwrap_or_default())?,
-        input: [0; 257],
+        input: [0; 513],
     };
     // Modal call, so template, preview and state outlive every callback.
     let result = unsafe {
@@ -150,7 +153,7 @@ fn show(title: &str, preview: Option<&str>) -> Result<Option<String>, WinError> 
 
 struct State {
     preview: Vec<u16>,
-    input: [u16; 257],
+    input: [u16; 513],
 }
 
 unsafe extern "system" fn proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -> isize {
@@ -173,6 +176,17 @@ unsafe extern "system" fn proc(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM) -
                     return 0;
                 }
                 if (&*ptr).preview.len() == 1 {
+                    if let Ok(field) = GetDlgItem(Some(hwnd), FIELD)
+                        && GetWindowTextLengthW(field) >= 513
+                    {
+                        let _ = MessageBoxW(
+                            Some(hwnd),
+                            w!("文本过长 / Text too long"),
+                            w!("Arem"),
+                            MB_ICONERROR,
+                        );
+                        return 1;
+                    }
                     GetDlgItemTextW(hwnd, FIELD, &mut (*ptr).input);
                 }
                 let _ = EndDialog(hwnd, 1);

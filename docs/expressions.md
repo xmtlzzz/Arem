@@ -30,6 +30,8 @@ action = { type = "copy_text", template = "@sel.name | @sel.size B | @expr(local
 | `sel.readonly`、`sel.hidden`、`sel.system`、`sel.archive`、`sel.reparse` | 只读、隐藏、系统、存档、重解析点标志。只读标志不能判断实际写入权限 |
 | `sel.created`、`sel.modified`、`sel.accessed` | 创建、最后修改、最后访问时间，均为 Unix 秒 |
 | `time.now` | 本次求值的当前 Unix 秒 |
+| `process.name`、`window.class` | 采集来源的进程文件名、顶层窗口类。未采集时缺失。可在模板直接加 `@` |
+| `sys.os`、`sys.arch`、`sys.is_64bit` | Arem 的编译目标系统、架构及是否为 64 位程序，例如 `windows`、`x86_64`、`true`。可直接加 `@` |
 
 新增文件属性和时间都支持直接加 `@` 插入模板。其他条件变量可写为 `@expr(key.shift)` 等。模板只展开一遍，返回值中的 `@sel.name` 等字符会原样保留。无法解析的模板表达式保留原文，错误的筛选条件不匹配。
 
@@ -45,6 +47,19 @@ action = { type = "copy_text", template = "@sel.name | @sel.size B | @expr(local
 | `contains(sel.name, '报告')`、`starts_with(sel.name, 'A')`、`ends_with(sel.name, '.zip')` | 区分大小写，也支持 `sel.name contains '报告'` 这样的中缀写法 |
 | `age_seconds(sel.modified)` | 当前时间减去给定时间，未来的时间返回负数 |
 | `local_time(sel.modified)` | Windows 本地时间，格式为 `2026-01-02 15:04:05` |
+| `process.is('explorer.exe')`、`window.is('CabinetWClass')` | 对采集值做 ASCII 大小写无关的精确比较。不会枚举进程或查询前台窗口 |
+| `menu.has_verb('emptyrecyclebin')` | 本次原始根菜单是否含指定命令键，包括灰显项。不会展开子菜单。可用于收窄虚拟菜单规则，不能用于确认扩展来源 |
+| `sel.item(1)` | 从 0 开始的第二个选中路径。下标越界时缺失 |
+| `path.name(sel.item(1))`、`path.stem(sel.path)`、`path.ext(sel.path)` | 取文件名、主体、扩展名。扩展名不含前导点 |
+| `path.parent(sel.path)`、`path.root(sel.dir)` | 取父目录或盘符、共享根。无法取得时缺失 |
+| `path.is_absolute(sel.path)`、`path.is_unc(sel.dir)` | 检查完整盘符或共享路径、UNC 路径 |
+| `path.join(sel.dir, 'build/out.txt')` | 给绝对路径追加相对路径。子路径含空段、`.`、`..`、冒号或空字符时缺失。只拼接文字，不验证文件是否存在或是否可安全访问 |
+| `path.uri(sel.path)`、`path.posix(sel.path)` | 生成绝对路径的文件 URI，或仅把反斜杠替换为正斜杠 |
+| `trim(sel.stem)` | 去掉两端空白 |
+| `regex.match(sel.name, '(?i)^report-[0-9]+[.]pdf$')` | 判断是否含有匹配片段。用 `^` 和 `$` 限定全名，`(?i)` 忽略大小写 |
+| `regex.find(sel.name, '[0-9]+')` | 首个匹配片段，找不到时缺失。可用 `coalesce` 指定备用值 |
+
+正则第二参数必须是字符串字面量。按 Rust regex 语法解析，启用 Unicode 大小写及 Perl 字符类，不支持环视与反向引用。模式最多 512 个 UTF-8 字节，编译规模上限 128 KiB，嵌套上限 32。无效或超限模式会提示表达式错误。每个求值线程缓存最近插入的 16 个编译结果，不缓存选中路径。输入超过 16 KiB 时按缺失处理。
 
 优先级从高到低为 `!`、比较、`&&`、`||`。支持括号和最多 64 层嵌套。比较双方类型必须相同。字符串用单引号或双引号，表达式里的反斜杠写成 `\\`。未选中的分支仍会检查语法和类型。
 

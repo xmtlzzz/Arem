@@ -2,7 +2,8 @@ use arem_core::{BackdropStyle, ThemeConfig, ThemePreset};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 use super::*;
-use crate::settings::Appearance;
+use crate::icon_cache::{IconPack, menu_icon};
+use crate::settings::{Appearance, IconVariant};
 use crate::theme::{ParsedTheme, parse_hex};
 
 const PRESETS: [(ThemePreset, Text); 5] = [
@@ -325,7 +326,16 @@ impl StudioView {
                                             settings.core.theme.preset = preset;
                                         } else {
                                             settings.core.theme = ThemeConfig::from_preset(preset);
-                                            settings.appearance = Appearance::default();
+                                            // Switching backgrounds should keep the selected pack
+                                            // and let automatic variants follow the new surface.
+                                            settings.appearance = Appearance {
+                                                icon_pack: std::mem::take(
+                                                    &mut settings.appearance.icon_pack,
+                                                ),
+                                                icon_size: settings.appearance.icon_size,
+                                                icon_variant: settings.appearance.icon_variant,
+                                                ..Default::default()
+                                            };
                                         }
                                     });
                                     studio.clear_fields();
@@ -545,9 +555,124 @@ impl StudioView {
             .flex_col()
             .gap_5()
             .child(self.search_section(SearchTarget::ThemePresets, presets))
+            .child(self.icon_settings(&settings.appearance, parsed, window, cx))
             .child(self.search_section(SearchTarget::ThemeMaterial, material))
             .child(self.search_section(SearchTarget::ThemeColors, colors))
             .child(self.search_section(SearchTarget::ThemeBehavior, behavior))
+    }
+
+    fn icon_settings(
+        &mut self,
+        appearance: &Appearance,
+        theme: ParsedTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let zh = self.locale(cx) == UiLocale::ZhCn;
+        let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+        let pack = IconPack::new(appearance, theme);
+        let images = pack.as_ref().and_then(|pack| pack.images(window, cx));
+        let status = match &images {
+            _ if appearance.icon_pack.trim().is_empty() => {
+                tr("使用内置图标", "Built-in icons").to_owned()
+            }
+            _ if pack.is_none() => tr(
+                "包名仅支持字母、数字、下划线和连字符，最长 96 字节",
+                "Use letters, digits, _ or - (96 bytes max)",
+            )
+            .to_owned(),
+            None => tr("正在载入…", "Loading…").to_owned(),
+            Some(items) if items.is_empty() => tr(
+                "未找到可用图标，已回退到默认图标",
+                "No usable icons found. Using defaults.",
+            )
+            .to_owned(),
+            Some(items) => format!("{} {}", items.len(), tr("个图标已载入", "icons loaded")),
+        };
+        let name = self.form_input(
+            FieldSpec::new(
+                "theme-icon-pack",
+                tr("图标包文件夹名", "Pack folder name"),
+                &appearance.icon_pack,
+            )
+            .placeholder(tr(
+                "示例 Ocean，留空使用内置图标",
+                "Try Ocean or leave blank for defaults",
+            )),
+            window,
+            cx,
+            |studio, value, cx| studio.edit(cx, |settings| settings.appearance.icon_pack = value),
+        );
+        let preview =
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(6.))
+                .p_2()
+                .bg(theme.surface)
+                .text_xs()
+                .text_color(theme.text)
+                .children(images.iter().flat_map(|items| items.iter().take(6)).map(
+                    |(key, image)| {
+                        let key = key.clone();
+                        div()
+                            .id(SharedString::from(format!("sample-{key}")))
+                            .child(menu_icon(image.clone()).size(px(theme.icon_size)))
+                            .tooltip(move |window, cx| {
+                                gpui_kit::component::tooltip::Tooltip::new(key.clone())
+                                    .build(window, cx)
+                            })
+                    },
+                ))
+                .child(status);
+        let reload = Button::new("reload-icon-pack")
+            .small()
+            .ghost()
+            .icon(IconName::RefreshCw)
+            .label(tr("重新加载", "Reload"))
+            .disabled(pack.is_none())
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if let Some(pack) = &pack {
+                    pack.reload(cx);
+                }
+            }));
+        let variants = segmented_control(
+            "icon-variant",
+            &[
+                (IconVariant::Auto, tr("跟随背景", "Auto")),
+                (IconVariant::Light, tr("浅色", "Light")),
+                (IconVariant::Dark, tr("深色", "Dark")),
+            ],
+            appearance.icon_variant,
+            |studio, value, _, cx| {
+                studio.edit(cx, |settings| settings.appearance.icon_variant = value)
+            },
+            cx,
+        );
+        let sizes = segmented_control(
+            "icon-size",
+            &[(12, "12"), (14, "14"), (16, "16"), (18, "18"), (20, "20")],
+            theme.icon_size as u8,
+            |studio, value, _, cx| {
+                studio.edit(cx, |settings| settings.appearance.icon_size = value)
+            },
+            cx,
+        );
+        setting_group_with_header(
+            tr("菜单图标", "Menu icons"),
+            Some(tr(
+                r"仅使用可信图标包。将 copy.svg、copy.light.png 或 copy.dark.ico 等放入 %APPDATA%\Arem\icons\Ocean。",
+                r"Use trusted packs only. Place copy.svg, copy.light.png or copy.dark.ico in %APPDATA%\Arem\icons\Ocean.",
+            ).into()),
+            reload,
+            vec![
+                setting_block(div().flex().flex_col().gap_2().child(name).child(preview)).into_any_element(),
+                setting_row(tr("图标版本", "Icon variant"), None, variants, cx).into_any_element(),
+                setting_row(tr("图标大小 (px)", "Icon size (px)"), None, sizes, cx).into_any_element(),
+            ],
+            cx,
+        )
     }
 
     fn theme_metric(

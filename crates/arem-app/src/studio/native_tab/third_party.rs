@@ -20,6 +20,18 @@ const GROUPS: &[Group] = &[
             "Bandizip",
             "7-Zip",
             "WinRAR",
+            "PeaZip",
+            "NanaZip",
+            "360压缩",
+            "好压",
+            "使用 Bandizip 打开",
+            "Open with Bandizip",
+            "Open with WinRAR",
+            "用 WinRAR 打开",
+            "使用 WinRAR 打开",
+            "Extract Here",
+            "解压到当前文件夹",
+            "解压到当前目录",
             "新建压缩包 (Bandizip)",
             "新建压缩包（Bandizip）",
             "Create archive (Bandizip)",
@@ -66,6 +78,16 @@ const GROUPS: &[Group] = &[
             "Edit with Notepad++",
             "Open with Sublime Text",
             "使用 Sublime Text 打开",
+            "通过 Visual Studio Code 打开",
+            "Open with Visual Studio Code",
+            "Open with Code - Insiders",
+            "通过 Code - Insiders 打开",
+            "使用 Cursor 打开",
+            "用 Notepad++ 编辑",
+            "使用 Notepad++ 打開",
+            "用 Sublime Text 打开",
+            "Open with WebStorm",
+            "Open Folder as IntelliJ IDEA Project",
         ],
     },
     Group {
@@ -84,6 +106,13 @@ const GROUPS: &[Group] = &[
             "移至 Dropbox",
             "Move to Dropbox",
             "Share with Dropbox",
+            "Move to Google Drive",
+            "移至 Google 云端硬盘",
+            "上传到夸克网盘",
+            "上传到阿里云盘",
+            "上传到腾讯微云",
+            "Share with OneDrive",
+            "通过 OneDrive 共享",
         ],
     },
     Group {
@@ -101,6 +130,10 @@ const GROUPS: &[Group] = &[
             "使用 360 杀毒扫描",
             "Scan with Malwarebytes",
             "Scan with ESET Internet Security",
+            "Scan with ESET Endpoint Antivirus",
+            "Scan with Avast",
+            "使用 360 安全卫士扫描",
+            "使用 360 强力删除",
         ],
     },
     Group {
@@ -117,6 +150,13 @@ const GROUPS: &[Group] = &[
             "在此处打开 Git GUI",
             "TortoiseGit",
             "TortoiseSVN",
+            "Git Extensions",
+            "Open Git Extensions",
+            "Open in GitHub Desktop",
+            "在 GitHub Desktop 中打开",
+            "Open with GitKraken",
+            "Open in Visual Studio",
+            "在 Visual Studio 中打开",
         ],
     },
 ];
@@ -187,6 +227,30 @@ mod tests {
         };
         settings.core.behavior.locale = locale;
         settings
+    }
+
+    #[test]
+    fn extension_aliases_remain_exact_and_fit_the_pattern_budget() {
+        let mut settings = settings(UiLocale::ZhCn);
+        apply(&mut settings);
+        let ctx = menu(&[
+            "NanaZip",
+            "用 Notepad++ 编辑",
+            "上传到夸克网盘",
+            "Scan with Avast...",
+            "Open in GitHub Desktop",
+            "Uninstall NanaZip",
+            "Open in Visual Studio Helper",
+        ]);
+        for (i, group) in GROUPS.iter().enumerate() {
+            let rule = &settings.core.native_rules[i];
+            assert!(arem_core::validate_native_find(&rule.find).is_ok());
+            assert_eq!(matching_native_rules(&settings.core, &ctx, &[i]), [rule]);
+            assert_eq!(rule.id, group.id);
+        }
+        for i in GROUPS.len()..ctx.native_items.len() {
+            assert!(matching_native_rules(&settings.core, &ctx, &[i]).is_empty());
+        }
     }
 
     #[test]
