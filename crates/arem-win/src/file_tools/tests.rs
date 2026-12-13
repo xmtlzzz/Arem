@@ -193,9 +193,11 @@ fn reads_shortcut_without_running_target() {
             .Save(PCWSTR(wide(&path).unwrap().as_ptr()), true)
             .unwrap();
     }
+    // TEMP may use an 8.3 alias while IShellLinkW returns the long path.
+    let resolved = shell::shortcut_target(&[path.to_str().unwrap().to_owned()]).unwrap();
     assert_eq!(
-        shell::shortcut_target(&[path.to_str().unwrap().to_owned()]).unwrap(),
-        target
+        fs::canonicalize(resolved).unwrap(),
+        fs::canonicalize(&target).unwrap()
     );
     assert!(shell::shortcut_target(&[target]).is_err());
 }
