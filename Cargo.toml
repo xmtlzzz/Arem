@@ -11,13 +11,13 @@ members = [
 # small binaries without changing the default developer and release profiles.
 [profile.dist]
 inherits = "release"
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 strip = "debuginfo"
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 

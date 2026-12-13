@@ -13,6 +13,21 @@ impl Evaluation<'_> {
 
     pub(super) fn property(&self, name: &str, active: bool) -> Option<Value> {
         let kind = match name {
+            "sel.is_virtual" => return Some(Value::Bool(self.ctx.is_virtual())),
+            "sel.is_virtual_back" => {
+                return Some(Value::Bool(
+                    self.ctx.virtual_context.is_some_and(|v| v.count == 0),
+                ));
+            }
+            "sel.virtual_id" => {
+                return Some(
+                    self.ctx
+                        .virtual_context
+                        .map_or(Value::Missing(Kind::Text), |v| {
+                            Value::Text(v.id.as_str().into())
+                        }),
+                );
+            }
             "time.now" => return Some(Value::Integer(self.now())),
             "sel.size" | "sel.created" | "sel.modified" | "sel.accessed" | "sel.attributes" => {
                 Kind::Integer

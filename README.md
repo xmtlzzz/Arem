@@ -15,6 +15,8 @@ Arem 让你在文件资源管理器里按自己的习惯安排右键菜单。把
 
 新版支持[本地图标包](docs/icon-packs.md)、[原生命令识别](docs/native-identities.md)、[条件表达式](docs/expressions.md)和[文件管理工具](docs/file-tools.md)。可以先在 Studio 预览，保存后应用。
 
+主分支 0.2.1 增加[虚拟文件夹规则与预览](docs/virtual-folders.md)。主菜单首次打开只创建一个窗口，首次展开子菜单时才创建并缓存第二个窗口。便携版使用面向体积的编译和压缩设置。
+
 ## 能做什么
 
 | 需求 | Arem 的做法 |
@@ -208,6 +210,20 @@ cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 ```
 
 在 x64 Windows 的 PowerShell 中运行 `./scripts/package-windows.ps1`，即可生成经过解压和校验的便携包与 SHA-256 文件，输出位于 `target/dist`。参见[便携版使用和升级](docs/PORTABLE.md)。
+
+### 后台验证
+
+日常回归可从 PowerShell 启动隐藏进程，原窗口会立即返回。下面两条查看日志的命令可以稍后执行。
+
+```powershell
+$run = ./scripts/test-background.ps1 -Detached
+Get-Content -LiteralPath $run.Output -Tail 15
+Get-Content -LiteralPath $run.Diagnostics -Tail 15
+```
+
+加入 `-Offline` 使用已缓存的依赖，加入 `-Package` 构建并校验便携包。省略 `-Detached` 时在当前终端等待结果。脚本检查格式、Clippy、工作区测试、计时工具、隐藏窗口和便携版更新回滚。成功时输出 `Arem background checks passed.`。图形测试需要可用的 Windows 图形设备。
+
+测试不重启服务、不安装扩展，也不向桌面发送鼠标键盘事件。窗口创建时间与 Explorer 右键首帧是不同指标。真实焦点切换、重命名和第三方菜单交互需要单独验证。
 
 有关验收范围和已知限制，参见[第六阶段记录](docs/phase-6-review.md)、[第五阶段交互与兼容性记录](docs/phase-5-review.md)、[第四阶段计划与验收](docs/phase-4-plan.md)及[第三阶段与 Nilesoft Shell 的对照](docs/phase-3-review.md)。
 

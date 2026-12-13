@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
-fn resources() -> (usize, u32) {
+pub(super) fn resources() -> (usize, u32) {
     let mut info = PROCESS_MEMORY_COUNTERS_EX::default();
     let mut handles = 0;
     unsafe {
@@ -24,9 +24,7 @@ fn mode() -> SurfaceMode {
     SurfaceMode::Popup(Rc::new(|_, _| {}))
 }
 
-#[test]
-#[ignore = "requires a Windows graphics device"]
-fn stress_hidden_menu_frames() {
+pub(super) fn run_isolated() -> bool {
     // GPUI + AccessKit own process-global state. Isolate both the metrics
     // and the HWND lifetime when running all ignored tests together.
     const CHILD: &str = "AREM_TEST_ISOLATED_FRAMES";
@@ -42,7 +40,16 @@ fn stress_hidden_menu_frames() {
             .env(CHILD, "1")
             .status()
             .unwrap();
-        assert!(status.success(), "isolated frame test failed: {status}");
+        assert!(status.success(), "isolated graphics test failed: {status}");
+        return true;
+    }
+    false
+}
+
+#[test]
+#[ignore = "requires a Windows graphics device"]
+fn stress_hidden_menu_frames() {
+    if run_isolated() {
         return;
     }
     let done = Rc::new(Cell::new(false));

@@ -24,6 +24,6 @@ operation = { type = "hide" }
 
 这些键用于显示规则，快捷栏不会通过「名称」「文件夹」等通用词猜测执行目标。其他类别还包括 `scanwithdefender`、`openwithpowershell`、`versionhistory`、`unlockdrive`、`recyclebinproperties`、`systemproperties` 等。详见[中英文标题表](../crates/arem-core/src/context/commands.rs)。
 
-已有采集可通过 [`menu.has_verb('emptyrecyclebin')`](expressions.md) 等条件识别根命令。纯虚拟位置能否采集仍取决于 Shell 是否调用已注册的处理程序、是否提供可用的选区或背景目录。未增加对所有虚拟文件夹的接管。
+已有采集可通过 [`menu.has_verb('emptyrecyclebin')`](expressions.md) 等条件识别根命令。需要区分“选中回收站”和“回收站空白处”时，可结合[虚拟文件夹标识和选区](virtual-folders.md)。纯虚拟位置能否采集仍取决于 Shell 是否调用已注册的处理程序。
 
 「原生菜单规则 → 常用规则」里的第三方分组仅匹配根菜单，增加了 NanaZip、PeaZip、更多编辑器、云盘、安全和开发工具的中英文标签。已添加的分组保留原有匹配列表，升级不会覆盖手动修改。

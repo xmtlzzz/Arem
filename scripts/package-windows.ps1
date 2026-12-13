@@ -65,7 +65,24 @@ try {
     }
     Set-Content -LiteralPath (Join-Path $staging 'SHA256SUMS.txt') -Value $manifest -Encoding ascii
     $entries = Get-ChildItem -LiteralPath $staging -File
-    Compress-Archive -LiteralPath $entries.FullName -DestinationPath $archive -CompressionLevel Optimal -Force
+    # Standard ZIP/Deflate. .NET Framework (Windows PowerShell 5.1) exposes
+    # Optimal, while recent PowerShell builds also support SmallestSize.
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $compression = [IO.Compression.CompressionLevel]::Optimal
+    if ('SmallestSize' -in [Enum]::GetNames([IO.Compression.CompressionLevel])) {
+        $compression = [IO.Compression.CompressionLevel]::SmallestSize
+    }
+    $stream = [IO.File]::Open($archive, 'Create', 'Write', 'None')
+    try {
+        $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            foreach ($entry in $entries) {
+                $null = [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zip, $entry.FullName, $entry.Name, $compression)
+            }
+        } finally { $zip.Dispose() }
+    } finally { $stream.Dispose() }
     $verify = Join-Path $staging 'Verify from path with spaces'
     Expand-Archive -LiteralPath $archive -DestinationPath $verify
     if (@(Get-ChildItem -LiteralPath $verify -Recurse -File).Count -ne $entries.Count) { throw 'Archive contents mismatch' }

@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicIsize, AtomicU32};
 use std::time::{Duration, Instant};
 
-use arem_core::TargetKind;
+use arem_core::{TargetKind, VirtualContext};
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HMODULE};
 use windows::Win32::System::LibraryLoader::GetModuleFileNameW;
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
@@ -22,6 +22,7 @@ pub(crate) struct CapturedShellContext {
     pub extended_verbs: bool,
     pub paths: Vec<String>,
     pub directory: Option<String>,
+    pub virtual_context: Option<VirtualContext>,
     pub targets: Vec<TargetKind>,
     pub captured_at: Instant,
 }
@@ -132,6 +133,7 @@ mod tests {
             paths: vec![r"C:\Example\file.txt".into()],
             directory: Some(r"C:\Example".into()),
             targets: vec![TargetKind::File],
+            virtual_context: None,
             captured_at,
         }
     }

@@ -74,6 +74,7 @@ mod tests {
                 PreviewContext::Folder,
                 PreviewContext::Multiple,
                 PreviewContext::Taskbar,
+                PreviewContext::Virtual,
             ] {
                 assert!(resolve(&sample_context(kind, locale)).is_empty());
             }

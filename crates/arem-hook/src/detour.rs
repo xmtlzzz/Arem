@@ -633,6 +633,7 @@ fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Opti
         context: MenuContext {
             paths: snapshot.paths,
             directory: snapshot.directory,
+            virtual_context: snapshot.virtual_context,
             targets: snapshot.targets,
             cursor_x: x,
             cursor_y: y,

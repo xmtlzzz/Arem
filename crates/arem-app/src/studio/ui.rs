@@ -575,6 +575,7 @@ pub(super) fn target_chips(
         (TargetKind::Background, Text::Background),
         (TargetKind::Desktop, Text::Desktop),
         (TargetKind::Taskbar, Text::Taskbar),
+        (TargetKind::Virtual, Text::VirtualFolder),
         (TargetKind::Drive, Text::Drive),
         (TargetKind::Multiple, Text::Multiple),
     ];

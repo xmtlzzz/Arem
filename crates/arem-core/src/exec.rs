@@ -48,6 +48,8 @@ pub enum ExecutionOutcome {
 
 #[derive(Debug, Error)]
 pub enum ExecutionError {
+    #[error("this command requires a filesystem target")]
+    FilesystemRequired,
     #[error("{0}")]
     InvalidCreation(&'static str),
     #[error("the launch program is empty")]
@@ -62,6 +64,32 @@ pub enum ExecutionError {
     },
 }
 
+impl ItemAction {
+    pub(crate) fn supports_virtual(&self) -> bool {
+        use BuiltinCommand::*;
+        !matches!(
+            self,
+            Self::CreateFile { .. }
+                | Self::CreateFolder { .. }
+                | Self::Launch { for_each: true, .. }
+                | Self::Builtin {
+                    command: ChangeExtension
+                        | AddFilePrefix
+                        | AddFileSuffix
+                        | ReplaceFileText
+                        | NumberFiles
+                        | CopyToFolder
+                        | MoveToFolder
+                        | OpenShortcutLocation
+                        | FileSha256
+                        | CopyPaths
+                        | CopyPosixPaths
+                        | CopyFileNames,
+                }
+        )
+    }
+}
+
 /// Returns one plan per launch. An argument consisting of `@sel.paths` passes each path
 /// as a separate process argument. `for_each` expands variables against each selected path.
 pub fn build_command_plan(
@@ -69,6 +97,9 @@ pub fn build_command_plan(
     ctx: &MenuContext,
     clipboard: Option<&str>,
 ) -> Result<Vec<CommandPlan>, ExecutionError> {
+    if ctx.is_virtual() && !action.supports_virtual() {
+        return Err(ExecutionError::FilesystemRequired);
+    }
     match action {
         ItemAction::Launch {
             program,
@@ -343,6 +374,9 @@ pub fn execute_custom_action_with<E: From<ExecutionError>>(
     clipboard: Option<&str>,
     mut launch: impl FnMut(&CommandPlan) -> Result<(), E>,
 ) -> Result<ExecutionOutcome, E> {
+    if ctx.is_virtual() && !action.supports_virtual() {
+        return Err(ExecutionError::FilesystemRequired.into());
+    }
     let expand = |text: &str| expand_template(text, ctx, clipboard);
     match action {
         // A folder path is literal data. Names can contain @sel or @env tokens.

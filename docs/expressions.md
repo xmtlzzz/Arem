@@ -21,6 +21,7 @@ action = { type = "copy_text", template = "@sel.name | @sel.size B | @expr(local
 | `sel.name`、`sel.stem`、`sel.ext` | 文件名、去掉末段扩展名的文件名、末段扩展名 |
 | `sel.path`、`sel.parent`、`sel.root`、`sel.dir` | 完整路径、父目录、盘符或共享根、当前目录 |
 | `sel.count`、`sel.is_file`、`sel.is_dir`、`sel.is_multi` | 数量及选区类型判断 |
+| `sel.is_virtual`、`sel.is_virtual_back`、`sel.virtual_id` | [虚拟选区、空白处和位置标识](virtual-folders.md)。例如 `sel.is_virtual_back && sel.virtual_id == 'recycle_bin'` |
 | `sel.is_unc`、`sel.has_unc` | 全部或任一选中项为 UNC 路径。空白处检查背景目录 |
 | `sel.has_view` | 捕获信息中有资源管理器视图句柄。不能据此保证窗口仍然存在 |
 | `key.shift`、`key.ctrl`、`key.alt`、`key.win` | 捕获时的修饰键 |

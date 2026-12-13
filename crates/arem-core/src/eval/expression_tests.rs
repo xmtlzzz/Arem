@@ -1,6 +1,67 @@
 use super::*;
 
 #[test]
+fn virtual_selection_counts_do_not_create_filesystem_paths() {
+    use crate::{UiLocale, VirtualContext, VirtualFolder};
+
+    let mut ctx = MenuContext::sample_virtual_for(UiLocale::EnUs);
+    let mut condition = MatchCondition {
+        targets: vec![TargetKind::Virtual],
+        where_expr: Some("sel.is_virtual && sel.is_virtual_back && sel.virtual_id == 'recycle_bin' && menu.has_verb('emptyrecyclebin')".into()),
+        ..Default::default()
+    };
+    assert!(matches_condition(&condition, &ctx));
+    assert!(eval_where("!sel.is_back && !sel.is_desktop && !sel.is_dir && !sel.is_file && !sel.is_unc && !sel.exists && !defined(sel.item(0))", &ctx).unwrap());
+    assert_eq!(
+        expand_template(
+            "@sel.virtual_id|@sel.count|@sel.path|@sel.dir|@sel.paths",
+            &ctx,
+            None
+        ),
+        "recycle_bin|0|||"
+    );
+    condition.where_expr = None;
+    condition.selection = SelectionMode::Single;
+    assert!(!matches_condition(&condition, &ctx));
+    ctx.virtual_context = Some(VirtualContext {
+        id: VirtualFolder::ThisPc,
+        count: 1,
+    });
+    assert!(matches_condition(&condition, &ctx));
+    assert!(
+        eval_where(
+            "sel.virtual_id == 'this_pc' && !sel.is_virtual_back && sel.count == 1",
+            &ctx
+        )
+        .unwrap()
+    );
+    ctx.virtual_context = Some(VirtualContext {
+        id: VirtualFolder::Other,
+        count: 2,
+    });
+    assert!(!matches_condition(&condition, &ctx));
+    condition.selection = SelectionMode::Multiple;
+    assert!(matches_condition(&condition, &ctx));
+    assert!(eval_where("sel.is_multi && sel.count == 2", &ctx).unwrap());
+    condition.extensions.push("txt".into());
+    assert!(!matches_condition(&condition, &ctx));
+    let old: MenuContext = serde_json::from_str(r#"{"targets":["background"]}"#).unwrap();
+    assert!(!old.is_virtual());
+    assert!(eval_where("!sel.is_virtual && !defined(sel.virtual_id)", &old).unwrap());
+    assert!(
+        !serde_json::to_string(&old)
+            .unwrap()
+            .contains("virtual_context")
+    );
+    let mut frame = Vec::new();
+    crate::write_frame(&mut frame, &ctx).unwrap();
+    assert_eq!(
+        crate::read_frame::<_, MenuContext>(frame.as_slice()).unwrap(),
+        ctx
+    );
+}
+
+#[test]
 fn host_and_path_functions_keep_missing_values_and_never_probe() {
     let mut ctx = MenuContext {
         source_process: r"C:\Windows\Explorer.EXE".into(),

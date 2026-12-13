@@ -104,6 +104,36 @@ fn decode_base64(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+/// Stable identities only. PIDLs and arbitrary Shell parsing names stay in Explorer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VirtualFolder {
+    ThisPc,
+    RecycleBin,
+    Network,
+    ControlPanel,
+    Other,
+}
+
+impl VirtualFolder {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ThisPc => "this_pc",
+            Self::RecycleBin => "recycle_bin",
+            Self::Network => "network",
+            Self::ControlPanel => "control_panel",
+            Self::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VirtualContext {
+    pub id: VirtualFolder,
+    /// Zero means the background. Multi-selection never borrows the first item's identity.
+    pub count: u32,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MenuContext {
@@ -111,6 +141,8 @@ pub struct MenuContext {
     pub paths: Vec<String>,
     /// The folder in which Explorer opened the menu, including background clicks.
     pub directory: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub virtual_context: Option<VirtualContext>,
     pub cursor_x: i32,
     pub cursor_y: i32,
     pub shift_down: bool,
@@ -350,6 +382,15 @@ fn copy_as_path(locale: UiLocale) -> NativeMenuItem {
 }
 
 impl MenuContext {
+    pub fn selection_count(&self) -> usize {
+        self.virtual_context
+            .map_or(self.paths.len(), |v| v.count as usize)
+    }
+
+    pub fn is_virtual(&self) -> bool {
+        self.virtual_context.is_some() || self.targets.contains(&TargetKind::Virtual)
+    }
+
     fn sample(directory: &str, targets: Vec<TargetKind>, paths: Vec<String>) -> Self {
         Self {
             directory: Some(directory.into()),
@@ -482,6 +523,29 @@ impl MenuContext {
             item(0x1024, title("P&roperties", "属性(&R)")),
         ];
         ctx
+    }
+
+    pub fn sample_virtual_for(locale: UiLocale) -> Self {
+        let title = preview_title(locale);
+        Self {
+            targets: vec![TargetKind::Virtual],
+            virtual_context: Some(VirtualContext {
+                id: VirtualFolder::RecycleBin,
+                count: 0,
+            }),
+            cursor_x: 760,
+            cursor_y: 440,
+            source_process: "explorer.exe".into(),
+            native_items: vec![
+                item(0x1011, title("R&efresh", "刷新(&E)")),
+                separator(),
+                item(0x1030, title("Empty Recycle &Bin", "清空回收站(&B)")),
+                item(0x1031, title("Restore all items", "还原所有项目")),
+                separator(),
+                item(0x1032, title("Recycle Bin properties", "回收站属性")),
+            ],
+            ..Self::default()
+        }
     }
 
     pub fn sample_multi_select_for(locale: UiLocale) -> Self {

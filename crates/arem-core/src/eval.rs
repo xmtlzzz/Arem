@@ -132,7 +132,7 @@ fn expand(template: &str, evaluation: &Evaluation<'_>, clipboard: Option<&str>) 
             "sel.name" => output.push_str(file_name(selected_path(ctx))),
             "sel.stem" => output.push_str(stem(selected_path(ctx))),
             "sel.ext" => output.push_str(extension(selected_path(ctx))),
-            "sel.count" => output.push_str(&ctx.paths.len().to_string()),
+            "sel.count" => output.push_str(&ctx.selection_count().to_string()),
             "clipboard" => output.push_str(clipboard.unwrap_or_default()),
             name if name.starts_with("env.") && name.len() > 4 => {
                 output.push_str(&std::env::var(&name[4..]).unwrap_or_default());
@@ -197,7 +197,8 @@ fn extension(path: &str) -> &str {
 
 fn has_target(ctx: &MenuContext, kind: TargetKind) -> bool {
     kind == TargetKind::Any
-        || (kind == TargetKind::Multiple && ctx.paths.len() > 1)
+        || (kind == TargetKind::Virtual && ctx.is_virtual())
+        || (kind == TargetKind::Multiple && ctx.selection_count() > 1)
         || ctx.targets.contains(&kind)
 }
 
@@ -233,7 +234,9 @@ fn matches_selection(cond: &MatchCondition, ctx: &MenuContext) -> bool {
     }
     let selection_matches = match cond.selection {
         SelectionMode::Any => true,
-        SelectionMode::Single => ctx.paths.len() == 1 && !has_target(ctx, TargetKind::Multiple),
+        SelectionMode::Single => {
+            ctx.selection_count() == 1 && !has_target(ctx, TargetKind::Multiple)
+        }
         SelectionMode::Multiple => has_target(ctx, TargetKind::Multiple),
         SelectionMode::SameExtension => same_extension(ctx),
     };
@@ -604,7 +607,7 @@ impl<'a> Parser<'a, '_> {
             "sel.root" => Value::Text(selected_root(ctx).into()),
             "sel.is_unc" => Value::Bool(locations(ctx).all(|path| unc_root(path).is_some())),
             "sel.has_unc" => Value::Bool(locations(ctx).any(|path| unc_root(path).is_some())),
-            "sel.count" => Value::Integer(ctx.paths.len() as i64),
+            "sel.count" => Value::Integer(ctx.selection_count() as i64),
             "sel.is_file" => Value::Bool(has_target(ctx, TargetKind::File)),
             "sel.is_dir" => Value::Bool(has_target(ctx, TargetKind::Directory)),
             "sel.is_back" => Value::Bool(has_target(ctx, TargetKind::Background)),

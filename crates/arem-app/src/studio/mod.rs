@@ -94,10 +94,11 @@ pub(crate) enum PreviewContext {
     SameExtension,
     ShiftFile,
     Taskbar,
+    Virtual,
 }
 
 impl PreviewContext {
-    const OPTIONS: [(Self, Text); 7] = [
+    const OPTIONS: [(Self, Text); 8] = [
         (Self::File, Text::File),
         (Self::Folder, Text::Folder),
         (Self::Background, Text::Background),
@@ -105,6 +106,7 @@ impl PreviewContext {
         (Self::SameExtension, Text::SameExtension),
         (Self::ShiftFile, Text::ShiftFile),
         (Self::Taskbar, Text::Taskbar),
+        (Self::Virtual, Text::VirtualFolder),
     ];
 }
 
@@ -126,6 +128,7 @@ pub(crate) fn sample_context(kind: PreviewContext, locale: UiLocale) -> MenuCont
         }
         PreviewContext::ShiftFile => MenuContext::sample_shift_file_for(locale),
         PreviewContext::Taskbar => return crate::taskbar::context(),
+        PreviewContext::Virtual => return MenuContext::sample_virtual_for(locale),
     };
     if kind != PreviewContext::Background {
         let sample = |id, title: &str| NativeMenuItem {
@@ -1073,6 +1076,9 @@ impl StudioView {
         let description = match context.paths.as_slice() {
             [] if self.preview_context == PreviewContext::Taskbar => {
                 Text::TaskbarBlank.get(locale).into()
+            }
+            [] if self.preview_context == PreviewContext::Virtual => {
+                Text::VirtualPreview.get(locale).into()
             }
             [path] => path.clone(),
             [] => context.directory.unwrap_or_default(),

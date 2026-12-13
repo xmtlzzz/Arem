@@ -796,6 +796,7 @@ fn main() {
             std::process::exit(2);
         }
         let status = arem_win::query_hook_status();
+        println!("Arem optional Folder handler: {}", status.folder_handler);
         println!(
             "Arem COM registered: {}\nArem handlers complete: {}\nArem DLL present: {}",
             status.com_registered, status.handlers_registered, status.dll_exists_on_disk

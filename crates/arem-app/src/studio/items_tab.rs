@@ -278,16 +278,18 @@ enum TargetScope {
     Folders,
     Background,
     Taskbar,
+    Virtual,
     Custom,
 }
 
 impl TargetScope {
-    const OPTIONS: [(Self, Text); 6] = [
+    const OPTIONS: [(Self, Text); 7] = [
         (Self::All, Text::AllTargets),
         (Self::Files, Text::OnlyFiles),
         (Self::Folders, Text::OnlyFolders),
         (Self::Background, Text::Background),
         (Self::Taskbar, Text::Taskbar),
+        (Self::Virtual, Text::VirtualFolder),
         (Self::Custom, Text::Custom),
     ];
 
@@ -298,6 +300,7 @@ impl TargetScope {
             [TargetKind::Directory] => Self::Folders,
             [TargetKind::Background] => Self::Background,
             [TargetKind::Taskbar] => Self::Taskbar,
+            [TargetKind::Virtual] => Self::Virtual,
             _ => Self::Custom,
         }
     }
@@ -309,6 +312,7 @@ impl TargetScope {
             Self::Folders => vec![TargetKind::Directory],
             Self::Background => vec![TargetKind::Background],
             Self::Taskbar => vec![TargetKind::Taskbar],
+            Self::Virtual => vec![TargetKind::Virtual],
             Self::Custom => return None,
         })
     }
@@ -2212,6 +2216,27 @@ mod scene_tests {
     use super::{
         EscapeKey, MenuModel, MenuScene, PreviewContext, Settings, UiLocale, sample_context,
     };
+
+    #[test]
+    fn virtual_scope_previews_native_rows_without_a_fake_file() {
+        use super::TargetScope;
+        let targets = TargetScope::Virtual.targets().unwrap();
+        assert!(TargetScope::from_targets(&targets) == TargetScope::Virtual);
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let ctx = sample_context(PreviewContext::Virtual, locale);
+            assert_eq!(ctx.targets, targets);
+            assert!(ctx.paths.is_empty() && ctx.directory.is_none());
+            let settings = Settings::preset(locale);
+            let preview = MenuModel::new(&settings, &ctx).menu;
+            assert_eq!(preview, MenuModel::from_shell(&settings, &ctx).menu);
+            let rows = preview.filter_flat("");
+            assert!(!rows.is_empty());
+            assert!(
+                rows.iter()
+                    .all(|row| matches!(row.origin, arem_core::ResolvedOrigin::Native { .. }))
+            );
+        }
+    }
 
     #[test]
     fn scene_preview_survives_save_and_respects_shift_bypass() {

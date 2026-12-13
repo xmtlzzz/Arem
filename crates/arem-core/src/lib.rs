@@ -10,7 +10,9 @@ pub mod menu;
 pub mod presets;
 
 pub use config::*;
-pub use context::{MenuContext, MenuIconData, NativeMenuItem, strip_mnemonic};
+pub use context::{
+    MenuContext, MenuIconData, NativeMenuItem, VirtualContext, VirtualFolder, strip_mnemonic,
+};
 pub use eval::{EvalError, eval_where, expand_template, matches_condition};
 pub use exec::{
     CommandPlan, ExecutionError, ExecutionOutcome, build_command_plan, execute_custom_action,

@@ -78,6 +78,7 @@ enum IntegrationAction {
     Classic(bool),
     ReleaseClassic,
     Register,
+    FolderHandler(bool),
     Unregister,
     Restart,
     Refresh,
@@ -91,6 +92,8 @@ impl IntegrationAction {
             Self::Classic(false) => Text::RestoreWindowsMenu,
             Self::ReleaseClassic => Text::ReleaseClassic,
             Self::Register => Text::RegisterHook,
+            Self::FolderHandler(true) => Text::EnableVirtualFolders,
+            Self::FolderHandler(false) => Text::DisableVirtualFolders,
             Self::Unregister => Text::UnregisterHook,
             Self::Restart => Text::RestartExplorer,
             Self::Refresh => Text::RefreshStatus,
@@ -103,6 +106,7 @@ impl IntegrationAction {
             Self::Classic(enabled) => arem_win::set_win11_classic_menu(enabled),
             Self::ReleaseClassic => arem_win::registry::discard_stale_classic_backup(),
             Self::Register => arem_win::register_hook_dll(&sibling.ok_or(Text::MissingHookDll)?),
+            Self::FolderHandler(enabled) => arem_win::registry::set_folder_handler(enabled),
             Self::Unregister => arem_win::unregister_hook_dll(),
             Self::Restart => arem_win::restart_explorer(),
             Self::Refresh | Self::Reset => Ok(()),
@@ -174,6 +178,7 @@ impl StudioView {
         let hook = snapshot.map(|snapshot| &snapshot.hook);
         let com = hook.is_some_and(|hook| hook.com_registered);
         let handlers = hook.is_some_and(|hook| hook.handlers_registered);
+        let folder_handler = hook.is_some_and(|hook| hook.folder_handler);
         let classic = hook.is_some_and(|hook| hook.win11_classic_menu);
         let classic_state = hook.map(|h| h.classic_state).unwrap_or_default();
         let (classic_label, classic_action) = match classic_state {
@@ -360,6 +365,15 @@ impl StudioView {
                     .gap(px(8.))
                     .child(register_btn)
                     .child(integration_button(
+                        "folder-handler",
+                        IntegrationAction::FolderHandler(!folder_handler),
+                        busy || (!folder_handler
+                            && (needs_register || !hook.is_some_and(|h| h.dll_exists_on_disk))),
+                        !folder_handler,
+                        locale,
+                        cx,
+                    ))
+                    .child(integration_button(
                         "classic-mode",
                         classic_action,
                         busy || matches!(
@@ -404,6 +418,15 @@ impl StudioView {
             .child(note(t(Text::RegistrationHint), cx))
             .child(note(t(Text::HookUpdateHint), cx));
 
+        if let Some(IntegrationAction::FolderHandler(true)) = self.system.pending {
+            actions_block = actions_block.child(confirmation(
+                "enable-folder-handler",
+                Text::VirtualFolderHint,
+                IntegrationAction::FolderHandler(true),
+                locale,
+                cx,
+            ));
+        }
         if let Some(IntegrationAction::Restart) = self.system.pending {
             actions_block = actions_block.child(confirmation(
                 "restart",

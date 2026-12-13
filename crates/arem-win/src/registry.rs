@@ -41,6 +41,9 @@ const HANDLER_TYPES: [&str; 5] = [
     "Drive",
     "DesktopBackground",
 ];
+// Folder also covers non-filesystem Shell folders. Keep the broader
+// association separate so ordinary registration and upgrades stay opt-in.
+const FOLDER_HANDLER: &str = "Folder";
 const EXPLORER_ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
 static REGISTRY_EDITS: Mutex<()> = Mutex::new(());
 
@@ -64,6 +67,7 @@ pub struct HookRegistrationStatus {
     pub dll_path: Option<String>,
     pub com_registered: bool,
     pub handlers_registered: bool,
+    pub folder_handler: bool,
     pub win11_classic_menu: bool,
     pub classic_state: ClassicMenuState,
     pub dll_exists_on_disk: bool,
@@ -77,7 +81,7 @@ fn shared_handlers(
     mut read: impl FnMut(&str) -> Result<Option<String>, WinError>,
 ) -> Result<Vec<&'static str>, WinError> {
     let mut shared = Vec::new();
-    for target in HANDLER_TYPES {
+    for target in HANDLER_TYPES.into_iter().chain([FOLDER_HANDLER]) {
         let base = format!(r"{target}\shellex\ContextMenuHandlers");
         if !read(&format!(r"{base}\Arem"))?
             .is_some_and(|s| s.trim().eq_ignore_ascii_case(AREM_COM_CLSID))
@@ -166,6 +170,8 @@ pub fn query_hook_status() -> HookRegistrationStatus {
             default_value(&handler_key(CLASSES, target))
                 .is_some_and(|value| value.eq_ignore_ascii_case(AREM_COM_CLSID))
         }),
+        folder_handler: default_value(&handler_key(CLASSES, FOLDER_HANDLER))
+            .is_some_and(|value| value.eq_ignore_ascii_case(AREM_COM_CLSID)),
         win11_classic_menu,
         classic_state,
         dll_exists_on_disk: dll
@@ -197,6 +203,15 @@ pub fn unregister_hook_dll() -> Result<(), WinError> {
     let result = unregister(CLASSES);
     notify_explorer();
     result
+}
+
+pub fn set_folder_handler(enabled: bool) -> Result<(), WinError> {
+    let _edit = REGISTRY_EDITS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    edit_registry(CLASSES, |edit| edit.folder_handler(enabled))?;
+    notify_explorer();
+    Ok(())
 }
 
 fn unregister(root: &str) -> Result<(), WinError> {
@@ -598,36 +613,56 @@ impl RegistryEdit<'_> {
         key.set_string(w!("ThreadingModel"), &wide("Apartment")?)?;
         key.set_string(PCWSTR::null(), dll)?;
         key.set_string(REGISTERED_DLL, dll)?;
-        let clsid = wide(AREM_COM_CLSID)?;
         for target in HANDLER_TYPES {
-            let (key, _) = self.create(&handler_key(self.root, target))?;
-            if key
-                .read_raw(PCWSTR::null())?
-                .is_some_and(|v| !v.matches(AREM_COM_CLSID))
-            {
-                return Err(WinError::Unavailable(
-                    "another extension uses an Arem handler key",
-                ));
-            }
-            key.set_string(PCWSTR::null(), &clsid)?;
+            self.add_handler(target)?;
         }
         Ok(())
     }
 
+    fn add_handler(&self, target: &str) -> Result<(), WinError> {
+        let (key, _) = self.create(&handler_key(self.root, target))?;
+        if key
+            .read_raw(PCWSTR::null())?
+            .is_some_and(|v| !v.matches(AREM_COM_CLSID))
+        {
+            return Err(WinError::Unavailable(
+                "another extension uses an Arem handler key",
+            ));
+        }
+        key.set_string(PCWSTR::null(), &wide(AREM_COM_CLSID)?)
+    }
+
+    fn remove_handler(&self, target: &str) -> Result<bool, WinError> {
+        let path = handler_key(self.root, target);
+        if let Some(key) = self.open(&path)?
+            && key
+                .read_raw(PCWSTR::null())?
+                .is_some_and(|v| v.matches(AREM_COM_CLSID))
+        {
+            key.delete_value(PCWSTR::null())?;
+            drop(key);
+            self.prune(&path)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn folder_handler(&self, enabled: bool) -> Result<(), WinError> {
+        if !enabled {
+            return self.remove_handler(FOLDER_HANDLER).map(|_| ());
+        }
+        if let Some(key) = self.open(&inproc_key(self.root, AREM_COM_CLSID))?
+            && key.owns_com_server(false)?
+        {
+            return self.add_handler(FOLDER_HANDLER);
+        }
+        Err(WinError::Unavailable("Register the Arem hook first"))
+    }
+
     fn unregister_hook(&self) -> Result<(), WinError> {
         let mut had_handler = false;
-        for target in HANDLER_TYPES {
-            let path = handler_key(self.root, target);
-            if let Some(key) = self.open(&path)?
-                && key
-                    .read_raw(PCWSTR::null())?
-                    .is_some_and(|v| v.matches(AREM_COM_CLSID))
-            {
-                had_handler = true;
-                key.delete_value(PCWSTR::null())?;
-                drop(key);
-                self.prune(&path)?;
-            }
+        for target in HANDLER_TYPES.into_iter().chain([FOLDER_HANDLER]) {
+            had_handler |= self.remove_handler(target)?;
         }
         let path = inproc_key(self.root, AREM_COM_CLSID);
         if let Some(key) = self.open(&path)? {
@@ -922,6 +957,38 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn folder_handler_is_optional_reversible_and_respects_foreign_values() -> Result<(), WinError> {
+        let sandbox = Sandbox::new();
+        let root = &sandbox.0;
+        let folder = handler_key(root, FOLDER_HANDLER);
+        let toggle = |enabled| edit_registry(root, |edit| edit.folder_handler(enabled));
+        assert!(toggle(true).is_err());
+        edit_registry(root, |edit| edit.register(&wide(r"C:\Arem\arem_hook.dll")?))?;
+        assert!(default_value(&folder).is_none());
+        toggle(true)?;
+        toggle(true)?;
+        assert_eq!(default_value(&folder).as_deref(), Some(AREM_COM_CLSID));
+        toggle(false)?;
+        assert!(default_value(&folder).is_none());
+        assert_eq!(
+            default_value(&handler_key(root, "Directory")).as_deref(),
+            Some(AREM_COM_CLSID)
+        );
+        toggle(true)?;
+        unregister(root)?;
+        assert!(default_value(&folder).is_none());
+        edit_registry(root, |edit| edit.register(&wide(r"C:\Arem\arem_hook.dll")?))?;
+        Key::create(&folder, KEY_SET_VALUE)?
+            .0
+            .set_string(PCWSTR::null(), &wide("other")?)?;
+        assert!(toggle(true).is_err());
+        toggle(false)?;
+        unregister(root)?;
+        assert_eq!(default_value(&folder).as_deref(), Some("other"));
+        Ok(())
     }
 
     #[test]

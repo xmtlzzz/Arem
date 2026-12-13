@@ -9,7 +9,7 @@ use std::collections::HashMap;
 
 use crate::config::{
     AremConfig, ItemAction, MenuItemRule, MenuPosition, NativeItemRule, NativeOperation,
-    QuickActionTarget, RuleKind, SeparatorPosition,
+    QuickActionTarget, RuleKind, SeparatorPosition, TargetKind,
 };
 use crate::context::{
     MenuContext, MenuIconData, NativeMenuItem, infer_rule_verb, infer_verb, native_display_title,
@@ -119,7 +119,7 @@ impl MenuEngine {
                 .filter(|quick| quick.enabled && evaluation.matches_condition(&quick.condition))
                 .filter(|quick| {
                     !matches!(&quick.target, QuickActionTarget::Custom(action)
-                    if action.is_creation() && crate::create::destination(ctx).is_none())
+                    if !custom_available(action, ctx, quick.condition.targets.contains(&TargetKind::Virtual)))
                 })
                 .map(|quick| {
                     let (origin, enabled) = match &quick.target {
@@ -152,7 +152,7 @@ impl MenuEngine {
         let mut native = Sections::default();
         let mut custom = Sections::default();
         if config.enabled {
-            custom = resolve_custom(&config.items, evaluation, &fill);
+            custom = resolve_custom(&config.items, evaluation, &fill, false);
             if config.behavior.show_native_items {
                 native = resolve_native(
                     &ctx.native_items,
@@ -280,21 +280,33 @@ fn join_sections<const N: usize>(sections: [Vec<ResolvedEntry>; N]) -> Vec<Resol
     merged
 }
 
+// Earlier configurations assume a real path for unscoped commands, including
+// launch working directories. Require explicit opt-in on the item or its group.
+fn custom_available(action: &ItemAction, ctx: &MenuContext, virtual_opt_in: bool) -> bool {
+    if ctx.is_virtual() {
+        return virtual_opt_in && action.supports_virtual();
+    }
+    !action.is_creation() || crate::create::destination(ctx).is_some()
+}
+
 fn resolve_custom(
     rules: &[MenuItemRule],
     evaluation: &Evaluation<'_>,
     fill: &impl Fn(&str) -> String,
+    parent_virtual: bool,
 ) -> Sections {
     let mut resolved = Sections::default();
     for rule in rules
         .iter()
         .filter(|rule| rule.enabled && evaluation.matches_condition(&rule.condition))
     {
+        let virtual_opt_in =
+            parent_virtual || rule.condition.targets.contains(&TargetKind::Virtual);
         let entry = match rule.kind {
             RuleKind::Separator => ResolvedEntry::Separator,
             RuleKind::Item => {
                 let Some(action) = &rule.action else { continue };
-                if action.is_creation() && crate::create::destination(evaluation.ctx).is_none() {
+                if !custom_available(action, evaluation.ctx, virtual_opt_in) {
                     continue;
                 }
                 ResolvedEntry::Action(ResolvedAction {
@@ -312,7 +324,8 @@ fn resolve_custom(
                 })
             }
             RuleKind::SubMenu => {
-                let children = resolve_custom(&rule.children, evaluation, fill).into_entries();
+                let children =
+                    resolve_custom(&rule.children, evaluation, fill, virtual_opt_in).into_entries();
                 if children.is_empty() {
                     continue;
                 }
@@ -932,6 +945,86 @@ mod tests {
             if let ResolvedEntry::SubMenu(submenu) = entry {
                 assert_clean(&submenu.children);
             }
+        }
+    }
+
+    #[test]
+    fn virtual_menu_preserves_native_ids_and_requires_explicit_custom_targets() {
+        use crate::{BuiltinCommand, ExecutionError, UiLocale, execute_custom_action};
+
+        for locale in [UiLocale::EnUs, UiLocale::ZhCn] {
+            let ctx = MenuContext::sample_virtual_for(locale);
+            let mut config = crate::default_nilesoft_config_for(locale);
+            let original = MenuEngine::resolve(&config, &ctx, None).filter_flat("");
+            assert!(
+                original
+                    .iter()
+                    .all(|row| matches!(row.origin, ResolvedOrigin::Native { .. }))
+            );
+            assert!(original.iter().any(|row| matches!(&row.origin, ResolvedOrigin::Native { command_id: 0x1030, verb: Some(v) } if v == "emptyrecyclebin")));
+            let mut group = custom("virtual-group", "Virtual", RuleKind::SubMenu);
+            group.condition.targets = vec![TargetKind::Virtual];
+            let mut copy = custom("copy-id", "@sel.virtual_id", RuleKind::Item);
+            copy.action = Some(ItemAction::CopyText {
+                template: "@sel.virtual_id".into(),
+            });
+            group.children.push(copy);
+            for action in [
+                ItemAction::Builtin {
+                    command: BuiltinCommand::CopyPaths,
+                },
+                ItemAction::Builtin {
+                    command: BuiltinCommand::MoveToFolder,
+                },
+                ItemAction::CreateFolder {
+                    name: "test".into(),
+                },
+            ] {
+                assert!(matches!(
+                    execute_custom_action(&action, &ctx, None),
+                    Err(ExecutionError::FilesystemRequired)
+                ));
+                let mut blocked = custom("blocked", "Blocked", RuleKind::Item);
+                blocked.action = Some(action);
+                group.children.push(blocked);
+            }
+            config.quick_actions = vec![
+                QuickAction {
+                    id: "empty".into(),
+                    title: "Empty".into(),
+                    icon: None,
+                    enabled: true,
+                    condition: group.condition.clone(),
+                    target: QuickActionTarget::NativeVerb("emptyrecyclebin".into()),
+                },
+                QuickAction {
+                    id: "blocked".into(),
+                    title: "Blocked".into(),
+                    icon: None,
+                    enabled: true,
+                    condition: group.condition.clone(),
+                    target: QuickActionTarget::Custom(ItemAction::Builtin {
+                        command: BuiltinCommand::FileSha256,
+                    }),
+                },
+            ];
+            config.items.push(group);
+            let result = MenuEngine::resolve(&config, &ctx, None);
+            assert_eq!(result.quick_actions.len(), 1);
+            assert!(matches!(
+                result.quick_actions[0].origin,
+                Some(ResolvedOrigin::Native {
+                    command_id: 0x1030,
+                    ..
+                })
+            ));
+            let rows = result.filter_flat("");
+            let custom = rows
+                .iter()
+                .filter(|row| matches!(row.origin, ResolvedOrigin::Custom { .. }))
+                .collect::<Vec<_>>();
+            assert_eq!(custom.len(), 1);
+            assert_eq!(custom[0].title, "recycle_bin");
         }
     }
 

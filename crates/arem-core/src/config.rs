@@ -349,6 +349,8 @@ pub enum TargetKind {
     Desktop,
     Taskbar,
     Drive,
+    /// Non-filesystem Shell selections and folder backgrounds.
+    Virtual,
     Multiple,
     #[default]
     Any,

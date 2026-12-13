@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use arem_core::eval::{common_directory, drive_root, unc_root};
-use arem_core::{MAX_IPC_FRAME_BYTES, TargetKind};
+use arem_core::{MAX_IPC_FRAME_BYTES, TargetKind, VirtualContext, VirtualFolder};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER,
     E_UNEXPECTED, HGLOBAL, S_OK,
@@ -19,12 +19,16 @@ use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 use windows::Win32::System::Ole::CF_HDROP;
 use windows::Win32::System::Registry::HKEY;
+use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER};
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     CFSTR_FILE_ATTRIBUTES_ARRAY, CMF_DEFAULTONLY, CMF_EXTENDEDVERBS, CMF_OPTIMIZEFORINVOKE,
-    CMINVOKECOMMANDINFO, CSIDL_DESKTOP, CSIDL_DESKTOPDIRECTORY, DragQueryFileW, GPFIDL_DEFAULT,
-    HDROP, IContextMenu, IContextMenu_Impl, ILFree, ILIsEqual, IShellExtInit, IShellExtInit_Impl,
-    SHGetFolderPathW, SHGetPathFromIDListEx, SHGetPathFromIDListW, SHGetSpecialFolderLocation,
+    CMINVOKECOMMANDINFO, CSIDL_BITBUCKET, CSIDL_CONTROLS, CSIDL_DESKTOP, CSIDL_DESKTOPDIRECTORY,
+    CSIDL_DRIVES, CSIDL_NETWORK, DragQueryFileW, GPFIDL_DEFAULT, HDROP, IContextMenu,
+    IContextMenu_Impl, ILFree, ILIsEqual, IShellExtInit, IShellExtInit_Impl, IShellItem,
+    IShellItemArray, SHCreateItemFromIDList, SHCreateShellItemArrayFromDataObject,
+    SHGetFolderPathW, SHGetIDListFromObject, SHGetPathFromIDListEx, SHGetPathFromIDListW,
+    SHGetSpecialFolderLocation, SIATTRIBFLAGS_OR,
 };
 use windows::Win32::UI::WindowsAndMessaging::HMENU;
 use windows_core::{
@@ -350,7 +354,10 @@ unsafe fn capture_shell_context(
 ) -> Option<CapturedShellContext> {
     let mut directory = folder_path(folder);
     let (paths, targets) = if let Some(data) = data {
-        let paths = selected_paths(data)?;
+        let Some(paths) = selected_paths(data) else {
+            // A selection is never a background, even if its data object is unreadable.
+            return virtual_selection(data);
+        };
         let attributes = LazyCell::new(|| selection_attributes(data, paths.len()));
         let targets = selection_targets(
             &paths,
@@ -361,7 +368,7 @@ unsafe fn capture_shell_context(
             directory = common_directory(&paths).map(str::to_owned);
         }
         (paths, targets)
-    } else if is_desktop_folder(folder) {
+    } else if is_special_folder(folder, CSIDL_DESKTOP) {
         if directory.is_none() {
             let mut path = [0u16; 260];
             if unsafe { SHGetFolderPathW(None, CSIDL_DESKTOPDIRECTORY as i32, None, 0, &mut path) }
@@ -372,13 +379,16 @@ unsafe fn capture_shell_context(
         }
         (Vec::new(), vec![TargetKind::Desktop])
     } else {
-        directory.as_ref()?;
+        if directory.is_none() {
+            return virtual_background(folder);
+        }
         (Vec::new(), vec![TargetKind::Background])
     };
     Some(CapturedShellContext {
         extended_verbs: false,
         paths,
         directory,
+        virtual_context: None,
         targets,
         captured_at: Instant::now(),
     })
@@ -407,21 +417,144 @@ fn path_string(buffer: &[u16]) -> Option<String> {
     String::from_utf16(&buffer[..end]).ok()
 }
 
-fn is_desktop_folder(folder: *const ITEMIDLIST) -> bool {
+fn is_special_folder(folder: *const ITEMIDLIST, csidl: u32) -> bool {
     if folder.is_null() {
         return false;
     }
-    let Ok(desktop) = (unsafe { SHGetSpecialFolderLocation(None, CSIDL_DESKTOP as i32) }) else {
+    let Ok(known) = (unsafe { SHGetSpecialFolderLocation(None, csidl as i32) }) else {
         return false;
     };
-    let same = !desktop.is_null() && unsafe { ILIsEqual(folder, desktop) }.as_bool();
-    unsafe { ILFree(Some(desktop)) };
+    let same = !known.is_null() && unsafe { ILIsEqual(folder, known) }.as_bool();
+    unsafe { ILFree(Some(known)) };
     same
+}
+
+fn virtual_identity(pidl: *const ITEMIDLIST) -> VirtualFolder {
+    [
+        (CSIDL_BITBUCKET, VirtualFolder::RecycleBin),
+        (CSIDL_DRIVES, VirtualFolder::ThisPc),
+        (CSIDL_NETWORK, VirtualFolder::Network),
+        (CSIDL_CONTROLS, VirtualFolder::ControlPanel),
+    ]
+    .into_iter()
+    .find_map(|(csidl, id)| is_special_folder(pidl, csidl).then_some(id))
+    .unwrap_or(VirtualFolder::Other)
+}
+
+fn virtual_snapshot(id: VirtualFolder, count: u32) -> CapturedShellContext {
+    CapturedShellContext {
+        extended_verbs: false,
+        paths: Vec::new(),
+        directory: None,
+        targets: vec![TargetKind::Virtual],
+        virtual_context: Some(VirtualContext { id, count }),
+        captured_at: Instant::now(),
+    }
+}
+
+fn virtual_background(folder: *const ITEMIDLIST) -> Option<CapturedShellContext> {
+    if folder.is_null() {
+        return None;
+    }
+    let item: IShellItem = unsafe { SHCreateItemFromIDList(folder) }.ok()?;
+    let mask = SFGAO_FILESYSTEM | SFGAO_FOLDER;
+    let flags = unsafe { item.GetAttributes(mask) }.ok()?;
+    // An unresolved file path alone is insufficient evidence of a virtual folder.
+    (flags & mask == SFGAO_FOLDER).then(|| virtual_snapshot(virtual_identity(folder), 0))
+}
+
+fn virtual_selection(data: &IDataObject) -> Option<CapturedShellContext> {
+    let items: IShellItemArray = unsafe { SHCreateShellItemArrayFromDataObject(data) }.ok()?;
+    let count = unsafe { items.GetCount() }.ok()?;
+    if !(1..=MAX_SELECTED_PATHS).contains(&count) {
+        return None;
+    }
+    // OR rejects a mixed array as soon as any member has filesystem semantics.
+    let flags = unsafe { items.GetAttributes(SIATTRIBFLAGS_OR, SFGAO_FILESYSTEM) }.ok()?;
+    if flags.contains(SFGAO_FILESYSTEM) {
+        return None;
+    }
+    let id = if count == 1 {
+        let item = unsafe { items.GetItemAt(0) }.ok()?;
+        let pidl = unsafe { SHGetIDListFromObject(&item) }.ok()?;
+        if pidl.is_null() {
+            return None;
+        }
+        let id = virtual_identity(pidl);
+        unsafe { ILFree(Some(pidl)) };
+        id
+    } else {
+        VirtualFolder::Other
+    };
+    Some(virtual_snapshot(id, count))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn virtual_shell_pidls_round_trip_without_paths_or_hooks() {
+        use windows::Win32::System::Com::{
+            COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize,
+        };
+        use windows::Win32::UI::Shell::{CSIDL_WINDOWS, SHCreateDataObject};
+
+        // Exercise real Shell PIDLs and IDataObject conversion on this worker only.
+        // Never initialize the extension, display a menu or invoke any command.
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            let root = SHGetSpecialFolderLocation(None, CSIDL_DESKTOP as i32).unwrap();
+            let pc = SHGetSpecialFolderLocation(None, CSIDL_DRIVES as i32).unwrap();
+            let bin = SHGetSpecialFolderLocation(None, CSIDL_BITBUCKET as i32).unwrap();
+            assert!(capture_shell_context(std::ptr::null(), None).is_none());
+            for (pidl, id) in [
+                (pc, VirtualFolder::ThisPc),
+                (bin, VirtualFolder::RecycleBin),
+            ] {
+                let background = capture_shell_context(pidl, None).unwrap();
+                assert_eq!(
+                    background.virtual_context,
+                    Some(VirtualContext { id, count: 0 })
+                );
+                assert_eq!(background.targets, [TargetKind::Virtual]);
+                assert!(background.paths.is_empty() && background.directory.is_none());
+                let data: IDataObject =
+                    SHCreateDataObject(Some(root), Some(&[pidl]), None).unwrap();
+                let selected = capture_shell_context(std::ptr::null(), Some(&data)).unwrap();
+                assert_eq!(
+                    selected.virtual_context,
+                    Some(VirtualContext { id, count: 1 })
+                );
+                assert_eq!(selected.targets, [TargetKind::Virtual]);
+                assert!(selected.paths.is_empty() && selected.directory.is_none());
+            }
+            let data: IDataObject = SHCreateDataObject(Some(root), Some(&[pc, bin]), None).unwrap();
+            let multi = capture_shell_context(pc, Some(&data)).unwrap();
+            assert_eq!(
+                multi.virtual_context,
+                Some(VirtualContext {
+                    id: VirtualFolder::Other,
+                    count: 2
+                })
+            );
+            drop(data);
+            let windows = SHGetSpecialFolderLocation(None, CSIDL_WINDOWS as i32).unwrap();
+            assert!(virtual_background(windows).is_none());
+            let fs = capture_shell_context(windows, None).unwrap();
+            assert_eq!(fs.targets, [TargetKind::Background]);
+            assert!(fs.directory.is_some() && fs.virtual_context.is_none());
+            let mixed: IDataObject =
+                SHCreateDataObject(Some(root), Some(&[pc, windows]), None).unwrap();
+            assert!(virtual_selection(&mixed).is_none());
+            drop(mixed);
+            ILFree(Some(windows));
+            ILFree(Some(pc));
+            ILFree(Some(root));
+            ILFree(Some(bin));
+            CoUninitialize();
+        }
+    }
 
     #[test]
     fn unc_and_drive_roots_never_probe_the_file_system() {
