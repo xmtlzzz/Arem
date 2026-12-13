@@ -26,6 +26,8 @@ translations! {
     ItemsTab => ("自定义菜单", "Custom Menu"),
     ItemsDescription => ("组织菜单项、子菜单和执行命令。", "Organize menu items, submenus, and commands."),
     NativeTab => ("原生菜单规则", "Native Menu Rules"),
+    ApplicationsTab => ("右键应用管理", "Menu apps"),
+    ApplicationsDescription => ("开关仅控制 Arem 的原生菜单，保存配置后生效。不会停用 Windows 扩展或更改自定义命令。", "Switches affect native rows in Arem after saving. Windows extensions and custom commands stay unchanged."),
     InspectorTab => ("菜单检查器", "Menu Inspector"),
     SnapshotPreview => ("真实菜单 · 草稿预览 · 不执行命令", "Captured menu · Draft preview only"),
     CaptureNext => ("读取下一次右键", "Capture next menu"),

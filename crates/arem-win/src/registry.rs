@@ -1,5 +1,7 @@
 //! Per-user Explorer integration and registration of Arem's shell extension.
 
+pub mod menu_catalog;
+
 use std::ffi::OsString;
 use std::io;
 use std::os::windows::ffi::OsStringExt;

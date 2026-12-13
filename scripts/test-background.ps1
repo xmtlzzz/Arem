@@ -33,6 +33,7 @@ try {
     Invoke-CargoCheck clippy @options --workspace --all-targets --no-deps '--' -D warnings
     Invoke-CargoCheck test @options --workspace --quiet
     Invoke-CargoCheck test @options -p arem-win --example menu_latency
+    Invoke-CargoCheck test @options -p arem-win --example native_popup
     # Only run these known hidden tests. Keep each GPUI lifecycle in its own process.
     foreach ($case in @('popup::hidden_tests::hidden_root_defers_and_reuses_child',
                         'popup_stress::stress_hidden_menu_frames',

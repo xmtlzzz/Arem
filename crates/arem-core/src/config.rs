@@ -54,6 +54,8 @@ pub struct BehaviorConfig {
     /// Suppress unedited root commands already available in the quick bar.
     pub compact_quick_actions: bool,
     pub show_native_items: bool,
+    #[serde(skip_serializing_if = "crate::menu::apps::HiddenMenus::is_empty")]
+    pub hidden_menus: crate::menu::apps::HiddenMenus,
     pub enable_search: bool,
     /// Executable names, matched against the source process basename.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -73,6 +75,7 @@ impl Default for BehaviorConfig {
             show_quick_actions: true,
             compact_quick_actions: false,
             show_native_items: true,
+            hidden_menus: Default::default(),
             enable_search: true,
             excluded_processes: Vec::new(),
             excluded_window_classes: Vec::new(),

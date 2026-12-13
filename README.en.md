@@ -13,7 +13,11 @@ Arem lets you arrange File Explorer commands around your workflow. Put “Open i
 
 Arem targets **Windows 11 x64**. [Download the portable release](https://github.com/xmtlzzz/Arem/releases/latest) or read the [installation and update guide](docs/PORTABLE.md). You can try the preview before enabling Explorer integration.
 
-The 0.2.1 development build defers the second window until a submenu opens and supports [virtual Shell folders](docs/virtual-folders.md). The optional Folder handler is off by default. In PowerShell, `$run = ./scripts/test-background.ps1 -Detached` runs checks in a hidden process. Inspect `$run.Output` and `$run.Diagnostics` for log paths. The graphics tests require a Windows graphics device and use hidden windows without sending desktop input.
+The 0.2.2 development build adds **Menu apps**. Filter and toggle native entries for files, backgrounds and the Windows New submenu. Save to apply. Only Arem visibility changes. The manager reads registrations on demand and never disables Explorer extensions.
+
+For an experimental build with fewer image decoders, run `./scripts/package-lean.ps1 -Offline -Test` with dependencies cached. See the [build notes and local measurements](docs/phase-27-31-review.md) (Chinese). The standard Windows build remains available via `./scripts/package-windows.ps1`.
+
+Version 0.2.1 defers the second window until a submenu opens and supports [virtual Shell folders](docs/virtual-folders.md). The optional Folder handler is off by default. In PowerShell, `$run = ./scripts/test-background.ps1 -Detached` runs checks in a hidden process. Inspect `$run.Output` and `$run.Diagnostics` for log paths. The graphics tests require a Windows graphics device and use hidden windows without sending desktop input.
 
 Version 0.2 adds [local icon packs](docs/icon-packs.md), [native command identification](docs/native-identities.md), [expression functions](docs/expressions.md) and [file tools](docs/file-tools.md). Run `arem-app.exe --runtime` for the tray service and `arem-app.exe --edit` for a separate editor that requests a reload on save. Use the regular Studio window for live inspection.
 

@@ -2,13 +2,37 @@
 use super::{
     AppState, IpcRequest, IpcResponse, PIPE_NAME, Settings, TrayEvent, UiEvent, stop_services,
 };
-use gpui_kit::{App, Entity};
+use gpui_kit::{App, Entity, GraphicalEnvironment, WindowingRequest};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
-const IDLE: Duration = Duration::from_secs(120);
+const POLL: Duration = Duration::from_secs(5);
+const HANDOFF: Duration = Duration::from_secs(20);
+const BUSY_HANDOFF: Duration = Duration::from_secs(45);
+
+// Only a speculative hint may yield its place. Never reorder real requests,
+// skip a control message or reset the original first-show deadline.
+pub fn prefer_queued(first: UiEvent, events: &mpsc::Receiver<UiEvent>) -> UiEvent {
+    if matches!(first, UiEvent::PrepareGraphics) {
+        events.try_recv().unwrap_or(first)
+    } else {
+        first
+    }
+}
+
+// GPUI's Windows backend switches synchronously and returns a ready task.
+// Keep the switch on the UI thread, never on the pipe worker.
+pub fn ensure_graphics(cx: &App) -> gpui_kit::Result<()> {
+    if cx.graphical_environment().is_none() {
+        cx.foreground_executor().block_on(
+            cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())),
+        )?;
+    }
+    Ok(())
+}
 
 pub fn notify_resident(cx: &App) {
     cx.background_executor().spawn(async {
@@ -95,15 +119,37 @@ pub fn watch_idle(state: &Entity<AppState>, cx: &mut App) {
     cx.spawn(async move |cx| {
         let mut since = None;
         loop {
-            timer.timer(Duration::from_secs(10)).await;
+            timer.timer(POLL).await;
             let Some(state) = weak.upgrade() else { break };
             let retire = cx.update(|cx| {
                 let data = state.read(cx);
-                if !cx.windows().is_empty() || !eligible(data) {
+                if !cx.windows().is_empty() || !data.popup.idle() || data.opening_studio {
                     since = None;
                     return false;
                 }
-                if since.get_or_insert_with(Instant::now).elapsed() < IDLE {
+                // Detaching D3D leaves drafts, commands, tray and IPC intact.
+                // Process handoff below has stricter requirements.
+                if cx.graphical_environment().is_some() {
+                    if let Some(bridge) = &data.bridge {
+                        bridge.graphics.store(false, Ordering::Release);
+                    }
+                    let release = cx.request_windowing(WindowingRequest::Headless);
+                    if let Err(error) = cx.foreground_executor().block_on(release) {
+                        tracing::warn!(%error, "Could not release graphics");
+                    } else {
+                        since = None;
+                    }
+                }
+                let idle = if data.popup.frequent() {
+                    BUSY_HANDOFF
+                } else {
+                    HANDOFF
+                };
+                if !eligible(data) || crate::diagnostics::cooling_down() {
+                    since = None;
+                    return false;
+                }
+                if since.get_or_insert_with(Instant::now).elapsed() < idle {
                     return false;
                 }
                 since = None;
@@ -113,6 +159,13 @@ pub fn watch_idle(state: &Entity<AppState>, cx: &mut App) {
                 };
                 disk.folders = data.applied.folders.clone();
                 if disk != data.applied {
+                    return false;
+                }
+                // A wake consumed during the disk check means there is a
+                // queued UI request. Let dispatch complete it before retiring.
+                if let Some(bridge) = &data.bridge
+                    && !bridge.waker.lock().is_ok_and(|waker| waker.is_some())
+                {
                     return false;
                 }
                 if let Err(error) = resume() {
@@ -162,5 +215,28 @@ mod tests {
         assert!(wait_for_graphics(&mut state, &rx, &mut None).is_none());
         assert_ne!(state.runtime_enabled, initial);
         assert_eq!(state.draft.core.enabled, !initial);
+    }
+
+    #[test]
+    fn first_probe_uses_queued_menu_without_resetting_its_ticket() {
+        let (tx, rx) = mpsc::channel();
+        assert!(matches!(
+            prefer_queued(UiEvent::PrepareGraphics, &rx),
+            UiEvent::PrepareGraphics
+        ));
+        let (reply, _response) = crate::PopupReply::new(207);
+        let ticket = reply.ticket.clone();
+        tx.send(UiEvent::Show(arem_core::MenuContext::sample_file(), reply))
+            .unwrap();
+        tx.send(UiEvent::Tray(TrayEvent::Exit)).unwrap();
+        assert!(matches!(
+            prefer_queued(UiEvent::OpenStudio, &rx),
+            UiEvent::OpenStudio
+        ));
+        let UiEvent::Show(_, reply) = prefer_queued(UiEvent::PrepareGraphics, &rx) else {
+            panic!("expected the queued menu");
+        };
+        assert!(Arc::ptr_eq(&ticket, &reply.ticket));
+        assert!(matches!(rx.try_recv(), Ok(UiEvent::Tray(TrayEvent::Exit))));
     }
 }

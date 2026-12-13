@@ -15,7 +15,9 @@ Arem 让你在文件资源管理器里按自己的习惯安排右键菜单。把
 
 新版支持[本地图标包](docs/icon-packs.md)、[原生命令识别](docs/native-identities.md)、[条件表达式](docs/expressions.md)和[文件管理工具](docs/file-tools.md)。可以先在 Studio 预览，保存后应用。
 
-主分支 0.2.1 增加[虚拟文件夹规则与预览](docs/virtual-folders.md)。主菜单首次打开只创建一个窗口，首次展开子菜单时才创建并缓存第二个窗口。便携版使用面向体积的编译和压缩设置。
+主分支 0.2.2 新增[右键应用管理](docs/menu-apps.md)。在 Studio 按文件、桌面或系统新建分类，搜索和隐藏应用菜单项。设置只影响 Arem，随时可以恢复。另见[轻量化实测与构建说明](docs/phase-27-31-review.md)。
+
+0.2.1 增加[虚拟文件夹规则与预览](docs/virtual-folders.md)。主菜单首次打开只创建一个窗口，首次展开子菜单时才创建并缓存第二个窗口。便携版使用面向体积的编译和压缩设置。
 
 ## 能做什么
 

@@ -1248,7 +1248,7 @@ impl StudioView {
             Tab::Native | Tab::Inspect => {
                 self.change_native(cx, |rule| change(&mut rule.condition))
             }
-            Tab::System | Tab::Theme => {}
+            Tab::System | Tab::Theme | Tab::Applications => {}
         }
     }
 

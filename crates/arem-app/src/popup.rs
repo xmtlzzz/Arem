@@ -256,11 +256,33 @@ pub(crate) struct PopupWindows {
     pending: Option<PopupRequest>,
     opening: bool,
     cleanup: Option<Task<()>>,
+    last_request: Option<Instant>,
+    frequent: bool,
 }
 
 impl PopupWindows {
     pub fn idle(&self) -> bool {
         self.warm.is_none() && self.pending.is_none() && !self.opening
+    }
+
+    pub fn frequent(&self) -> bool {
+        self.frequent
+    }
+
+    fn retention(&mut self, now: Instant, probe: bool) -> Duration {
+        if probe {
+            self.frequent = false;
+            return PROBE_TIME;
+        }
+        self.frequent = self
+            .last_request
+            .replace(now)
+            .is_some_and(|last| now.saturating_duration_since(last) <= BURST_TIME);
+        if self.frequent {
+            BURST_TIME
+        } else {
+            SINGLE_TIME
+        }
     }
 }
 
@@ -703,14 +725,19 @@ fn close_submenu(root: &WarmWindow, cx: &mut App) {
 
 // Create GPU surfaces only on demand. One cancellable timer per root
 // keeps consecutive opens fast and releases both windows after inactivity.
-const IDLE_TIME: Duration = Duration::from_secs(30);
+const PROBE_TIME: Duration = Duration::from_secs(4);
+const SINGLE_TIME: Duration = Duration::from_secs(12);
+const BURST_TIME: Duration = Duration::from_secs(30);
 
 fn schedule_cleanup(state: &Entity<AppState>, cx: &mut App) {
+    let retention = state.update(cx, |s, _| {
+        s.popup.retention(Instant::now(), s.popup.pending.is_none())
+    });
     let weak = state.downgrade();
     let executor = cx.background_executor().clone();
     let cleanup = cx.spawn(async move |cx| {
         loop {
-            executor.timer(IDLE_TIME).await;
+            executor.timer(retention).await;
             let Some(state) = weak.upgrade() else { return };
             let done = cx.update(|cx| {
                 let popup = &state.read(cx).popup;
@@ -730,6 +757,9 @@ fn schedule_cleanup(state: &Entity<AppState>, cx: &mut App) {
                 }
                 if let Some(pair) = state.update(cx, |s, _| s.popup.warm.take()) {
                     pair.destroy(cx);
+                }
+                if let Some(bridge) = &state.read(cx).bridge {
+                    bridge.graphics.store(false, Ordering::Release);
                 }
                 crate::icon_cache::release_native_icons(cx);
                 true
@@ -759,6 +789,13 @@ pub(crate) fn prepare(state: &Entity<AppState>, cx: &mut App) {
     let current = state.read(cx);
     if !current.popup.idle() || !current.runtime_enabled || current.stopping.load(Ordering::Acquire)
     {
+        return;
+    }
+    if let Err(error) = crate::lifecycle::ensure_graphics(cx) {
+        if let Some(bridge) = &current.bridge {
+            bridge.graphics.store(false, Ordering::Release);
+        }
+        tracing::debug!(%error, "Could not prepare graphics");
         return;
     }
     let settings = &current.applied;
@@ -925,6 +962,13 @@ fn open(
     cx: &mut App,
 ) {
     if state.read(cx).stopping.load(Ordering::Acquire) {
+        return;
+    }
+    if let Err(error) = crate::lifecycle::ensure_graphics(cx) {
+        if let Some(reply) = reply {
+            reply.fallback("Arem graphics unavailable");
+        }
+        AppState::report(state, Text::PopupFailed, error.to_string(), true, cx);
         return;
     }
     let deadline = reply
@@ -1535,6 +1579,20 @@ mod tests {
     use std::rc::Rc;
     use std::sync::mpsc;
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn retention_counts_real_requests_only_and_cools_after_a_gap() {
+        use super::{BURST_TIME, PROBE_TIME, PopupWindows, SINGLE_TIME};
+        let mut popup = PopupWindows::default();
+        let now = std::time::Instant::now();
+        assert_eq!(popup.retention(now, true), PROBE_TIME);
+        assert_eq!(popup.retention(now, false), SINGLE_TIME);
+        assert!(!popup.frequent());
+        assert_eq!(popup.retention(now + SINGLE_TIME, false), BURST_TIME);
+        assert!(popup.frequent());
+        assert_eq!(popup.retention(now + BURST_TIME * 2, false), SINGLE_TIME);
+        assert!(!popup.frequent());
+    }
 
     #[test]
     fn a_visible_submenu_in_place_does_not_need_another_native_show() {

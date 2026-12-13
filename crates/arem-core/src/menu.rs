@@ -1,5 +1,6 @@
 //! Deterministic merging of configured actions and the menu supplied by Explorer.
 
+pub mod apps;
 mod find;
 mod scene;
 pub use find::validate_native_find;
@@ -157,6 +158,7 @@ impl MenuEngine {
                 native = resolve_native(
                     &ctx.native_items,
                     &active_native_rules(config, evaluation),
+                    apps::Filter::new(&config.behavior.hidden_menus, ctx),
                     &mut Vec::new(),
                     true,
                     if config.behavior.compact_quick_actions {
@@ -169,7 +171,15 @@ impl MenuEngine {
             }
             scene::apply(&config.behavior, ctx, &mut custom, &mut native.middle);
         } else {
-            native = resolve_native(&ctx.native_items, &[], &mut Vec::new(), true, &[], &fill);
+            native = resolve_native(
+                &ctx.native_items,
+                &[],
+                None,
+                &mut Vec::new(),
+                true,
+                &[],
+                &fill,
+            );
         }
         ResolvedMenu {
             quick_actions,
@@ -356,6 +366,7 @@ enum NativePlacement<'a> {
 struct ActiveRule<'a> {
     rule: &'a NativeItemRule,
     find: find::TitleFilter,
+    title_key: Option<String>,
 }
 
 fn active_native_rules<'a>(
@@ -370,6 +381,7 @@ fn active_native_rules<'a>(
             Some(ActiveRule {
                 rule,
                 find: find::TitleFilter::compile(&rule.find).ok()?,
+                title_key: rule.title.as_deref().map(native_title_key),
             })
         })
         .collect()
@@ -423,6 +435,7 @@ pub fn matching_native_rules<'a>(
         return Vec::new();
     }
     let rules = active_native_rules(config, &Evaluation::new(ctx));
+    let filter = apps::Filter::new(&config.behavior.hidden_menus, ctx);
     let mut parents = Vec::new();
     let mut items = ctx.native_items.as_slice();
     for (depth, &index) in path.iter().enumerate() {
@@ -430,9 +443,22 @@ pub fn matching_native_rules<'a>(
             return Vec::new();
         };
         let title = item.display_title();
+        if let Some((scope, set)) = filter.and_then(|f| f.level(&parents))
+            && set.contains(&apps::key(scope, &title))
+        {
+            return Vec::new();
+        }
+        let normalized = std::cell::OnceCell::new();
         let mut matched = Vec::new();
         for (active, supplied) in level_rules(items, &rules, &parents) {
-            if native_matches(active, item, &title, supplied, parents.last().copied()) {
+            if native_matches(
+                active,
+                item,
+                &title,
+                &normalized,
+                supplied,
+                parents.last().copied(),
+            ) {
                 matched.push(active.rule);
                 if active.rule.operation == NativeOperation::Hide {
                     break;
@@ -565,12 +591,14 @@ fn append_native(
 fn resolve_native<'a>(
     items: &'a [NativeMenuItem],
     rules: &[ActiveRule<'_>],
+    filter: Option<apps::Filter<'_>>,
     parents: &mut Vec<&'a NativeMenuItem>,
     parent_enabled: bool,
     compact: &[ResolvedQuickAction],
     fill: &impl Fn(&str) -> String,
 ) -> Sections {
     let level_rules = level_rules(items, rules, parents);
+    let hidden = filter.and_then(|f| f.level(parents));
     let mut rows = Vec::with_capacity(items.len());
     let mut moves = Vec::new();
     'items: for (index, item) in items.iter().enumerate() {
@@ -585,6 +613,12 @@ fn resolve_native<'a>(
             continue;
         }
         let base_title = item.display_title();
+        if let Some((scope, set)) = hidden
+            && set.contains(&apps::key(scope, &base_title))
+        {
+            continue;
+        }
+        let normalized = std::cell::OnceCell::new();
         let mut title = base_title.clone();
         let mut icon = None;
         let mut placement = NativePlacement::Section(MenuPosition::Middle);
@@ -599,6 +633,7 @@ fn resolve_native<'a>(
                         active,
                         item,
                         &base_title,
+                        &normalized,
                         *supplied,
                         parents.last().copied(),
                     )
@@ -665,7 +700,8 @@ fn resolve_native<'a>(
         } else {
             parents.push(item);
             let children =
-                resolve_native(&item.children, rules, parents, enabled, &[], fill).into_entries();
+                resolve_native(&item.children, rules, filter, parents, enabled, &[], fill)
+                    .into_entries();
             parents.pop();
             if children.is_empty() && deferred_index.is_none() {
                 continue;
@@ -785,6 +821,7 @@ fn native_matches(
     active: &ActiveRule<'_>,
     item: &NativeMenuItem,
     base_title: &str,
+    normalized: &std::cell::OnceCell<String>,
     supplied: bool,
     parent: Option<&NativeMenuItem>,
 ) -> bool {
@@ -795,7 +832,10 @@ fn native_matches(
         .map(verb_name)
         .filter(|v| !v.is_empty());
     if !rule.find.is_empty() {
-        if !active.find.matches(&native_title_key(base_title)) {
+        if !active
+            .find
+            .matches(normalized.get_or_init(|| native_title_key(base_title)))
+        {
             return false;
         }
         if wanted.is_none() && rule.title.is_none() {
@@ -815,9 +855,11 @@ fn native_matches(
             return true;
         }
     }
-    rule.title
-        .as_deref()
-        .is_some_and(|title| title_matches(title, item, base_title))
+    active.title_key.as_ref().is_some_and(|title| {
+        !title.is_empty()
+            && (title == normalized.get_or_init(|| native_title_key(base_title))
+                || (title.contains('&') && *title == native_title_key(&item.raw_title)))
+    })
 }
 
 /// Build once per snapshot, including after a deferred branch is loaded.

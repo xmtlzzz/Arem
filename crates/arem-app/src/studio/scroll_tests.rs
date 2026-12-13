@@ -121,6 +121,34 @@ fn studio_nested_rule_scrolling() {
                                     cx.notify();
                                 });
                                 check_list(&native, &editor, window, cx);
+                                view.update(cx, |v, cx| {
+                                    v.applications.catalog = Some(
+                                        (0..64)
+                                            .map(|i| {
+                                                (
+                                                    arem_core::menu::apps::Scope::Files,
+                                                    format!("App {i}"),
+                                                )
+                                            })
+                                            .collect(),
+                                    );
+                                    v.switch_tab(Tab::Applications, window, cx);
+                                });
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                assert!(!view.read(cx).preview_visible(window));
+                                assert!(editor.max_offset().y > px(1200.));
+                                window.dispatch_event(
+                                    PlatformInput::Scroll(ScrollEvent {
+                                        position: editor.bounds().center(),
+                                        delta: ScrollDelta::Lines(point(0., -400.)),
+                                        ..Default::default()
+                                    }),
+                                    cx,
+                                );
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                                assert_eq!(editor.offset().y, -editor.max_offset().y);
                             })
                             .unwrap();
                     }));

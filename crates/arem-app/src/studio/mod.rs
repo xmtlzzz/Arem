@@ -1,3 +1,4 @@
+mod applications;
 mod diagnostics;
 mod inspector;
 mod items_tab;
@@ -43,6 +44,7 @@ use ui::{
 pub(super) enum Tab {
     Items,
     Native,
+    Applications,
     Inspect,
     Theme,
     System,
@@ -51,6 +53,12 @@ pub(super) enum Tab {
 impl Tab {
     fn metadata(self) -> (&'static str, Text, Text, IconName) {
         match self {
+            Self::Applications => (
+                "applications",
+                Text::ApplicationsTab,
+                Text::ApplicationsDescription,
+                IconName::AppWindow,
+            ),
             Self::Inspect => (
                 "inspector",
                 Text::InspectorTab,
@@ -263,6 +271,7 @@ pub(crate) struct StudioView {
     selected_item: Option<usize>,
     selected_native: Option<usize>,
     inspector: inspector::Inspector,
+    applications: applications::Panel,
     fields: HashMap<String, Field>,
     areas: HashMap<String, AreaField>,
     theme_controls: ThemeControls,
@@ -335,6 +344,9 @@ impl StudioView {
             }
             let captured = view.inspector.receive();
             if captured {
+                if view.tab == Tab::Applications {
+                    view.accept_app_capture();
+                }
                 view.clear_fields();
                 view.execute_preview = false;
                 view.preview_log.clear();
@@ -364,6 +376,7 @@ impl StudioView {
             selected_item: Some(0),
             selected_native: Some(0),
             inspector: inspector::Inspector::default(),
+            applications: Default::default(),
             fields: HashMap::new(),
             areas: HashMap::new(),
             theme_controls: ThemeControls::default(),
@@ -421,9 +434,10 @@ impl StudioView {
 
     fn preview_visible(&self, window: &Window) -> bool {
         self.inspecting()
-            || self
-                .preview_override
-                .unwrap_or(self.tab != Tab::System && window.viewport_size().width >= px(1100.))
+            || self.preview_override.unwrap_or(
+                !matches!(self.tab, Tab::System | Tab::Applications)
+                    && window.viewport_size().width >= px(1100.),
+            )
     }
 
     fn toggle_preview(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -440,6 +454,9 @@ impl StudioView {
             return;
         }
         self.tab = tab;
+        if tab == Tab::Applications && self.applications.catalog.is_none() {
+            self.refresh_apps(cx);
+        }
         self.clear_fields();
         self.inspector.tab_changed();
         self.update_preview(true, window, cx);
@@ -897,7 +914,10 @@ impl StudioView {
             results
         } else {
             let groups: [(Text, &[Tab]); 3] = [
-                (Text::NavMenuGroup, &[Tab::Items, Tab::Native, Tab::Inspect]),
+                (
+                    Text::NavMenuGroup,
+                    &[Tab::Items, Tab::Native, Tab::Applications, Tab::Inspect],
+                ),
                 (Text::NavAppearanceGroup, &[Tab::Theme]),
                 (Text::NavSystemGroup, &[Tab::System]),
             ];
@@ -1267,6 +1287,7 @@ impl Render for StudioView {
         let content = match self.tab {
             Tab::Items => self.items_tab(window, cx),
             Tab::Native => self.native_tab(window, cx),
+            Tab::Applications => self.applications_tab(window, cx),
             Tab::Inspect => self.inspector_tab(window, cx),
             Tab::Theme => self.theme_tab(window, cx),
             Tab::System => self.system_tab(window, cx),

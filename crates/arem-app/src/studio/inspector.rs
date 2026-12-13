@@ -194,7 +194,7 @@ impl StudioView {
         self.tab == Tab::Inspect && self.inspector.snapshot.is_some()
     }
 
-    fn reset_capture(&mut self, arm: bool, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn reset_capture(&mut self, arm: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.inspector = Inspector::default();
         self.clear_fields();
         self.execute_preview = false;

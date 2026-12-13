@@ -88,16 +88,53 @@ fn hidden_root_defers_and_reuses_child() {
                         .await
                         .is_none()
                 );
-                cx.update(|cx| shutdown(&state, cx));
-                for _ in 0..100 {
-                    if cx.update(|cx| cx.windows().is_empty()) {
-                        break;
-                    }
+                // Exercise both actual timers with an unsaved draft and a
+                // command guard. Neither should prevent device release.
+                let running = cx.update(|cx| {
+                    crate::lifecycle::watch_idle(&state, cx);
+                    state.update(cx, |s, _| {
+                        s.draft.core.enabled = !s.applied.core.enabled;
+                        s.actions.clone()
+                    })
+                });
+                let idle = Instant::now();
+                while !cx.update(|cx| cx.windows().is_empty()) {
+                    assert!(idle.elapsed() < Duration::from_secs(15));
                     cx.background_executor()
-                        .timer(Duration::from_millis(10))
+                        .timer(Duration::from_millis(50))
                         .await;
                 }
                 assert_eq!(report("released"), 0);
+                while cx.update(|cx| cx.graphical_environment().is_some()) {
+                    assert!(idle.elapsed() < Duration::from_secs(15));
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                assert_eq!(report("headless"), 0);
+                let restore = Instant::now();
+                cx.update(|cx| prepare(&state, cx));
+                let resumed = loop {
+                    if let Some(root) = cx.update(|cx| state.read(cx).popup.warm.clone()) {
+                        break root;
+                    }
+                    assert!(restore.elapsed() < Duration::from_secs(15));
+                    cx.background_executor()
+                        .timer(Duration::from_millis(1))
+                        .await;
+                };
+                assert!(!unsafe { IsWindowVisible(resumed.root.native.hwnd()) }.as_bool());
+                assert_eq!(report("resumed"), 1);
+                eprintln!("restore took {:?}", restore.elapsed());
+                cx.update(|cx| {
+                    let s = state.read(cx);
+                    assert_ne!(s.draft, s.applied);
+                    assert!(std::sync::Arc::ptr_eq(&running, &s.actions));
+                    shutdown(&state, cx);
+                });
                 done.set(true);
                 cx.update(|cx| cx.quit());
             })

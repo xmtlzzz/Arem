@@ -335,7 +335,7 @@ enum UiEvent {
 
 #[derive(Clone)]
 struct UiSender {
-    graphics: Arc<std::sync::Once>,
+    graphics: Arc<AtomicBool>,
     sender: mpsc::Sender<UiEvent>,
     waker: Arc<Mutex<Option<Waker>>>,
 }
@@ -487,12 +487,10 @@ fn handle_ipc(
             drop(active);
             if let Some(reason) = reason {
                 diagnostics::record_bypass(reason);
-            } else if prepare {
+            } else if prepare && !bridge.graphics.swap(true, Ordering::AcqRel) {
                 // Let the main thread start GPUI while Explorer collects menu
                 // rows. The pipe thread never waits for the GPU.
-                bridge.graphics.call_once(|| {
-                    bridge.send(UiEvent::PrepareGraphics);
-                });
+                bridge.send(UiEvent::PrepareGraphics);
             }
             IpcResponse::Pong {
                 lazy_submenus,
@@ -665,6 +663,10 @@ fn open_studio(state: &Entity<AppState>, preview_after_open: bool, cx: &mut App)
         return;
     }
     if state.read(cx).opening_studio {
+        return;
+    }
+    if let Err(err) = lifecycle::ensure_graphics(cx) {
+        AppState::report(state, Text::OpenStudioFailed, err.to_string(), true, cx);
         return;
     }
     state.update(cx, |state, _| state.opening_studio = true);
@@ -945,13 +947,21 @@ fn main() {
                 tracing::warn!(error = %err.get(locale), "Using Nilesoft defaults");
                 AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
             }
+            let first = first.map(|event| {
+                // GPUI startup may have outlasted Explorer's whole menu scan.
+                // Use its actual bounds for the first allocation in that case.
+                if let Some((events, _)) = &services {
+                    lifecycle::prefer_queued(event, events)
+                } else {
+                    event
+                }
+            });
             if let Some((events, failures)) = services {
                 if !preview && failures.is_empty() {
                     lifecycle::watch_idle(&state, cx);
                 }
                 start_dispatch(&state, events, failures, cx);
             }
-            state.update(cx, |state, cx| state.refresh_folders(false, cx));
             let quitting = state.clone();
             cx.on_app_quit(move |cx| {
                 stop_services(&quitting, cx);
@@ -959,10 +969,13 @@ fn main() {
             })
             .detach();
             if let Some(first) = first {
-                handle_event(&state, first, cx);
+                if handle_event(&state, first, cx) {
+                    return;
+                }
             } else if standalone_studio || !daemon || preview {
                 open_studio(&state, preview, cx);
             }
+            state.update(cx, |state, cx| state.refresh_folders(false, cx));
         });
 }
 
@@ -1110,6 +1123,13 @@ mod tests {
         assert!(check("CabinetWClass", false));
         assert!(matches!(events.try_recv(), Ok(UiEvent::PrepareGraphics)));
         assert!(events.try_recv().is_err());
+        bridge
+            .graphics
+            .store(false, std::sync::atomic::Ordering::Release);
+        assert!(!check("WorkerW", false));
+        assert!(events.try_recv().is_err());
+        assert!(check("CabinetWClass", false));
+        assert!(matches!(events.try_recv(), Ok(UiEvent::PrepareGraphics)));
         stopping.store(true, std::sync::atomic::Ordering::Release);
         assert!(!check("CabinetWClass", false));
     }

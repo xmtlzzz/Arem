@@ -12,6 +12,7 @@ pub(super) enum SearchTarget {
     ItemsAdvanced,
     NativeQuickActions,
     NativeRules,
+    Applications,
     InspectorCapture,
     ThemePresets,
     ThemeMaterial,
@@ -33,6 +34,7 @@ impl SearchTarget {
             Self::ItemsScene | Self::ItemsStructure => Tab::Items,
             Self::ItemsTemplates | Self::ItemsAdvanced => Tab::Items,
             Self::NativeQuickActions | Self::NativeRules => Tab::Native,
+            Self::Applications => Tab::Applications,
             Self::InspectorCapture => Tab::Inspect,
             Self::ThemePresets | Self::ThemeMaterial | Self::ThemeColors | Self::ThemeBehavior => {
                 Tab::Theme
@@ -60,6 +62,15 @@ pub(super) struct SearchEntry {
 }
 
 const ENTRIES: &[SearchEntry] = &[
+    SearchEntry {
+        id: "search-applications",
+        target: SearchTarget::Applications,
+        title: Text::ApplicationsTab,
+        tab_label: Text::ApplicationsTab,
+        icon: IconName::AppWindow,
+        keywords_zh: "隐藏 恢复 第三方 软件 桌面 新建 菜单 开关 右键管理",
+        keywords_en: "hide restore apps desktop new shell extensions toggle menu",
+    },
     SearchEntry {
         id: "search-scene",
         target: SearchTarget::ItemsScene,

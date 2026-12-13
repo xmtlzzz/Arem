@@ -110,7 +110,7 @@ impl CaptureBudget {
         }
         let menu = row.submenu;
         self.parents.push(row);
-        let items = capture_level(menu, self.owner, 1, self);
+        let items = capture_level(menu, self.owner, 1, self, &mut None);
         let valid = self.parents.pop().is_some_and(|row| row.still_valid());
         if valid { items } else { Vec::new() }
     }
@@ -160,7 +160,7 @@ pub unsafe fn capture_timed(
         initialize_popup(hmenu, hwnd_owner, 0);
         budget.initialization_time += init.elapsed();
     }
-    let items = capture_level(hmenu, hwnd_owner, 0, &mut budget);
+    let items = capture_level(hmenu, hwnd_owner, 0, &mut budget, &mut None);
     let stats = MenuCaptureStats {
         total_us: started.elapsed().as_micros() as u64,
         icons_us: budget.icon_time.as_micros() as u64,
@@ -195,6 +195,7 @@ fn capture_level(
     owner: HWND,
     depth: usize,
     budget: &mut CaptureBudget,
+    canvas: &mut Option<MenuIconCanvas>,
 ) -> Vec<NativeMenuItem> {
     let count = unsafe { GetMenuItemCount(Some(menu)) };
     let mut items = Vec::with_capacity((count.max(0) as usize).min(budget.items));
@@ -232,7 +233,7 @@ fn capture_level(
         let title = native_display_title(&raw_title);
         let verb = infer_verb(&title).map(str::to_owned);
         let started = Instant::now();
-        let icon_rgba = capture_item_icon(menu, owner, &info, budget);
+        let icon_rgba = capture_item_icon(menu, owner, &info, budget, canvas);
         budget.icon_time += started.elapsed();
         let submenu = info.hSubMenu;
         let enabled = info.fState.0 & (MFS_DISABLED | MFS_GRAYED).0 == 0;
@@ -257,7 +258,7 @@ fn capture_level(
                 budget.initialization_time += init.elapsed();
             }
             budget.parents.push(row);
-            children = capture_level(submenu, owner, depth + 1, budget);
+            children = capture_level(submenu, owner, depth + 1, budget, canvas);
             budget.parents.pop();
         } else if submenu.is_invalid() && enabled {
             budget.commands.push((row, budget.parents.clone()));
@@ -288,6 +289,7 @@ fn capture_item_icon(
     owner: HWND,
     info: &MENUITEMINFOW,
     budget: &mut CaptureBudget,
+    canvas: &mut Option<MenuIconCanvas>,
 ) -> Option<MenuIconData> {
     let checkmark = if info.fState.contains(MFS_CHECKED) {
         info.hbmpChecked
@@ -321,7 +323,7 @@ fn capture_item_icon(
         return None;
     }
     budget.icons -= 1;
-    capture_drawn_icon(menu, owner, info)
+    capture_drawn_icon(menu, owner, info, canvas)
 }
 
 struct MenuIconDc {
@@ -355,7 +357,86 @@ impl Drop for MenuIconDc {
     }
 }
 
-fn capture_drawn_icon(menu: HMENU, owner: HWND, info: &MENUITEMINFOW) -> Option<MenuIconData> {
+// Only our own scratch surface is shared during a synchronous traversal. The
+// DC must drop before the DIB so that the bitmap is deselected before deletion.
+struct MenuIconCanvas {
+    dc: MenuIconDc,
+    _bitmap: Owned<HBITMAP>,
+    bits: NonNull<[u8; 4]>,
+    width: i32,
+    height: i32,
+}
+
+impl MenuIconCanvas {
+    fn new(width: i32, height: i32) -> Option<Self> {
+        let dib = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits = std::ptr::null_mut();
+        let bitmap = unsafe {
+            Owned::new(CreateDIBSection(None, &dib, DIB_RGB_COLORS, &mut bits, None, 0).ok()?)
+        };
+        Some(Self {
+            dc: MenuIconDc::acquire(*bitmap)?,
+            _bitmap: bitmap,
+            bits: NonNull::new(bits.cast())?,
+            width,
+            height,
+        })
+    }
+
+    fn render(
+        &mut self,
+        owner: HWND,
+        mut draw: DrawItemStruct,
+        background: [u8; 4],
+    ) -> Option<&[[u8; 4]]> {
+        // A same-thread send keeps the draw struct and DC valid through the callback.
+        if !is_owner_thread(owner) {
+            return None;
+        }
+        let dc = self.dc.handle;
+        let saved = unsafe { SaveDC(dc) };
+        if saved == 0 {
+            return None;
+        }
+        let len = self.width as usize * self.height as usize;
+        unsafe { std::slice::from_raw_parts_mut(self.bits.as_ptr(), len) }.fill(background);
+        let result = unsafe {
+            SendMessageTimeoutW(
+                owner,
+                WM_DRAWITEM,
+                WPARAM(0),
+                LPARAM((&raw mut draw) as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
+                40,
+                None,
+            )
+        };
+        let flushed = unsafe { GdiFlush() }.as_bool();
+        let restored = unsafe { RestoreDC(dc, saved) }.as_bool();
+        if result.0 == 0 || !flushed || !restored {
+            return None;
+        }
+        Some(unsafe { std::slice::from_raw_parts(self.bits.as_ptr(), len) })
+    }
+}
+
+fn capture_drawn_icon(
+    menu: HMENU,
+    owner: HWND,
+    info: &MENUITEMINFOW,
+    scratch: &mut Option<MenuIconCanvas>,
+) -> Option<MenuIconData> {
     let mut measure = MeasureItemStruct {
         control_type: ODT_MENU,
         control_id: 0,
@@ -399,24 +480,11 @@ fn capture_drawn_icon(menu: HMENU, owner: HWND, info: &MENUITEMINFOW) -> Option<
         });
         (measure.item_width.clamp(160, 280) as i32, height)
     };
-    let dib = BITMAPINFO {
-        bmiHeader: BITMAPINFOHEADER {
-            biSize: size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: width,
-            biHeight: -height,
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            ..Default::default()
-        },
-        ..Default::default()
+    // Drop a mismatched or failed surface, including after a failed RestoreDC.
+    let mut canvas = match scratch.take() {
+        Some(canvas) if (canvas.width, canvas.height) == (width, height) => canvas,
+        _ => MenuIconCanvas::new(width, height)?,
     };
-    let mut bits = std::ptr::null_mut();
-    let bitmap = unsafe {
-        Owned::new(CreateDIBSection(None, &dib, DIB_RGB_COLORS, &mut bits, None, 0).ok()?)
-    };
-    let bits = NonNull::new(bits.cast::<[u8; 4]>())?;
-    let dc = MenuIconDc::acquire(*bitmap)?;
     let draw = DrawItemStruct {
         control_type: ODT_MENU,
         control_id: 0,
@@ -424,7 +492,7 @@ fn capture_drawn_icon(menu: HMENU, owner: HWND, info: &MENUITEMINFOW) -> Option<
         item_action: ODA_DRAWENTIRE,
         item_state: 0,
         menu: HWND(menu.0),
-        dc: dc.handle,
+        dc: canvas.dc.handle,
         rect: RECT {
             left: 0,
             top: 0,
@@ -436,29 +504,27 @@ fn capture_drawn_icon(menu: HMENU, owner: HWND, info: &MENUITEMINFOW) -> Option<
     // Give extensions the full row for layout, but copy and convert only the
     // area inspected by row_icon. Alpha in the label must not mask a GDI icon.
     let columns = if bitmap_callback { width } else { 2 * height } as usize;
-    let render = |matte| {
-        render_draw_item(
-            owner,
-            draw,
-            bits,
-            width as usize,
-            height as usize,
-            columns,
-            matte,
-        )
-    };
-    let mut pixels = render([0; 4])?;
-    // Legacy GDI leaves the icon's alpha plane at zero. Recover coverage from a white matte.
-    let white = pixels
-        .iter()
-        .all(|pixel| pixel[3] == 0)
-        .then(|| render([255, 255, 255, 0]))
-        .flatten();
-    for (index, pixel) in pixels.iter_mut().enumerate() {
-        *pixel = drawn_pixel_to_rgba(*pixel, white.as_ref().map(|pixels| pixels[index]));
+    let black = canvas.render(owner, draw, [0; 4])?;
+    let mut pixels = copy_icon_columns(black, width as usize, columns);
+    if pixels.iter().all(|pixel| pixel[3] == 0) {
+        // Recover legacy GDI coverage directly from the white pass in the DIB.
+        let white = canvas.render(owner, draw, [255, 255, 255, 0])?;
+        for (row, matte) in pixels
+            .chunks_exact_mut(columns)
+            .zip(white.chunks_exact(width as usize))
+        {
+            for (pixel, &background) in row.iter_mut().zip(matte) {
+                *pixel = drawn_pixel_to_rgba(*pixel, Some(background));
+            }
+        }
+    } else {
+        for pixel in &mut pixels {
+            *pixel = drawn_pixel_to_rgba(*pixel, None);
+        }
     }
+    *scratch = Some(canvas);
     if !bitmap_callback {
-        return row_icon(&mut pixels, columns, height as usize);
+        return row_icon(pixels, columns, height as usize);
     }
     if pixels.iter().all(|pixel| pixel[3] == 0) {
         return None;
@@ -472,7 +538,7 @@ fn owner_draw_height(measured: u32, small_icon: i32) -> i32 {
     (measured.clamp(18, 32) as i32).max(small_icon.clamp(0, 64))
 }
 
-fn row_icon(pixels: &mut [[u8; 4]], width: usize, height: usize) -> Option<MenuIconData> {
+fn row_icon(mut pixels: Vec<[u8; 4]>, width: usize, height: usize) -> Option<MenuIconData> {
     // Skip any transparent border. A solid panel painted over both mattes
     // has the same color in the padding on both sides of the icon.
     let middle = &pixels[height / 2 * width..][..height / 2];
@@ -512,51 +578,14 @@ fn row_icon(pixels: &mut [[u8; 4]], width: usize, height: usize) -> Option<MenuI
             .count();
         left = left.saturating_sub(trailing / 2);
     }
-    let icon: Vec<_> = rows
-        .flat_map(|row| &row[left..left + height])
-        .copied()
-        .collect();
+    // Compact the square into the same buffer. Each destination ends before
+    // the next source row because the gutter is at least one square wide.
+    for y in 0..height {
+        let start = y * width + left;
+        pixels.copy_within(start..start + height, y * height);
+    }
+    let icon = &pixels[..height * height];
     MenuIconData::from_rgba(height as u32, height as u32, icon.as_flattened())
-}
-
-fn render_draw_item(
-    owner: HWND,
-    mut draw: DrawItemStruct,
-    bits: NonNull<[u8; 4]>,
-    width: usize,
-    height: usize,
-    columns: usize,
-    background: [u8; 4],
-) -> Option<Vec<[u8; 4]>> {
-    // A same-thread send keeps the draw struct and DC valid through the callback.
-    if !is_owner_thread(owner) {
-        return None;
-    }
-    let dc = draw.dc;
-    let saved = unsafe { SaveDC(dc) };
-    if saved == 0 {
-        return None;
-    }
-    let len = width * height;
-    unsafe { std::slice::from_raw_parts_mut(bits.as_ptr(), len) }.fill(background);
-    let result = unsafe {
-        SendMessageTimeoutW(
-            owner,
-            WM_DRAWITEM,
-            WPARAM(0),
-            LPARAM((&raw mut draw) as isize),
-            SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT,
-            40,
-            None,
-        )
-    };
-    let flushed = unsafe { GdiFlush() }.as_bool();
-    let restored = unsafe { RestoreDC(dc, saved) }.as_bool();
-    if result.0 == 0 || !flushed || !restored {
-        return None;
-    }
-    let pixels = unsafe { std::slice::from_raw_parts(bits.as_ptr(), len) };
-    Some(copy_icon_columns(pixels, width, columns))
 }
 
 fn copy_icon_columns(pixels: &[[u8; 4]], width: usize, columns: usize) -> Vec<[u8; 4]> {
@@ -575,6 +604,8 @@ fn drawn_pixel_to_rgba(black: [u8; 4], white: Option<[u8; 4]>) -> [u8; 4] {
     let [blue, green, red, drawn_alpha] = black;
     let alpha = if drawn_alpha != 0 {
         drawn_alpha
+    } else if white == Some(black) {
+        255
     } else if let Some(white) = white {
         // The increase from the black pass to the white pass is visible background.
         let uncovered: u16 = (0..3)
@@ -587,7 +618,7 @@ fn drawn_pixel_to_rgba(black: [u8; 4], white: Option<[u8; 4]>) -> [u8; 4] {
     if alpha == 0 {
         return [0; 4];
     }
-    if drawn_alpha != 0 && red.max(green).max(blue) > drawn_alpha {
+    if alpha == 255 || (drawn_alpha != 0 && red.max(green).max(blue) > drawn_alpha) {
         return [red, green, blue, alpha];
     }
     let straight = |channel| {
@@ -739,7 +770,7 @@ mod tests {
         (measure.item_width, measure.item_height) = match measure.item_id {
             101 => (24, 20),
             102 => (350, 40),
-            104..=106 => (240, 24),
+            104..=108 => (240, 24),
             _ => return LRESULT(0),
         };
         LRESULT(1)
@@ -752,7 +783,7 @@ mod tests {
         let (width, height, x) = match draw.item_id {
             101 => (24, 20, 1),
             102 => (280, 32, 5),
-            104..=106 => (240, 24, 12),
+            104..=108 => (240, 24, 12),
             _ => return LRESULT(0),
         };
         if draw.control_type != ODT_MENU
@@ -772,6 +803,14 @@ mod tests {
             return LRESULT(0);
         }
         unsafe {
+            if draw.item_id == 107 {
+                return LRESULT(1);
+            }
+            if draw.item_id == 108 {
+                // Simulate an extension accidentally popping our saved state.
+                let _ = RestoreDC(draw.dc, -1);
+                return LRESULT(1);
+            }
             if (104..=106).contains(&draw.item_id) {
                 // The shell draws the menu background, an optional icon after
                 // 12 px of padding, and the start of the command label.
@@ -1205,19 +1244,47 @@ mod tests {
         for row in pixels.as_chunks_mut::<160>().0 {
             row[3..27].fill(blue);
         }
-        let icon = row_icon(&mut pixels, 160, 24).unwrap();
+        let icon = row_icon(pixels, 160, 24).unwrap();
         assert_eq!(icon.decode_rgba().unwrap(), [blue; 24 * 24].as_flattened());
 
+        let mut pixels = vec![[0; 4]; 160 * 24];
         for row in pixels.as_chunks_mut::<160>().0 {
             row[3..].fill([240, 240, 240, 255]);
             row[16..32].fill(blue);
         }
-        let icon = row_icon(&mut pixels, 160, 24).unwrap();
+        let icon = row_icon(pixels, 160, 24).unwrap();
         let mut expected = [[0; 4]; 24 * 24];
         for row in expected.as_chunks_mut::<24>().0 {
             row[4..20].fill(blue);
         }
         assert_eq!(icon.decode_rgba().unwrap(), expected.as_flattened());
+    }
+
+    #[test]
+    fn reuses_only_clean_matching_owner_draw_surfaces() {
+        let owner = MenuOwner::new(w!("AremMenuCanvasTestWindow"));
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let capture = |id, scratch: &mut Option<MenuIconCanvas>| {
+            let info = MENUITEMINFOW {
+                wID: id,
+                fType: MFT_OWNERDRAW,
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            };
+            capture_drawn_icon(menu.0, owner.hwnd, &info, scratch)
+        };
+        let mut scratch = None;
+        let first = capture(105, &mut scratch).unwrap();
+        let dc = scratch.as_ref().unwrap().dc.handle;
+        assert!(capture(107, &mut scratch).is_none(), "stale pixels");
+        assert_eq!(scratch.as_ref().unwrap().dc.handle, dc);
+        assert_eq!(capture(105, &mut scratch).unwrap(), first);
+        assert!(capture(108, &mut scratch).is_none());
+        assert!(scratch.is_none(), "kept a DC after RestoreDC failed");
+        assert_eq!(capture(105, &mut scratch).unwrap(), first);
+        assert_eq!(capture(102, &mut scratch).unwrap().width, 32);
+        let canvas = scratch.as_ref().unwrap();
+        assert_eq!((canvas.width, canvas.height), (280, 32));
     }
 
     #[test]
