@@ -249,6 +249,7 @@ struct Input {
     behavior: BehaviorConfig,
     hit: Option<Hit>,
     pressed: Option<(Hit, ModifierState)>,
+    prepare: Box<dyn Fn()>,
     send: Box<dyn Fn(MenuContext)>,
     stopped: Arc<AtomicBool>,
 }
@@ -270,6 +271,8 @@ impl Input {
                 return false;
             }
             self.pressed = Some((hit, keys));
+            // Only hint for a press we already accepted. A drag may cancel it.
+            (self.prepare)();
             return true;
         }
         let Some((hit, keys)) = self.pressed.take() else {
@@ -349,6 +352,15 @@ impl TaskbarListener {
         behavior: BehaviorConfig,
         send: impl Fn(MenuContext) + Send + 'static,
     ) -> Result<Self, WinError> {
+        Self::start_with_prepare(behavior, || {}, send)
+    }
+
+    /// Both callbacks run on the input thread. Only enqueue work here.
+    pub fn start_with_prepare(
+        behavior: BehaviorConfig,
+        prepare: impl Fn() + Send + 'static,
+        send: impl Fn(MenuContext) + Send + 'static,
+    ) -> Result<Self, WinError> {
         let stopped = Arc::new(AtomicBool::new(false));
         let stopping = stopped.clone();
         let (ready, start) = mpsc::sync_channel(1);
@@ -413,6 +425,7 @@ impl TaskbarListener {
                         behavior,
                         hit: None,
                         pressed: None,
+                        prepare: Box::new(prepare),
                         send: Box::new(send),
                         stopped: stopping.clone(),
                     }))
@@ -553,10 +566,12 @@ mod tests {
             ..Default::default()
         };
         let (tx, rx) = mpsc::channel();
+        let (hint, hints) = mpsc::channel();
         let mut input = Input {
             behavior: behavior.clone(),
             hit: None,
             pressed: None,
+            prepare: Box::new(move || hint.send(()).unwrap()),
             stopped: Arc::new(AtomicBool::new(false)),
             send: Box::new(move |ctx| tx.send(ctx).unwrap()),
         };
@@ -581,12 +596,15 @@ mod tests {
             if !blank(&hit, &info) {
                 assert!(input.hit.is_none());
                 assert!(!input.button(WM_RBUTTONDOWN, pt));
+                assert!(hints.try_recv().is_err());
                 assert!(!input.button(WM_RBUTTONUP, pt));
                 passed += 1;
             } else if input.hit.is_some() {
                 // Feed the press and release to the state machine only. No input
                 // is synthesized and no user command is executed by this test.
                 assert!(input.button(WM_RBUTTONDOWN, pt));
+                hints.try_recv().unwrap();
+                assert!(rx.try_recv().is_err());
                 assert!(input.button(WM_RBUTTONUP, pt));
                 let ctx = rx.try_recv().unwrap();
                 assert_eq!(ctx.targets, [TargetKind::Taskbar]);

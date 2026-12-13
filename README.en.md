@@ -17,6 +17,8 @@ The 0.2.2 development build adds **Menu apps**. Filter and toggle native entries
 
 For an experimental build with fewer image decoders, run `./scripts/package-lean.ps1 -Offline -Test` with dependencies cached. See the [build notes and local measurements](docs/phase-27-31-review.md) (Chinese). The standard Windows build remains available via `./scripts/package-windows.ps1`.
 
+Run `./scripts/measure-cold-start.ps1 -Profile dist -Offline` to compare serial and parallel font lookup in fresh processes. This measures time to a hidden popup. For visible Explorer menus, run `arem-app.exe --menu-timings` before the tray process recycles. See [measurement details](docs/cold-start.md) (Chinese).
+
 Version 0.2.1 defers the second window until a submenu opens and supports [virtual Shell folders](docs/virtual-folders.md). The optional Folder handler is off by default. In PowerShell, `$run = ./scripts/test-background.ps1 -Detached` runs checks in a hidden process. Inspect `$run.Output` and `$run.Diagnostics` for log paths. The graphics tests require a Windows graphics device and use hidden windows without sending desktop input.
 
 Version 0.2 adds [local icon packs](docs/icon-packs.md), [native command identification](docs/native-identities.md), [expression functions](docs/expressions.md) and [file tools](docs/file-tools.md). Run `arem-app.exe --runtime` for the tray service and `arem-app.exe --edit` for a separate editor that requests a reload on save. Use the regular Studio window for live inspection.

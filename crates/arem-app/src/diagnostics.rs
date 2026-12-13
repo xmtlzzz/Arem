@@ -1,6 +1,6 @@
 //! Bounded, in-memory measurements. Never retain paths, menu titles or commands.
 use std::collections::VecDeque;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use arem_core::{IpcResponse, MenuContext, UiLocale, context::MenuCaptureStats};
@@ -9,6 +9,14 @@ const LIMIT: usize = 128;
 pub const COOLDOWN_REASON: &str = "Arem is recovering from repeated display failures";
 const RETRY_AFTER: Duration = Duration::from_secs(30);
 const FAILURE_LIMIT: u8 = 3;
+// This may overlap Explorer capture or precede the first request entirely.
+// Keep it separate from per-request sums, including after a GPU reattach.
+static STARTUP: OnceLock<[Duration; 3]> = OnceLock::new();
+
+pub fn record_startup(platform: Duration, launch: Duration, components: Duration) {
+    let _ = STARTUP.set([platform, launch, components]);
+}
+
 static HISTORY: Mutex<History> = Mutex::new(History {
     samples: VecDeque::new(),
     fallback: None,
@@ -213,6 +221,14 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
     let history = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
     let zh = locale == UiLocale::ZhCn;
     let mut rows = Vec::new();
+    if let Some(parts) = STARTUP.get() {
+        let [platform, launch, components] = parts.map(|d| d.as_secs_f64() * 1000.);
+        rows.push(if zh {
+            format!("本进程首次图形启动（毫秒）· 平台 {platform:.2} · 图形启动 {launch:.2} · 组件 {components:.2}")
+        } else {
+            format!("Initial UI startup (ms) · platform {platform:.2} · graphics launch {launch:.2} · components {components:.2}")
+        });
+    }
     let recovery = &history.recovery;
     if recovery.trips > 0 {
         let trips = recovery.trips;

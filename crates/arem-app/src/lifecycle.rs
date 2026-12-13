@@ -13,6 +13,26 @@ const POLL: Duration = Duration::from_secs(5);
 const HANDOFF: Duration = Duration::from_secs(20);
 const BUSY_HANDOFF: Duration = Duration::from_secs(45);
 
+// Run only after the resident service has received a UI request. GPUI 0.13
+// compares the default monospace face with a known missing family to detect
+// substitution. The first miss can refresh DirectWrite's system collection.
+// Resolve the same keys on the shared text system while D3D is starting.
+// A changed upstream key is just a cache miss; GPUI still chooses the fonts.
+pub fn prepare_fonts(application: &gpui_kit::Application) {
+    let text = application.text_system();
+    application
+        .background_executor()
+        .spawn(async move {
+            use gpui_kit::{base::TypographyTokens, font};
+            let tokens = TypographyTokens::default();
+            const FALLBACK_PROBE: &str = "gpui-kit-font-that-is-not-installed";
+            for family in [tokens.mono, FALLBACK_PROBE.into(), ".SystemUIFont".into()] {
+                let _ = text.resolve_font(&font(family));
+            }
+        })
+        .detach();
+}
+
 // Only a speculative hint may yield its place. Never reorder real requests,
 // skip a control message or reset the original first-show deadline.
 pub fn prefer_queued(first: UiEvent, events: &mpsc::Receiver<UiEvent>) -> UiEvent {

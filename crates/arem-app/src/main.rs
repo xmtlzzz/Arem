@@ -166,9 +166,14 @@ impl AppState {
             && behavior.taskbar_menu != arem_core::TaskbarMode::Off
             && let Some(bridge) = self.bridge.clone()
         {
-            match arem_win::taskbar::TaskbarListener::start(behavior.clone(), move |context| {
-                bridge.send(UiEvent::Taskbar(context, Instant::now()));
-            }) {
+            let hint = bridge.clone();
+            match arem_win::taskbar::TaskbarListener::start_with_prepare(
+                behavior.clone(),
+                move || hint.prepare_graphics(),
+                move |context| {
+                    bridge.send(UiEvent::Taskbar(context, Instant::now()));
+                },
+            ) {
                 Ok(service) => self.taskbar = Some(service),
                 Err(error) => tracing::warn!(%error, "Could not start taskbar menu"),
             }
@@ -341,6 +346,12 @@ struct UiSender {
 }
 
 impl UiSender {
+    fn prepare_graphics(&self) {
+        if !self.graphics.swap(true, Ordering::AcqRel) {
+            self.send(UiEvent::PrepareGraphics);
+        }
+    }
+
     fn send(&self, event: UiEvent) -> bool {
         if self.sender.send(event).is_err() {
             return false;
@@ -487,10 +498,10 @@ fn handle_ipc(
             drop(active);
             if let Some(reason) = reason {
                 diagnostics::record_bypass(reason);
-            } else if prepare && !bridge.graphics.swap(true, Ordering::AcqRel) {
+            } else if prepare {
                 // Let the main thread start GPUI while Explorer collects menu
                 // rows. The pipe thread never waits for the GPU.
-                bridge.send(UiEvent::PrepareGraphics);
+                bridge.prepare_graphics();
             }
             IpcResponse::Pong {
                 lazy_submenus,
@@ -929,54 +940,59 @@ fn main() {
     } else {
         None
     };
-    gpui_kit::application()
+    let start = Instant::now();
+    let application = gpui_kit::application()
         .with_assets(assets::AppAssets)
         .with_quit_mode(if standalone_studio {
             QuitMode::LastWindowClosed
         } else {
             QuitMode::Explicit
-        })
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            let locale = service.applied.core.behavior.locale;
-            sync_component_locale(locale);
-            theme::sync_gpui_theme(&service.applied.core.theme, cx);
-            let state = cx.new(|_| service);
-            if let Some(err) = load_error {
-                state.update(cx, |s, _| s.config_load_failed = true);
-                tracing::warn!(error = %err.get(locale), "Using Nilesoft defaults");
-                AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
-            }
-            let first = first.map(|event| {
-                // GPUI startup may have outlasted Explorer's whole menu scan.
-                // Use its actual bounds for the first allocation in that case.
-                if let Some((events, _)) = &services {
-                    lifecycle::prefer_queued(event, events)
-                } else {
-                    event
-                }
-            });
-            if let Some((events, failures)) = services {
-                if !preview && failures.is_empty() {
-                    lifecycle::watch_idle(&state, cx);
-                }
-                start_dispatch(&state, events, failures, cx);
-            }
-            let quitting = state.clone();
-            cx.on_app_quit(move |cx| {
-                stop_services(&quitting, cx);
-                async {}
-            })
-            .detach();
-            if let Some(first) = first {
-                if handle_event(&state, first, cx) {
-                    return;
-                }
-            } else if standalone_studio || !daemon || preview {
-                open_studio(&state, preview, cx);
-            }
-            state.update(cx, |state, cx| state.refresh_folders(false, cx));
         });
+    let platform = start.elapsed();
+    lifecycle::prepare_fonts(&application);
+    application.run(move |cx| {
+        let launched = start.elapsed();
+        gpui_kit::init(cx);
+        let locale = service.applied.core.behavior.locale;
+        sync_component_locale(locale);
+        theme::sync_gpui_theme(&service.applied.core.theme, cx);
+        diagnostics::record_startup(platform, launched - platform, start.elapsed() - launched);
+        let state = cx.new(|_| service);
+        if let Some(err) = load_error {
+            state.update(cx, |s, _| s.config_load_failed = true);
+            tracing::warn!(error = %err.get(locale), "Using Nilesoft defaults");
+            AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
+        }
+        let first = first.map(|event| {
+            // GPUI startup may have outlasted Explorer's whole menu scan.
+            // Use its actual bounds for the first allocation in that case.
+            if let Some((events, _)) = &services {
+                lifecycle::prefer_queued(event, events)
+            } else {
+                event
+            }
+        });
+        if let Some((events, failures)) = services {
+            if !preview && failures.is_empty() {
+                lifecycle::watch_idle(&state, cx);
+            }
+            start_dispatch(&state, events, failures, cx);
+        }
+        let quitting = state.clone();
+        cx.on_app_quit(move |cx| {
+            stop_services(&quitting, cx);
+            async {}
+        })
+        .detach();
+        if let Some(first) = first {
+            if handle_event(&state, first, cx) {
+                return;
+            }
+        } else if standalone_studio || !daemon || preview {
+            open_studio(&state, preview, cx);
+        }
+        state.update(cx, |state, cx| state.refresh_folders(false, cx));
+    });
 }
 
 #[cfg(test)]

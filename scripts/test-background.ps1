@@ -35,7 +35,8 @@ try {
     Invoke-CargoCheck test @options -p arem-win --example menu_latency
     Invoke-CargoCheck test @options -p arem-win --example native_popup
     # Only run these known hidden tests. Keep each GPUI lifecycle in its own process.
-    foreach ($case in @('popup::hidden_tests::hidden_root_defers_and_reuses_child',
+    foreach ($case in @('popup::hidden_tests::cold_hidden_root',
+                        'popup::hidden_tests::hidden_root_defers_and_reuses_child',
                         'popup_stress::stress_hidden_menu_frames',
                         'studio::scroll_tests::studio_nested_rule_scrolling')) {
         $lines = Invoke-CargoCheck test @options -p arem-app --bin arem-app '--' --exact $case --ignored --nocapture
