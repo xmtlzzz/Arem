@@ -10,7 +10,9 @@ use std::sync::Arc;
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
 };
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 
+use super::window::{WarmOpenRequest, WarmPopupHost};
 use super::*;
 
 fn sample_rich_view() -> MenuView {
@@ -924,8 +926,11 @@ fn offscreen_rendering_leaks_zero_gdi_objects_across_200_cycles() {
     );
 }
 
+static HANDLE_STRESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn thousand_open_close_cycles_leak_zero_gdi_and_user_handles() {
+    let _handle_guard = HANDLE_STRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let view = synthetic_rows_view(6, Some(3));
     let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
     let process = unsafe { GetCurrentProcess() };
@@ -1002,6 +1007,139 @@ fn thousand_open_close_cycles_leak_zero_gdi_and_user_handles() {
     assert!(
         kernel1000 <= kernel100 + 4,
         "kernel handles continued growing: cycle 100={kernel100}, cycle 1000={kernel1000}"
+    );
+}
+
+#[test]
+fn warm_popup_host_reuses_hwnd_and_skips_redundant_appearance() {
+    let _handle_guard = HANDLE_STRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let view = synthetic_rows_view(6, Some(3));
+    let dark = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    let light = ThemeConfig::from_preset(ThemePreset::LightFluent);
+    enable_per_monitor_dpi_v2();
+
+    let process = unsafe { GetCurrentProcess() };
+    let sample = || {
+        let gdi = unsafe { GetGuiResources(process, GR_GDIOBJECTS) };
+        let user = unsafe { GetGuiResources(process, GR_USEROBJECTS) };
+        let mut handles = 0u32;
+        unsafe { GetProcessHandleCount(process, &mut handles) }
+            .expect("query process handle count");
+        (gdi, user, handles)
+    };
+    // Concurrent unit tests briefly allocate GDI/USER objects, so take the quietest of
+    // several observations exactly like the full open/close stress test.
+    let stable_sample = || {
+        let mut best = sample();
+        for _ in 0..16 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let next = sample();
+            best = (best.0.min(next.0), best.1.min(next.1), best.2.min(next.2));
+        }
+        best
+    };
+
+    let mut host = WarmPopupHost::new();
+    let run_offscreen = |host: &mut WarmPopupHost, theme: &ThemeConfig| {
+        let options = NativePopupOptions {
+            restorer: Box::new(NoopFocusRestorer),
+            // Returning false hides immediately after the first `UpdateWindow` paint.
+            on_shown: Some(Box::new(|| false)),
+            offscreen: true,
+            ..NativePopupOptions::default()
+        };
+        host.open(WarmOpenRequest {
+            view: view.clone(),
+            theme: theme.clone(),
+            cursor: (-32_000, -32_000),
+            options,
+            origin_hwnd: 0,
+        })
+        .expect("warm popup open")
+    };
+
+    assert_eq!(
+        run_offscreen(&mut host, &dark),
+        NativePopupOutcome::Dismissed
+    );
+    let hwnd = host.hwnd().expect("warm host window created");
+    let dark_appearance = host.last_appearance().expect("dark appearance recorded");
+    assert_eq!(
+        host.appearance_applications(),
+        1,
+        "first open must configure the fresh hidden window"
+    );
+    let surface = host.renderer().surface().expect("offscreen surface");
+    let surface_ptr: *const OffscreenSurface = surface;
+
+    // Same appearance on the second open: the exact same HWND is reused and the five
+    // synchronous DWM/Acrylic roundtrips are skipped.
+    assert_eq!(
+        run_offscreen(&mut host, &dark),
+        NativePopupOutcome::Dismissed
+    );
+    assert_eq!(host.hwnd(), Some(hwnd), "warm opens must reuse the HWND");
+    assert_eq!(host.last_appearance(), Some(dark_appearance));
+    assert_eq!(
+        host.appearance_applications(),
+        1,
+        "unchanged appearance must not re-apply DWM/Acrylic settings"
+    );
+
+    // A theme preset change re-applies appearance on the same retained window.
+    assert_eq!(
+        run_offscreen(&mut host, &light),
+        NativePopupOutcome::Dismissed
+    );
+    assert_eq!(
+        host.hwnd(),
+        Some(hwnd),
+        "a theme change must not recreate the HWND"
+    );
+    assert_ne!(host.last_appearance(), Some(dark_appearance));
+    assert_eq!(
+        host.appearance_applications(),
+        2,
+        "theme preset change must re-apply DWM/Acrylic settings once"
+    );
+
+    let before = stable_sample();
+    for _ in 0..200 {
+        assert_eq!(
+            run_offscreen(&mut host, &light),
+            NativePopupOutcome::Dismissed
+        );
+        assert_eq!(host.hwnd(), Some(hwnd), "200 reused cycles keep one HWND");
+    }
+    let after = stable_sample();
+
+    assert_eq!(
+        host.appearance_applications(),
+        2,
+        "200 unchanged warm opens must not re-apply appearance"
+    );
+    assert_eq!(
+        host.renderer().surface().map(std::ptr::from_ref),
+        Some(surface_ptr),
+        "the offscreen surface must be reused instead of recreated"
+    );
+    assert!(
+        after.0 <= before.0,
+        "GDI leak across 200 warm reuse cycles: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.1 <= before.1,
+        "USER leak across 200 warm reuse cycles: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.2 <= before.2,
+        "kernel handle leak across 200 warm reuse cycles: before={before:?}, after={after:?}"
+    );
+
+    drop(host);
+    assert!(
+        !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+        "dropping the warm host must destroy its hidden HWND"
     );
 }
 

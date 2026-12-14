@@ -2,7 +2,7 @@
 //! eligibility check, and strictly offscreen smoke verification.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use arem_core::{BackdropStyle, MenuActionBinding, MenuView, ThemeConfig, ThemePreset};
 use windows::Win32::Foundation::{
@@ -23,25 +23,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE, SW_SHOW,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MSG, PM_REMOVE,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP,
+    WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, w};
 
 use crate::WinError;
 use crate::window::{
-    PopupPlacement, apply_popup_window_appearance, clamp_popup_rect, monitor_work_area,
+    PopupPlacement, PopupWindowAppearance, apply_popup_window_appearance, clamp_popup_rect,
+    monitor_work_area,
 };
 
 use super::layout::{dpi_scale, scale_px};
-use super::render::NativeMenuRenderer;
+use super::render::{NativeMenuRenderer, OffscreenSurface};
 use super::session::{
     ExpandDispatch, FocusRestorer, NativeBranchSession, NativeDispatchGuard, NativePopupOutcome,
     Win32FocusRestorer, finalize_popup_outcome,
@@ -286,7 +287,9 @@ impl FocusRestorer for NoopFocusRestorer {
 /// Lightweight custom Win32 popup window owning state, offscreen GDI renderer, and modal loop.
 pub struct NativePopupWindow {
     state: NativeMenuState,
-    renderer: NativeMenuRenderer,
+    /// `None` only while the warm popup host has taken the renderer out for a
+    /// different popup instance; message handling always sees `Some`.
+    renderer: Option<NativeMenuRenderer>,
     dpi: u32,
     anchor: POINT,
     tracking_mouse: bool,
@@ -319,6 +322,22 @@ impl Drop for NativePopupWindow {
 }
 
 impl NativePopupWindow {
+    fn render_frame(&mut self) -> Result<(), WinError> {
+        let dpi = self.dpi;
+        match self.renderer.as_mut() {
+            Some(renderer) => renderer.render(&self.state, dpi).map(|_| ()),
+            None => Ok(()),
+        }
+    }
+
+    fn renderer_surface(&self) -> Option<&OffscreenSurface> {
+        self.renderer.as_ref().and_then(NativeMenuRenderer::surface)
+    }
+
+    fn take_renderer(&mut self) -> NativeMenuRenderer {
+        self.renderer.take().expect("native renderer present")
+    }
+
     /// Displays the interactive popup window at `cursor` and returns the selected action binding
     /// (or `None` on cancel/outside click/disabled item).
     ///
@@ -385,8 +404,82 @@ impl NativePopupWindow {
         view: MenuView,
         theme: &ThemeConfig,
         cursor: (i32, i32),
-        options: NativePopupOptions,
+        mut options: NativePopupOptions,
     ) -> Result<NativePopupOutcome, WinError> {
+        // Offscreen automation must never restore or capture foreground focus,
+        // regardless of which restorer the caller supplied.
+        if options.offscreen {
+            options.restorer = Box::new(NoopFocusRestorer);
+        }
+        enable_per_monitor_dpi_v2();
+        let origin_hwnd = options.restorer.capture_origin();
+
+        // Interactive popups reuse one hidden `HWND` plus its renderer on a dedicated
+        // worker thread. Strict offscreen automation intentionally keeps exercising the
+        // full create/paint/destroy lifecycle so handle-leak tests stay meaningful.
+        if !options.offscreen
+            && let Some(sender) = warm_popup_host_sender()
+        {
+            return Self::show_on_warm_host(sender, view, theme, cursor, options, origin_hwnd);
+        }
+
+        let renderer = NativeMenuRenderer::with_shared_icons();
+        let mut popup = Self::new(view, theme, cursor, options, renderer, origin_hwnd);
+        popup.run_modal()?;
+        Ok(popup.guard.outcome())
+    }
+
+    /// Dispatches one interactive popup to the reusable warm host thread and blocks until the
+    /// modal loop finishes. Falls back to a fresh window on the calling thread if the host
+    /// thread died between look-up and dispatch.
+    fn show_on_warm_host(
+        sender: mpsc::Sender<WarmCommand>,
+        view: MenuView,
+        theme: &ThemeConfig,
+        cursor: (i32, i32),
+        options: NativePopupOptions,
+        origin_hwnd: isize,
+    ) -> Result<NativePopupOutcome, WinError> {
+        let (reply, reply_rx) = mpsc::channel();
+        let request = WarmOpenRequest {
+            view,
+            theme: theme.clone(),
+            cursor,
+            options,
+            origin_hwnd,
+        };
+        if let Err(mpsc::SendError(WarmCommand::Open { request, .. })) =
+            sender.send(WarmCommand::Open {
+                request: Box::new(request),
+                reply,
+            })
+        {
+            let WarmOpenRequest {
+                view,
+                theme,
+                cursor,
+                options,
+                origin_hwnd,
+            } = *request;
+            let renderer = NativeMenuRenderer::with_shared_icons();
+            let mut popup = Self::new(view, &theme, cursor, options, renderer, origin_hwnd);
+            popup.run_modal()?;
+            return Ok(popup.guard.outcome());
+        }
+        match reply_rx.recv() {
+            Ok(result) => result,
+            Err(_) => Err(WinError::Unavailable("warm native popup host stopped")),
+        }
+    }
+
+    fn new(
+        view: MenuView,
+        theme: &ThemeConfig,
+        cursor: (i32, i32),
+        options: NativePopupOptions,
+        renderer: NativeMenuRenderer,
+        origin_hwnd: isize,
+    ) -> Self {
         let NativePopupOptions {
             session,
             restorer,
@@ -396,15 +489,11 @@ impl NativePopupWindow {
             on_shown,
             offscreen,
         } = options;
-        // Offscreen automation must never restore or capture foreground focus,
-        // regardless of which restorer the caller supplied.
         let restorer: Box<dyn FocusRestorer> = if offscreen {
             Box::new(NoopFocusRestorer)
         } else {
             restorer
         };
-        enable_per_monitor_dpi_v2();
-        let origin_hwnd = restorer.capture_origin();
         let anchor = POINT {
             x: cursor.0,
             y: cursor.1,
@@ -418,12 +507,9 @@ impl NativePopupWindow {
         let mut palette = NativeMenuPalette::resolve(theme, None);
         palette_overrides.apply(&mut palette);
         let state = NativeMenuState::new(view, palette, Some(work_logical));
-        let mut renderer = NativeMenuRenderer::with_shared_icons();
-        renderer.render(&state, dpi)?;
-
-        let mut popup = Self {
+        Self {
             state,
-            renderer,
+            renderer: Some(renderer),
             dpi,
             anchor,
             tracking_mouse: false,
@@ -444,37 +530,12 @@ impl NativePopupWindow {
             can_show,
             on_shown,
             offscreen,
-        };
-        popup.run_modal()?;
-        Ok(popup.guard.outcome())
+        }
     }
 
+    /// Fresh create-paint-destroy lifecycle used by strict offscreen automation (and as a
+    /// fallback when the warm host is unavailable).
     fn run_modal(&mut self) -> Result<(), WinError> {
-        struct WindowGuard {
-            hwnd: HWND,
-            notify_hwnd: Arc<AtomicIsize>,
-            session: Option<NativeBranchSession>,
-            cancel_handle: Option<NativePopupCancelHandle>,
-        }
-        impl Drop for WindowGuard {
-            fn drop(&mut self) {
-                self.notify_hwnd.store(0, Ordering::Release);
-                if let Some(session) = &self.session {
-                    session.cancel();
-                }
-                if let Some(cancel_handle) = &self.cancel_handle {
-                    cancel_handle.clear_window();
-                }
-                unsafe {
-                    let _ = KillTimer(Some(self.hwnd), EDGE_SCROLL_TIMER_ID);
-                    let _ = KillTimer(Some(self.hwnd), HOVER_EXPAND_TIMER_ID);
-                    let _ = KillTimer(Some(self.hwnd), WATCH_TIMER_ID);
-                    SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
-                    let _ = DestroyWindow(self.hwnd);
-                }
-            }
-        }
-
         let instance = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("AremNativePopupWindow");
         ensure_popup_window_class(instance)?;
@@ -493,6 +554,8 @@ impl NativePopupWindow {
         } else {
             clamp_popup_rect(self.anchor.x, self.anchor.y, logical_w, logical_h)
         };
+        // Render before creating the window so a renderer failure never flashes a blank frame.
+        self.render_frame()?;
         let hwnd_result = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -509,135 +572,240 @@ impl NativePopupWindow {
                 None,
             )
         };
+        hwnd_result
+            .map_err(WinError::from)
+            .and_then(|hwnd| self.run_window(hwnd, WindowRetention::Destroy))
+    }
 
-        let run_result = hwnd_result.map_err(WinError::from).and_then(|hwnd| {
-            let _guard = WindowGuard {
+    /// Reuses the hidden host window: render, reposition, and only re-apply DWM/Acrylic
+    /// appearance when the requested appearance actually changed.
+    fn run_hosted(&mut self, hwnd: HWND, retention: WindowRetention<'_>) -> Result<(), WinError> {
+        self.render_frame()?;
+        let (logical_w, logical_h) = self.state.layout().size;
+        let placement = if self.offscreen {
+            PopupPlacement {
+                x: -32000,
+                y: -32000,
+                width: logical_w.round().max(1.0) as i32,
+                height: logical_h.round().max(1.0) as i32,
+                scale_factor: 1.0,
+            }
+        } else {
+            clamp_popup_rect(self.anchor.x, self.anchor.y, logical_w, logical_h)
+        };
+        unsafe {
+            SetWindowPos(
                 hwnd,
-                notify_hwnd: Arc::clone(&self.notify_hwnd),
-                session: self.session.clone(),
-                cancel_handle: self.cancel_handle.clone(),
-            };
-            if let Some(cancel_handle) = &self.cancel_handle {
-                cancel_handle.bind_window(hwnd);
-            }
-            if let Some(session) = &self.session {
-                self.notify_hwnd.store(hwnd.0 as isize, Ordering::Release);
-                let notify_hwnd = Arc::clone(&self.notify_hwnd);
-                session.set_notifier(Some(Arc::new(move || {
-                    let raw = notify_hwnd.load(Ordering::Acquire);
-                    if raw != 0 {
-                        let _ = unsafe {
-                            PostMessageW(
-                                Some(HWND(raw as _)),
-                                WM_APP_BRANCH_READY,
-                                WPARAM(0),
-                                LPARAM(0),
-                            )
-                        };
-                    }
-                })));
-            }
-            unsafe {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, (self as *mut Self) as isize);
-            }
-            let win_dpi = unsafe { GetDpiForWindow(hwnd) };
-            if win_dpi == 0 {
-                return Err(WinError::Unavailable("failed to query window DPI"));
-            }
-            if win_dpi >= 96 && win_dpi != self.dpi {
-                self.dpi = win_dpi;
-                self.renderer.render(&self.state, self.dpi)?;
-            }
-            apply_popup_window_appearance(
-                hwnd.0 as isize,
-                self.state.palette().popup_appearance(),
+                Some(HWND_TOPMOST),
+                placement.x,
+                placement.y,
+                placement.width,
+                placement.height,
+                SWP_NOACTIVATE,
             )?;
+        }
+        self.run_window(hwnd, retention)
+    }
 
-            // The display gate runs after every fallible preparation step and immediately
-            // before the first frame becomes visible.
-            if let Some(can_show) = self.can_show.take()
-                && !can_show()
-            {
-                self.finish(hwnd, StateOutcome::Dismissed);
-                return Ok(());
-            }
-            if self
-                .cancel_handle
-                .as_ref()
-                .is_some_and(NativePopupCancelHandle::is_cancelled)
-            {
-                self.finish(hwnd, StateOutcome::Dismissed);
-                return Ok(());
-            }
-            if self.offscreen {
-                let _ = unsafe {
-                    SetTimer(
-                        Some(hwnd),
-                        EDGE_SCROLL_TIMER_ID,
-                        EDGE_SCROLL_INTERVAL_MS,
-                        None,
-                    )
-                };
-                self.edge_timer_active = true;
-            }
-            if !self.offscreen {
-                // Capture button states before showing so the right-click release that
-                // opened this popup is never mistaken for a new outside click.
-                self.watch_buttons = popup_buttons();
-            }
-            unsafe {
-                let command = if self.offscreen {
-                    SW_SHOWNOACTIVATE
-                } else {
-                    SW_SHOW
-                };
-                let _ = ShowWindow(hwnd, command);
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                // Paint the first frame synchronously so no white/black frame flashes.
-                let _ = UpdateWindow(hwnd);
-                if !self.offscreen {
-                    let _ = SetForegroundWindow(hwnd);
-                    let _ = SetFocus(Some(hwnd));
+    fn run_window(&mut self, hwnd: HWND, retention: WindowRetention<'_>) -> Result<(), WinError> {
+        let (destroy_on_exit, newly_created, appearance_state) = match retention {
+            WindowRetention::Destroy => (true, true, None),
+            WindowRetention::Retain {
+                newly_created,
+                last_appearance,
+                appearance_applications,
+            } => (
+                false,
+                newly_created,
+                Some((last_appearance, appearance_applications)),
+            ),
+        };
+        struct WindowGuard {
+            hwnd: HWND,
+            notify_hwnd: Arc<AtomicIsize>,
+            session: Option<NativeBranchSession>,
+            cancel_handle: Option<NativePopupCancelHandle>,
+            destroy_on_exit: bool,
+        }
+        impl Drop for WindowGuard {
+            fn drop(&mut self) {
+                self.notify_hwnd.store(0, Ordering::Release);
+                if let Some(session) = &self.session {
+                    session.cancel();
                 }
-            }
-            if let Some(on_shown) = self.on_shown.take()
-                && !on_shown()
-            {
-                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
-                self.finish(hwnd, StateOutcome::Dismissed);
-                return Ok(());
-            }
-            if !self.offscreen {
-                // Explorer owns the Windows foreground lock when invoking our popup from
-                // the background service, so SetForegroundWindow may not activate us.
-                // Poll outside clicks, unfocused Escape, and foreground switches just like
-                // GPUI's `popup::watch_popup`.
-                self.was_foreground = unsafe { GetForegroundWindow() } == hwnd;
-                let _ = unsafe { SetTimer(Some(hwnd), WATCH_TIMER_ID, WATCH_INTERVAL_MS, None) };
-                self.watch_timer_active = true;
-            }
-
-            let mut msg = MSG::default();
-            while !self.guard.is_completed()
-                && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool()
-            {
+                if let Some(cancel_handle) = &self.cancel_handle {
+                    cancel_handle.clear_window();
+                }
                 unsafe {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
+                    let _ = KillTimer(Some(self.hwnd), EDGE_SCROLL_TIMER_ID);
+                    let _ = KillTimer(Some(self.hwnd), HOVER_EXPAND_TIMER_ID);
+                    let _ = KillTimer(Some(self.hwnd), WATCH_TIMER_ID);
+                    if IsWindow(Some(self.hwnd)).as_bool() {
+                        // Clear the popup instance before hiding: hidden host windows still
+                        // receive broadcast messages (`WM_SETTINGCHANGE`, `WM_PAINT`, ...).
+                        SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+                        let _ = ShowWindow(self.hwnd, SW_HIDE);
+                        // Retained windows outlive the modal loop, so drop any messages that
+                        // were queued for this session (stale `WM_CLOSE`, branch-ready, timers).
+                        let mut stale = MSG::default();
+                        while PeekMessageW(&mut stale, Some(self.hwnd), 0, 0, PM_REMOVE).as_bool() {
+                        }
+                        if self.destroy_on_exit {
+                            let _ = DestroyWindow(self.hwnd);
+                        }
+                    }
                 }
+                // Drain any `WM_QUIT` posted by early finish paths so the worker's next modal
+                // loop (or a subsequent test cycle on the same thread) never exits prematurely.
+                let mut quit = MSG::default();
+                while unsafe { PeekMessageW(&mut quit, None, WM_QUIT, WM_QUIT, PM_REMOVE) }
+                    .as_bool()
+                {}
             }
-            if !self.guard.is_completed() {
-                self.finish(hwnd, StateOutcome::Dismissed);
-            }
-            self.stop_timers(hwnd);
-            Ok(())
-        });
+        }
 
-        // Drain any WM_QUIT posted by early finish paths so a subsequent modal loop on
-        // the same thread (such as multi-cycle tests) never exits prematurely.
-        let mut quit = MSG::default();
-        while unsafe { PeekMessageW(&mut quit, None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool() {}
-        run_result
+        let _guard = WindowGuard {
+            hwnd,
+            notify_hwnd: Arc::clone(&self.notify_hwnd),
+            session: self.session.clone(),
+            cancel_handle: self.cancel_handle.clone(),
+            destroy_on_exit,
+        };
+        if let Some(cancel_handle) = &self.cancel_handle {
+            cancel_handle.bind_window(hwnd);
+        }
+        if let Some(session) = &self.session {
+            self.notify_hwnd.store(hwnd.0 as isize, Ordering::Release);
+            let notify_hwnd = Arc::clone(&self.notify_hwnd);
+            session.set_notifier(Some(Arc::new(move || {
+                let raw = notify_hwnd.load(Ordering::Acquire);
+                if raw != 0 {
+                    let _ = unsafe {
+                        PostMessageW(
+                            Some(HWND(raw as _)),
+                            WM_APP_BRANCH_READY,
+                            WPARAM(0),
+                            LPARAM(0),
+                        )
+                    };
+                }
+            })));
+        }
+        // Always install the popup instance before any `UpdateWindow`/`WM_PAINT`.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, (self as *mut Self) as isize);
+        }
+        let win_dpi = unsafe { GetDpiForWindow(hwnd) };
+        if win_dpi == 0 {
+            return Err(WinError::Unavailable("failed to query window DPI"));
+        }
+        if win_dpi >= 96 && win_dpi != self.dpi {
+            self.dpi = win_dpi;
+            self.render_frame()?;
+        }
+        let appearance = self.state.palette().popup_appearance();
+        if let Some((last_appearance, appearance_applications)) = appearance_state {
+            // Warm opens skip the five synchronous DWM/Acrylic roundtrips unless the
+            // requested appearance actually changed (or this HWND was just recreated).
+            if newly_created || *last_appearance != Some(appearance) {
+                apply_popup_window_appearance(hwnd.0 as isize, appearance)?;
+                *last_appearance = Some(appearance);
+                *appearance_applications += 1;
+            }
+        } else {
+            apply_popup_window_appearance(hwnd.0 as isize, appearance)?;
+        }
+        if !destroy_on_exit {
+            // A `NativePopupCancelHandle::cancel` racing the previous hide can post
+            // `WM_CLOSE` after the guard drained the queue. Retained windows outlive that
+            // session, so discard such stale close requests before showing again.
+            let mut stale = MSG::default();
+            while unsafe { PeekMessageW(&mut stale, Some(hwnd), WM_CLOSE, WM_CLOSE, PM_REMOVE) }
+                .as_bool()
+            {}
+        }
+
+        // The display gate runs after every fallible preparation step and immediately
+        // before the first frame becomes visible.
+        if let Some(can_show) = self.can_show.take()
+            && !can_show()
+        {
+            self.finish(hwnd, StateOutcome::Dismissed);
+            return Ok(());
+        }
+        if self
+            .cancel_handle
+            .as_ref()
+            .is_some_and(NativePopupCancelHandle::is_cancelled)
+        {
+            self.finish(hwnd, StateOutcome::Dismissed);
+            return Ok(());
+        }
+        if self.offscreen {
+            let _ = unsafe {
+                SetTimer(
+                    Some(hwnd),
+                    EDGE_SCROLL_TIMER_ID,
+                    EDGE_SCROLL_INTERVAL_MS,
+                    None,
+                )
+            };
+            self.edge_timer_active = true;
+        }
+        if !self.offscreen {
+            // Capture button states before showing so the right-click release that
+            // opened this popup is never mistaken for a new outside click.
+            self.watch_buttons = popup_buttons();
+        }
+        unsafe {
+            let command = if self.offscreen {
+                SW_SHOWNOACTIVATE
+            } else {
+                SW_SHOW
+            };
+            let _ = ShowWindow(hwnd, command);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            // Paint the first frame synchronously so no white/black frame flashes.
+            let _ = UpdateWindow(hwnd);
+            if !self.offscreen {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+        if let Some(on_shown) = self.on_shown.take()
+            && !on_shown()
+        {
+            let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+            self.finish(hwnd, StateOutcome::Dismissed);
+            return Ok(());
+        }
+        if !self.offscreen {
+            // Explorer owns the Windows foreground lock when invoking our popup from
+            // the background service, so SetForegroundWindow may not activate us.
+            // Poll outside clicks, unfocused Escape, and foreground switches just like
+            // GPUI's `popup::watch_popup`.
+            self.was_foreground = unsafe { GetForegroundWindow() } == hwnd;
+            let _ = unsafe { SetTimer(Some(hwnd), WATCH_TIMER_ID, WATCH_INTERVAL_MS, None) };
+            self.watch_timer_active = true;
+        }
+
+        let mut msg = MSG::default();
+        // `IsWindow` guards against the host window being destroyed externally while this
+        // session still owns `GWLP_USERDATA`; `WM_NCDESTROY` finalizes the normal case.
+        while !self.guard.is_completed()
+            && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+            && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool()
+        {
+            unsafe {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        if !self.guard.is_completed() {
+            self.finish(hwnd, StateOutcome::Dismissed);
+        }
+        self.stop_timers(hwnd);
+        Ok(())
     }
 
     fn stop_timers(&mut self, hwnd: HWND) {
@@ -657,6 +825,12 @@ impl NativePopupWindow {
     }
 
     fn finish(&mut self, hwnd: HWND, outcome: StateOutcome) {
+        self.finalize(hwnd, hwnd.0 as isize, outcome);
+    }
+
+    /// Shared terminal path. `popup_hwnd` is `0` when the HWND is already being destroyed,
+    /// which tells the focus restorer to skip its `ShowWindow(SW_HIDE)` step.
+    fn finalize(&mut self, hwnd: HWND, popup_hwnd: isize, outcome: StateOutcome) {
         self.stop_timers(hwnd);
         self.state.cancel_pending_expand();
         let notify_hwnd = Arc::clone(&self.notify_hwnd);
@@ -664,7 +838,7 @@ impl NativePopupWindow {
             &self.guard,
             self.session.as_ref(),
             self.restorer.as_ref(),
-            hwnd.0 as isize,
+            popup_hwnd,
             self.origin_hwnd,
             outcome,
             |_| {
@@ -699,7 +873,7 @@ impl NativePopupWindow {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )
         };
-        let _ = self.renderer.render(&self.state, self.dpi);
+        let _ = self.render_frame();
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
 
@@ -755,10 +929,10 @@ impl NativePopupWindow {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = unsafe { BeginPaint(hwnd, &mut ps) };
                 if !dc.is_invalid() {
-                    if self.renderer.surface().is_none() {
-                        let _ = self.renderer.render(&self.state, self.dpi);
+                    if self.renderer_surface().is_none() {
+                        let _ = self.render_frame();
                     }
-                    if let Some(surface) = self.renderer.surface() {
+                    if let Some(surface) = self.renderer_surface() {
                         let _ = surface.blit_to(dc);
                     }
                 }
@@ -804,7 +978,7 @@ impl NativePopupWindow {
                     }
                 }
                 if hover.repainted {
-                    let _ = self.renderer.render(&self.state, self.dpi);
+                    let _ = self.render_frame();
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
                 if self.state.edge_scroll_target(ly).is_some() {
@@ -836,7 +1010,7 @@ impl NativePopupWindow {
                     }
                 }
                 if leave.repainted {
-                    let _ = self.renderer.render(&self.state, self.dpi);
+                    let _ = self.render_frame();
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
                 Some(LRESULT(0))
@@ -879,7 +1053,7 @@ impl NativePopupWindow {
                     let scale = dpi_scale(self.dpi);
                     let ly = pt.y as f32 / scale;
                     if self.state.step_edge_scroll(ly) {
-                        let _ = self.renderer.render(&self.state, self.dpi);
+                        let _ = self.render_frame();
                         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                         return Some(LRESULT(0));
                     }
@@ -902,7 +1076,7 @@ impl NativePopupWindow {
                 let delta = ((wp.0 >> 16) as u16) as i16;
                 let notches = f32::from(delta) / 120.0;
                 if self.state.on_wheel(notches) {
-                    let _ = self.renderer.render(&self.state, self.dpi);
+                    let _ = self.render_frame();
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
                 Some(LRESULT(0))
@@ -997,12 +1171,14 @@ impl NativePopupWindow {
                             SWP_NOACTIVATE | SWP_NOZORDER,
                         )
                     };
-                    let _ = self.renderer.render(&self.state, self.dpi);
+                    let _ = self.render_frame();
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
+                // Hide-only teardown: `DefWindowProcW` is deliberately not called, so a warm
+                // host window survives `WM_CLOSE` and can be reused for the next popup.
                 self.finish(hwnd, StateOutcome::Dismissed);
                 Some(LRESULT(0))
             }
@@ -1014,8 +1190,245 @@ impl NativePopupWindow {
                 self.finish(hwnd, StateOutcome::Dismissed);
                 Some(LRESULT(0))
             }
+            WM_NCDESTROY => {
+                // The HWND was destroyed outside the normal modal teardown (host shutdown or
+                // an external `DestroyWindow`). Finalize, clear the instance pointer, and let
+                // `DefWindowProcW` complete window destruction.
+                self.finalize(hwnd, 0, StateOutcome::Dismissed);
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                }
+                None
+            }
             _ => None,
         }
+    }
+}
+
+/// How [`NativePopupWindow::run_window`] retires its `HWND` when the modal loop exits.
+enum WindowRetention<'a> {
+    /// Strict offscreen automation / fallback: destroy the window and exercise the full
+    /// create-paint-destroy lifecycle.
+    Destroy,
+    /// Warm host: hide the window and keep it for the next interactive popup.
+    Retain {
+        newly_created: bool,
+        last_appearance: &'a mut Option<PopupWindowAppearance>,
+        appearance_applications: &'a mut usize,
+    },
+}
+
+/// One interactive popup request forwarded to the warm host worker thread.
+pub(super) struct WarmOpenRequest {
+    pub(super) view: MenuView,
+    pub(super) theme: ThemeConfig,
+    pub(super) cursor: (i32, i32),
+    pub(super) options: NativePopupOptions,
+    pub(super) origin_hwnd: isize,
+}
+
+enum WarmCommand {
+    Open {
+        request: Box<WarmOpenRequest>,
+        reply: mpsc::Sender<Result<NativePopupOutcome, WinError>>,
+    },
+    Shutdown,
+}
+
+struct WarmHostHandle {
+    sender: mpsc::Sender<WarmCommand>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Lazily spawned single-thread owner of the reusable hidden popup window.
+///
+/// Nothing is allocated or spawned until the first interactive popup: the cold idle tray
+/// process therefore keeps its original handle count and footprint.
+static WARM_POPUP_HOST: Mutex<Option<WarmHostHandle>> = Mutex::new(None);
+
+/// Reusable hidden popup `HWND` plus its renderer, owned by the warm host thread.
+///
+/// A single instance reuses its `OffscreenSurface`, `FontCache`, `SharedIconCache`, and DWM
+/// appearance across interactive opens. The window is only destroyed by [`Self::destroy`]
+/// (normally via `shutdown_warm_popup_host`), never by a normal hide.
+pub(super) struct WarmPopupHost {
+    hwnd: Option<HWND>,
+    renderer: NativeMenuRenderer,
+    last_appearance: Option<PopupWindowAppearance>,
+    appearance_applications: usize,
+}
+
+impl WarmPopupHost {
+    pub(super) fn new() -> Self {
+        Self {
+            hwnd: None,
+            renderer: NativeMenuRenderer::with_shared_icons(),
+            last_appearance: None,
+            appearance_applications: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hwnd(&self) -> Option<HWND> {
+        self.hwnd
+    }
+
+    #[cfg(test)]
+    pub(super) fn last_appearance(&self) -> Option<PopupWindowAppearance> {
+        self.last_appearance
+    }
+
+    #[cfg(test)]
+    pub(super) fn appearance_applications(&self) -> usize {
+        self.appearance_applications
+    }
+
+    #[cfg(test)]
+    pub(super) fn renderer(&self) -> &NativeMenuRenderer {
+        &self.renderer
+    }
+
+    pub(super) fn open(
+        &mut self,
+        request: WarmOpenRequest,
+    ) -> Result<NativePopupOutcome, WinError> {
+        let WarmOpenRequest {
+            view,
+            theme,
+            cursor,
+            options,
+            origin_hwnd,
+        } = request;
+        let (hwnd, newly_created) = self.ensure_window()?;
+        // Move (not clone) the renderer into this popup, then take it back after the modal
+        // loop so `OffscreenSurface`, `FontCache`, and cached icons survive the hide.
+        let renderer = std::mem::take(&mut self.renderer);
+        let mut popup =
+            NativePopupWindow::new(view, &theme, cursor, options, renderer, origin_hwnd);
+        let result = popup.run_hosted(
+            hwnd,
+            WindowRetention::Retain {
+                newly_created,
+                last_appearance: &mut self.last_appearance,
+                appearance_applications: &mut self.appearance_applications,
+            },
+        );
+        self.renderer = popup.take_renderer();
+        result.map(|()| popup.guard.outcome())
+    }
+
+    fn ensure_window(&mut self) -> Result<(HWND, bool), WinError> {
+        if let Some(hwnd) = self.hwnd
+            && unsafe { IsWindow(Some(hwnd)) }.as_bool()
+        {
+            return Ok((hwnd, false));
+        }
+        // The cached window was destroyed externally (`WM_NCDESTROY`): forget its appearance
+        // so the replacement always receives a full DWM/Acrylic configuration.
+        self.hwnd = None;
+        self.last_appearance = None;
+
+        let instance = unsafe { GetModuleHandleW(None)? };
+        ensure_popup_window_class(instance)?;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+                w!("AremNativePopupWindow"),
+                w!("Arem Menu"),
+                // No `WS_VISIBLE`: the window stays hidden until `run_window` shows it.
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )
+        }?;
+        self.hwnd = Some(hwnd);
+        Ok((hwnd, true))
+    }
+
+    fn destroy(&mut self) {
+        if let Some(hwnd) = self.hwnd.take() {
+            unsafe {
+                if IsWindow(Some(hwnd)).as_bool() {
+                    // Clear the modal-loop instance pointer first so `WM_NCDESTROY` uses
+                    // `DefWindowProcW` instead of re-entering a finished popup.
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                    let _ = DestroyWindow(hwnd);
+                }
+            }
+        }
+        self.last_appearance = None;
+    }
+}
+
+impl Default for WarmPopupHost {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for WarmPopupHost {
+    fn drop(&mut self) {
+        self.destroy();
+    }
+}
+
+/// Returns the warm host sender, spawning `"arem-native-popup-host"` on first use.
+fn warm_popup_host_sender() -> Option<mpsc::Sender<WarmCommand>> {
+    let mut slot = WARM_POPUP_HOST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(handle) = slot.as_ref() {
+        return Some(handle.sender.clone());
+    }
+    let (sender, receiver) = mpsc::channel();
+    let join = std::thread::Builder::new()
+        .name("arem-native-popup-host".into())
+        .spawn(move || run_warm_popup_host(receiver))
+        .ok()?;
+    *slot = Some(WarmHostHandle {
+        sender: sender.clone(),
+        join: Some(join),
+    });
+    Some(sender)
+}
+
+fn run_warm_popup_host(receiver: mpsc::Receiver<WarmCommand>) {
+    enable_per_monitor_dpi_v2();
+    let mut host = WarmPopupHost::new();
+    while let Ok(command) = receiver.recv() {
+        match command {
+            WarmCommand::Open { request, reply } => {
+                let result = host.open(*request);
+                let _ = reply.send(result);
+            }
+            WarmCommand::Shutdown => break,
+        }
+    }
+    host.destroy();
+}
+
+/// Stops the reusable native popup host thread (if it was ever started), destroying its
+/// hidden window and joining the worker so the process exits with zero leaked windows.
+///
+/// Safe to call multiple times and from runtimes that never opened an interactive popup.
+pub fn shutdown_warm_popup_host() {
+    let handle = WARM_POPUP_HOST
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .take();
+    let Some(WarmHostHandle { sender, join }) = handle else {
+        return;
+    };
+    let _ = sender.send(WarmCommand::Shutdown);
+    drop(sender);
+    if let Some(join) = join {
+        let _ = join.join();
     }
 }
 

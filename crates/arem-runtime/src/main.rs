@@ -469,5 +469,8 @@ impl RuntimeHost for RuntimeHostImpl {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
         *self.tray.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        // The reusable native popup host owns a hidden window and a worker thread once the
+        // first interactive menu has been shown; tear both down so the process exits clean.
+        arem_win::native_menu::shutdown_warm_popup_host();
     }
 }

@@ -41,4 +41,5 @@ pub use window::{
     NativeRendererFallbackReason, NativeRendererSupport, NoopFocusRestorer, OffscreenSmokeReport,
     WM_APP_BRANCH_READY, enable_per_monitor_dpi_v2, is_screen_reader_active,
     native_renderer_support, native_renderer_support_with, run_offscreen_smoke,
+    shutdown_warm_popup_host,
 };
