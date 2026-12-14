@@ -14,10 +14,12 @@ pub mod window;
 mod tests;
 
 pub use icons::{
-    DecodedRgba, IconCacheStats, NativeIconCache, SHARED_GLYPH_BYTES, SHARED_GLYPH_CAP,
+    CUSTOM_ICON_FILE_MAX_BYTES, DecodedRgba, IconCacheStats, MAX_DECODED_ICON_DIMENSION,
+    NativeIconCache, ResolvedIconSource, SHARED_GLYPH_BYTES, SHARED_GLYPH_CAP,
     SHARED_ICON_CACHE_MAX_BYTES, SHARED_NATIVE_DECODED_BYTES, SHARED_NATIVE_DECODED_CAP,
     SHARED_PROGRAM_EXTRACTED_BYTES, SHARED_PROGRAM_EXTRACTED_CAP, SemanticGlyph, SharedIconCache,
-    composite_rgba_icon, composite_rgba_icon_clipped, rasterize_glyph, shared_icon_cache,
+    classify_native_icon_resolution, composite_rgba_icon, composite_rgba_icon_clipped,
+    custom_icon_file_is_usable, rasterize_glyph, shared_icon_cache,
 };
 pub use layout::{
     BREADCRUMB_HEIGHT, COLUMN_GAP, EDGE_SCROLL_STEP, EDGE_SCROLL_ZONE, LayoutSpec,
@@ -35,11 +37,15 @@ pub use state::{
     ActiveSelection, DeferredExpandRequest, FilteredRow, HitTarget, HoverMoveOutcome, MenuKey,
     NativeMenuState, StateOutcome, SubmenuLevel,
 };
-pub use theme::{Color, NativeMenuPalette, is_system_high_contrast};
+pub use theme::{
+    Color, DEFAULT_ROW_GAP, HIGH_CONTRAST_MIN_ITEM_HEIGHT, HIGH_CONTRAST_MIN_ROW_GAP, MAX_ROW_GAP,
+    MIN_ROW_GAP, NativeMenuPalette, NativePaletteOverrides, is_system_high_contrast,
+};
 pub use window::{
-    NativePaletteOverrides, NativePopupCancelHandle, NativePopupOptions, NativePopupWindow,
-    NativeRendererFallbackReason, NativeRendererSupport, NoopFocusRestorer, OffscreenSmokeReport,
-    WM_APP_BRANCH_READY, enable_per_monitor_dpi_v2, is_screen_reader_active,
+    HOVER_EXPAND_DELAY_MS, MAX_HOVER_EXPAND_DELAY_MS, MIN_HOVER_EXPAND_DELAY_MS,
+    NativePopupCancelHandle, NativePopupOptions, NativePopupWindow, NativeRendererFallbackReason,
+    NativeRendererSupport, NoopFocusRestorer, OffscreenSmokeReport, WM_APP_BRANCH_READY,
+    clamp_hover_expand_delay, enable_per_monitor_dpi_v2, is_screen_reader_active,
     native_renderer_support, native_renderer_support_with, run_offscreen_smoke,
     shutdown_warm_popup_host,
 };

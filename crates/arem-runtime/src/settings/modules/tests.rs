@@ -7,6 +7,14 @@ use std::{
 };
 
 const CONFIG: &str = "imports = [{file='batch-copy.toml'}]";
+
+fn same_config(left: &Settings, right: &Settings) -> bool {
+    left.core == right.core
+        && left.appearance == right.appearance
+        && left.imports == right.imports
+        && left.subtitles == right.subtitles
+}
+
 struct Fixture(PathBuf);
 
 impl Fixture {
@@ -265,4 +273,383 @@ fn filenames_must_be_plain_toml_basenames() {
         assert!(!valid_filename(bad), "{bad}");
     }
     assert!(valid_filename("我的工具 1.toml"));
+}
+
+const LOCAL_IMPORT_CONFIG: &str = r#"
+[[items]]
+id = "open-terminal"
+title = "Open Terminal"
+icon = "auto"
+action = { type = "launch", program = "wt.exe" }
+
+[[native_rules]]
+id = "hide-send-to"
+title = "Send to"
+find = ["Send to*"]
+operation = { type = "hide" }
+"#;
+
+const INCOMING_IMPORT_FRAGMENT: &str = r#"
+[[items]]
+id = "open-terminal"
+title = "Imported Terminal"
+action = { type = "launch", program = "cmd.exe" }
+
+[[items]]
+id = "my-custom-tool"
+title = "My Custom Tool"
+action = { type = "copy_text", template = "@sel.path" }
+
+[[native_rules]]
+id = "hide-send-to"
+title = "Send To (imported)"
+find = ["Send to*"]
+operation = { type = "rename", new_title = "Hidden" }
+
+[[native_rules]]
+id = "rename-copy"
+title = "Copy"
+find = ["Copy*"]
+operation = { type = "rename", new_title = "Duplicate" }
+"#;
+
+#[test]
+fn import_preview_warns_and_application_never_overwrites_local_rules() {
+    let before = Settings::from_toml(LOCAL_IMPORT_CONFIG).unwrap();
+    let preview = before
+        .preview_import_toml(INCOMING_IMPORT_FRAGMENT)
+        .unwrap();
+    assert_eq!(preview.conflicts.len(), 2);
+
+    let item_conflict = preview
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.kind == ImportItemKind::CustomItem)
+        .unwrap();
+    assert_eq!(item_conflict.id, "open-terminal");
+    assert_eq!(item_conflict.local_label, "Open Terminal");
+    assert_eq!(item_conflict.incoming_label, "Imported Terminal");
+
+    let native_conflict = preview
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.kind == ImportItemKind::NativeRule)
+        .unwrap();
+    assert_eq!(native_conflict.id, "hide-send-to");
+    assert_eq!(native_conflict.local_label, "Send to");
+    assert_eq!(native_conflict.incoming_label, "Send To (imported)");
+
+    assert!(preview.has_conflict(ImportItemKind::CustomItem, "open-terminal"));
+    assert!(preview.has_conflict(ImportItemKind::NativeRule, "hide-send-to"));
+    let selectable_items = preview.selectable_item_ids();
+    assert_eq!(selectable_items.len(), 1);
+    assert!(selectable_items.contains("my-custom-tool"));
+    let selectable_native = preview.selectable_native_ids();
+    assert_eq!(selectable_native.len(), 1);
+    assert!(selectable_native.contains("rename-copy"));
+    assert!(preview.selectable_modules().is_empty());
+
+    let selected_items = ["open-terminal", "my-custom-tool"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
+    let selected_native = ["hide-send-to", "rename-copy"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
+    let result =
+        before.apply_import_selection(&preview, &selected_items, &selected_native, &HashSet::new());
+
+    assert_eq!(result.added_items, 1);
+    assert_eq!(result.added_native_rules, 1);
+    assert_eq!(result.added_modules, 0);
+    assert_eq!(result.skipped_conflicts.len(), 2);
+    assert!(
+        result
+            .skipped_conflicts
+            .iter()
+            .any(|conflict| conflict.kind == ImportItemKind::CustomItem
+                && conflict.id == "open-terminal")
+    );
+    assert!(result.skipped_conflicts.iter().any(|conflict| conflict.kind
+        == ImportItemKind::NativeRule
+        && conflict.id == "hide-send-to"));
+
+    let next = &result.next;
+    assert_eq!(next.core.items.len(), 2);
+    let local_item = next
+        .core
+        .items
+        .iter()
+        .find(|item| item.id == "open-terminal")
+        .unwrap();
+    assert_eq!(local_item.title, "Open Terminal");
+    assert!(
+        matches!(&local_item.action, Some(arem_core::ItemAction::Launch { program, .. })
+            if program == "wt.exe")
+    );
+    assert!(
+        next.core
+            .items
+            .iter()
+            .any(|item| item.id == "my-custom-tool")
+    );
+    assert_eq!(next.core.native_rules.len(), 2);
+    let local_native = next
+        .core
+        .native_rules
+        .iter()
+        .find(|rule| rule.id == "hide-send-to")
+        .unwrap();
+    assert_eq!(local_native.title.as_deref(), Some("Send to"));
+    assert!(matches!(
+        &local_native.operation,
+        arem_core::NativeOperation::Hide
+    ));
+    assert!(
+        next.core
+            .native_rules
+            .iter()
+            .any(|rule| rule.id == "rename-copy")
+    );
+
+    // Applying is non-destructive.
+    assert_eq!(before.core.items.len(), 1);
+    assert_eq!(before.core.native_rules.len(), 1);
+
+    let mut history = crate::settings::History::default();
+    let mut draft = before.clone();
+    history.edit(&mut draft, |settings| *settings = result.next.clone());
+    assert_eq!(draft, result.next);
+    assert!(history.can_step(true));
+    assert!(history.step(&mut draft, true));
+    assert_eq!(draft, before);
+    assert!(same_config(&before, &draft));
+}
+
+#[test]
+fn nested_child_id_conflicts_block_the_whole_incoming_submenu() {
+    let before = Settings::from_toml(LOCAL_IMPORT_CONFIG).unwrap();
+    let preview = before
+        .preview_import_toml(
+            r#"
+[[items]]
+id = "tools"
+title = "Tools"
+kind = "submenu"
+
+[[items.children]]
+id = "open-terminal"
+title = "Nested Terminal"
+action = { type = "copy_text", template = "x" }
+"#,
+        )
+        .unwrap();
+    assert!(preview.has_conflict(ImportItemKind::CustomItem, "open-terminal"));
+    assert!(!preview.has_conflict(ImportItemKind::CustomItem, "tools"));
+    assert!(preview.selectable_item_ids().is_empty());
+
+    let selected = ["tools".to_owned()].into_iter().collect::<HashSet<_>>();
+    let result =
+        before.apply_import_selection(&preview, &selected, &HashSet::new(), &HashSet::new());
+    assert_eq!(result.added_items, 0);
+    assert_eq!(result.skipped_conflicts.len(), 1);
+    assert_eq!(result.skipped_conflicts[0].id, "open-terminal");
+    assert_eq!(result.skipped_conflicts[0].local_label, "Open Terminal");
+    assert_eq!(
+        result.skipped_conflicts[0].incoming_label,
+        "Nested Terminal"
+    );
+    assert!(!result.next.core.items.iter().any(|item| item.id == "tools"));
+    assert_eq!(result.next.core.items.len(), 1);
+}
+
+#[test]
+fn applying_a_subset_imports_only_the_selected_rules() {
+    let before = Settings::from_toml("[behavior]").unwrap();
+    let preview = before
+        .preview_import_toml(
+            r#"
+[[items]]
+id = "alpha"
+title = "Alpha"
+action = { type = "copy_text", template = "a" }
+
+[[items]]
+id = "beta"
+title = "Beta"
+action = { type = "copy_text", template = "b" }
+
+[[native_rules]]
+id = "one"
+title = "One"
+operation = { type = "hide" }
+
+[[native_rules]]
+id = "two"
+title = "Two"
+operation = { type = "hide" }
+"#,
+        )
+        .unwrap();
+    assert!(preview.conflicts.is_empty());
+
+    let selected_items = ["alpha".to_owned()].into_iter().collect::<HashSet<_>>();
+    let selected_native = ["two".to_owned()].into_iter().collect::<HashSet<_>>();
+    let result =
+        before.apply_import_selection(&preview, &selected_items, &selected_native, &HashSet::new());
+    assert_eq!(result.added_items, 1);
+    assert_eq!(result.added_native_rules, 1);
+    assert!(result.skipped_conflicts.is_empty());
+    assert_eq!(
+        result
+            .next
+            .core
+            .items
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["alpha"]
+    );
+    assert_eq!(
+        result
+            .next
+            .core
+            .native_rules
+            .iter()
+            .map(|rule| rule.id.as_str())
+            .collect::<Vec<_>>(),
+        ["two"]
+    );
+}
+
+#[test]
+fn duplicate_ids_inside_the_incoming_fragment_are_conflicts() {
+    let before = Settings::from_toml("[behavior]").unwrap();
+    let preview = before
+        .preview_import_toml(
+            r#"
+[[items]]
+id = "dup"
+title = "First"
+action = { type = "copy_text", template = "a" }
+
+[[items]]
+id = "dup"
+title = "Second"
+action = { type = "copy_text", template = "b" }
+"#,
+        )
+        .unwrap();
+    assert!(preview.has_conflict(ImportItemKind::CustomItem, "dup"));
+    assert!(preview.selectable_item_ids().is_empty());
+    let selected = ["dup".to_owned()].into_iter().collect::<HashSet<_>>();
+    let result =
+        before.apply_import_selection(&preview, &selected, &HashSet::new(), &HashSet::new());
+    assert_eq!(result.added_items, 0);
+    assert_eq!(result.skipped_conflicts.len(), 1);
+    assert_eq!(result.skipped_conflicts[0].local_label, "First");
+    assert_eq!(result.skipped_conflicts[0].incoming_label, "Second");
+    assert!(result.next.core.items.is_empty());
+}
+
+#[test]
+fn full_documents_are_previewable_but_empty_or_invalid_input_is_rejected() {
+    let before = Settings::from_toml("[behavior]").unwrap();
+    let preview = before
+        .preview_import_toml(
+            r#"
+version = 1
+
+[theme]
+opacity = 0.9
+
+[behavior]
+locale = "en-US"
+
+[[items]]
+id = "from-full"
+title = "From Full"
+action = { type = "copy_text", template = "x" }
+"#,
+        )
+        .unwrap();
+    assert_eq!(preview.items.len(), 1);
+    assert_eq!(preview.items[0].id, "from-full");
+    assert!(before.preview_import_toml("").is_err());
+    assert!(before.preview_import_toml("[broken").is_err());
+}
+
+#[test]
+fn module_filenames_and_module_contents_are_conflict_checked() {
+    let f = Fixture::new();
+    f.write("batch-copy.toml", EXAMPLE);
+    // On case-insensitive Windows NTFS, writing `BATCH-copy.toml` would overwrite
+    // `batch-copy.toml`. Leave it absent on disk to also prove filename conflicts
+    // are flagged before reading any file.
+    f.write(
+        "extra.toml",
+        r#"
+[[items]]
+id = "batch-copy-names"
+title = "Shadow"
+action = { type = "copy_text", template = "x" }
+"#,
+    );
+    f.write(
+        "fresh.toml",
+        r#"
+[[native_rules]]
+id = "fresh-rule"
+title = "Fresh"
+operation = { type = "hide" }
+"#,
+    );
+    let before = f.parse(CONFIG).unwrap();
+    let preview = before
+        .preview_import_toml_in(
+            r#"
+[[imports]]
+file = "BATCH-copy.toml"
+
+[[imports]]
+file = "extra.toml"
+
+[[imports]]
+file = "fresh.toml"
+"#,
+            &f.0,
+        )
+        .unwrap();
+
+    let filename_conflict = preview
+        .conflicts
+        .iter()
+        .find(|conflict| {
+            conflict.kind == ImportItemKind::Module && conflict.id == "BATCH-copy.toml"
+        })
+        .unwrap();
+    assert_eq!(filename_conflict.local_label, "batch-copy.toml");
+    assert!(preview.has_conflict(ImportItemKind::Module, "extra.toml"));
+    assert!(preview.has_conflict(ImportItemKind::CustomItem, "batch-copy-names"));
+    let selectable = preview.selectable_modules();
+    assert_eq!(selectable.len(), 1);
+    assert!(selectable.contains("fresh.toml"));
+
+    let selected_modules = ["BATCH-copy.toml", "extra.toml", "fresh.toml"]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<HashSet<_>>();
+    let result = before.apply_import_selection(
+        &preview,
+        &HashSet::new(),
+        &HashSet::new(),
+        &selected_modules,
+    );
+    assert_eq!(result.added_modules, 1);
+    assert_eq!(result.skipped_conflicts.len(), 2);
+    assert_eq!(result.next.imports.len(), 2);
+    assert_eq!(result.next.imports[1].file, "fresh.toml");
+    assert!(result.next.imports[1].data.is_some());
+    assert_eq!(before.imports.len(), 1);
 }

@@ -178,6 +178,45 @@ impl Parser<'_, '_> {
                 };
                 compare(first, second, Spanned { kind, offset })?
             }
+            "file.exists" | "file.is_file" | "file.is_dir" | "dir.exists"
+                if first.kind() == Kind::Text =>
+            {
+                match first {
+                    Value::Text(path) if active => {
+                        let facts = self.evaluation.file_facts(&path);
+                        let flag = match name {
+                            "file.is_file" => facts.is_file,
+                            "file.is_dir" => facts.is_dir,
+                            _ => facts.exists,
+                        };
+                        flag.map_or(Value::Missing(Kind::Bool), Value::Bool)
+                    }
+                    _ => Value::Missing(Kind::Bool),
+                }
+            }
+            "file.size" if first.kind() == Kind::Text => match first {
+                Value::Text(path) if active => self
+                    .evaluation
+                    .file_facts(&path)
+                    .size
+                    .map_or(Value::Missing(Kind::Integer), Value::Integer),
+                _ => Value::Missing(Kind::Integer),
+            },
+            "dir.is_empty" if first.kind() == Kind::Text => match first {
+                Value::Text(path) if active => self
+                    .evaluation
+                    .directory_empty(&path)
+                    .0
+                    .map_or(Value::Missing(Kind::Bool), Value::Bool),
+                _ => Value::Missing(Kind::Bool),
+            },
+            "probe.reason" if first.kind() == Kind::Text => match first {
+                // Always a concrete code: it never reports a missing value.
+                Value::Text(path) if active => {
+                    Value::Text(self.evaluation.file_facts(&path).reason.code().into())
+                }
+                _ => Value::Missing(Kind::Text),
+            },
             "lower" | "upper" | "has_ext" if first.kind() == Kind::Text => match first {
                 Value::Text(s) if name == "has_ext" => {
                     let actual = extension(selected_path(self.evaluation.ctx));

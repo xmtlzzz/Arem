@@ -50,6 +50,13 @@ pub struct BehaviorConfig {
     pub menu_scene: MenuScene,
     #[serde(skip_serializing_if = "TaskbarMode::is_off")]
     pub taskbar_menu: TaskbarMode,
+    /// Opt-in modifier-key taskbar groups (`Shift`/`Alt`/`Ctrl` on blank taskbar).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taskbar_modifier_groups: bool,
+    /// Read-only disk/directory file predicates in `where` expressions. Disable to
+    /// short-circuit all extended file/dir probes immediately with zero disk I/O.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub file_predicates: bool,
     /// Opt-in renderer experiment. Defaults to the existing GPUI surface.
     #[serde(skip_serializing_if = "NativeRendererMode::is_off")]
     pub native_renderer: NativeRendererMode,
@@ -79,6 +86,8 @@ impl Default for BehaviorConfig {
             escape_key: EscapeKey::Win,
             menu_scene: MenuScene::Off,
             taskbar_menu: TaskbarMode::Off,
+            taskbar_modifier_groups: false,
+            file_predicates: true,
             native_renderer: NativeRendererMode::Off,
             show_quick_actions: true,
             compact_quick_actions: false,
@@ -161,6 +170,14 @@ impl NativeRendererMode {
     pub fn is_off(&self) -> bool {
         *self == Self::Off
     }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
 }
 
 impl BehaviorConfig {

@@ -8,7 +8,7 @@ use std::ops::Range;
 
 use arem_core::MenuViewItem;
 
-use super::theme::NativeMenuPalette;
+use super::theme::{DEFAULT_ROW_GAP, MAX_ROW_GAP, MIN_ROW_GAP, NativeMenuPalette};
 
 pub const PANEL_PADDING: f32 = 5.0;
 pub const QUICK_ACTION_HEIGHT: f32 = 29.0;
@@ -101,8 +101,17 @@ pub fn item_height(item: &MenuViewItem, row: f32) -> f32 {
     }
 }
 
-pub fn measure_items(items: &[MenuViewItem], row: f32) -> f32 {
-    items.iter().map(|item| item_height(item, row)).sum()
+/// Vertical advance of one row: its painted height plus the configured inter-row gap.
+///
+/// Every consumer (painting, hit-testing, scrolling, and multi-column balancing) uses this same
+/// advance, so rows never overlap and the popup height always matches the sum of the advances.
+pub fn item_advance(item: &MenuViewItem, row: f32, gap: f32) -> f32 {
+    item_height(item, row) + gap.max(0.0)
+}
+
+/// Total logical height of `items`, including one row gap per item.
+pub fn measure_items(items: &[MenuViewItem], row: f32, gap: f32) -> f32 {
+    items.iter().map(|item| item_advance(item, row, gap)).sum()
 }
 
 pub fn text_width(text: &str, font_size: f32) -> f32 {
@@ -184,6 +193,8 @@ pub struct NativeMenuLayout {
     pub size: (f32, f32),
     pub column_width: f32,
     pub row: f32,
+    /// Vertical gap between adjacent rows in logical pixels, sourced from the palette.
+    pub row_gap: f32,
     pub columns: Vec<Range<usize>>,
     pub quick_bar_rect: RectF,
     pub search_bar_rect: RectF,
@@ -202,14 +213,16 @@ impl NativeMenuLayout {
         chrome: f32,
         minimum: f32,
         row: f32,
+        row_gap: f32,
         font: f32,
         work: Option<(f32, f32)>,
         allow_columns: bool,
     ) -> ((f32, f32), f32, Vec<Range<usize>>) {
+        let row_gap = row_gap.max(0.0);
         let height = if items.is_empty() {
             EMPTY_CONTENT_HEIGHT
         } else {
-            measure_items(items, row)
+            measure_items(items, row, row_gap)
         };
         let natural = (height + chrome).max(minimum);
         let mut size = (width, natural);
@@ -232,7 +245,8 @@ impl NativeMenuLayout {
             .iter()
             .filter(|e| !matches!(e, MenuViewItem::Separator))
             .count();
-        let fixed = (items.len() - rows) as f32 * SEPARATOR_HEIGHT;
+        // Separators keep their own height; every item (separator included) also carries one gap.
+        let fixed = (items.len() - rows) as f32 * SEPARATOR_HEIGHT + items.len() as f32 * row_gap;
         let compact = ((available - fixed) / rows.max(1) as f32).floor();
         let smallest = MIN_ROW.max(font + 8.0).min(row);
         if rows > 0 && compact >= smallest {
@@ -252,21 +266,21 @@ impl NativeMenuLayout {
         if limit < 2 || rows < 2 || available < smallest {
             return (size, final_row, columns);
         }
-        let Some(compact_cols) = pack_columns(items, smallest, available, limit) else {
+        let Some(compact_cols) = pack_columns(items, smallest, row_gap, available, limit) else {
             return (size, final_row, columns);
         };
         if compact_cols.len() < 2 {
             return (size, final_row, columns);
         }
         let (chosen_row, mut chosen_cols) =
-            match pack_columns(items, row, available, compact_cols.len()) {
+            match pack_columns(items, row, row_gap, available, compact_cols.len()) {
                 Some(natural_cols) => (row, natural_cols),
                 None => (smallest, compact_cols),
             };
-        balance_columns(items, chosen_row, available, &mut chosen_cols);
+        balance_columns(items, chosen_row, row_gap, available, &mut chosen_cols);
         let tallest = chosen_cols
             .iter()
-            .map(|range| measure_items(&items[range.clone()], chosen_row))
+            .map(|range| measure_items(&items[range.clone()], chosen_row, row_gap))
             .fold(0.0, f32::max);
         let count = chosen_cols.len() as f32;
         size = (
@@ -280,6 +294,11 @@ impl NativeMenuLayout {
 
     /// Computes complete layout metrics for the active popup state and palette.
     pub fn compute(items: &[MenuViewItem], palette: &NativeMenuPalette, spec: LayoutSpec) -> Self {
+        let row_gap = if palette.row_gap.is_finite() {
+            palette.row_gap.clamp(MIN_ROW_GAP, MAX_ROW_GAP)
+        } else {
+            DEFAULT_ROW_GAP
+        };
         let quick_h = quick_bar_height(spec.quick_count);
         let search_h = search_bar_total_height(spec.show_search_bar);
         let bread_h = breadcrumb_total_height(spec.show_breadcrumb);
@@ -300,6 +319,7 @@ impl NativeMenuLayout {
             chrome,
             minimum,
             palette.item_height,
+            row_gap,
             palette.font_size,
             spec.work_logical,
             spec.allow_multi_column,
@@ -345,11 +365,11 @@ impl NativeMenuLayout {
         let content_height = if items.is_empty() {
             EMPTY_CONTENT_HEIGHT
         } else if columns.is_empty() {
-            measure_items(items, row)
+            measure_items(items, row, row_gap)
         } else {
             columns
                 .iter()
-                .map(|r| measure_items(&items[r.clone()], row))
+                .map(|r| measure_items(&items[r.clone()], row, row_gap))
                 .fold(0.0, f32::max)
         };
 
@@ -363,6 +383,7 @@ impl NativeMenuLayout {
             size,
             column_width,
             row,
+            row_gap,
             columns,
             quick_bar_rect,
             search_bar_rect,
@@ -379,6 +400,11 @@ impl NativeMenuLayout {
 
     pub fn column_index(&self, index: usize) -> Option<usize> {
         self.columns.iter().position(|range| range.contains(&index))
+    }
+
+    /// Vertical advance of `item` at this layout's row height and gap.
+    pub fn row_advance(&self, item: &MenuViewItem) -> f32 {
+        item_advance(item, self.row, self.row_gap)
     }
 
     /// Logical rectangle of column `col_idx` (or the single content rect when not multi-column).
@@ -402,7 +428,7 @@ impl NativeMenuLayout {
             .iter()
             .find(|range| range.contains(&index))
             .map_or(0, |r| r.start);
-        measure_items(&items[start..index], self.row)
+        measure_items(&items[start..index], self.row, self.row_gap)
     }
 
     /// Cumulative device-pixel snapped heights in logical units, eliminating fractional-DPI drift.
@@ -412,9 +438,10 @@ impl NativeMenuLayout {
         scale: f32,
     ) -> impl Iterator<Item = f32> + use<'a> {
         let row = self.row;
+        let row_gap = self.row_gap;
         items.iter().scan(0.0_f32, move |y, item| {
             let top = (*y * scale).round();
-            *y += item_height(item, row);
+            *y += item_advance(item, row, row_gap);
             Some(((*y * scale).round() - top) / scale)
         })
     }
@@ -434,7 +461,7 @@ impl NativeMenuLayout {
         let mut out = Vec::with_capacity(range.len());
         for index in range {
             let top = ((base_logical + y) * scale).round() as i32;
-            y += item_height(&items[index], self.row);
+            y += self.row_advance(&items[index]);
             let bottom = ((base_logical + y) * scale).round() as i32;
             out.push((index, top, bottom));
         }
@@ -496,7 +523,7 @@ impl NativeMenuLayout {
                 target
                     .filter_map(|i| {
                         let distance = (y - top).abs();
-                        top += item_height(&items[i], self.row);
+                        top += self.row_advance(&items[i]);
                         item_enabled(&items[i]).then_some((distance, i))
                     })
                     .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -514,8 +541,8 @@ impl NativeMenuLayout {
                 let remaining = if down { items.len() - from - 1 } else { from };
                 for delta in 1..=remaining {
                     let i = if down { from + delta } else { from - delta };
-                    distance += item_height(&items[i], self.row);
-                    if target.is_some() && distance + self.row > viewport {
+                    distance += self.row_advance(&items[i]);
+                    if target.is_some() && distance + self.row + self.row_gap > viewport {
                         break;
                     }
                     if item_enabled(&items[i]) {
@@ -548,6 +575,7 @@ pub fn edge_step(y: f32, height: f32, offset: f32, limit: f32) -> Option<f32> {
 fn pack_columns(
     items: &[MenuViewItem],
     row: f32,
+    row_gap: f32,
     available: f32,
     limit: usize,
 ) -> Option<Vec<Range<usize>>> {
@@ -564,7 +592,7 @@ fn pack_columns(
         let mut start = end;
         let mut used = 0.0;
         while start > 0 {
-            let next = used + item_height(&items[start - 1], row);
+            let next = used + item_advance(&items[start - 1], row, row_gap);
             if next > available {
                 break;
             }
@@ -581,12 +609,20 @@ fn pack_columns(
     Some(columns)
 }
 
-fn balance_columns(items: &[MenuViewItem], row: f32, available: f32, columns: &mut [Range<usize>]) {
-    let mut remaining = measure_items(items, row);
+fn balance_columns(
+    items: &[MenuViewItem],
+    row: f32,
+    row_gap: f32,
+    available: f32,
+    columns: &mut [Range<usize>],
+) {
+    let row_gap = row_gap.max(0.0);
+    let advance = row + row_gap;
+    let mut remaining = measure_items(items, row, row_gap);
     for i in 1..columns.len() {
         let target = remaining / (columns.len() + 1 - i) as f32;
         let start = columns[i - 1].start;
-        let mut used = measure_items(&items[start..columns[i - 1].end], row);
+        let mut used = measure_items(&items[start..columns[i - 1].end], row, row_gap);
         let mut end = columns[i - 1].end;
         let mut best = f32::INFINITY;
         let range = columns[i].clone();
@@ -596,18 +632,18 @@ fn balance_columns(items: &[MenuViewItem], row: f32, available: f32, columns: &m
                 continue;
             }
             // Prefer a separator group boundary within two rows of the ideal split.
-            let cost = (used - target).abs() + if split == end { row * 2.0 } else { 0.0 };
+            let cost = (used - target).abs() + if split == end { advance * 2.0 } else { 0.0 };
             if cost < best {
                 best = cost;
                 columns[i - 1].end = end;
                 columns[i].start = split;
             }
-            used += row + (split - end) as f32 * SEPARATOR_HEIGHT;
+            used += advance + (split - end) as f32 * (SEPARATOR_HEIGHT + row_gap);
             if used > available {
                 break;
             }
             end = split + 1;
         }
-        remaining -= measure_items(&items[start..columns[i].start], row);
+        remaining -= measure_items(&items[start..columns[i].start], row, row_gap);
     }
 }

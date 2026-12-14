@@ -3,11 +3,23 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use arem_core::{MenuIconData, MenuIconRef};
+use arem_core::{IconSourceKind, MenuIconData, MenuIconRef};
 
 use super::theme::Color;
+
+/// Largest edge accepted for a decoded native/file icon bitmap.
+///
+/// Bounds memory and rejects corrupt headers before any pixel compositing happens.
+pub const MAX_DECODED_ICON_DIMENSION: u32 = 1024;
+
+/// Largest local icon file inspected for a custom `MenuIconRef::key` path (16 MiB).
+pub const CUSTOM_ICON_FILE_MAX_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Number of ordered attempts produced by [`ResolvedIconSource::plan`] (four sources + `None`).
+pub const RESOLVED_ICON_ATTEMPTS: usize = 5;
 
 /// Straight RGBA8 image buffer decoded or rasterized for Win32 menu blitting.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -18,13 +30,130 @@ pub struct DecodedRgba {
 }
 
 impl DecodedRgba {
+    /// Decodes a `MenuIconData` payload, rejecting zero-sized, oversized, or mismatched buffers.
+    ///
+    /// A rejected payload never reaches the compositor, so a corrupt Explorer/Shell bitmap can
+    /// never be blitted as an opaque black rectangle on a dark menu surface.
     pub fn from_menu_icon(data: &MenuIconData) -> Option<Self> {
+        let width = data.width;
+        let height = data.height;
+        if width == 0
+            || height == 0
+            || width > MAX_DECODED_ICON_DIMENSION
+            || height > MAX_DECODED_ICON_DIMENSION
+        {
+            return None;
+        }
+        let expected = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
         let rgba = data.decode_rgba()?;
-        Some(Self {
-            width: data.width,
-            height: data.height,
+        (rgba.len() == expected).then_some(Self {
+            width,
+            height,
             rgba,
         })
+    }
+}
+
+/// Ordered provenance of the pixels a Win32 menu row actually draws.
+///
+/// The renderer walks these attempts in order and stops at the first drawable source, so a
+/// broken custom icon file degrades to the original Explorer bitmap, then to the inferred
+/// launch-program icon, then to a semantic glyph, and finally to a clean transparent slot —
+/// never to a synthesized opaque black bitmap.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ResolvedIconSource {
+    /// Explicit local image/icon file path referenced by a rule.
+    CustomFile,
+    /// Captured Explorer native `HMENU` RGBA bitmap.
+    Native,
+    /// Automatically extracted executable icon from a custom `Launch` target.
+    LaunchProgram,
+    /// Bundled Arem semantic built-in glyph.
+    SemanticGlyph(SemanticGlyph),
+    /// Nothing drawable: the renderer must leave the icon slot fully transparent.
+    None,
+}
+
+impl ResolvedIconSource {
+    /// Plans the ordered resolution attempts for `icon`, highest priority first.
+    ///
+    /// `custom_file_valid` must be the outcome of [`custom_icon_file_is_usable`] for a
+    /// [`MenuIconRef::is_file_path`] key. Unused trailing attempts are [`Self::None`].
+    pub fn plan(icon: &MenuIconRef, custom_file_valid: bool) -> [Self; RESOLVED_ICON_ATTEMPTS] {
+        let key = icon
+            .key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        let file_key = key.is_some_and(MenuIconRef::is_file_path);
+        let custom = (file_key && custom_file_valid).then_some(Self::CustomFile);
+        let native = icon.native.as_ref().map(|_| Self::Native);
+        let launch = icon
+            .launch_program
+            .as_deref()
+            .map(str::trim)
+            .filter(|program| !program.is_empty())
+            .map(|_| Self::LaunchProgram);
+        // A file path is never a semantic key: a missing custom file must NOT degrade into the
+        // generic `File` glyph (which would mask the real fallback) — it resolves to `None`.
+        let glyph = key
+            .filter(|key| !MenuIconRef::is_file_path(key))
+            .and_then(|key| SemanticGlyph::from_key(Some(key)))
+            .map(Self::SemanticGlyph);
+
+        let attempts = [custom, native, launch, glyph].into_iter().flatten();
+        let mut plan = [Self::None; RESOLVED_ICON_ATTEMPTS];
+        for (slot, source) in plan.iter_mut().zip(attempts) {
+            *slot = source;
+        }
+        plan
+    }
+}
+
+/// Bounded, side-effect-free check of a custom icon file path before any Win32 extraction.
+///
+/// Rejects empty paths, directories, zero-byte files, unreadable paths, and files larger than
+/// [`CUSTOM_ICON_FILE_MAX_BYTES`] immediately, so a missing or hostile path never reaches the
+/// Shell/disk icon extractor.
+pub fn custom_icon_file_is_usable(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    match std::fs::metadata(path) {
+        Ok(metadata) => {
+            metadata.is_file() && metadata.len() > 0 && metadata.len() <= CUSTOM_ICON_FILE_MAX_BYTES
+        }
+        Err(_) => false,
+    }
+}
+
+/// Pure provenance classifier for a resolved native/file icon.
+///
+/// Returns the effective [`IconSourceKind`] the renderer will draw and whether a requested
+/// custom icon file was unusable and the resolution fell back to a lower-priority drawable
+/// source (the original Explorer bitmap or the inferred launch program).
+pub fn classify_native_icon_resolution(
+    icon: &MenuIconRef,
+    custom_file_valid: bool,
+) -> (IconSourceKind, bool) {
+    let file_key = icon
+        .key
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(MenuIconRef::is_file_path);
+    let resolved = ResolvedIconSource::plan(icon, custom_file_valid)
+        .into_iter()
+        .find(|source| *source != ResolvedIconSource::None);
+    match resolved {
+        Some(ResolvedIconSource::CustomFile) => (IconSourceKind::CustomFile, false),
+        Some(ResolvedIconSource::Native) => (IconSourceKind::Native, file_key),
+        Some(ResolvedIconSource::LaunchProgram) => (IconSourceKind::AppInferred, file_key),
+        Some(ResolvedIconSource::SemanticGlyph(_)) => (IconSourceKind::BuiltIn, file_key),
+        Some(ResolvedIconSource::None) | None => (IconSourceKind::None, false),
     }
 }
 
@@ -876,7 +1005,14 @@ impl SharedIconCache {
     }
 
     /// Resolves a `MenuIconRef` with the shared contract precedence:
-    /// `native` RGBA -> `launch_program` executable icon -> semantic procedural glyph -> fallback.
+    /// validated custom icon file -> `native` RGBA -> `launch_program` executable icon ->
+    /// semantic procedural glyph -> fallback.
+    ///
+    /// A `key` pointing at a custom icon file is validated with
+    /// [`custom_icon_file_is_usable`] first; when the file is missing, unreadable, oversized,
+    /// or its Shell extraction fails, resolution falls back to the original Explorer `native`
+    /// bitmap and then to the inferred launch program, so the original icon is preserved and
+    /// an icon slot is never filled with a synthesized black box.
     pub fn resolve(
         &self,
         icon: &MenuIconRef,
@@ -884,21 +1020,39 @@ impl SharedIconCache {
         size: u32,
         tint: Color,
     ) -> Option<Arc<DecodedRgba>> {
-        if let Some(native) = &icon.native
-            && let Some(decoded) = self.native(native)
-        {
-            return Some(decoded);
-        }
-        if let Some(program) = icon
+        let key = icon
+            .key
+            .as_deref()
+            .map(str::trim)
+            .filter(|key| !key.is_empty());
+        let custom_path = key.filter(|key| MenuIconRef::is_file_path(key));
+        let custom_file_valid = custom_path.is_some_and(custom_icon_file_is_usable);
+        let program = icon
             .launch_program
             .as_deref()
             .map(str::trim)
-            .filter(|program| !program.is_empty())
-            && let Some(decoded) = self.program(program, size)
-        {
-            return Some(decoded);
+            .filter(|program| !program.is_empty());
+
+        for source in ResolvedIconSource::plan(icon, custom_file_valid) {
+            let decoded = match source {
+                ResolvedIconSource::CustomFile => {
+                    custom_path.and_then(|path| self.custom_file(path, size))
+                }
+                ResolvedIconSource::Native => {
+                    icon.native.as_ref().and_then(|native| self.native(native))
+                }
+                ResolvedIconSource::LaunchProgram => {
+                    program.and_then(|program| self.program(program, size))
+                }
+                ResolvedIconSource::SemanticGlyph(glyph) => Some(self.glyph(glyph, size, tint)),
+                ResolvedIconSource::None => None,
+            };
+            if let Some(decoded) = decoded {
+                return Some(decoded);
+            }
         }
-        let glyph = SemanticGlyph::from_key(icon.key.as_deref()).or(fallback)?;
+
+        let glyph = fallback?;
         Some(self.glyph(glyph, size, tint))
     }
 
@@ -943,6 +1097,27 @@ impl SharedIconCache {
             .map(Arc::new);
         self.lock().program_extracted.insert(key, decoded.clone());
         decoded
+    }
+
+    /// Extracts a validated custom icon file through the existing Win32 Shell/disk extractor.
+    ///
+    /// Only successful decodes are cached: a transient extraction failure must not poison the
+    /// path for the rest of the process lifetime.
+    fn custom_file(&self, path: &str, size: u32) -> Option<Arc<DecodedRgba>> {
+        let key = program_key(path, size);
+        {
+            let store = self.lock();
+            if let Some(cached) = store.program_extracted.get(&key) {
+                return cached.clone();
+            }
+        }
+        let decoded = crate::icon::extract_path_icon_rgba(path.trim(), size)
+            .and_then(|data| DecodedRgba::from_menu_icon(&data))
+            .map(Arc::new)?;
+        self.lock()
+            .program_extracted
+            .insert(key, Some(Arc::clone(&decoded)));
+        Some(decoded)
     }
 
     fn lock(&self) -> MutexGuard<'_, IconCacheStore> {
@@ -1001,7 +1176,8 @@ impl NativeIconCache {
     }
 
     /// Resolves a `MenuIconRef` with the shared contract precedence:
-    /// `native` RGBA -> `launch_program` executable icon -> semantic procedural glyph -> fallback.
+    /// validated custom icon file -> `native` RGBA -> `launch_program` executable icon ->
+    /// semantic procedural glyph -> fallback.
     pub fn resolve(
         &mut self,
         icon: &MenuIconRef,

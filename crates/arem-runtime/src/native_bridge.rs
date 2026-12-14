@@ -538,9 +538,10 @@ pub fn run_native_trial_popup(
     let theme = settings.core.theme.clone();
     let cursor = (context.cursor_x, context.cursor_y);
     let palette_overrides = NativePaletteOverrides {
-        item_height: Some(settings.appearance.item_height),
+        item_height: Some(settings.appearance.effective_item_height()),
         max_width: Some(settings.appearance.menu_max_width),
         icon_size: Some(f32::from(settings.appearance.icon_size)),
+        row_gap: Some(settings.appearance.effective_row_gap()),
     };
     let can_show_ticket = Arc::clone(&ticket);
     let on_shown_ticket = Arc::clone(&ticket);
@@ -549,6 +550,7 @@ pub fn run_native_trial_popup(
         restorer: Box::new(Win32FocusRestorer::new()),
         cancel_handle: Some(cancel_handle.clone()),
         palette_overrides,
+        hover_expand_delay_ms: Some(settings.appearance.effective_submenu_delay_ms()),
         can_show: Some(Box::new(move || can_show_ticket.pending())),
         on_shown: Some(Box::new(move || on_shown_ticket.acknowledge())),
         offscreen: false,
@@ -658,7 +660,7 @@ pub fn resolve_shell(settings: &Settings, context: &MenuContext) -> ShellResolut
     let settings = expanded.as_ref();
     let scoped;
     let settings = if context.targets == [TargetKind::Taskbar] {
-        scoped = crate::taskbar::for_taskbar(settings);
+        scoped = crate::taskbar::for_taskbar_context(settings, context);
         &scoped
     } else {
         settings

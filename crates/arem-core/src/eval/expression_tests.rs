@@ -1,5 +1,46 @@
 use super::*;
 
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn temp_path(label: &str) -> PathBuf {
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_nanos());
+    std::env::temp_dir().join(format!(
+        "arem-wave6-{label}-{}-{unique}",
+        std::process::id()
+    ))
+}
+
+/// Retry a real probe assertion while another test briefly holds the bounded
+/// worker slots. A persistent failure still fails the assertion.
+fn eval_true(expr: &str, ctx: &MenuContext) -> bool {
+    for _ in 0..10 {
+        if eval_where(expr, ctx) == Ok(true) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    false
+}
+
+fn probe_code(ctx: &MenuContext, path_expr: &str) -> String {
+    let mut code = String::from("busy");
+    for _ in 0..10 {
+        let evaluation = Evaluation::new(ctx);
+        match evaluation.evaluate(&format!("probe.reason({path_expr})")) {
+            Ok(Value::Text(value)) => code = value,
+            _ => return String::new(),
+        }
+        if !matches!(code.as_str(), "busy" | "timeout") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    code
+}
+
 #[test]
 fn virtual_selection_counts_do_not_create_filesystem_paths() {
     use crate::{UiLocale, VirtualContext, VirtualFolder};
@@ -344,4 +385,257 @@ fn times_are_signed_and_checked_and_view_requires_capture() {
         ..Default::default()
     }));
     assert_eq!(eval_where("sel.has_view", &ctx), Ok(true));
+}
+
+#[test]
+fn selection_shape_properties_never_touch_the_disk() {
+    let file_ctx = MenuContext {
+        paths: vec![r"C:\docs\a.txt".into(), r"C:\docs\b.txt".into()],
+        targets: vec![TargetKind::File, TargetKind::Multiple],
+        ..MenuContext::default()
+    };
+    assert_eq!(
+        eval_where(
+            "sel.is_file && sel.all_files && sel.has_files && !sel.has_dirs && !sel.is_dir && sel.all_same_dir && sel.all_local && !sel.any_unc",
+            &file_ctx
+        ),
+        Ok(true)
+    );
+    let dir_ctx = MenuContext {
+        paths: vec![r"C:\docs".into(), r"C:\other\sub".into()],
+        targets: vec![TargetKind::Directory, TargetKind::Multiple],
+        ..MenuContext::default()
+    };
+    assert_eq!(
+        eval_where(
+            "sel.is_dir && sel.all_dirs && sel.has_dirs && !sel.has_files && !sel.all_same_dir",
+            &dir_ctx
+        ),
+        Ok(true)
+    );
+    let mixed_ctx = MenuContext {
+        paths: vec![r"C:\docs\a.txt".into(), r"C:\docs\sub".into()],
+        targets: vec![
+            TargetKind::File,
+            TargetKind::Directory,
+            TargetKind::Multiple,
+        ],
+        ..MenuContext::default()
+    };
+    assert_eq!(
+        eval_where(
+            "!sel.is_file && !sel.is_dir && sel.has_files && sel.has_dirs && sel.all_local",
+            &mixed_ctx
+        ),
+        Ok(true)
+    );
+    let unc_ctx = MenuContext {
+        paths: vec![r"\\server\share\a.txt".into(), r"C:\docs\b.txt".into()],
+        targets: vec![TargetKind::File, TargetKind::Multiple],
+        ..MenuContext::default()
+    };
+    assert_eq!(
+        eval_where(
+            "sel.any_unc && !sel.all_local && !sel.all_same_dir",
+            &unc_ctx
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        eval_where(
+            "!sel.is_file && !sel.all_dirs && !sel.has_files",
+            &MenuContext::default()
+        ),
+        Ok(true)
+    );
+    assert_eq!(
+        eval_where("sel.probe_reason == 'empty_path'", &MenuContext::default()),
+        Ok(true)
+    );
+}
+
+#[test]
+fn multi_select_aggregates_sum_sizes_and_explain_missing_items() {
+    let root = temp_path("aggregate");
+    std::fs::create_dir_all(&root).unwrap();
+    let first = root.join("a.txt");
+    let second = root.join("b.txt");
+    std::fs::write(&first, b"abc").unwrap();
+    std::fs::write(&second, b"hello").unwrap();
+    let ctx = MenuContext {
+        paths: vec![
+            first.to_string_lossy().into_owned(),
+            second.to_string_lossy().into_owned(),
+        ],
+        targets: vec![TargetKind::File, TargetKind::Multiple],
+        ..MenuContext::default()
+    };
+    if probe_code(&ctx, "sel.item(0)") == "ok" {
+        assert_eq!(
+            eval_where(
+                "sel.all_exists && !sel.all_readonly && !sel.any_hidden && sel.probe_reason == 'ok'",
+                &ctx
+            ),
+            Ok(true)
+        );
+        assert!(eval_true("sel.total_size == 8", &ctx));
+        assert!(eval_true("defined(sel.total_size) && sel.all_files", &ctx));
+    }
+    let missing = root.join("does-not-exist.txt");
+    let partial = MenuContext {
+        paths: vec![
+            first.to_string_lossy().into_owned(),
+            missing.to_string_lossy().into_owned(),
+        ],
+        targets: vec![TargetKind::File, TargetKind::Multiple],
+        ..MenuContext::default()
+    };
+    if probe_code(&partial, "sel.item(1)") == "not_found" {
+        assert_eq!(
+            eval_where(
+                "!defined(sel.total_size) && !sel.all_exists && defined(sel.all_readonly) && !sel.all_readonly",
+                &partial
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            explain_where("sel.probe_reason == 'not_found'", &partial, true).result,
+            Some(true)
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn directory_predicates_only_read_the_first_entry() {
+    let root = temp_path("dirs");
+    let empty = root.join("empty");
+    let full = root.join("full");
+    std::fs::create_dir_all(&empty).unwrap();
+    std::fs::create_dir_all(&full).unwrap();
+    std::fs::write(full.join("a.txt"), b"x").unwrap();
+    let context_for = |path: &std::path::Path| MenuContext {
+        paths: vec![path.to_string_lossy().into_owned()],
+        targets: vec![TargetKind::Directory],
+        ..MenuContext::default()
+    };
+    let empty_ctx = context_for(&empty);
+    let full_ctx = context_for(&full);
+    if probe_code(&empty_ctx, "sel.item(0)") == "ok" {
+        assert!(eval_true("dir.exists(sel.item(0))", &empty_ctx));
+        assert!(eval_true("dir.is_empty(sel.item(0))", &empty_ctx));
+        assert!(eval_true(
+            "file.is_dir(sel.item(0)) && !file.is_file(sel.item(0))",
+            &empty_ctx
+        ));
+        assert!(eval_true("!dir.is_empty(sel.item(0))", &full_ctx));
+        assert!(eval_true("dir.exists(sel.item(0))", &full_ctx));
+        assert!(eval_true(
+            "file.exists(sel.item(0)) && !defined(file.size(sel.item(0)))",
+            &full_ctx
+        ));
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn unc_and_missing_paths_explain_concrete_codes_without_io() {
+    let unc = MenuContext {
+        paths: vec![r"\\server\share\file.txt".into()],
+        targets: vec![TargetKind::File],
+        ..MenuContext::default()
+    };
+    let start = Instant::now();
+    let outcome = super::probe_with_timeout(&unc.paths[0], Duration::from_millis(16));
+    assert_eq!(outcome.reason, ProbeReason::NetworkPath);
+    assert_eq!(outcome.reason.code(), "network_path");
+    assert!(outcome.metadata.is_none());
+    assert!(start.elapsed() < Duration::from_millis(5));
+    assert_eq!(
+        eval_where("probe.reason(sel.item(0)) == 'network_path'", &unc),
+        Ok(true)
+    );
+
+    let root = temp_path("missing");
+    std::fs::create_dir_all(&root).unwrap();
+    let base = MenuContext {
+        paths: vec![root.to_string_lossy().into_owned()],
+        targets: vec![TargetKind::File],
+        ..MenuContext::default()
+    };
+    if probe_code(&base, "sel.item(0)") == "ok" {
+        let missing = root.join("absent.txt");
+        let ctx = MenuContext {
+            paths: vec![missing.to_string_lossy().into_owned()],
+            targets: vec![TargetKind::File],
+            ..MenuContext::default()
+        };
+        assert_eq!(probe_code(&ctx, "sel.item(0)"), "not_found");
+        assert_eq!(
+            explain_where("file.exists(sel.item(0))", &ctx, true).result,
+            Some(false)
+        );
+        assert_eq!(
+            explain_where("!defined(file.size(sel.item(0)))", &ctx, true).result,
+            Some(true)
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+    assert_eq!(ProbeReason::PermissionDenied.code(), "permission_denied");
+}
+
+#[test]
+fn zero_budget_probes_report_timeout_without_hanging() {
+    let path = std::env::temp_dir().to_string_lossy().into_owned();
+    let start = Instant::now();
+    let outcome = super::probe_with_timeout(&path, Duration::ZERO);
+    assert_eq!(outcome.reason, ProbeReason::Timeout);
+    assert_eq!(outcome.reason.code(), "timeout");
+    assert!(outcome.metadata.is_none());
+    assert!(start.elapsed() < Duration::from_millis(5));
+}
+
+#[test]
+fn disabling_file_predicates_short_circuits_every_probe() {
+    let ctx = MenuContext {
+        paths: vec![r"C:\非常慢\file.txt".into()],
+        targets: vec![TargetKind::File],
+        ..MenuContext::default()
+    };
+    for (expr, expected) in [
+        ("sel.exists", Some(false)),
+        ("sel.size == 0", None),
+        ("file.exists(sel.item(0))", None),
+        ("dir.is_empty(sel.item(0))", None),
+        ("defined(file.size(sel.item(0)))", Some(false)),
+        ("defined(sel.total_size)", Some(false)),
+        ("defined(sel.all_exists)", Some(false)),
+        ("defined(sel.any_hidden)", Some(false)),
+    ] {
+        let explanation = explain_where(expr, &ctx, false);
+        assert_eq!(explanation.result, expected, "{expr}");
+        assert!(explanation.error.is_none(), "{expr}");
+        assert!(!explanation.probes.is_empty(), "{expr}");
+        assert!(
+            explanation
+                .probes
+                .iter()
+                .all(|probe| probe.reason == ProbeReason::Disabled),
+            "{expr}: {:?}",
+            explanation.probes
+        );
+    }
+    assert_eq!(
+        explain_where("sel.probe_reason == 'disabled'", &ctx, false).result,
+        Some(true)
+    );
+    assert_eq!(
+        explain_where("probe.reason(sel.item(0)) == 'disabled'", &ctx, false).result,
+        Some(true)
+    );
+    assert_eq!(
+        explain_where("sel.is_file", &ctx, false).result,
+        Some(true),
+        "pure properties work while probes are disabled"
+    );
 }

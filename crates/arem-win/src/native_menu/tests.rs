@@ -1,8 +1,8 @@
 //! Unit and strictly offscreen verification tests for `arem_win::native_menu`.
 
 use arem_core::{
-    BackdropStyle, MenuActionBinding, MenuActionRow, MenuCommandRef, MenuContext, MenuEngine,
-    MenuIconData, MenuIconRef, MenuQuickButton, MenuSubMenuRow, MenuView, MenuViewItem,
+    BackdropStyle, IconSourceKind, MenuActionBinding, MenuActionRow, MenuCommandRef, MenuContext,
+    MenuEngine, MenuIconData, MenuIconRef, MenuQuickButton, MenuSubMenuRow, MenuView, MenuViewItem,
     NativeMenuItem, ResolvedAction, ResolvedEntry, ResolvedOrigin, ThemeConfig, ThemePreset,
     UiLocale, default_nilesoft_config_for,
 };
@@ -2430,5 +2430,550 @@ fn transient_focus_loss_during_open_grace_does_not_dismiss_popup() {
     assert!(
         dismissed_after_grace,
         "WA_INACTIVE after the open grace window must dismiss normally"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// P2-02: safe multi-source icon resolution, original-icon recovery, and zero black boxes.
+// ---------------------------------------------------------------------------------------------
+
+/// 16x16 mostly transparent Explorer-style bitmap with one opaque colored 8x8 block.
+fn transparent_colored_native_icon() -> MenuIconData {
+    let mut rgba = vec![0u8; 16 * 16 * 4];
+    for y in 4..12 {
+        for x in 4..12 {
+            let idx = (y * 16 + x) * 4;
+            rgba[idx] = 0x30;
+            rgba[idx + 1] = 0xB0;
+            rgba[idx + 2] = 0xFF;
+            rgba[idx + 3] = 0xFF;
+        }
+    }
+    MenuIconData::from_rgba(16, 16, &rgba).expect("valid colored native icon")
+}
+
+/// Device-pixel icon slot `(x, y, size)` painted for visible row `row` at `dpi`.
+fn icon_slot_region(
+    state: &NativeMenuState,
+    palette: &NativeMenuPalette,
+    dpi: u32,
+    row: usize,
+) -> (i32, i32, i32) {
+    let layout = state.layout();
+    let items = state.visible_items();
+    let scale = dpi_scale(dpi);
+    let advance = layout.row_advance(&items[row]);
+    let top_logical = layout.content_rect.y + layout.item_y(items, row);
+    let top = (top_logical * scale).round() as i32;
+    let bottom = ((top_logical + advance) * scale).round() as i32;
+    let icon_px = scale_px(palette.icon_size, dpi).max(12);
+    let icon_x = (layout.content_rect.x * scale).round() as i32 + scale_px(8.0, dpi);
+    let icon_y = top + ((bottom - top) - icon_px) / 2;
+    (icon_x, icon_y, icon_px)
+}
+
+/// Every sampled RGB color inside the icon slot of visible row `row`.
+fn icon_slot_colors(
+    surface: &OffscreenSurface,
+    state: &NativeMenuState,
+    palette: &NativeMenuPalette,
+    dpi: u32,
+    row: usize,
+) -> Vec<Color> {
+    let (x, y, size) = icon_slot_region(state, palette, dpi, row);
+    let mut colors = Vec::with_capacity((size * size) as usize);
+    for py in y..y + size {
+        for px in x..x + size {
+            colors.push(
+                surface
+                    .pixel_rgb(px, py)
+                    .unwrap_or_else(|| panic!("icon slot pixel ({px}, {py}) outside surface")),
+            );
+        }
+    }
+    colors
+}
+
+fn assert_zero_opaque_black_box(colors: &[Color], context: &str) {
+    let black = colors
+        .iter()
+        .filter(|color| color.r == 0 && color.g == 0 && color.b == 0)
+        .count();
+    assert_eq!(
+        black, 0,
+        "{context}: icon slot must never contain an opaque black (0, 0, 0) box"
+    );
+}
+
+#[test]
+fn missing_custom_icon_file_recovers_original_native_pixels_without_black_box() {
+    let mut actions = Vec::new();
+    let view = MenuView {
+        quick_actions: Vec::new(),
+        items: vec![synthetic_action(
+            "custom-missing",
+            "Custom Missing Icon",
+            true,
+            false,
+            MenuIconRef {
+                // Missing custom file path plus the original captured Explorer bitmap.
+                key: Some(r"C:\nonexistent\missing_icon.ico".into()),
+                native: Some(transparent_colored_native_icon()),
+                launch_program: None,
+            },
+            &mut actions,
+        )],
+        search_enabled: false,
+        actions,
+    };
+    let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    let palette = NativeMenuPalette::from_theme(&theme);
+    assert!(palette.is_dark, "requires a dark surface");
+    let state = NativeMenuState::new(view, palette, Some((1280.0, 720.0)));
+    let mut renderer = NativeMenuRenderer::new();
+    let surface = renderer.render(&state, 96).expect("render dark frame");
+
+    let colors = icon_slot_colors(surface, &state, &palette, 96, 0);
+    let expected = Color::rgb(0x30, 0xB0, 0xFF);
+    let recovered = colors.iter().filter(|color| **color == expected).count();
+    assert_eq!(
+        recovered, 64,
+        "the original 8x8 colored Explorer icon block must be recovered from `native`"
+    );
+    assert!(
+        colors.iter().any(|color| *color != palette.background),
+        "the icon slot must show visible recovered pixels, not just background"
+    );
+    assert_zero_opaque_black_box(&colors, "missing .ico with native fallback");
+
+    // Provenance is deterministic: a broken custom file falls back to the original bitmap.
+    let icon = MenuIconRef {
+        key: Some(r"C:\nonexistent\missing_icon.ico".into()),
+        native: Some(transparent_colored_native_icon()),
+        launch_program: None,
+    };
+    assert_eq!(
+        classify_native_icon_resolution(&icon, false),
+        (IconSourceKind::Native, true)
+    );
+    assert_eq!(
+        classify_native_icon_resolution(&icon, true),
+        (IconSourceKind::CustomFile, false)
+    );
+
+    // The renderer-facing cache resolves the same icon to the native bitmap pixels.
+    let mut cache = NativeIconCache::new();
+    let decoded = cache
+        .resolve(&icon, None, 16, palette.foreground)
+        .expect("native fallback decoded");
+    assert_eq!((decoded.width, decoded.height), (16, 16));
+    let pixel = (8 * 16 + 8) * 4;
+    let pixel_rgba = &decoded.rgba[pixel..pixel + 4];
+    assert_eq!(pixel_rgba, &[0x30, 0xB0, 0xFF, 0xFF]);
+}
+
+#[test]
+fn missing_custom_icon_file_without_native_renders_exact_background_without_black_box() {
+    let mut actions = Vec::new();
+    let view = MenuView {
+        quick_actions: Vec::new(),
+        items: vec![synthetic_action(
+            "broken-png",
+            "Broken Png Icon",
+            true,
+            false,
+            MenuIconRef {
+                key: Some(r"C:\nonexistent\broken.png".into()),
+                native: None,
+                launch_program: None,
+            },
+            &mut actions,
+        )],
+        search_enabled: false,
+        actions,
+    };
+    let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    let palette = NativeMenuPalette::from_theme(&theme);
+    let state = NativeMenuState::new(view, palette, Some((1280.0, 720.0)));
+    let mut renderer = NativeMenuRenderer::new();
+    let surface = renderer.render(&state, 96).expect("render dark frame");
+
+    let colors = icon_slot_colors(surface, &state, &palette, 96, 0);
+    for color in &colors {
+        assert_eq!(
+            *color, palette.background,
+            "a missing custom icon without a native fallback must leave a clean transparent slot"
+        );
+    }
+    assert_zero_opaque_black_box(&colors, "missing .png without native fallback");
+
+    // No semantic glyph is invented for a file path key, and no program fallback exists.
+    let icon = MenuIconRef {
+        key: Some(r"C:\nonexistent\broken.png".into()),
+        native: None,
+        launch_program: None,
+    };
+    assert_eq!(
+        classify_native_icon_resolution(&icon, false),
+        (IconSourceKind::None, false)
+    );
+    let mut cache = NativeIconCache::new();
+    let broken_resolution = cache.resolve(&icon, None, 16, palette.foreground);
+    assert!(broken_resolution.is_none());
+
+    // A launch-program hint still recovers a usable executable icon after a broken custom file.
+    let with_program = MenuIconRef {
+        key: Some(r"C:\nonexistent\broken.png".into()),
+        native: None,
+        launch_program: Some("notepad.exe".into()),
+    };
+    assert_eq!(
+        classify_native_icon_resolution(&with_program, false),
+        (IconSourceKind::AppInferred, true)
+    );
+}
+
+#[test]
+fn decoded_rgba_rejects_zero_sized_mismatched_and_oversized_bitmaps() {
+    let zero_sized = MenuIconData {
+        width: 0,
+        height: 0,
+        rgba_base64: Arc::from(""),
+    };
+    assert!(DecodedRgba::from_menu_icon(&zero_sized).is_none());
+
+    // Valid header dimensions with a truncated payload must never reach the compositor.
+    let mismatched = MenuIconData {
+        width: 4,
+        height: 4,
+        rgba_base64: Arc::from("AAAA"),
+    };
+    assert!(DecodedRgba::from_menu_icon(&mismatched).is_none());
+
+    let oversized = MenuIconData {
+        width: MAX_DECODED_ICON_DIMENSION + 1,
+        height: 1,
+        rgba_base64: Arc::from(""),
+    };
+    assert!(DecodedRgba::from_menu_icon(&oversized).is_none());
+
+    // A validated transparent bitmap still decodes: transparency is a legitimate clean slot.
+    let pixels = [0u8; 16 * 16 * 4];
+    let transparent = MenuIconData::from_rgba(16, 16, &pixels).expect("transparent");
+    let decoded = DecodedRgba::from_menu_icon(&transparent).expect("valid transparent decode");
+    assert_eq!((decoded.width, decoded.height), (16, 16));
+    assert!(decoded.rgba.iter().all(|byte| *byte == 0));
+
+    // The bounded custom-file check rejects empty, missing, and directory paths without extraction.
+    assert!(!custom_icon_file_is_usable(""));
+    assert!(!custom_icon_file_is_usable("   "));
+    assert!(!custom_icon_file_is_usable(r"C:\nope.ico"));
+    assert!(!custom_icon_file_is_usable(r"C:\Windows"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// P2-06: configurable hover expand delay, keyboard immediacy, density, and high contrast.
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn keyboard_right_expands_deferred_submenu_immediately_despite_long_hover_delay() {
+    let view = synthetic_deferred_view(2);
+    let (configured, expanded, timer_active) =
+        NativePopupWindow::simulate_keyboard_expand_with_hover_delay(view.clone(), Some(500));
+    assert_eq!(configured, 500, "500ms hover delay is preserved");
+    assert!(
+        expanded,
+        "MenuKey::Right must return StateOutcome::RequestExpand on the spot"
+    );
+    assert!(
+        !timer_active,
+        "keyboard expansion must never arm the mouse hover timer"
+    );
+
+    // The identical transition completes synchronously (0 ms) with no timer or sleep involved.
+    let palette = NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::DarkFluent));
+    let mut state = NativeMenuState::new(view, palette, Some((1280.0, 720.0)));
+    state.set_selection(Some(ActiveSelection::Item(0)));
+    let started = std::time::Instant::now();
+    let outcome = state.on_key(MenuKey::Right);
+    assert!(
+        matches!(outcome, StateOutcome::RequestExpand(_)),
+        "keyboard Right must expand the deferred submenu immediately"
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_millis(50),
+        "keyboard expansion must not wait for the configured mouse hover delay"
+    );
+    assert!(state.pending_expand().is_some());
+
+    // Enter follows the same immediate path.
+    let mut enter_state =
+        NativeMenuState::new(synthetic_deferred_view(2), palette, Some((1280.0, 720.0)));
+    enter_state.set_selection(Some(ActiveSelection::Item(0)));
+    assert!(matches!(
+        enter_state.on_key(MenuKey::Enter),
+        StateOutcome::RequestExpand(_)
+    ));
+}
+
+#[test]
+fn hover_expand_delay_clamps_and_defers_until_move_away_or_leave_cancels_it() {
+    assert_eq!(clamp_hover_expand_delay(None), HOVER_EXPAND_DELAY_MS);
+    assert_eq!(HOVER_EXPAND_DELAY_MS, 150);
+    assert_eq!(clamp_hover_expand_delay(Some(0)), 0);
+    assert_eq!(clamp_hover_expand_delay(Some(1)), 1);
+    assert_eq!(clamp_hover_expand_delay(Some(500)), 500);
+    assert_eq!(clamp_hover_expand_delay(Some(601)), 600);
+    assert_eq!(clamp_hover_expand_delay(Some(u32::MAX)), 600);
+    for (requested, expected) in [
+        (None, 150),
+        (Some(0), 0),
+        (Some(500), 500),
+        (Some(900), 600),
+    ] {
+        assert_eq!(
+            NativePopupWindow::configured_hover_expand_delay(requested),
+            expected,
+            "hover_expand_delay_ms {requested:?} must clamp to {expected}"
+        );
+    }
+
+    let hover_view = deferred_and_plain_view();
+    let simulated =
+        NativePopupWindow::simulate_hover_expand_deferral(hover_view.clone(), Some(500));
+    assert_eq!(simulated.configured_delay_ms, 500);
+    assert_eq!(
+        simulated.target_after_hover,
+        Some((0, 0)),
+        "hovering a deferred row must record the hover target"
+    );
+    assert!(
+        simulated.timer_active_after_hover,
+        "a positive hover delay must arm HOVER_EXPAND_TIMER_ID"
+    );
+    assert!(
+        !simulated.pending_after_hover,
+        "a positive hover delay must NOT expand the submenu immediately"
+    );
+    assert_eq!(
+        simulated.target_after_move_away, None,
+        "hovering a non-deferred row must clear the deferred hover target"
+    );
+    assert!(
+        !simulated.timer_active_after_move_away,
+        "moving the cursor off the deferred row must kill the pending hover timer"
+    );
+    assert!(
+        !simulated.pending_after_move_away,
+        "a deferred hover must not have expanded before the timer fired"
+    );
+    assert!(
+        !simulated.timer_active_after_leave,
+        "WM_MOUSELEAVE must kill the pending hover timer"
+    );
+    assert_eq!(
+        simulated.target_after_leave, None,
+        "WM_MOUSELEAVE must clear the hover target"
+    );
+    assert!(!simulated.pending_after_leave);
+
+    // A zero delay expands immediately on hover (no Win32 10ms timer floor) and both moving away
+    // and WM_MOUSELEAVE cancel the in-flight expansion cleanly.
+    let immediate = NativePopupWindow::simulate_hover_expand_deferral(hover_view, Some(0));
+    assert_eq!(immediate.configured_delay_ms, 0);
+    assert!(!immediate.timer_active_after_hover);
+    assert!(
+        immediate.pending_after_hover,
+        "delay = 0 must expand synchronously on hover"
+    );
+    assert!(
+        immediate.cancelled_on_move_away,
+        "moving away must cancel an in-flight immediate hover expansion"
+    );
+    assert!(!immediate.pending_after_move_away);
+    assert!(
+        immediate.cancelled_on_leave,
+        "WM_MOUSELEAVE must cancel an in-flight immediate hover expansion"
+    );
+    assert!(!immediate.pending_after_leave);
+    assert!(!immediate.timer_active_after_leave);
+}
+
+fn density_palette(item_height: f32, row_gap: f32) -> NativeMenuPalette {
+    let mut palette =
+        NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::DarkFluent));
+    palette.item_height = item_height;
+    palette.row_gap = row_gap;
+    palette
+}
+
+/// Deferred submenu followed by a plain action row (a non-deferred hover target).
+fn deferred_and_plain_view() -> MenuView {
+    let mut actions = Vec::new();
+    let action = synthetic_action(
+        "plain-row",
+        "Plain Row",
+        true,
+        false,
+        MenuIconRef::default(),
+        &mut actions,
+    );
+    MenuView {
+        quick_actions: Vec::new(),
+        items: vec![
+            MenuViewItem::SubMenu(MenuSubMenuRow {
+                id: "deferred-row".into(),
+                title: "Deferred Row".into(),
+                icon: MenuIconRef {
+                    key: Some("folder".into()),
+                    ..Default::default()
+                },
+                enabled: true,
+                deferred_index: Some(0),
+                children: Vec::new(),
+            }),
+            action,
+        ],
+        search_enabled: false,
+        actions,
+    }
+}
+
+#[test]
+fn compact_density_row_gap_shrinks_height_monotonically_without_overlapping_rows() {
+    let view = synthetic_rows_view(10, None);
+    let variants = [
+        ("compact", density_palette(28.0, 1.0)),
+        ("standard", density_palette(32.0, 2.0)),
+        ("comfortable", density_palette(36.0, 4.0)),
+    ];
+    let mut heights = Vec::new();
+    for (label, palette) in variants {
+        let state = NativeMenuState::new(view.clone(), palette, Some((1280.0, 720.0)));
+        let layout = state.layout();
+        assert_eq!(layout.row, palette.item_height, "{label}: row height");
+        assert_eq!(layout.row_gap, palette.row_gap, "{label}: row gap");
+        heights.push((label, layout.size.1));
+
+        let bounds = layout.row_device_bounds(
+            state.visible_items(),
+            0..state.visible_items().len(),
+            layout.content_rect.y,
+            0.0,
+            96,
+        );
+        assert_eq!(bounds.len(), view.items.len());
+        for pair in bounds.windows(2) {
+            assert_eq!(
+                pair[0].2, pair[1].1,
+                "{label}: adjacent rows must stay contiguous with zero overlap and zero dead band"
+            );
+        }
+        for &(index, top, bottom) in &bounds {
+            assert!(bottom > top, "{label}: row {index} collapsed");
+            // Hit-testing owns the full advance, including the gap band below each row.
+            for sample in [
+                top as f32 + 0.5,
+                (top + bottom) as f32 * 0.5,
+                bottom as f32 - 0.5,
+            ] {
+                assert_eq!(
+                    state.hit_test(40.0, sample),
+                    HitTarget::Item(index),
+                    "{label}: hit-testing must match the painted advance of row {index}"
+                );
+            }
+        }
+        let last_bottom = bounds.last().map(|bound| bound.2).unwrap_or_default();
+        assert!(
+            last_bottom <= layout.content_rect.bottom().round() as i32,
+            "{label}: content rows must stay inside the content rect"
+        );
+    }
+    assert!(
+        heights[0].1 < heights[1].1 && heights[1].1 < heights[2].1,
+        "layout height must shrink monotonically from comfortable -> standard -> compact: {heights:?}"
+    );
+    assert!(
+        heights[2].1 - heights[0].1 >= 30.0,
+        "compact rows must be meaningfully tighter than comfortable rows: {heights:?}"
+    );
+}
+
+#[test]
+fn high_contrast_enforces_readable_minimum_metrics_and_keeps_crisp_palette() {
+    let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    let crisp = NativeMenuPalette::resolve(&theme, Some(true));
+    assert!(crisp.high_contrast);
+
+    // Compact density + zero row spacing must never crush high-contrast rows.
+    let mut crushed = crisp;
+    NativePaletteOverrides {
+        item_height: Some(20.0),
+        row_gap: Some(0.0),
+        ..NativePaletteOverrides::default()
+    }
+    .apply(&mut crushed);
+    assert!(
+        crushed.item_height >= HIGH_CONTRAST_MIN_ITEM_HEIGHT,
+        "high contrast must keep item_height >= 28, got {}",
+        crushed.item_height
+    );
+    assert!(
+        crushed.row_gap >= HIGH_CONTRAST_MIN_ROW_GAP,
+        "high contrast must keep row_gap >= 2, got {}",
+        crushed.row_gap
+    );
+    // Colors, the high-contrast flag, and the 2px border weight are never weakened.
+    assert!(crushed.high_contrast);
+    assert_eq!(crushed.background, crisp.background);
+    assert_eq!(crushed.foreground, crisp.foreground);
+    assert_eq!(crushed.border, crisp.border);
+    assert_eq!(crushed.selection, crisp.selection);
+    assert_eq!(crushed.muted, crisp.muted);
+
+    // Non-high-contrast overrides still clamp row_gap into 0.0..=8.0.
+    let mut dark = NativeMenuPalette::from_theme(&theme);
+    NativePaletteOverrides {
+        row_gap: Some(99.0),
+        ..NativePaletteOverrides::default()
+    }
+    .apply(&mut dark);
+    assert_eq!(dark.row_gap, MAX_ROW_GAP);
+    NativePaletteOverrides {
+        row_gap: Some(-4.0),
+        ..NativePaletteOverrides::default()
+    }
+    .apply(&mut dark);
+    assert_eq!(dark.row_gap, MIN_ROW_GAP);
+    NativePaletteOverrides {
+        row_gap: Some(f32::NAN),
+        ..NativePaletteOverrides::default()
+    }
+    .apply(&mut dark);
+    assert_eq!(dark.row_gap, MIN_ROW_GAP);
+
+    // The rendered high-contrast frame keeps its crisp 2px border and readable rows.
+    let high_contrast_view = synthetic_rows_view(4, None);
+    let state = NativeMenuState::new(high_contrast_view, crushed, Some((1280.0, 720.0)));
+    assert!(state.layout().row >= HIGH_CONTRAST_MIN_ITEM_HEIGHT);
+    assert!(state.layout().row_gap >= HIGH_CONTRAST_MIN_ROW_GAP);
+    let mut renderer = NativeMenuRenderer::new();
+    let surface = renderer.render(&state, 96).expect("render high contrast");
+    assert_eq!(surface.pixel_rgb(0, 0), Some(crisp.border));
+    assert_eq!(
+        surface.pixel_rgb(1, 0),
+        Some(crisp.border),
+        "high contrast must keep its 2px border"
+    );
+    assert_eq!(
+        surface.pixel_rgb(1, 1),
+        Some(crisp.border),
+        "high contrast border thickness is 2 device pixels"
+    );
+    assert_ne!(
+        surface.pixel_rgb(2, 2),
+        Some(crisp.border),
+        "the 2px border must not swallow the menu interior"
     );
 }

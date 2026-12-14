@@ -13,7 +13,7 @@ use crate::message::{RuntimeMessage, RuntimeText as Text};
 mod history;
 mod modules;
 pub use history::History;
-pub use modules::MenuModule;
+pub use modules::{ImportApplyResult, ImportConflict, ImportItemKind, ImportPreview, MenuModule};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Settings {
@@ -22,6 +22,50 @@ pub struct Settings {
     pub core: AremConfig,
     pub appearance: Appearance,
     pub subtitles: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MenuDensity {
+    Compact,
+    #[default]
+    Standard,
+    Comfortable,
+}
+
+impl MenuDensity {
+    pub fn is_standard(&self) -> bool {
+        *self == Self::Standard
+    }
+
+    /// Logical row-height delta relative to `Appearance::item_height`.
+    pub fn row_height_delta(self) -> f32 {
+        match self {
+            Self::Compact => -4.0,
+            Self::Standard => 0.0,
+            Self::Comfortable => 4.0,
+        }
+    }
+
+    /// Default vertical gap between menu rows in logical pixels.
+    pub fn default_row_gap(self) -> f32 {
+        match self {
+            Self::Compact => 1.0,
+            Self::Standard => 2.0,
+            Self::Comfortable => 4.0,
+        }
+    }
+}
+
+pub const DEFAULT_SUBMENU_DELAY_MS: u32 = 150;
+pub const MAX_SUBMENU_DELAY_MS: u32 = 600;
+
+fn default_submenu_delay_ms() -> u32 {
+    DEFAULT_SUBMENU_DELAY_MS
+}
+
+fn is_default_submenu_delay_ms(delay: &u32) -> bool {
+    *delay == DEFAULT_SUBMENU_DELAY_MS
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -36,6 +80,40 @@ pub struct Appearance {
     pub item_height: f32,
     pub menu_max_width: f32,
     pub shadow: bool,
+    /// Opt-in display density (`compact` / `standard` / `comfortable`).
+    #[serde(default, skip_serializing_if = "MenuDensity::is_standard")]
+    pub density: MenuDensity,
+    /// Mouse hover delay before expanding a submenu (`0..=600 ms`). Keyboard always expands immediately.
+    #[serde(
+        default = "default_submenu_delay_ms",
+        skip_serializing_if = "is_default_submenu_delay_ms"
+    )]
+    pub submenu_delay_ms: u32,
+    /// Optional vertical row spacing override in logical pixels (`0.0..=8.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_spacing: Option<f32>,
+    /// Opt-in multi-source icon breakdown and missing-icon preview in Studio.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub icon_source_preview: bool,
+}
+
+impl Appearance {
+    /// Effective row height after applying display density and clamping to readable bounds.
+    pub fn effective_item_height(&self) -> f32 {
+        (self.item_height + self.density.row_height_delta()).clamp(24.0, 56.0)
+    }
+
+    /// Effective vertical spacing between menu rows in logical pixels.
+    pub fn effective_row_gap(&self) -> f32 {
+        self.row_spacing
+            .unwrap_or_else(|| self.density.default_row_gap())
+            .clamp(0.0, 8.0)
+    }
+
+    /// Effective mouse hover expand delay in milliseconds (`0..=600`).
+    pub fn effective_submenu_delay_ms(&self) -> u32 {
+        self.submenu_delay_ms.min(MAX_SUBMENU_DELAY_MS)
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +136,10 @@ impl Default for Appearance {
             item_height: 32.0,
             menu_max_width: 432.0,
             shadow: true,
+            density: MenuDensity::Standard,
+            submenu_delay_ms: DEFAULT_SUBMENU_DELAY_MS,
+            row_spacing: None,
+            icon_source_preview: false,
         }
     }
 }
@@ -136,6 +218,7 @@ impl Settings {
             .into_iter()
             .chain(appearance.opacity)
             .chain(appearance.corner_radius)
+            .chain(appearance.row_spacing)
             .any(|metric| !metric.is_finite())
         {
             return Err(Text::InvalidThemeNumbers.into());
@@ -164,6 +247,11 @@ impl Settings {
             config.insert("subtitles".into(), toml::Value::try_from(&self.subtitles)?);
         }
         toml::to_string_pretty(&config)
+    }
+
+    pub fn reset_theme_and_interaction(&mut self) {
+        self.core.theme = arem_core::ThemeConfig::from_preset(arem_core::ThemePreset::NilesoftDark);
+        self.appearance = Appearance::default();
     }
 
     pub fn save(&self) -> Result<Option<String>, String> {

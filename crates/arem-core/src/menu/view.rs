@@ -12,6 +12,23 @@ use super::{
     ResolvedSubMenu,
 };
 
+/// Provenance category of a rendered menu icon (shared across GPUI, Win32, and Studio preview).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IconSourceKind {
+    /// Icon supplied by an active user icon pack (`%APPDATA%\Arem\icons\<pack>`).
+    IconPack,
+    /// Explicit local image/icon file path referenced by a rule.
+    CustomFile,
+    /// Automatically extracted executable icon from a custom `Launch` target.
+    AppInferred,
+    /// Captured Explorer native `HMENU` bitmap.
+    Native,
+    /// Bundled Arem semantic built-in SVG/glyph icon.
+    BuiltIn,
+    /// No icon resolved.
+    None,
+}
+
 /// Icon reference resolved with the same precedence across GPUI and Win32 renderers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MenuIconRef {
@@ -21,6 +38,56 @@ pub struct MenuIconRef {
     pub native: Option<MenuIconData>,
     /// Executable path hint when a custom `Launch` action requests automatic executable icon lookup.
     pub launch_program: Option<String>,
+}
+
+impl MenuIconRef {
+    /// Returns `true` when `key` looks like an explicit filesystem icon path rather than a semantic key.
+    pub fn is_file_path(key: &str) -> bool {
+        let trimmed = key.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        trimmed.contains('\\')
+            || trimmed.contains('/')
+            || trimmed.contains(':')
+            || lower.ends_with(".ico")
+            || lower.ends_with(".png")
+            || lower.ends_with(".svg")
+            || lower.ends_with(".exe")
+            || lower.ends_with(".dll")
+    }
+
+    /// Classifies the primary icon source using the shared renderer precedence.
+    pub fn source_kind(&self, pack_has_key: bool, custom_file_valid: bool) -> IconSourceKind {
+        let key = self.key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+        if let Some(key) = key {
+            if Self::is_file_path(key) {
+                if custom_file_valid {
+                    return IconSourceKind::CustomFile;
+                }
+            } else if !key.eq_ignore_ascii_case("auto") && pack_has_key {
+                return IconSourceKind::IconPack;
+            }
+        }
+        if self
+            .launch_program
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty())
+        {
+            return IconSourceKind::AppInferred;
+        }
+        if self.native.is_some() {
+            return IconSourceKind::Native;
+        }
+        if let Some(key) = key
+            && !key.eq_ignore_ascii_case("auto")
+            && !Self::is_file_path(key)
+        {
+            return IconSourceKind::BuiltIn;
+        }
+        IconSourceKind::None
+    }
 }
 
 /// Action dispatch identity decoupled from executable command strings.

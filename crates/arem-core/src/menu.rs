@@ -8,8 +8,8 @@ pub mod view;
 pub use find::validate_native_find;
 pub use icon_skip::{BUILTIN_ICON_KEYS, IconSkipManifest, is_builtin_icon_key};
 pub use view::{
-    MenuActionBinding, MenuActionRow, MenuCommandRef, MenuIconRef, MenuQuickButton, MenuSubMenuRow,
-    MenuView, MenuViewItem,
+    IconSourceKind, MenuActionBinding, MenuActionRow, MenuCommandRef, MenuIconRef, MenuQuickButton,
+    MenuSubMenuRow, MenuView, MenuViewItem,
 };
 
 use std::cell::LazyCell;
@@ -100,6 +100,126 @@ pub enum ResolvedOrigin {
     },
 }
 
+/// Which selector of a native rule identified a captured row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleMatchMode {
+    /// An explicit or inferred verb selector.
+    Verb,
+    /// An exact display-title selector.
+    Title,
+    /// A `find` glob list without a verb or title fallback.
+    FindGlob,
+    /// A `find` glob list combined with a verb selector.
+    FindAndVerb,
+    /// A `find` glob list combined with a title selector.
+    FindAndTitle,
+}
+
+/// The first condition that stopped a native rule from selecting a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleMissReason {
+    /// The whole menu is disabled.
+    MenuDisabled,
+    /// Captured native rows are disabled by behavior.
+    NativeItemsDisabled,
+    /// The rule itself is disabled.
+    RuleDisabled,
+    /// The `find` list does not compile or is empty after normalization.
+    InvalidFindPattern,
+    /// The rule has no verb, no title and no `find` list.
+    EmptySelector,
+    /// The rule's condition does not match this click.
+    ConditionNotMet,
+    /// A row on the path is hidden before any rule can run. For the target row
+    /// itself this reports a captured-menu filter hiding it.
+    AncestorHidden {
+        /// Depth of the hidden row, zero for a root row.
+        depth: usize,
+        /// Display title of the hidden row.
+        title: String,
+        /// Matching `Hide` rule, or `None` when a captured-menu filter hides it.
+        hidden_by_rule_index: Option<usize>,
+    },
+    /// The rule is scoped to a different parent path.
+    ParentPathMismatch {
+        /// Full original parent path the rule requires.
+        expected: Vec<String>,
+        /// Full original parent path of the explained row.
+        actual: Vec<String>,
+    },
+    /// The `find` list did not match the normalized display title.
+    FindMismatch,
+    /// The verb selector did not match an explicit or inferred verb.
+    VerbMismatch {
+        /// Verb the rule asked for.
+        expected: String,
+        /// Explicit verb of the row, if the shell supplied one.
+        actual: Option<String>,
+        /// Another row at this level already supplies the wanted verb.
+        supplied_elsewhere: bool,
+    },
+    /// The exact title selector did not match the row.
+    TitleMismatch {
+        /// Title the rule asked for.
+        expected: String,
+        /// Display title of the explained row.
+        actual: String,
+    },
+}
+
+/// Explained result of one native rule against one captured row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RuleMatchOutcome {
+    /// The rule applies to the row.
+    Matched {
+        mode: RuleMatchMode,
+        /// The rule is scoped with a full `parent_path`.
+        parent_scoped: bool,
+        /// 1-based position among the effective hits for this row.
+        hit_order: usize,
+    },
+    /// The rule applies, but an earlier `Hide` rule already removed this row.
+    ShadowedByHide {
+        mode: RuleMatchMode,
+        parent_scoped: bool,
+        hide_rule_index: usize,
+        hide_rule_id: String,
+    },
+    /// The rule does not apply, for the reported reason.
+    Unmatched { reason: RuleMissReason },
+}
+
+/// One native rule considered while explaining a row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleLookupTrace {
+    /// Index in `AremConfig::native_rules`.
+    pub rule_index: usize,
+    pub rule_id: String,
+    pub operation: NativeOperation,
+    pub outcome: RuleMatchOutcome,
+}
+
+/// Why a captured native row is or is not modified by `native_rules`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NativeRuleExplanation {
+    /// Label Explorer displays, after decoding mnemonics.
+    pub display_title: String,
+    /// Unmodified label captured from the shell.
+    pub raw_title: String,
+    /// Full original parent path, from the root, using display titles.
+    pub parent_path: Vec<String>,
+    /// Verb supplied by the shell for this row, if any.
+    pub explicit_verb: Option<String>,
+    /// Verb inferred from the label and original parent for rule selectors.
+    pub inferred_verb: Option<String>,
+    /// `explicit_verb`, falling back to `inferred_verb`.
+    pub effective_verb: Option<String>,
+    /// First hidden row on this path: depth, display title and hiding rule.
+    pub ancestor_hidden: Option<(usize, String, Option<usize>)>,
+    /// One trace per configured rule, in configuration order.
+    pub traces: Vec<RuleLookupTrace>,
+}
+
 pub struct MenuEngine;
 
 impl MenuEngine {
@@ -118,6 +238,7 @@ impl MenuEngine {
         clipboard: Option<&str>,
     ) -> ResolvedMenu {
         let ctx = evaluation.ctx;
+        evaluation.set_file_predicates(config.behavior.file_predicates);
         let fill = |text: &str| evaluation.expand_template(text, clipboard);
         let quick_actions = if config.enabled && config.behavior.show_quick_actions {
             let commands = LazyCell::new(|| QuickCommands::new(&ctx.native_items));
@@ -371,6 +492,7 @@ enum NativePlacement<'a> {
 }
 
 struct ActiveRule<'a> {
+    index: usize,
     rule: &'a NativeItemRule,
     find: find::TitleFilter,
     title_key: Option<String>,
@@ -383,15 +505,30 @@ fn active_native_rules<'a>(
     config
         .native_rules
         .iter()
-        .filter(|rule| rule.enabled && evaluation.matches_condition(&rule.condition))
-        .filter_map(|rule| {
+        .enumerate()
+        .filter(|(_, rule)| rule.enabled && evaluation.matches_condition(&rule.condition))
+        .filter_map(|(index, rule)| {
             Some(ActiveRule {
+                index,
                 rule,
                 find: find::TitleFilter::compile(&rule.find).ok()?,
                 title_key: rule.title.as_deref().map(native_title_key),
             })
         })
         .collect()
+}
+
+fn verb_supplied(items: &[NativeMenuItem], rule: &NativeItemRule) -> bool {
+    // A fallback label must not also edit an unrelated sibling when the
+    // requested verb is already present at this level.
+    rule.verb.as_deref().map(verb_name).is_some_and(|wanted| {
+        items.iter().any(|item| {
+            !item.is_separator
+                && item
+                    .explicit_verb()
+                    .is_some_and(|actual| wanted.eq_ignore_ascii_case(actual))
+        })
+    })
 }
 
 fn level_rules<'r, 'a>(
@@ -409,25 +546,37 @@ fn level_rules<'r, 'a>(
                 .as_deref()
                 .is_none_or(|path| parent_path_matches(path, parents))
         })
-        .map(|active| {
-            // A fallback label must not also edit an unrelated sibling when
-            // the requested verb is already present at this level.
-            let supplied = active
-                .rule
-                .verb
-                .as_deref()
-                .map(verb_name)
-                .is_some_and(|wanted| {
-                    items.iter().any(|item| {
-                        !item.is_separator
-                            && item
-                                .explicit_verb()
-                                .is_some_and(|actual| wanted.eq_ignore_ascii_case(actual))
-                    })
-                });
-            (active, supplied)
-        })
+        .map(|active| (active, verb_supplied(items, active.rule)))
         .collect()
+}
+
+/// Rules selecting one row, in configuration order, stopping after the first
+/// effective `Hide` exactly like menu resolution does.
+fn rule_hits<'r, 'a>(
+    items: &[NativeMenuItem],
+    rules: &'r [ActiveRule<'a>],
+    parents: &[&NativeMenuItem],
+    item: &NativeMenuItem,
+    title: &str,
+) -> Vec<&'r ActiveRule<'a>> {
+    let normalized = std::cell::OnceCell::new();
+    let mut hits = Vec::new();
+    for (active, supplied) in level_rules(items, rules, parents) {
+        if native_matches(
+            active,
+            item,
+            title,
+            &normalized,
+            supplied,
+            parents.last().copied(),
+        ) {
+            hits.push(active);
+            if active.rule.operation == NativeOperation::Hide {
+                break;
+            }
+        }
+    }
+    hits
 }
 
 /// Rules matching an original snapshot row, in application order. Indices
@@ -441,7 +590,10 @@ pub fn matching_native_rules<'a>(
     if !config.enabled || !config.behavior.show_native_items || path.is_empty() {
         return Vec::new();
     }
-    let rules = active_native_rules(config, &Evaluation::new(ctx));
+    let rules = active_native_rules(
+        config,
+        &Evaluation::with_file_predicates(ctx, config.behavior.file_predicates),
+    );
     let filter = apps::Filter::new(&config.behavior.hidden_menus, ctx);
     let mut parents = Vec::new();
     let mut items = ctx.native_items.as_slice();
@@ -455,29 +607,13 @@ pub fn matching_native_rules<'a>(
         {
             return Vec::new();
         }
-        let normalized = std::cell::OnceCell::new();
-        let mut matched = Vec::new();
-        for (active, supplied) in level_rules(items, &rules, &parents) {
-            if native_matches(
-                active,
-                item,
-                &title,
-                &normalized,
-                supplied,
-                parents.last().copied(),
-            ) {
-                matched.push(active.rule);
-                if active.rule.operation == NativeOperation::Hide {
-                    break;
-                }
-            }
-        }
+        let matched = rule_hits(items, &rules, &parents, item, &title);
         if depth + 1 == path.len() {
-            return matched;
+            return matched.into_iter().map(|active| active.rule).collect();
         }
         if matched
             .last()
-            .is_some_and(|rule| rule.operation == NativeOperation::Hide)
+            .is_some_and(|active| active.rule.operation == NativeOperation::Hide)
         {
             return Vec::new();
         }
@@ -485,6 +621,288 @@ pub fn matching_native_rules<'a>(
         items = &item.children;
     }
     Vec::new()
+}
+
+/// Explain every configured native rule against one captured row.
+///
+/// The verdicts mirror [`matching_native_rules`]: the same `find` globs,
+/// parent-path scoping, supplied-verb precedence and `Hide` short-circuit.
+/// Rules that would still match after an earlier effective `Hide` are reported
+/// as [`RuleMatchOutcome::ShadowedByHide`] instead of being dropped, and a row
+/// hidden by captured-menu filters or by a `Hide` rule is reported through
+/// [`RuleMissReason::AncestorHidden`].
+///
+/// Returns `None` when `path` does not name a non-separator row in `ctx`.
+pub fn explain_native_rules(
+    config: &AremConfig,
+    ctx: &MenuContext,
+    path: &[usize],
+) -> Option<NativeRuleExplanation> {
+    if path.is_empty() {
+        return None;
+    }
+    let evaluation = Evaluation::with_file_predicates(ctx, config.behavior.file_predicates);
+    let rules = active_native_rules(config, &evaluation);
+    let mut active_by_index = vec![None; config.native_rules.len()];
+    for active in &rules {
+        active_by_index[active.index] = Some(active);
+    }
+    let filter = apps::Filter::new(&config.behavior.hidden_menus, ctx);
+    let mut parents: Vec<&NativeMenuItem> = Vec::new();
+    let mut items = ctx.native_items.as_slice();
+    let mut hidden = None;
+    let mut target = None;
+    for (depth, &index) in path.iter().enumerate() {
+        let item = items.get(index).filter(|item| !item.is_separator)?;
+        let title = item.display_title();
+        let is_target = depth + 1 == path.len();
+        if hidden.is_none() {
+            let filtered = filter
+                .and_then(|filter| filter.level(&parents))
+                .is_some_and(|(scope, set)| set.contains(&apps::key(scope, &title)));
+            if filtered {
+                hidden = Some((depth, title.clone(), None));
+            } else if !is_target
+                && let Some(hit) = rule_hits(items, &rules, &parents, item, &title)
+                    .into_iter()
+                    .find(|active| active.rule.operation == NativeOperation::Hide)
+            {
+                hidden = Some((depth, title.clone(), Some(hit.index)));
+            }
+        }
+        if is_target {
+            target = Some((item, title));
+            break;
+        }
+        parents.push(item);
+        items = &item.children;
+    }
+    let (item, display_title) = target?;
+    let global = if !config.enabled {
+        Some(RuleMissReason::MenuDisabled)
+    } else if !config.behavior.show_native_items {
+        Some(RuleMissReason::NativeItemsDisabled)
+    } else {
+        None
+    };
+    let actual_parents = parents
+        .iter()
+        .map(|parent| parent.display_title())
+        .collect::<Vec<_>>();
+    let normalized = std::cell::OnceCell::new();
+    let mut traces = Vec::with_capacity(config.native_rules.len());
+    let mut hit_order = 0;
+    let mut shadow: Option<(usize, String)> = None;
+    for (rule_index, rule) in config.native_rules.iter().enumerate() {
+        let outcome = if let Some(reason) = &global {
+            RuleMatchOutcome::Unmatched {
+                reason: reason.clone(),
+            }
+        } else if let Some(reason) = rule_precondition(rule, &evaluation) {
+            RuleMatchOutcome::Unmatched { reason }
+        } else if let Some((depth, title, hidden_by)) = &hidden {
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::AncestorHidden {
+                    depth: *depth,
+                    title: title.clone(),
+                    hidden_by_rule_index: *hidden_by,
+                },
+            }
+        } else if !rule
+            .parent_path
+            .as_deref()
+            .is_none_or(|expected| parent_path_matches(expected, &parents))
+        {
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::ParentPathMismatch {
+                    expected: rule.parent_path.clone().unwrap_or_default(),
+                    actual: actual_parents.clone(),
+                },
+            }
+        } else if let Some(active) = active_by_index[rule_index] {
+            let supplied = verb_supplied(items, rule);
+            match rule_verdict(
+                active,
+                item,
+                &display_title,
+                &normalized,
+                supplied,
+                parents.last().copied(),
+            ) {
+                RuleVerdict::Match(mode) => {
+                    let parent_scoped = rule.parent_path.is_some();
+                    if let Some((hide_rule_index, hide_rule_id)) = &shadow {
+                        RuleMatchOutcome::ShadowedByHide {
+                            mode,
+                            parent_scoped,
+                            hide_rule_index: *hide_rule_index,
+                            hide_rule_id: hide_rule_id.clone(),
+                        }
+                    } else {
+                        hit_order += 1;
+                        if rule.operation == NativeOperation::Hide {
+                            shadow = Some((rule_index, rule.id.clone()));
+                        }
+                        RuleMatchOutcome::Matched {
+                            mode,
+                            parent_scoped,
+                            hit_order,
+                        }
+                    }
+                }
+                RuleVerdict::FindMismatch => RuleMatchOutcome::Unmatched {
+                    reason: RuleMissReason::FindMismatch,
+                },
+                RuleVerdict::VerbMismatch => RuleMatchOutcome::Unmatched {
+                    reason: RuleMissReason::VerbMismatch {
+                        expected: rule
+                            .verb
+                            .as_deref()
+                            .map(verb_name)
+                            .filter(|verb| !verb.is_empty())
+                            .unwrap_or_default()
+                            .to_owned(),
+                        actual: item.explicit_verb().map(str::to_owned),
+                        supplied_elsewhere: supplied,
+                    },
+                },
+                RuleVerdict::TitleMismatch => RuleMatchOutcome::Unmatched {
+                    reason: RuleMissReason::TitleMismatch {
+                        expected: rule.title.clone().unwrap_or_default(),
+                        actual: display_title.clone(),
+                    },
+                },
+            }
+        } else {
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::ConditionNotMet,
+            }
+        };
+        traces.push(RuleLookupTrace {
+            rule_index,
+            rule_id: rule.id.clone(),
+            operation: rule.operation.clone(),
+            outcome,
+        });
+    }
+    let inferred_verb = infer_rule_verb(parents.last().copied(), &display_title).map(str::to_owned);
+    Some(NativeRuleExplanation {
+        display_title,
+        raw_title: item.raw_title.clone(),
+        parent_path: actual_parents,
+        explicit_verb: item.explicit_verb().map(str::to_owned),
+        effective_verb: item
+            .explicit_verb()
+            .map(str::to_owned)
+            .or_else(|| inferred_verb.clone()),
+        inferred_verb,
+        ancestor_hidden: hidden,
+        traces,
+    })
+}
+
+/// Whether a rule can be considered at all for this click. The order mirrors
+/// [`active_native_rules`] and keeps disabled rules distinct from rules whose
+/// condition does not match.
+fn rule_precondition(rule: &NativeItemRule, evaluation: &Evaluation<'_>) -> Option<RuleMissReason> {
+    if !rule.enabled {
+        return Some(RuleMissReason::RuleDisabled);
+    }
+    if find::TitleFilter::compile(&rule.find).is_err() {
+        return Some(RuleMissReason::InvalidFindPattern);
+    }
+    let no_verb = rule
+        .verb
+        .as_deref()
+        .map(verb_name)
+        .is_none_or(str::is_empty);
+    let no_title = rule
+        .title
+        .as_deref()
+        .map(native_title_key)
+        .is_none_or(|title| title.is_empty());
+    if rule.find.is_empty() && no_verb && no_title {
+        return Some(RuleMissReason::EmptySelector);
+    }
+    if !evaluation.matches_condition(&rule.condition) {
+        return Some(RuleMissReason::ConditionNotMet);
+    }
+    None
+}
+
+/// Allocation-free selector verdict shared by live resolution and explanation.
+enum RuleVerdict {
+    Match(RuleMatchMode),
+    FindMismatch,
+    VerbMismatch,
+    TitleMismatch,
+}
+
+fn rule_verdict(
+    active: &ActiveRule<'_>,
+    item: &NativeMenuItem,
+    base_title: &str,
+    normalized: &std::cell::OnceCell<String>,
+    supplied: bool,
+    parent: Option<&NativeMenuItem>,
+) -> RuleVerdict {
+    let rule = active.rule;
+    let wanted = rule
+        .verb
+        .as_deref()
+        .map(verb_name)
+        .filter(|verb| !verb.is_empty());
+    let find = !rule.find.is_empty();
+    if find
+        && !active
+            .find
+            .matches(normalized.get_or_init(|| native_title_key(base_title)))
+    {
+        return RuleVerdict::FindMismatch;
+    }
+    let verb_mode = if find {
+        RuleMatchMode::FindAndVerb
+    } else {
+        RuleMatchMode::Verb
+    };
+    let title_mode = if find {
+        RuleMatchMode::FindAndTitle
+    } else {
+        RuleMatchMode::Title
+    };
+    if find && wanted.is_none() && rule.title.is_none() {
+        return RuleVerdict::Match(RuleMatchMode::FindGlob);
+    }
+    if let Some(wanted) = wanted {
+        if let Some(actual) = item.explicit_verb() {
+            return if wanted.eq_ignore_ascii_case(actual) {
+                RuleVerdict::Match(verb_mode)
+            } else {
+                RuleVerdict::VerbMismatch
+            };
+        }
+        if supplied {
+            return RuleVerdict::VerbMismatch;
+        }
+        if infer_rule_verb(parent, base_title)
+            .is_some_and(|actual| wanted.eq_ignore_ascii_case(actual))
+        {
+            return RuleVerdict::Match(verb_mode);
+        }
+    }
+    let key = normalized.get_or_init(|| native_title_key(base_title));
+    match active.title_key.as_ref() {
+        Some(title) if !title.is_empty() => {
+            if title == key || (title.contains('&') && *title == native_title_key(&item.raw_title))
+            {
+                RuleVerdict::Match(title_mode)
+            } else {
+                RuleVerdict::TitleMismatch
+            }
+        }
+        _ if wanted.is_some() => RuleVerdict::VerbMismatch,
+        _ => RuleVerdict::TitleMismatch,
+    }
 }
 
 struct NativeRow<'a> {
@@ -839,41 +1257,10 @@ fn native_matches(
     supplied: bool,
     parent: Option<&NativeMenuItem>,
 ) -> bool {
-    let rule = active.rule;
-    let wanted = rule
-        .verb
-        .as_deref()
-        .map(verb_name)
-        .filter(|v| !v.is_empty());
-    if !rule.find.is_empty() {
-        if !active
-            .find
-            .matches(normalized.get_or_init(|| native_title_key(base_title)))
-        {
-            return false;
-        }
-        if wanted.is_none() && rule.title.is_none() {
-            return true;
-        }
-    }
-    if let Some(wanted) = wanted {
-        if let Some(actual) = item.explicit_verb() {
-            return wanted.eq_ignore_ascii_case(actual);
-        }
-        if supplied {
-            return false;
-        }
-        if infer_rule_verb(parent, base_title)
-            .is_some_and(|actual| wanted.eq_ignore_ascii_case(actual))
-        {
-            return true;
-        }
-    }
-    active.title_key.as_ref().is_some_and(|title| {
-        !title.is_empty()
-            && (title == normalized.get_or_init(|| native_title_key(base_title))
-                || (title.contains('&') && *title == native_title_key(&item.raw_title)))
-    })
+    matches!(
+        rule_verdict(active, item, base_title, normalized, supplied, parent),
+        RuleVerdict::Match(_)
+    )
 }
 
 /// Build once per snapshot, including after a deferred branch is loaded.
@@ -970,6 +1357,26 @@ mod tests {
             parent_path: None,
             condition: MatchCondition::default(),
             operation,
+        }
+    }
+
+    fn title_rule(id: &str, title: &str, operation: NativeOperation) -> NativeItemRule {
+        NativeItemRule {
+            id: id.into(),
+            enabled: true,
+            verb: None,
+            title: Some(title.into()),
+            find: Vec::new(),
+            parent_path: None,
+            condition: MatchCondition::default(),
+            operation,
+        }
+    }
+
+    fn branch(id: u32, title: &str, child_id: u32, child: &str) -> NativeMenuItem {
+        NativeMenuItem {
+            children: vec![native(child_id, child, None)],
+            ..native(id, title, None)
         }
     }
 
@@ -2140,5 +2547,426 @@ mod tests {
         assert!(!menu.quick_actions[1].enabled);
         assert!(!menu.quick_actions[3].enabled);
         assert!(!menu.filter_flat("粘贴")[0].enabled);
+    }
+
+    #[test]
+    fn parent_scoped_rule_edits_only_its_branch_and_is_explained_per_row() {
+        let ctx = MenuContext {
+            targets: vec![TargetKind::Directory, TargetKind::Multiple],
+            native_items: vec![
+                branch(10, "Branch A", 101, "压缩文件夹"),
+                branch(20, "Branch B", 201, "压缩文件夹"),
+            ],
+            ..MenuContext::default()
+        };
+        let config = AremConfig {
+            native_rules: vec![NativeItemRule {
+                parent_path: Some(vec!["Branch A".into()]),
+                ..title_rule(
+                    "rename-a",
+                    "压缩文件夹",
+                    NativeOperation::Rename {
+                        new_title: "压缩文件夹 (A)".into(),
+                        new_icon: None,
+                    },
+                )
+            }],
+            ..AremConfig::default()
+        };
+        let menu = MenuEngine::resolve(&config, &ctx, None);
+        let [
+            ResolvedEntry::SubMenu(first),
+            ResolvedEntry::SubMenu(second),
+        ] = menu.entries.as_slice()
+        else {
+            panic!("expected two native branches")
+        };
+        let [ResolvedEntry::Action(first_child)] = first.children.as_slice() else {
+            panic!("expected the first branch child")
+        };
+        let [ResolvedEntry::Action(second_child)] = second.children.as_slice() else {
+            panic!("expected the second branch child")
+        };
+        assert_eq!(first_child.title, "压缩文件夹 (A)");
+        assert_eq!(second_child.title, "压缩文件夹");
+
+        let first_explanation = explain_native_rules(&config, &ctx, &[0, 0]).unwrap();
+        assert_eq!(first_explanation.display_title, "压缩文件夹");
+        assert_eq!(first_explanation.parent_path, ["Branch A"]);
+        assert_eq!(first_explanation.traces.len(), 1);
+        assert_eq!(
+            first_explanation.traces[0].outcome,
+            RuleMatchOutcome::Matched {
+                mode: RuleMatchMode::Title,
+                parent_scoped: true,
+                hit_order: 1,
+            }
+        );
+
+        let second_explanation = explain_native_rules(&config, &ctx, &[1, 0]).unwrap();
+        assert_eq!(second_explanation.display_title, "压缩文件夹");
+        assert_eq!(second_explanation.parent_path, ["Branch B"]);
+        assert_eq!(
+            second_explanation.traces[0].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::ParentPathMismatch {
+                    expected: vec!["Branch A".into()],
+                    actual: vec!["Branch B".into()],
+                },
+            }
+        );
+        assert!(explain_native_rules(&config, &ctx, &[]).is_none());
+        assert!(explain_native_rules(&config, &ctx, &[9]).is_none());
+    }
+
+    #[test]
+    fn explanation_reports_hit_order_and_rules_shadowed_by_an_earlier_hide() {
+        let ctx = MenuContext {
+            native_items: vec![native(1, "Rename", Some("rename"))],
+            ..MenuContext::default()
+        };
+        let config = AremConfig {
+            native_rules: vec![
+                title_rule(
+                    "rename-first",
+                    "Rename",
+                    NativeOperation::Rename {
+                        new_title: "Renamed".into(),
+                        new_icon: None,
+                    },
+                ),
+                NativeItemRule {
+                    id: "hide".into(),
+                    ..native_rule("rename", NativeOperation::Hide)
+                },
+                title_rule("promote", "Rename", NativeOperation::PromoteToTop),
+            ],
+            ..AremConfig::default()
+        };
+        let explanation = explain_native_rules(&config, &ctx, &[0]).unwrap();
+        assert_eq!(
+            explanation.traces[0].outcome,
+            RuleMatchOutcome::Matched {
+                mode: RuleMatchMode::Title,
+                parent_scoped: false,
+                hit_order: 1,
+            }
+        );
+        assert_eq!(
+            explanation.traces[1].outcome,
+            RuleMatchOutcome::Matched {
+                mode: RuleMatchMode::Verb,
+                parent_scoped: false,
+                hit_order: 2,
+            }
+        );
+        assert_eq!(
+            explanation.traces[2].outcome,
+            RuleMatchOutcome::ShadowedByHide {
+                mode: RuleMatchMode::Title,
+                parent_scoped: false,
+                hide_rule_index: 1,
+                hide_rule_id: "hide".into(),
+            }
+        );
+        let matched = matching_native_rules(&config, &ctx, &[0]);
+        assert_eq!(matched.len(), 2);
+        assert_eq!(matched[1].id, "hide");
+        assert!(MenuEngine::resolve(&config, &ctx, None).entries.is_empty());
+    }
+
+    #[test]
+    fn explanation_reports_every_selector_mode() {
+        let ctx = MenuContext {
+            native_items: vec![native(1, "Rename", Some("rename"))],
+            ..MenuContext::default()
+        };
+        let mut find_glob = NativeItemRule {
+            find: vec!["ren*".into()],
+            ..title_rule("find-glob", "unused", NativeOperation::PromoteToTop)
+        };
+        find_glob.title = None;
+        let mut find_and_verb = title_rule("find-verb", "unused", NativeOperation::PromoteToTop);
+        find_and_verb.title = None;
+        find_and_verb.verb = Some("rename".into());
+        find_and_verb.find = vec!["ren*".into()];
+        let mut find_and_title = title_rule("find-title", "Rename", NativeOperation::PromoteToTop);
+        find_and_title.find = vec!["ren*".into()];
+        let config = AremConfig {
+            native_rules: vec![
+                find_glob,
+                find_and_verb,
+                find_and_title,
+                native_rule("rename", NativeOperation::PromoteToTop),
+                title_rule("title", "Rename", NativeOperation::PromoteToTop),
+            ],
+            ..AremConfig::default()
+        };
+        let explanation = explain_native_rules(&config, &ctx, &[0]).unwrap();
+        let modes = explanation
+            .traces
+            .iter()
+            .map(|trace| match &trace.outcome {
+                RuleMatchOutcome::Matched {
+                    mode, hit_order, ..
+                } => Some((mode.clone(), *hit_order)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            modes,
+            [
+                Some((RuleMatchMode::FindGlob, 1)),
+                Some((RuleMatchMode::FindAndVerb, 2)),
+                Some((RuleMatchMode::FindAndTitle, 3)),
+                Some((RuleMatchMode::Verb, 4)),
+                Some((RuleMatchMode::Title, 5)),
+            ]
+        );
+    }
+
+    #[test]
+    fn explanation_reports_disabled_conditions_and_selector_mismatches() {
+        let ctx = MenuContext {
+            native_items: vec![
+                native(1, "压缩文件夹", None),
+                native(2, "Copy", Some("copy")),
+            ],
+            ..MenuContext::default()
+        };
+        let disabled = NativeItemRule {
+            enabled: false,
+            ..title_rule("disabled", "压缩文件夹", NativeOperation::PromoteToTop)
+        };
+        let mut conditional =
+            title_rule("conditional", "压缩文件夹", NativeOperation::PromoteToTop);
+        conditional.condition = MatchCondition {
+            where_expr: Some("false".into()),
+            ..MatchCondition::default()
+        };
+        let invalid_find = NativeItemRule {
+            id: "invalid-find".into(),
+            enabled: true,
+            verb: None,
+            title: None,
+            find: vec!["!vetoed".into()],
+            parent_path: None,
+            condition: MatchCondition::default(),
+            operation: NativeOperation::PromoteToTop,
+        };
+        let empty_selector = NativeItemRule {
+            id: "empty".into(),
+            enabled: true,
+            verb: None,
+            title: None,
+            find: Vec::new(),
+            parent_path: None,
+            condition: MatchCondition::default(),
+            operation: NativeOperation::PromoteToTop,
+        };
+        let mut find_mismatch = title_rule("find", "unused", NativeOperation::PromoteToTop);
+        find_mismatch.title = None;
+        find_mismatch.find = vec!["*zip*".into()];
+        let mut verb_mismatch = native_rule("copy", NativeOperation::PromoteToTop);
+        verb_mismatch.verb = Some("delete".into());
+        let supplied = NativeItemRule {
+            title: Some("压缩文件夹".into()),
+            ..native_rule("copy", NativeOperation::PromoteToTop)
+        };
+        let config = AremConfig {
+            native_rules: vec![
+                disabled,
+                conditional,
+                invalid_find,
+                empty_selector,
+                find_mismatch,
+                verb_mismatch,
+                title_rule("title", "复制", NativeOperation::PromoteToTop),
+                supplied,
+            ],
+            ..AremConfig::default()
+        };
+        let explanation = explain_native_rules(&config, &ctx, &[0]).unwrap();
+        let reasons = explanation
+            .traces
+            .iter()
+            .map(|trace| match &trace.outcome {
+                RuleMatchOutcome::Unmatched { reason } => reason.clone(),
+                other => panic!("expected an unmatched rule, got {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            reasons,
+            [
+                RuleMissReason::RuleDisabled,
+                RuleMissReason::ConditionNotMet,
+                RuleMissReason::InvalidFindPattern,
+                RuleMissReason::EmptySelector,
+                RuleMissReason::FindMismatch,
+                RuleMissReason::VerbMismatch {
+                    expected: "delete".into(),
+                    actual: None,
+                    supplied_elsewhere: false,
+                },
+                RuleMissReason::TitleMismatch {
+                    expected: "复制".into(),
+                    actual: "压缩文件夹".into(),
+                },
+                RuleMissReason::VerbMismatch {
+                    expected: "copy".into(),
+                    actual: None,
+                    supplied_elsewhere: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn explanation_reports_hidden_ancestors_from_filters_and_hide_rules() {
+        let mut filtered = AremConfig {
+            native_rules: vec![title_rule(
+                "rename",
+                "压缩文件夹",
+                NativeOperation::Rename {
+                    new_title: "Renamed".into(),
+                    new_icon: None,
+                },
+            )],
+            ..AremConfig::default()
+        };
+        filtered
+            .behavior
+            .hidden_menus
+            .files
+            .insert(apps::key(apps::Scope::Files, "Branch A"));
+        let ctx = MenuContext {
+            targets: vec![TargetKind::File],
+            native_items: vec![branch(10, "Branch A", 101, "压缩文件夹")],
+            ..MenuContext::default()
+        };
+        let explanation = explain_native_rules(&filtered, &ctx, &[0, 0]).unwrap();
+        assert_eq!(
+            explanation.ancestor_hidden,
+            Some((0, "Branch A".into(), None))
+        );
+        assert_eq!(
+            explanation.traces[0].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::AncestorHidden {
+                    depth: 0,
+                    title: "Branch A".into(),
+                    hidden_by_rule_index: None,
+                },
+            }
+        );
+        assert!(matching_native_rules(&filtered, &ctx, &[0, 0]).is_empty());
+
+        let hidden_by_rule = AremConfig {
+            native_rules: vec![
+                title_rule("hide-branch", "Branch A", NativeOperation::Hide),
+                title_rule(
+                    "rename",
+                    "压缩文件夹",
+                    NativeOperation::Rename {
+                        new_title: "Renamed".into(),
+                        new_icon: None,
+                    },
+                ),
+            ],
+            ..AremConfig::default()
+        };
+        let explanation = explain_native_rules(&hidden_by_rule, &ctx, &[0, 0]).unwrap();
+        assert_eq!(
+            explanation.ancestor_hidden,
+            Some((0, "Branch A".into(), Some(0)))
+        );
+        assert_eq!(
+            explanation.traces[1].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::AncestorHidden {
+                    depth: 0,
+                    title: "Branch A".into(),
+                    hidden_by_rule_index: Some(0),
+                },
+            }
+        );
+        assert!(matching_native_rules(&hidden_by_rule, &ctx, &[0, 0]).is_empty());
+    }
+
+    #[test]
+    fn explanation_reports_globally_disabled_menus_before_any_rule() {
+        let ctx = MenuContext {
+            native_items: vec![native(1, "Rename", Some("rename"))],
+            ..MenuContext::default()
+        };
+        let mut config = AremConfig {
+            native_rules: vec![native_rule("rename", NativeOperation::PromoteToTop)],
+            ..AremConfig::default()
+        };
+        config.enabled = false;
+        let explanation = explain_native_rules(&config, &ctx, &[0]).unwrap();
+        assert_eq!(
+            explanation.traces[0].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::MenuDisabled,
+            }
+        );
+        config.enabled = true;
+        config.behavior.show_native_items = false;
+        let explanation = explain_native_rules(&config, &ctx, &[0]).unwrap();
+        assert_eq!(
+            explanation.traces[0].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::NativeItemsDisabled,
+            }
+        );
+        assert!(matching_native_rules(&config, &ctx, &[0]).is_empty());
+    }
+
+    #[test]
+    fn menu_resolution_honors_disabled_file_predicates() {
+        let ctx = MenuContext {
+            paths: vec![r"\\server\share\file.txt".into()],
+            targets: vec![TargetKind::File],
+            native_items: vec![native(1, "Rename", Some("rename"))],
+            ..MenuContext::default()
+        };
+        let mut config = AremConfig {
+            native_rules: vec![NativeItemRule {
+                condition: MatchCondition {
+                    where_expr: Some("sel.probe_reason == 'network_path'".into()),
+                    ..MatchCondition::default()
+                },
+                ..native_rule(
+                    "rename",
+                    NativeOperation::Rename {
+                        new_title: "Renamed".into(),
+                        new_icon: None,
+                    },
+                )
+            }],
+            ..AremConfig::default()
+        };
+        assert_eq!(matching_native_rules(&config, &ctx, &[0]).len(), 1);
+        let menu = MenuEngine::resolve(&config, &ctx, None);
+        let [ResolvedEntry::Action(row)] = menu.entries.as_slice() else {
+            panic!("expected one native row")
+        };
+        assert_eq!(row.title, "Renamed");
+
+        config.behavior.file_predicates = false;
+        assert!(matching_native_rules(&config, &ctx, &[0]).is_empty());
+        let explanation = explain_native_rules(&config, &ctx, &[0]).unwrap();
+        assert_eq!(
+            explanation.traces[0].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::ConditionNotMet,
+            }
+        );
+        let menu = MenuEngine::resolve(&config, &ctx, None);
+        let [ResolvedEntry::Action(row)] = menu.entries.as_slice() else {
+            panic!("expected one native row")
+        };
+        assert_eq!(row.title, "Rename");
     }
 }

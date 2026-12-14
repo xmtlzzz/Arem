@@ -49,7 +49,7 @@ use super::session::{
     Win32FocusRestorer, finalize_popup_outcome,
 };
 use super::state::{MenuKey, NativeMenuState, StateOutcome};
-use super::theme::{Color, NativeMenuPalette, is_system_high_contrast};
+use super::theme::{Color, NativeMenuPalette, NativePaletteOverrides, is_system_high_contrast};
 
 /// Custom Win32 message posted to the popup `HWND` when an async deferred submenu resolves.
 pub const WM_APP_BRANCH_READY: u32 = WM_APP + 1;
@@ -57,7 +57,12 @@ pub const WM_APP_BRANCH_READY: u32 = WM_APP + 1;
 const EDGE_SCROLL_TIMER_ID: usize = 1;
 const EDGE_SCROLL_INTERVAL_MS: u32 = 30;
 const HOVER_EXPAND_TIMER_ID: usize = 2;
-const HOVER_EXPAND_DELAY_MS: u32 = 150;
+/// Default mouse-hover delay before a deferred submenu expands (`150 ms`).
+pub const HOVER_EXPAND_DELAY_MS: u32 = 150;
+/// Smallest configurable hover expand delay (`0` = expand immediately on hover).
+pub const MIN_HOVER_EXPAND_DELAY_MS: u32 = 0;
+/// Largest configurable hover expand delay in milliseconds.
+pub const MAX_HOVER_EXPAND_DELAY_MS: u32 = 600;
 const WATCH_TIMER_ID: usize = 3;
 const WATCH_INTERVAL_MS: u32 = 16;
 const FOCUS_DISMISS_GRACE: Duration = Duration::from_millis(80);
@@ -214,28 +219,6 @@ impl NativePopupCancelHandle {
     }
 }
 
-/// Optional native-menu layout overrides sourced from Studio appearance settings.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct NativePaletteOverrides {
-    pub item_height: Option<f32>,
-    pub max_width: Option<f32>,
-    pub icon_size: Option<f32>,
-}
-
-impl NativePaletteOverrides {
-    fn apply(self, palette: &mut NativeMenuPalette) {
-        if let Some(value) = self.item_height.filter(|v| v.is_finite() && *v > 0.0) {
-            palette.item_height = value;
-        }
-        if let Some(value) = self.max_width.filter(|v| v.is_finite() && *v > 0.0) {
-            palette.max_width = value.max(palette.min_width);
-        }
-        if let Some(value) = self.icon_size.filter(|v| v.is_finite() && *v > 0.0) {
-            palette.icon_size = value;
-        }
-    }
-}
-
 /// Optional hooks and lifecycle controls for one native popup.
 pub struct NativePopupOptions {
     /// Lazy submenu session shared with the Explorer pipe worker.
@@ -246,6 +229,12 @@ pub struct NativePopupOptions {
     pub cancel_handle: Option<NativePopupCancelHandle>,
     /// Optional Studio appearance overrides.
     pub palette_overrides: NativePaletteOverrides,
+    /// Mouse-hover delay before a deferred submenu expands (`0..=600 ms`).
+    ///
+    /// `None` uses [`HOVER_EXPAND_DELAY_MS`] (`150 ms`). `Some(0)` expands immediately on hover
+    /// without arming a Win32 timer, bypassing `USER_TIMER_MINIMUM`. Keyboard
+    /// [`MenuKey::Right`]`/`MenuKey::Enter` expansion is always immediate and never delayed.
+    pub hover_expand_delay_ms: Option<u32>,
     /// Last-moment display gate, evaluated before `ShowWindow`.
     pub can_show: Option<Box<dyn FnOnce() -> bool + Send>>,
     /// Confirmation hook called immediately after the first frame is presented.
@@ -265,6 +254,7 @@ impl Default for NativePopupOptions {
             restorer: Box::new(Win32FocusRestorer::new()),
             cancel_handle: None,
             palette_overrides: NativePaletteOverrides::default(),
+            hover_expand_delay_ms: None,
             can_show: None,
             on_shown: None,
             offscreen: false,
@@ -286,6 +276,31 @@ impl FocusRestorer for NoopFocusRestorer {
     fn restore_origin_focus(&self, _origin_hwnd: isize) {}
 }
 
+/// Resolves the configured hover expand delay, defaulting to [`HOVER_EXPAND_DELAY_MS`] and
+/// clamping `Some(ms)` into `0..=`[`MAX_HOVER_EXPAND_DELAY_MS`].
+pub fn clamp_hover_expand_delay(delay: Option<u32>) -> u32 {
+    delay.map_or(HOVER_EXPAND_DELAY_MS, |delay| {
+        delay.clamp(MIN_HOVER_EXPAND_DELAY_MS, MAX_HOVER_EXPAND_DELAY_MS)
+    })
+}
+
+/// Observable hover-expand behavior produced by [`NativePopupWindow::simulate_hover_expand_deferral`].
+#[cfg(test)]
+pub(super) struct HoverExpandSimulation {
+    pub configured_delay_ms: u32,
+    pub target_after_hover: Option<(usize, usize)>,
+    pub timer_active_after_hover: bool,
+    pub pending_after_hover: bool,
+    pub cancelled_on_move_away: bool,
+    pub target_after_move_away: Option<(usize, usize)>,
+    pub timer_active_after_move_away: bool,
+    pub pending_after_move_away: bool,
+    pub cancelled_on_leave: bool,
+    pub timer_active_after_leave: bool,
+    pub target_after_leave: Option<(usize, usize)>,
+    pub pending_after_leave: bool,
+}
+
 /// Lightweight custom Win32 popup window owning state, offscreen GDI renderer, and modal loop.
 pub struct NativePopupWindow {
     state: NativeMenuState,
@@ -302,6 +317,7 @@ pub struct NativePopupWindow {
     shown_at: Option<Instant>,
     watch_buttons: [i16; 4],
     hover_target: Option<(usize, usize)>,
+    hover_expand_delay_ms: u32,
     high_surrogate: Option<u16>,
     session: Option<NativeBranchSession>,
     last_dispatched_gen: u64,
@@ -488,6 +504,7 @@ impl NativePopupWindow {
             restorer,
             cancel_handle,
             palette_overrides,
+            hover_expand_delay_ms,
             can_show,
             on_shown,
             offscreen,
@@ -509,6 +526,7 @@ impl NativePopupWindow {
         );
         let mut palette = NativeMenuPalette::resolve(theme, None);
         palette_overrides.apply(&mut palette);
+        let hover_expand_delay_ms = clamp_hover_expand_delay(hover_expand_delay_ms);
         let state = NativeMenuState::new(view, palette, Some(work_logical));
         Self {
             state,
@@ -523,6 +541,7 @@ impl NativePopupWindow {
             shown_at: None,
             watch_buttons: [0; 4],
             hover_target: None,
+            hover_expand_delay_ms,
             high_surrogate: None,
             session,
             last_dispatched_gen: 0,
@@ -836,6 +855,37 @@ impl NativePopupWindow {
         self.hover_target = None;
     }
 
+    /// Applies a new hovered deferred row: cancels any pending timer first, then either expands
+    /// immediately (`hover_expand_delay_ms == 0`, avoiding `USER_TIMER_MINIMUM`) or arms exactly
+    /// one `HOVER_EXPAND_TIMER_ID` timer for the configured delay.
+    ///
+    /// Returns the delay handed to `SetTimer` when a timer is armed (`None` for immediate
+    /// expansion or no armed timer) so tests can verify the configured clamp end to end.
+    fn update_hover_target(&mut self, hwnd: HWND, target: Option<(usize, usize)>) -> Option<u32> {
+        if target == self.hover_target {
+            return None;
+        }
+        if self.hover_timer_active {
+            let _ = unsafe { KillTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID) };
+            self.hover_timer_active = false;
+        }
+        self.hover_target = target;
+        let (item_index, _) = target?;
+        self.session.as_ref()?;
+        if self.hover_expand_delay_ms == 0 {
+            // Immediate hover expansion: Win32 timers have a 10ms `USER_TIMER_MINIMUM`, so a
+            // zero delay is served synchronously instead of arming a timer that can never be
+            // more precise than the OS floor.
+            let outcome = self.state.request_hover_expand(item_index);
+            self.apply_outcome(hwnd, outcome);
+            return None;
+        }
+        let delay = self.hover_expand_delay_ms;
+        let _ = unsafe { SetTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID, delay, None) };
+        self.hover_timer_active = true;
+        Some(delay)
+    }
+
     fn stop_timers(&mut self, hwnd: HWND) {
         self.stop_hover_and_edge_timers(hwnd);
         if self.watch_timer_active {
@@ -916,6 +966,142 @@ impl NativePopupWindow {
             popup.hover_timer_active,
             popup.watch_timer_active,
         )
+    }
+
+    /// Deterministic hover-expand deferral simulation for tests.
+    ///
+    /// Drives the real `WM_MOUSEMOVE` / `WM_MOUSELEAVE` paths over a caller-supplied deferred
+    /// view, so timer arming, hover-target tracking, move-away cancellation, and leave
+    /// cancellation are verified without an interactive window or a message pump.
+    #[cfg(test)]
+    pub(super) fn simulate_hover_expand_deferral(
+        view: MenuView,
+        delay: Option<u32>,
+    ) -> HoverExpandSimulation {
+        let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        let mut popup = Self::new(
+            view,
+            &theme,
+            (0, 0),
+            NativePopupOptions {
+                session: Some(NativeBranchSession::new(|_, _| Vec::new())),
+                restorer: Box::new(NoopFocusRestorer),
+                hover_expand_delay_ms: delay,
+                offscreen: true,
+                ..NativePopupOptions::default()
+            },
+            NativeMenuRenderer::new(),
+            0,
+        );
+        let (content_y, advance, dpi) = {
+            let layout = popup.state.layout();
+            (
+                layout.content_rect.y,
+                layout.row + layout.row_gap,
+                popup.dpi,
+            )
+        };
+        let row_y = |index: usize| content_y + advance * (index as f32 + 0.5);
+        let hwnd = HWND::default();
+        let hover = |popup: &mut Self, row: usize| {
+            let _ = popup.handle_message(
+                hwnd,
+                WM_MOUSEMOVE,
+                WPARAM(0),
+                pack_logical_pos(40.0, row_y(row), dpi),
+            );
+        };
+
+        hover(&mut popup, 0);
+        let configured_delay_ms = popup.hover_expand_delay_ms;
+        let target_after_hover = popup.hover_target;
+        let timer_active_after_hover = popup.hover_timer_active;
+        let pending_after_hover = popup.state.pending_expand().is_some();
+
+        // Hovering away must cancel both the armed timer and any in-flight hover expansion.
+        let pending_before_move = popup.state.pending_expand().is_some();
+        let generation_before_move = popup.state.expand_generation();
+        hover(&mut popup, 1);
+        let pending_after_move = popup.state.pending_expand().is_some();
+        let expand_replaced =
+            pending_after_move && popup.state.expand_generation() == generation_before_move;
+        let cancelled_on_move_away = pending_before_move && !expand_replaced;
+        let target_after_move_away = popup.hover_target;
+        let timer_active_after_move_away = popup.hover_timer_active;
+        let pending_after_move_away = popup.state.pending_expand().is_some();
+
+        // Re-arm (or immediately expand) on the first row, then leave the popup entirely.
+        hover(&mut popup, 0);
+        let generation_before_leave = popup.state.expand_generation();
+        let pending_before_leave = popup.state.pending_expand().is_some();
+        let _ = popup.handle_message(hwnd, WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        let cancelled_on_leave = pending_before_leave
+            && popup.state.pending_expand().is_none()
+            && popup.state.expand_generation() != generation_before_leave;
+
+        HoverExpandSimulation {
+            configured_delay_ms,
+            target_after_hover,
+            timer_active_after_hover,
+            pending_after_hover,
+            cancelled_on_move_away,
+            target_after_move_away,
+            timer_active_after_move_away,
+            pending_after_move_away,
+            cancelled_on_leave,
+            timer_active_after_leave: popup.hover_timer_active,
+            target_after_leave: popup.hover_target,
+            pending_after_leave: popup.state.pending_expand().is_some(),
+        }
+    }
+
+    /// Keyboard expansion is immediate even when a long hover delay is configured.
+    #[cfg(test)]
+    pub(super) fn simulate_keyboard_expand_with_hover_delay(
+        view: MenuView,
+        delay: Option<u32>,
+    ) -> (u32, bool, bool) {
+        let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        let mut popup = Self::new(
+            view,
+            &theme,
+            (0, 0),
+            NativePopupOptions {
+                session: Some(NativeBranchSession::new(|_, _| Vec::new())),
+                restorer: Box::new(NoopFocusRestorer),
+                hover_expand_delay_ms: delay,
+                offscreen: true,
+                ..NativePopupOptions::default()
+            },
+            NativeMenuRenderer::new(),
+            0,
+        );
+        let _ = popup.state.on_key(MenuKey::Down);
+        let outcome = popup.state.on_key(MenuKey::Right);
+        (
+            popup.hover_expand_delay_ms,
+            matches!(outcome, StateOutcome::RequestExpand(_)),
+            popup.hover_timer_active,
+        )
+    }
+
+    /// Configured (clamped) hover expand delay actually stored on the popup.
+    #[cfg(test)]
+    pub(super) fn configured_hover_expand_delay(delay: Option<u32>) -> u32 {
+        Self::new(
+            MenuView::default(),
+            &ThemeConfig::from_preset(ThemePreset::DarkFluent),
+            (0, 0),
+            NativePopupOptions {
+                restorer: Box::new(NoopFocusRestorer),
+                hover_expand_delay_ms: delay,
+                offscreen: true,
+                ..NativePopupOptions::default()
+            },
+            NativeMenuRenderer::new(),
+            0,
+        )
+        .hover_expand_delay_ms
     }
 
     fn finish(&mut self, hwnd: HWND, outcome: StateOutcome) {
@@ -1062,24 +1248,7 @@ impl NativePopupWindow {
                         session.cancel_active_expand();
                     }
                 }
-                if hover.hovered_deferred != self.hover_target {
-                    if self.hover_timer_active {
-                        let _ = unsafe { KillTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID) };
-                        self.hover_timer_active = false;
-                    }
-                    self.hover_target = hover.hovered_deferred;
-                    if self.hover_target.is_some() && self.session.is_some() {
-                        let _ = unsafe {
-                            SetTimer(
-                                Some(hwnd),
-                                HOVER_EXPAND_TIMER_ID,
-                                HOVER_EXPAND_DELAY_MS,
-                                None,
-                            )
-                        };
-                        self.hover_timer_active = true;
-                    }
-                }
+                let _ = self.update_hover_target(hwnd, hover.hovered_deferred);
                 if hover.repainted {
                     let _ = self.render_frame();
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
@@ -1592,6 +1761,14 @@ fn unpack_logical_pos(lp: LPARAM, dpi: u32) -> (f32, f32) {
     let y_px = ((raw >> 16) & 0xFFFF) as u16 as i16 as f32;
     let scale = dpi_scale(dpi);
     (x_px / scale, y_px / scale)
+}
+
+#[cfg(test)]
+fn pack_logical_pos(x: f32, y: f32, dpi: u32) -> LPARAM {
+    let scale = dpi_scale(dpi);
+    let x = (x * scale).round().max(0.0) as u32 & 0xFFFF;
+    let y = (y * scale).round().max(0.0) as u32 & 0xFFFF;
+    LPARAM(((y << 16) | x) as isize)
 }
 
 fn translate_vk(vk: VIRTUAL_KEY) -> Option<MenuKey> {

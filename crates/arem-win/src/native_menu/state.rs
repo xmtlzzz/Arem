@@ -9,7 +9,7 @@
 use arem_core::{MenuActionBinding, MenuActionRow, MenuView, MenuViewItem, ResolvedEntry};
 
 use super::layout::{
-    COLUMN_GAP, LayoutSpec, NativeMenuLayout, Navigation, edge_step, item_enabled, item_height,
+    COLUMN_GAP, LayoutSpec, NativeMenuLayout, Navigation, edge_step, item_enabled,
 };
 use super::theme::NativeMenuPalette;
 
@@ -172,6 +172,7 @@ impl NativeMenuState {
                 size: (palette.min_width, 108.0),
                 column_width: palette.min_width,
                 row: palette.item_height,
+                row_gap: palette.row_gap,
                 columns: Vec::new(),
                 quick_bar_rect: super::layout::RectF::ZERO,
                 search_bar_rect: super::layout::RectF::ZERO,
@@ -655,7 +656,7 @@ impl NativeMenuState {
                 let target_y = logical_y - self.layout.content_rect.y + self.scroll_offset;
                 let mut y = 0.0;
                 for (index, item) in items.iter().enumerate() {
-                    let h = item_height(item, self.layout.row);
+                    let h = self.layout.row_advance(item);
                     if target_y >= y && target_y < y + h {
                         return HitTarget::Item(index);
                     }
@@ -668,7 +669,7 @@ impl NativeMenuState {
                         let target_y = logical_y - col_rect.y;
                         let mut y = 0.0;
                         for index in range.clone() {
-                            let h = item_height(&items[index], self.layout.row);
+                            let h = self.layout.row_advance(&items[index]);
                             if target_y >= y && target_y < y + h {
                                 return HitTarget::Item(index);
                             }
@@ -791,7 +792,7 @@ impl NativeMenuState {
         if !self.layout.is_scrollable() || !delta_notches.is_finite() || delta_notches == 0.0 {
             return false;
         }
-        let step = -delta_notches * self.layout.row * 2.0;
+        let step = -delta_notches * (self.layout.row + self.layout.row_gap) * 2.0;
         let next = (self.scroll_offset + step).clamp(0.0, self.layout.scroll_limit);
         if (next - self.scroll_offset).abs() > f32::EPSILON {
             self.scroll_offset = next;
@@ -1139,7 +1140,7 @@ impl NativeMenuState {
             return;
         };
         let top = self.layout.item_y(items, index);
-        let bottom = top + item_height(item, self.layout.row);
+        let bottom = top + self.layout.row_advance(item);
         let viewport = self.layout.content_rect.height;
         if top < self.scroll_offset {
             self.scroll_offset = top.clamp(0.0, self.layout.scroll_limit);

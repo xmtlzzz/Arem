@@ -1,10 +1,11 @@
 //! Explicit, file-backed menu fragments. Only references belong to config.toml.
-use super::Settings;
+use super::{Settings, validate_rules};
+use crate::message::RuntimeMessage;
 use arem_core::{MenuItemRule, NativeItemRule, RuleKind, default_config_path};
 use serde::{Deserialize, Serialize};
 use std::{
     borrow::Cow,
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     io::{Read, Write},
     path::Path,
@@ -24,6 +25,78 @@ pub struct MenuModule {
     pub enabled: bool,
     #[serde(skip)]
     data: Option<Arc<Fragment>>,
+}
+
+/// The kind of imported entry a [`ImportConflict`] refers to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ImportItemKind {
+    CustomItem,
+    NativeRule,
+    Module,
+}
+
+/// A non-destructive warning about an incoming entry that would shadow a local
+/// entry (or a sibling in the same incoming fragment).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportConflict {
+    pub kind: ImportItemKind,
+    pub id: String,
+    pub local_label: String,
+    pub incoming_label: String,
+}
+
+/// A parsed, validated and conflict-annotated import fragment. Nothing in the
+/// current [`Settings`] is modified while this value exists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportPreview {
+    pub items: Vec<MenuItemRule>,
+    pub native_rules: Vec<NativeItemRule>,
+    pub modules: Vec<MenuModule>,
+    pub conflicts: Vec<ImportConflict>,
+}
+
+/// The outcome of selectively merging a preview. `next` is always a fresh
+/// value; the receiver is never mutated.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportApplyResult {
+    pub next: Settings,
+    pub added_items: usize,
+    pub added_native_rules: usize,
+    pub added_modules: usize,
+    pub skipped_conflicts: Vec<ImportConflict>,
+}
+
+impl ImportPreview {
+    pub fn has_conflict(&self, kind: ImportItemKind, id: &str) -> bool {
+        self.conflicts
+            .iter()
+            .any(|conflict| conflict.kind == kind && conflict.id == id)
+    }
+
+    /// Top-level item IDs whose whole subtree is free of conflicts.
+    pub fn selectable_item_ids(&self) -> HashSet<String> {
+        self.items
+            .iter()
+            .filter(|item| !item_has_conflict(self, item))
+            .map(|item| item.id.clone())
+            .collect()
+    }
+
+    pub fn selectable_native_ids(&self) -> HashSet<String> {
+        self.native_rules
+            .iter()
+            .filter(|rule| !self.has_conflict(ImportItemKind::NativeRule, &rule.id))
+            .map(|rule| rule.id.clone())
+            .collect()
+    }
+
+    pub fn selectable_modules(&self) -> HashSet<String> {
+        self.modules
+            .iter()
+            .filter(|module| !self.has_conflict(ImportItemKind::Module, &module.file))
+            .map(|module| module.file.clone())
+            .collect()
+    }
 }
 
 fn enabled() -> bool {
@@ -140,6 +213,233 @@ pub(super) fn items_in<'a>(
         items_in(&item.children, visit)?;
     }
     Ok(())
+}
+
+/// A fragment and a full Arem document are both accepted. Unknown top-level
+/// sections are ignored so a complete `config.toml` can be previewed as-is.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ImportDocument {
+    items: Vec<MenuItemRule>,
+    native_rules: Vec<NativeItemRule>,
+    imports: Vec<MenuModule>,
+}
+
+fn item_label(item: &MenuItemRule) -> String {
+    let title = item.title.trim();
+    if title.is_empty() {
+        item.id.clone()
+    } else {
+        title.to_owned()
+    }
+}
+
+fn native_label(rule: &NativeItemRule) -> String {
+    if let Some(title) = rule
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title.to_owned();
+    }
+    if let Some(verb) = rule
+        .verb
+        .as_deref()
+        .map(str::trim)
+        .filter(|verb| !verb.is_empty())
+    {
+        return verb.to_owned();
+    }
+    if !rule.find.is_empty() {
+        return rule.find.join(", ");
+    }
+    rule.id.clone()
+}
+
+fn walk_items<'a>(items: &'a [MenuItemRule], visit: &mut impl FnMut(&'a MenuItemRule)) {
+    for item in items {
+        visit(item);
+        walk_items(&item.children, visit);
+    }
+}
+
+fn collect_item_ids(
+    items: &[MenuItemRule],
+    ids: &mut HashSet<String>,
+    labels: &mut HashMap<String, String>,
+) {
+    walk_items(items, &mut |item| {
+        ids.insert(item.id.clone());
+        labels
+            .entry(item.id.clone())
+            .or_insert_with(|| item_label(item));
+    });
+}
+
+fn record_occurrence(occurrences: &mut Vec<(String, Vec<String>)>, id: &str, label: String) {
+    if let Some((_, labels)) = occurrences.iter_mut().find(|(seen, _)| seen == id) {
+        labels.push(label);
+    } else {
+        occurrences.push((id.to_owned(), vec![label]));
+    }
+}
+
+fn record_item_occurrences(items: &[MenuItemRule], occurrences: &mut Vec<(String, Vec<String>)>) {
+    walk_items(items, &mut |item| {
+        record_occurrence(occurrences, &item.id, item_label(item));
+    });
+}
+
+fn item_has_conflict(preview: &ImportPreview, item: &MenuItemRule) -> bool {
+    let mut conflicted = false;
+    walk_items(std::slice::from_ref(item), &mut |child| {
+        if preview.has_conflict(ImportItemKind::CustomItem, &child.id) {
+            conflicted = true;
+        }
+    });
+    conflicted
+}
+
+fn validate_where(id: &str, condition: &arem_core::MatchCondition) -> Result<(), String> {
+    if let Some(expr) = condition
+        .where_expr
+        .as_deref()
+        .filter(|expr| !expr.trim().is_empty())
+    {
+        arem_core::eval_where(expr, &arem_core::MenuContext::default())
+            .map_err(|err| format!("{id}: {err}"))?;
+    }
+    Ok(())
+}
+
+fn validate_import_items(items: &[MenuItemRule]) -> Result<(), String> {
+    items_in(items, &mut |item| {
+        if item.id.trim().is_empty()
+            || item.id.starts_with("arem.")
+            || item.id.starts_with("native:")
+        {
+            return Err(format!("Invalid item id {:?}", item.id));
+        }
+        if item.kind == RuleKind::Item && item.action.is_none() {
+            return Err(format!("Missing action for {}", item.id));
+        }
+        if let Some(action) = &item.action {
+            crate::folders::validate(action).map_err(|err| format!("{}: {err}", item.id))?;
+            action
+                .validate_creation()
+                .map_err(|err| format!("{}: {err}", item.id))?;
+        }
+        validate_where(&item.id, &item.condition)
+    })
+}
+
+fn validate_import_native_rules(rules: &[NativeItemRule]) -> Result<(), String> {
+    for rule in rules {
+        if rule.id.trim().is_empty() {
+            return Err(format!("Invalid native rule id {:?}", rule.id));
+        }
+        arem_core::validate_native_find(&rule.find)
+            .map_err(|err| format!("{} / find: {err}", rule.id))?;
+        validate_where(&rule.id, &rule.condition)?;
+    }
+    Ok(())
+}
+
+fn module_fragment(module: &MenuModule, root: &Path) -> Result<Option<Arc<Fragment>>, String> {
+    if let Some(fragment) = &module.data {
+        return Ok(Some(Arc::clone(fragment)));
+    }
+    if module.enabled {
+        return module
+            .read(root)
+            .map(|fragment| Some(Arc::new(fragment)))
+            .map_err(|err| format!("imports/{}\n{err}", module.file));
+    }
+    Ok(None)
+}
+
+fn module_contents_are_unique(module: &MenuModule) -> Result<(), String> {
+    let Some(fragment) = &module.data else {
+        return Ok(());
+    };
+    let mut item_ids = HashSet::new();
+    items_in(&fragment.items, &mut |item| {
+        if !item_ids.insert(item.id.as_str()) {
+            return Err(format!("duplicate item id {:?}", item.id));
+        }
+        Ok(())
+    })
+    .map_err(|err| format!("{}: {err}", module.file))?;
+    let mut rule_ids = HashSet::new();
+    for rule in &fragment.native_rules {
+        if !rule_ids.insert(rule.id.as_str()) {
+            return Err(format!("{}: duplicate rule id {:?}", module.file, rule.id));
+        }
+    }
+    Ok(())
+}
+
+fn first_item_collision(
+    items: &[MenuItemRule],
+    local: &HashMap<String, String>,
+) -> Option<(String, String)> {
+    let mut found = None;
+    walk_items(items, &mut |item| {
+        if found.is_none() {
+            found = local
+                .get(&item.id)
+                .map(|label| (item.id.clone(), label.clone()));
+        }
+    });
+    found
+}
+
+fn push_conflict(
+    conflicts: &mut Vec<ImportConflict>,
+    keys: &mut HashSet<(ImportItemKind, String)>,
+    conflict: ImportConflict,
+) {
+    if keys.insert((conflict.kind, conflict.id.clone())) {
+        conflicts.push(conflict);
+    }
+}
+
+fn preview_conflict(
+    preview: &ImportPreview,
+    kind: ImportItemKind,
+    id: &str,
+) -> Option<ImportConflict> {
+    preview
+        .conflicts
+        .iter()
+        .find(|conflict| conflict.kind == kind && conflict.id == id)
+        .cloned()
+}
+
+fn module_content_conflict(
+    file: &str,
+    fragment: Option<&Fragment>,
+    item_labels: &HashMap<String, String>,
+    native_labels: &HashMap<String, String>,
+) -> Option<ImportConflict> {
+    let fragment = fragment?;
+    let local_label = if let Some((id, label)) = first_item_collision(&fragment.items, item_labels)
+    {
+        format!("{label} ({id})")
+    } else {
+        let (rule, label) = fragment
+            .native_rules
+            .iter()
+            .find_map(|rule| native_labels.get(&rule.id).map(|label| (rule, label)))?;
+        format!("{label} ({})", rule.id)
+    };
+    Some(ImportConflict {
+        kind: ImportItemKind::Module,
+        id: file.to_owned(),
+        local_label,
+        incoming_label: file.to_owned(),
+    })
 }
 
 impl Settings {
@@ -285,6 +585,426 @@ impl Settings {
                     .is_some_and(|f| f.native_rules.iter().any(|r| r.id == id))
             })
             .map(|m| m.file.as_str())
+    }
+
+    /// Parse a menu fragment or a complete Arem document without changing this
+    /// configuration. Nothing is written to disk.
+    pub fn preview_import_toml(&self, toml_text: &str) -> Result<ImportPreview, RuntimeMessage> {
+        self.preview_import_toml_in(toml_text, default_config_path().parent().unwrap())
+    }
+
+    /// Like [`Self::preview_import_toml`], resolving `[[imports]]` files
+    /// relative to `root` instead of the live configuration directory.
+    pub fn preview_import_toml_in(
+        &self,
+        toml_text: &str,
+        root: &Path,
+    ) -> Result<ImportPreview, RuntimeMessage> {
+        let document: ImportDocument = toml::from_str(toml_text.trim_start_matches('\u{feff}'))
+            .map_err(|err| err.to_string())?;
+        if document.items.is_empty()
+            && document.native_rules.is_empty()
+            && document.imports.is_empty()
+        {
+            return Err("Expected [[items]], [[native_rules]] or [[imports]]".into());
+        }
+        let check = arem_core::AremConfig {
+            items: document.items.clone(),
+            native_rules: document.native_rules.clone(),
+            ..Default::default()
+        };
+        validate_rules(&check).map_err(|err| err.to_string())?;
+        validate_import_items(&document.items).map_err(|err| err.to_string())?;
+        validate_import_native_rules(&document.native_rules).map_err(|err| err.to_string())?;
+
+        let mut conflicts = Vec::new();
+        let mut keys = HashSet::new();
+        let local_modules: HashMap<String, String> = self
+            .imports
+            .iter()
+            .map(|module| (module.file.to_lowercase(), module.file.clone()))
+            .collect();
+        let mut incoming_modules: HashMap<String, String> = HashMap::new();
+        let mut modules = Vec::with_capacity(document.imports.len());
+        for module in document.imports {
+            if !valid_filename(&module.file) {
+                return Err(format!("Invalid module filename: {}", module.file).into());
+            }
+            let key = module.file.to_lowercase();
+            let conflict = local_modules.get(&key).map_or_else(
+                || {
+                    incoming_modules.get(&key).map(|first| ImportConflict {
+                        kind: ImportItemKind::Module,
+                        id: module.file.clone(),
+                        local_label: first.clone(),
+                        incoming_label: module.file.clone(),
+                    })
+                },
+                |local| {
+                    Some(ImportConflict {
+                        kind: ImportItemKind::Module,
+                        id: module.file.clone(),
+                        local_label: local.clone(),
+                        incoming_label: module.file.clone(),
+                    })
+                },
+            );
+            // A known filename conflict never needs the file to exist: it can
+            // never be selected or merged anyway.
+            let data = if conflict.is_some() {
+                None
+            } else {
+                module_fragment(&module, root).map_err(|err| err.to_string())?
+            };
+            let loaded = MenuModule {
+                file: module.file,
+                enabled: module.enabled,
+                data,
+            };
+            if let Some(fragment) = &loaded.data {
+                validate_import_items(&fragment.items)
+                    .map_err(|err| format!("imports/{}: {err}", loaded.file))?;
+                validate_import_native_rules(&fragment.native_rules)
+                    .map_err(|err| format!("imports/{}: {err}", loaded.file))?;
+            }
+            module_contents_are_unique(&loaded).map_err(|err| err.to_string())?;
+            if let Some(conflict) = conflict {
+                push_conflict(&mut conflicts, &mut keys, conflict);
+            } else {
+                incoming_modules.insert(key, loaded.file.clone());
+            }
+            modules.push(loaded);
+        }
+
+        // Local IDs cover the main config plus every reviewed module snapshot.
+        let mut local_item_labels = HashMap::new();
+        collect_item_ids(
+            &self.core.items,
+            &mut HashSet::new(),
+            &mut local_item_labels,
+        );
+        let mut local_native_labels: HashMap<String, String> = self
+            .core
+            .native_rules
+            .iter()
+            .map(|rule| (rule.id.clone(), native_label(rule)))
+            .collect();
+        for module in &self.imports {
+            let fragment = module_fragment(module, root).map_err(|err| err.to_string())?;
+            if let Some(fragment) = fragment {
+                collect_item_ids(&fragment.items, &mut HashSet::new(), &mut local_item_labels);
+                for rule in &fragment.native_rules {
+                    local_native_labels
+                        .entry(rule.id.clone())
+                        .or_insert_with(|| native_label(rule));
+                }
+            }
+        }
+
+        // Every incoming entry, including nested children and module contents,
+        // participates in duplicate detection.
+        let mut item_occurrences = Vec::new();
+        record_item_occurrences(&document.items, &mut item_occurrences);
+        let mut native_occurrences = Vec::new();
+        for rule in &document.native_rules {
+            record_occurrence(&mut native_occurrences, &rule.id, native_label(rule));
+        }
+        for module in &modules {
+            if let Some(fragment) = &module.data {
+                record_item_occurrences(&fragment.items, &mut item_occurrences);
+                for rule in &fragment.native_rules {
+                    record_occurrence(&mut native_occurrences, &rule.id, native_label(rule));
+                }
+            }
+        }
+
+        for (id, labels) in &item_occurrences {
+            let incoming = labels.first().cloned().unwrap_or_default();
+            if let Some(local) = local_item_labels.get(id) {
+                push_conflict(
+                    &mut conflicts,
+                    &mut keys,
+                    ImportConflict {
+                        kind: ImportItemKind::CustomItem,
+                        id: id.clone(),
+                        local_label: local.clone(),
+                        incoming_label: incoming,
+                    },
+                );
+            } else if labels.len() > 1 {
+                push_conflict(
+                    &mut conflicts,
+                    &mut keys,
+                    ImportConflict {
+                        kind: ImportItemKind::CustomItem,
+                        id: id.clone(),
+                        local_label: incoming,
+                        incoming_label: labels[1].clone(),
+                    },
+                );
+            }
+        }
+        for (id, labels) in &native_occurrences {
+            let incoming = labels.first().cloned().unwrap_or_default();
+            if let Some(local) = local_native_labels.get(id) {
+                push_conflict(
+                    &mut conflicts,
+                    &mut keys,
+                    ImportConflict {
+                        kind: ImportItemKind::NativeRule,
+                        id: id.clone(),
+                        local_label: local.clone(),
+                        incoming_label: incoming,
+                    },
+                );
+            } else if labels.len() > 1 {
+                push_conflict(
+                    &mut conflicts,
+                    &mut keys,
+                    ImportConflict {
+                        kind: ImportItemKind::NativeRule,
+                        id: id.clone(),
+                        local_label: incoming,
+                        incoming_label: labels[1].clone(),
+                    },
+                );
+            }
+        }
+
+        // A module is atomic: a local collision inside its contents must block
+        // the whole file rather than producing a half-merged configuration.
+        for module in &modules {
+            let Some(fragment) = &module.data else {
+                continue;
+            };
+            let native_hit = fragment.native_rules.iter().find_map(|rule| {
+                local_native_labels
+                    .get(&rule.id)
+                    .map(|label| (rule.id.clone(), label.clone()))
+            });
+            if let Some((_id, local_label)) =
+                first_item_collision(&fragment.items, &local_item_labels).or(native_hit)
+            {
+                push_conflict(
+                    &mut conflicts,
+                    &mut keys,
+                    ImportConflict {
+                        kind: ImportItemKind::Module,
+                        id: module.file.clone(),
+                        local_label,
+                        incoming_label: module.file.clone(),
+                    },
+                );
+            }
+        }
+
+        Ok(ImportPreview {
+            items: document.items,
+            native_rules: document.native_rules,
+            modules,
+            conflicts,
+        })
+    }
+
+    /// Merge only selected, conflict-free entries into a fresh clone.
+    pub fn apply_import_selection(
+        &self,
+        preview: &ImportPreview,
+        selected_items: &HashSet<String>,
+        selected_native: &HashSet<String>,
+        selected_modules: &HashSet<String>,
+    ) -> ImportApplyResult {
+        self.apply_import_selection_in(
+            preview,
+            selected_items,
+            selected_native,
+            selected_modules,
+            default_config_path().parent().unwrap(),
+        )
+    }
+
+    /// Like [`Self::apply_import_selection`], loading any not-yet-reviewed
+    /// selected module relative to `root`.
+    pub fn apply_import_selection_in(
+        &self,
+        preview: &ImportPreview,
+        selected_items: &HashSet<String>,
+        selected_native: &HashSet<String>,
+        selected_modules: &HashSet<String>,
+        root: &Path,
+    ) -> ImportApplyResult {
+        let mut next = self.clone();
+        let mut item_ids = HashSet::new();
+        let mut item_labels = HashMap::new();
+        collect_item_ids(&next.core.items, &mut item_ids, &mut item_labels);
+        let mut native_ids = HashSet::new();
+        let mut native_labels = HashMap::new();
+        for rule in &next.core.native_rules {
+            native_ids.insert(rule.id.clone());
+            native_labels
+                .entry(rule.id.clone())
+                .or_insert_with(|| native_label(rule));
+        }
+        let mut module_files: HashSet<String> = next
+            .imports
+            .iter()
+            .map(|module| module.file.to_lowercase())
+            .collect();
+        for module in &next.imports {
+            if let Some(fragment) = &module.data {
+                collect_item_ids(&fragment.items, &mut item_ids, &mut item_labels);
+                for rule in &fragment.native_rules {
+                    native_ids.insert(rule.id.clone());
+                    native_labels
+                        .entry(rule.id.clone())
+                        .or_insert_with(|| native_label(rule));
+                }
+            }
+        }
+
+        let mut skipped_conflicts = Vec::new();
+        let mut skipped_keys = HashSet::new();
+        let mut added_items = 0;
+        for item in &preview.items {
+            if !selected_items.contains(&item.id) {
+                continue;
+            }
+            let mut children = Vec::new();
+            walk_items(std::slice::from_ref(item), &mut |child| {
+                children.push((child.id.clone(), item_label(child)));
+            });
+            let mut conflicts = Vec::new();
+            for (id, label) in &children {
+                if let Some(conflict) = preview_conflict(preview, ImportItemKind::CustomItem, id) {
+                    conflicts.push(conflict);
+                } else if item_ids.contains(id) {
+                    conflicts.push(ImportConflict {
+                        kind: ImportItemKind::CustomItem,
+                        id: id.clone(),
+                        local_label: item_labels.get(id).cloned().unwrap_or_default(),
+                        incoming_label: label.clone(),
+                    });
+                }
+            }
+            let mut first_labels: HashMap<String, String> = HashMap::new();
+            for (id, label) in &children {
+                if let Some(first) = first_labels.get(id) {
+                    conflicts.push(ImportConflict {
+                        kind: ImportItemKind::CustomItem,
+                        id: id.clone(),
+                        local_label: first.clone(),
+                        incoming_label: label.clone(),
+                    });
+                } else {
+                    first_labels.insert(id.clone(), label.clone());
+                }
+            }
+            if conflicts.is_empty() {
+                next.core.items.push(item.clone());
+                for (id, label) in children {
+                    item_ids.insert(id.clone());
+                    item_labels.entry(id).or_insert(label);
+                }
+                added_items += 1;
+            } else {
+                for conflict in conflicts {
+                    push_conflict(&mut skipped_conflicts, &mut skipped_keys, conflict);
+                }
+            }
+        }
+
+        let mut added_native_rules = 0;
+        for rule in &preview.native_rules {
+            if !selected_native.contains(&rule.id) {
+                continue;
+            }
+            let mut conflict = preview_conflict(preview, ImportItemKind::NativeRule, &rule.id);
+            if conflict.is_none() && native_ids.contains(&rule.id) {
+                conflict = Some(ImportConflict {
+                    kind: ImportItemKind::NativeRule,
+                    id: rule.id.clone(),
+                    local_label: native_labels.get(&rule.id).cloned().unwrap_or_default(),
+                    incoming_label: native_label(rule),
+                });
+            }
+            if let Some(conflict) = conflict {
+                push_conflict(&mut skipped_conflicts, &mut skipped_keys, conflict);
+                continue;
+            }
+            next.core.native_rules.push(rule.clone());
+            native_ids.insert(rule.id.clone());
+            native_labels.insert(rule.id.clone(), native_label(rule));
+            added_native_rules += 1;
+        }
+
+        let mut added_modules = 0;
+        for module in &preview.modules {
+            if !selected_modules.contains(&module.file) {
+                continue;
+            }
+            let mut conflict = preview_conflict(preview, ImportItemKind::Module, &module.file);
+            if conflict.is_none() && module_files.contains(&module.file.to_lowercase()) {
+                conflict = Some(ImportConflict {
+                    kind: ImportItemKind::Module,
+                    id: module.file.clone(),
+                    local_label: module.file.clone(),
+                    incoming_label: module.file.clone(),
+                });
+            }
+            if let Some(conflict) = conflict {
+                push_conflict(&mut skipped_conflicts, &mut skipped_keys, conflict);
+                continue;
+            }
+            let mut data = module.data.clone();
+            if data.is_none() && module.enabled {
+                data = match module.read(root) {
+                    Ok(fragment) => Some(Arc::new(fragment)),
+                    Err(_) => {
+                        push_conflict(
+                            &mut skipped_conflicts,
+                            &mut skipped_keys,
+                            ImportConflict {
+                                kind: ImportItemKind::Module,
+                                id: module.file.clone(),
+                                local_label: String::new(),
+                                incoming_label: module.file.clone(),
+                            },
+                        );
+                        continue;
+                    }
+                };
+            }
+            if let Some(conflict) =
+                module_content_conflict(&module.file, data.as_deref(), &item_labels, &native_labels)
+            {
+                push_conflict(&mut skipped_conflicts, &mut skipped_keys, conflict);
+                continue;
+            }
+            if let Some(fragment) = &data {
+                collect_item_ids(&fragment.items, &mut item_ids, &mut item_labels);
+                for rule in &fragment.native_rules {
+                    native_ids.insert(rule.id.clone());
+                    native_labels
+                        .entry(rule.id.clone())
+                        .or_insert_with(|| native_label(rule));
+                }
+            }
+            module_files.insert(module.file.to_lowercase());
+            next.imports.push(MenuModule {
+                file: module.file.clone(),
+                enabled: module.enabled,
+                data,
+            });
+            added_modules += 1;
+        }
+
+        ImportApplyResult {
+            next,
+            added_items,
+            added_native_rules,
+            added_modules,
+            skipped_conflicts,
+        }
     }
 }
 

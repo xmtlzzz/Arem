@@ -13,6 +13,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::PopupWindowAppearance;
 
+/// Default vertical gap between menu rows in logical pixels.
+pub const DEFAULT_ROW_GAP: f32 = 2.0;
+/// Smallest accepted vertical row gap in logical pixels.
+pub const MIN_ROW_GAP: f32 = 0.0;
+/// Largest accepted vertical row gap in logical pixels.
+pub const MAX_ROW_GAP: f32 = 8.0;
+/// Minimum row height enforced in system high-contrast mode so text stays legible.
+pub const HIGH_CONTRAST_MIN_ITEM_HEIGHT: f32 = 28.0;
+/// Minimum row gap enforced in system high-contrast mode so 2px borders never touch.
+pub const HIGH_CONTRAST_MIN_ROW_GAP: f32 = 2.0;
+
 /// Straight RGBA8 color used across the Win32 native menu renderer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct Color {
@@ -153,6 +164,8 @@ pub struct NativeMenuPalette {
     pub min_width: f32,
     pub max_width: f32,
     pub item_height: f32,
+    /// Vertical gap between adjacent menu rows in logical pixels (`0.0..=8.0`).
+    pub row_gap: f32,
     pub icon_size: f32,
 }
 
@@ -272,6 +285,7 @@ impl NativeMenuPalette {
             min_width,
             max_width,
             item_height: 32.0,
+            row_gap: DEFAULT_ROW_GAP,
             icon_size: 16.0,
         }
     }
@@ -309,6 +323,7 @@ impl NativeMenuPalette {
             min_width,
             max_width,
             item_height: 32.0,
+            row_gap: DEFAULT_ROW_GAP,
             icon_size: 16.0,
         }
     }
@@ -367,6 +382,7 @@ impl NativeMenuPalette {
             min_width,
             max_width,
             item_height: 32.0,
+            row_gap: DEFAULT_ROW_GAP,
             icon_size: 16.0,
         }
     }
@@ -417,4 +433,57 @@ pub fn is_system_high_contrast() -> bool {
 fn sanitize_metric(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
     let finite = if value.is_finite() { value } else { fallback };
     finite.clamp(min, max)
+}
+
+/// Optional native-menu layout overrides sourced from Studio appearance settings.
+///
+/// Every field is optional and [`Default`] leaves the resolved palette untouched, so existing
+/// callers (including tests) need zero changes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativePaletteOverrides {
+    /// Row height in logical pixels.
+    pub item_height: Option<f32>,
+    /// Maximum popup width in logical pixels.
+    pub max_width: Option<f32>,
+    /// Icon edge length in logical pixels.
+    pub icon_size: Option<f32>,
+    /// Vertical gap between menu rows in logical pixels, clamped to `0.0..=8.0`.
+    pub row_gap: Option<f32>,
+}
+
+impl NativePaletteOverrides {
+    /// Applies finite, in-range overrides to `palette`.
+    ///
+    /// In system high-contrast mode this enforces [`HIGH_CONTRAST_MIN_ITEM_HEIGHT`] and
+    /// [`HIGH_CONTRAST_MIN_ROW_GAP`], so `Compact` density or `row_spacing = 0.0` can never
+    /// crush high-contrast text and 2px borders into unreadable rows. Colors, the high-contrast
+    /// flag, and the 2px border weight are never weakened.
+    pub fn apply(self, palette: &mut NativeMenuPalette) {
+        if let Some(value) = self
+            .item_height
+            .filter(|value| value.is_finite() && *value > 0.0)
+        {
+            palette.item_height = value;
+        }
+        if let Some(value) = self
+            .max_width
+            .filter(|value| value.is_finite() && *value > 0.0)
+        {
+            palette.max_width = value.max(palette.min_width);
+        }
+        if let Some(value) = self
+            .icon_size
+            .filter(|value| value.is_finite() && *value > 0.0)
+        {
+            palette.icon_size = value;
+        }
+        if let Some(value) = self.row_gap.filter(|value| value.is_finite()) {
+            palette.row_gap = value;
+        }
+        palette.row_gap = palette.row_gap.clamp(MIN_ROW_GAP, MAX_ROW_GAP);
+        if palette.high_contrast {
+            palette.item_height = palette.item_height.max(HIGH_CONTRAST_MIN_ITEM_HEIGHT);
+            palette.row_gap = palette.row_gap.max(HIGH_CONTRAST_MIN_ROW_GAP);
+        }
+    }
 }

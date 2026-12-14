@@ -1,6 +1,7 @@
 //! Template interpolation and a bounded, typed predicate language.
 
-use std::cell::OnceCell;
+use std::cell::{Cell, OnceCell, RefCell};
+use std::collections::HashMap;
 use std::path::Path;
 
 use thiserror::Error;
@@ -8,6 +9,7 @@ use thiserror::Error;
 use crate::config::{MatchCondition, SelectionMode, TargetKind};
 use crate::context::MenuContext;
 use crate::exec::quote_windows_argument;
+use metadata::{FileFacts, SelectionSnapshot};
 
 #[cfg(test)]
 mod expression_tests;
@@ -15,6 +17,9 @@ mod functions;
 mod metadata;
 mod paths;
 mod patterns;
+pub use metadata::{
+    MAX_AGGREGATE_PROBES, ProbeOutcome, ProbeReason, ProbeTrace, probe_with_timeout,
+};
 pub use paths::{common_directory, drive_root, unc_root};
 use paths::{directory_lines, file_uri, locations, selected_parent, selected_root};
 pub(crate) use paths::{file_name, path_directory, selected_directory};
@@ -22,17 +27,57 @@ pub(crate) use paths::{file_name, path_directory, selected_directory};
 /// A single menu resolution or command plan. Never share a snapshot across clicks.
 pub struct Evaluation<'a> {
     pub(crate) ctx: &'a MenuContext,
-    metadata: OnceCell<Option<std::fs::Metadata>>,
+    /// Extended read-only disk predicates. Disabled means zero disk I/O.
+    file_predicates: Cell<bool>,
+    metadata: OnceCell<ProbeOutcome>,
+    selection: OnceCell<SelectionSnapshot>,
+    facts: RefCell<HashMap<String, FileFacts>>,
+    dir_empty: RefCell<HashMap<String, (Option<bool>, ProbeReason)>>,
+    probes: RefCell<Vec<ProbeTrace>>,
     now: OnceCell<i64>,
 }
 
 impl<'a> Evaluation<'a> {
+    /// Evaluation with the default behavior: extended file predicates enabled.
     pub fn new(ctx: &'a MenuContext) -> Self {
+        Self::with_file_predicates(ctx, true)
+    }
+
+    /// Evaluation that can short-circuit every extended disk probe.
+    pub fn with_file_predicates(ctx: &'a MenuContext, enabled: bool) -> Self {
         Self {
             ctx,
+            file_predicates: Cell::new(enabled),
             metadata: OnceCell::new(),
+            selection: OnceCell::new(),
+            facts: RefCell::new(HashMap::new()),
+            dir_empty: RefCell::new(HashMap::new()),
+            probes: RefCell::new(Vec::new()),
             now: OnceCell::new(),
         }
+    }
+
+    /// Whether extended read-only file and directory predicates may touch disk.
+    pub fn file_predicates(&self) -> bool {
+        self.file_predicates.get()
+    }
+
+    /// Menu resolution always follows the behavior snapshot it is given. Call
+    /// this before the first probe; cached outcomes keep their original policy.
+    pub(crate) fn set_file_predicates(&self, enabled: bool) {
+        self.file_predicates.set(enabled);
+    }
+
+    pub(crate) fn record_probe(&self, path: &str, reason: ProbeReason) {
+        self.probes.borrow_mut().push(ProbeTrace {
+            path: path.to_owned(),
+            reason,
+        });
+    }
+
+    /// Explained probes recorded by this evaluation, in evaluation order.
+    pub fn probe_traces(&self) -> Vec<ProbeTrace> {
+        self.probes.borrow().clone()
     }
 
     /// Check multiple rules against the same time and file metadata snapshot.
@@ -202,6 +247,32 @@ fn has_target(ctx: &MenuContext, kind: TargetKind) -> bool {
         || ctx.targets.contains(&kind)
 }
 
+/// Every selected target is of `kind`; `Multiple` is a flag, not a kind.
+fn selection_all(ctx: &MenuContext, kind: TargetKind) -> bool {
+    ctx.targets.contains(&kind)
+        && ctx
+            .targets
+            .iter()
+            .all(|target| *target == kind || *target == TargetKind::Multiple)
+}
+
+/// Selection-shape properties with zero disk I/O. `has_*` reports any selected
+/// target of that kind, while `all_*` (and `sel.is_file`/`sel.is_dir`) require
+/// every selected target to be of that kind.
+fn pure_selection_property(ctx: &MenuContext, name: &str) -> Option<Value> {
+    let value = match name {
+        "sel.is_file" | "sel.all_files" => selection_all(ctx, TargetKind::File),
+        "sel.is_dir" | "sel.all_dirs" => selection_all(ctx, TargetKind::Directory),
+        "sel.has_files" => has_target(ctx, TargetKind::File),
+        "sel.has_dirs" => has_target(ctx, TargetKind::Directory),
+        "sel.all_local" => locations(ctx).all(|path| drive_root(path).is_some()),
+        "sel.any_unc" => locations(ctx).any(|path| unc_root(path).is_some()),
+        "sel.all_same_dir" => common_directory(&ctx.paths).is_some(),
+        _ => return None,
+    };
+    Some(Value::Bool(value))
+}
+
 fn same_extension(ctx: &MenuContext) -> bool {
     if ctx.paths.len() < 2
         || !ctx.targets.contains(&TargetKind::File)
@@ -270,6 +341,32 @@ impl EvalError {
             offset,
             message: message.into(),
         }
+    }
+}
+
+/// Result of evaluating one `where` expression with its disk-probe trail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WhereExplanation {
+    /// Boolean result, or `None` when the expression produced a missing value.
+    pub result: Option<bool>,
+    /// Parse, type or evaluation error, if any.
+    pub error: Option<EvalError>,
+    /// Every probe that ran, in evaluation order.
+    pub probes: Vec<ProbeTrace>,
+}
+
+/// Evaluate `expr` once, keeping the probe trail even when it fails.
+/// Short-circuited branches never probe, exactly like menu resolution.
+pub fn explain_where(expr: &str, ctx: &MenuContext, file_predicates: bool) -> WhereExplanation {
+    let evaluation = Evaluation::with_file_predicates(ctx, file_predicates);
+    let (result, error) = match evaluation.evaluate(expr).and_then(|value| value.boolean(0)) {
+        Ok(result) => (result, None),
+        Err(error) => (None, Some(error)),
+    };
+    WhereExplanation {
+        result,
+        error,
+        probes: evaluation.probe_traces(),
     }
 }
 
@@ -608,8 +705,6 @@ impl<'a> Parser<'a, '_> {
             "sel.is_unc" => Value::Bool(locations(ctx).all(|path| unc_root(path).is_some())),
             "sel.has_unc" => Value::Bool(locations(ctx).any(|path| unc_root(path).is_some())),
             "sel.count" => Value::Integer(ctx.selection_count() as i64),
-            "sel.is_file" => Value::Bool(has_target(ctx, TargetKind::File)),
-            "sel.is_dir" => Value::Bool(has_target(ctx, TargetKind::Directory)),
             "sel.is_back" => Value::Bool(has_target(ctx, TargetKind::Background)),
             "sel.is_desktop" => Value::Bool(has_target(ctx, TargetKind::Desktop)),
             "sel.is_taskbar" => Value::Bool(has_target(ctx, TargetKind::Taskbar)),
