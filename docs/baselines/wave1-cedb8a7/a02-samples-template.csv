@@ -1,0 +1,1 @@
+run_id,suite,profile,product,state,iteration,order_slot,window_hit_ms,pixel_change_ms,probe_ms,capture_ms,init_ms,icons_ms,icon_candidates,icon_converted,icon_failed,icon_budget_capped,icon_image_bytes,delivery_ms,queue_ms,model_ms,window_ms,internal_total_ms,tray_private_kib,explorer_delta_kib,valid,invalid_reason

@@ -1,0 +1,95 @@
+# A-01 Minimal Equivalent Benchmark Configuration (baseline cedb8a7)
+# Deterministic feature set aligned for Arem vs Nilesoft Shell vs Windows Native A-02 runs.
+# Validated via: arem-app.exe --check-config docs/baselines/wave1-cedb8a7/minimal-equivalent.toml
+
+version = 1
+enabled = true
+
+[theme]
+preset = "dark_fluent"
+backdrop = "acrylic"
+rounded_corners = true
+font_size = 13.0
+min_width = 240.0
+
+[behavior]
+locale = "zh-CN"
+show_quick_actions = true
+compact_quick_actions = true
+show_native_items = true
+enable_search = true
+escape_key = "win"
+taskbar_menu = "off"
+
+[[quick_actions]]
+id = "quick-cut"
+title = "剪切"
+icon = "scissors"
+enabled = true
+target = { native_verb = "cut" }
+
+[[quick_actions]]
+id = "quick-copy"
+title = "复制"
+icon = "copy"
+enabled = true
+target = { native_verb = "copy" }
+
+[[quick_actions]]
+id = "quick-paste"
+title = "粘贴"
+icon = "clipboard"
+enabled = true
+target = { native_verb = "paste" }
+
+[[quick_actions]]
+id = "quick-rename"
+title = "重命名"
+icon = "edit"
+enabled = true
+target = { native_verb = "rename" }
+
+[[quick_actions]]
+id = "quick-delete"
+title = "删除"
+icon = "trash"
+enabled = true
+target = { native_verb = "delete" }
+
+[[quick_actions]]
+id = "quick-properties"
+title = "属性"
+icon = "info"
+enabled = true
+target = { native_verb = "properties" }
+
+[[items]]
+id = "bench-terminal"
+kind = "item"
+title = "在终端中打开"
+icon = "terminal"
+position = "top"
+enabled = true
+
+[items.condition]
+targets = ["file", "directory", "background", "desktop"]
+
+[items.action]
+type = "launch"
+program = "wt.exe"
+args = ["-d", "@sel.dir"]
+
+[[items]]
+id = "bench-copy-path"
+kind = "item"
+title = "复制完整路径"
+icon = "copy"
+position = "top"
+enabled = true
+
+[items.condition]
+targets = ["file", "directory", "multiple"]
+
+[items.action]
+type = "copy_text"
+template = "@sel.path"

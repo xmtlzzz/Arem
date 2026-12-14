@@ -1,0 +1,152 @@
+{
+    "captured_utc":  "2026-12-14T03:35:40.3144643Z",
+    "git":  {
+                "commit":  "cedb8a7",
+                "branch":  "feat/wave1-roadmap"
+            },
+    "os":  {
+               "caption":  "Microsoft Windows 11 专业版",
+               "version":  "10.0.26200",
+               "build_number":  "26200",
+               "architecture":  "64 位"
+           },
+    "display":  {
+                    "system_dpi":  144,
+                    "scale_percent":  150,
+                    "screens":  [
+                                    {
+                                        "primary":  true,
+                                        "bounds":  "3840x2160",
+                                        "work_area":  "3840x2088",
+                                        "bits_per_pixel":  32
+                                    }
+                                ]
+                },
+    "gpus":  [
+                 {
+                     "name":  "OrayIddDriver Device",
+                     "driver_version":  "17.50.19.949",
+                     "driver_date":  "2025-06-11"
+                 },
+                 {
+                     "name":  "GameViewer Virtual Display Adapter",
+                     "driver_version":  "15.6.5.199",
+                     "driver_date":  "2026-02-28"
+                 },
+                 {
+                     "name":  "NVIDIA GeForce RTX 5070",
+                     "driver_version":  "32.0.16.1714",
+                     "driver_date":  "2026-09-17"
+                 },
+                 {
+                     "name":  "AMD Radeon(TM) Graphics",
+                     "driver_version":  "32.0.13036.4",
+                     "driver_date":  "2025-02-25"
+                 }
+             ],
+    "build_artifacts":  {
+                            "directory":  "%USERPROFILE%\\Desktop\\code\\Arem\\target\\dist",
+                            "arem_app":  {
+                                             "path":  "%USERPROFILE%\\Desktop\\code\\Arem\\target\\dist\\arem-app.exe",
+                                             "size_bytes":  22614528,
+                                             "sha256":  "df62b4e58fb2403ddfc2710722c95af6aff52f2f6469374f76e200197ab95cad",
+                                             "file_version":  "",
+                                             "product_version":  "",
+                                             "last_write_utc":  "2026-12-13T03:33:20.9181102Z"
+                                         },
+                            "arem_hook":  {
+                                              "path":  "%USERPROFILE%\\Desktop\\code\\Arem\\target\\dist\\arem_hook.dll",
+                                              "size_bytes":  452608,
+                                              "sha256":  "339c3e93fc24cc5769f776cc47751b9ae108f3a0290af6f044ce9bf48efb51ea",
+                                              "file_version":  "",
+                                              "product_version":  "",
+                                              "last_write_utc":  "2026-12-13T03:27:10.4225702Z"
+                                          }
+                        },
+    "nilesoft_artifacts":  [
+                               {
+                                   "path":  "C:\\Program Files\\Nilesoft Shell\\shell.dll",
+                                   "size_bytes":  1916928,
+                                   "sha256":  "6df6d0b9ee39f941ef064ab4054ab7e5bb2c279bff79c7486322f8e682b06f4d",
+                                   "file_version":  "1.9.18",
+                                   "product_version":  "1.9",
+                                   "last_write_utc":  "2024-11-26T14:04:24.0000000Z"
+                               },
+                               {
+                                   "path":  "C:\\Program Files\\Nilesoft Shell\\shell.exe",
+                                   "size_bytes":  273408,
+                                   "sha256":  "548fb2007054b9cf5e90d407c366f048e041f606a023f552d0c99d20ff3fa7a6",
+                                   "file_version":  "1.9.18",
+                                   "product_version":  "1.9",
+                                   "last_write_utc":  "2024-11-26T14:04:10.0000000Z"
+                               }
+                           ],
+    "running_arem":  [
+                         {
+                             "pid":  29344,
+                             "path":  "%USERPROFILE%\\Desktop\\code\\Arem\\target\\dist\\arem-app.exe",
+                             "private_kib":  142824,
+                             "handles":  983,
+                             "binary":  {
+                                            "path":  "%USERPROFILE%\\Desktop\\code\\Arem\\target\\dist\\arem-app.exe",
+                                            "size_bytes":  22614528,
+                                            "sha256":  "df62b4e58fb2403ddfc2710722c95af6aff52f2f6469374f76e200197ab95cad",
+                                            "file_version":  "",
+                                            "product_version":  "",
+                                            "last_write_utc":  "2026-12-13T03:33:20.9181102Z"
+                                        }
+                         }
+                     ],
+    "explorer_processes":  [
+                               {
+                                   "pid":  12480,
+                                   "private_kib":  309948,
+                                   "handles":  5211,
+                                   "hook_modules":  [
+                                                        {
+                                                            "name":  "arem_hook.dll",
+                                                            "path":  "%USERPROFILE%\\Desktop\\code\\Arem\\target\\debug\\arem_hook.dll"
+                                                        }
+                                                    ]
+                               }
+                           ],
+    "hkcu_handlers":  {
+                          "HKCU:\\Software\\Classes\\*\\shellex\\ContextMenuHandlers":  [
+                                                                                            "AABdzCtx",
+                                                                                            "Arem",
+                                                                                            "Open With kwpsshellext",
+                                                                                            "Open With qingshellext",
+                                                                                            "QingNseContextMenu"
+                                                                                        ],
+                          "HKCU:\\Software\\Classes\\Directory\\shellex\\ContextMenuHandlers":  [
+                                                                                                    "AABdzCtx",
+                                                                                                    "Arem",
+                                                                                                    "Open With kwpsshellext",
+                                                                                                    "Open With qingshellext",
+                                                                                                    "QingNseContextMenu",
+                                                                                                    "qkdesktopshellext"
+                                                                                                ],
+                          "HKCU:\\Software\\Classes\\Directory\\Background\\shellex\\ContextMenuHandlers":  [
+                                                                                                                "AABdzCtx",
+                                                                                                                "Arem",
+                                                                                                                "Open With kwpsshellext",
+                                                                                                                "Open With qingshellext",
+                                                                                                                "QingNseContextMenu"
+                                                                                                            ],
+                          "HKCU:\\Software\\Classes\\Folder\\shellex\\ContextMenuHandlers":  [
+
+                                                                                             ]
+                      },
+    "win11_classic_menu_hkcu":  true,
+    "local_config_summary":  {
+                                 "path":  "%USERPROFILE%\\AppData\\Roaming\\Arem\\config.toml",
+                                 "size_bytes":  22711,
+                                 "item_blocks":  10,
+                                 "native_rule_blocks":  6,
+                                 "quick_action_blocks":  6,
+                                 "import_blocks":  0
+                             },
+    "registry_backups":  [
+
+                         ]
+}
