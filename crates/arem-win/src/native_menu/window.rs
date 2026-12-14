@@ -14,21 +14,22 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent, VIRTUAL_KEY, VK_BACK,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT,
-    VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, SetFocus, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
+    VIRTUAL_KEY, VK_BACK, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT, VK_MBUTTON,
+    VK_NEXT, VK_PRIOR, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
-    KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
-    RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    UnregisterClassW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
-    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
+    GetWindowRect, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, UnregisterClassW, WA_INACTIVE, WM_ACTIVATE, WM_APP,
+    WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows_core::{BOOL, w};
 
@@ -53,6 +54,8 @@ const EDGE_SCROLL_TIMER_ID: usize = 1;
 const EDGE_SCROLL_INTERVAL_MS: u32 = 30;
 const HOVER_EXPAND_TIMER_ID: usize = 2;
 const HOVER_EXPAND_DELAY_MS: u32 = 150;
+const WATCH_TIMER_ID: usize = 3;
+const WATCH_INTERVAL_MS: u32 = 16;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const GCS_COMPSTR: u32 = 0x0008;
 const GCS_RESULTSTR: u32 = 0x0800;
@@ -254,6 +257,9 @@ pub struct NativePopupWindow {
     tracking_mouse: bool,
     edge_timer_active: bool,
     hover_timer_active: bool,
+    watch_timer_active: bool,
+    was_foreground: bool,
+    watch_buttons: [i16; 4],
     hover_target: Option<(usize, usize)>,
     high_surrogate: Option<u16>,
     session: Option<NativeBranchSession>,
@@ -388,6 +394,9 @@ impl NativePopupWindow {
             tracking_mouse: false,
             edge_timer_active: false,
             hover_timer_active: false,
+            watch_timer_active: false,
+            was_foreground: false,
+            watch_buttons: [0; 4],
             hover_target: None,
             high_surrogate: None,
             session,
@@ -424,6 +433,7 @@ impl NativePopupWindow {
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), EDGE_SCROLL_TIMER_ID);
                     let _ = KillTimer(Some(self.hwnd), HOVER_EXPAND_TIMER_ID);
+                    let _ = KillTimer(Some(self.hwnd), WATCH_TIMER_ID);
                     SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(self.hwnd);
                 }
@@ -547,6 +557,11 @@ impl NativePopupWindow {
                 };
                 self.edge_timer_active = true;
             }
+            if !self.offscreen {
+                // Capture button states before showing so the right-click release that
+                // opened this popup is never mistaken for a new outside click.
+                self.watch_buttons = popup_buttons();
+            }
             unsafe {
                 let command = if self.offscreen {
                     SW_SHOWNOACTIVATE
@@ -568,6 +583,15 @@ impl NativePopupWindow {
                 let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
                 self.finish(hwnd, StateOutcome::Dismissed);
                 return Ok(());
+            }
+            if !self.offscreen {
+                // Explorer owns the Windows foreground lock when invoking our popup from
+                // the background service, so SetForegroundWindow may not activate us.
+                // Poll outside clicks, unfocused Escape, and foreground switches just like
+                // GPUI's `popup::watch_popup`.
+                self.was_foreground = unsafe { GetForegroundWindow() } == hwnd;
+                let _ = unsafe { SetTimer(Some(hwnd), WATCH_TIMER_ID, WATCH_INTERVAL_MS, None) };
+                self.watch_timer_active = true;
             }
 
             let mut msg = MSG::default();
@@ -602,6 +626,10 @@ impl NativePopupWindow {
         if self.hover_timer_active {
             let _ = unsafe { KillTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID) };
             self.hover_timer_active = false;
+        }
+        if self.watch_timer_active {
+            let _ = unsafe { KillTimer(Some(hwnd), WATCH_TIMER_ID) };
+            self.watch_timer_active = false;
         }
         self.hover_target = None;
     }
@@ -797,6 +825,23 @@ impl NativePopupWindow {
                 if let Some((item_idx, _)) = self.hover_target {
                     let outcome = self.state.request_hover_expand(item_idx);
                     self.apply_outcome(hwnd, outcome);
+                }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == WATCH_TIMER_ID => {
+                let foreground = unsafe { GetForegroundWindow() };
+                let active = foreground == hwnd;
+                self.was_foreground |= active;
+                let next = popup_buttons();
+                let [left, right, middle, escape] = popup_button_presses(self.watch_buttons, next);
+                self.watch_buttons = next;
+                let clicked_outside = (left || right || middle) && !cursor_inside_window(hwnd);
+                let lost_foreground = !active
+                    && !foreground.is_invalid()
+                    && (self.was_foreground
+                        || (self.origin_hwnd != 0 && foreground.0 as isize != self.origin_hwnd));
+                if should_dismiss_popup_watch(clicked_outside, lost_foreground, escape, active) {
+                    self.finish(hwnd, StateOutcome::Dismissed);
                 }
                 Some(LRESULT(0))
             }
@@ -1092,4 +1137,31 @@ pub fn run_offscreen_smoke(
         dpis_verified: dpis.to_vec(),
         surface_sizes,
     })
+}
+
+fn popup_buttons() -> [i16; 4] {
+    [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_ESCAPE]
+        .map(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) })
+}
+
+pub(super) fn popup_button_presses(previous: [i16; 4], next: [i16; 4]) -> [bool; 4] {
+    std::array::from_fn(|i| previous[i] >= 0 && (next[i] < 0 || next[i] & 1 != 0))
+}
+
+pub(super) fn should_dismiss_popup_watch(
+    clicked_outside: bool,
+    lost_foreground: bool,
+    escape_pressed: bool,
+    active: bool,
+) -> bool {
+    clicked_outside || lost_foreground || (escape_pressed && !active)
+}
+
+fn cursor_inside_window(hwnd: HWND) -> bool {
+    let mut pt = POINT::default();
+    let mut rect = RECT::default();
+    unsafe { GetCursorPos(&mut pt) }.is_ok()
+        && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+        && (rect.left..rect.right).contains(&pt.x)
+        && (rect.top..rect.bottom).contains(&pt.y)
 }

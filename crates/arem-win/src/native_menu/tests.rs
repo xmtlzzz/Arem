@@ -1882,3 +1882,32 @@ fn real_named_pipe_e2e_expands_submenus_dispatches_all_outcomes_and_stops_after_
     assert_eq!(res3, IpcResponse::Dismissed { request_id: 8803 });
     assert_eq!(server_expand_after_close_blocked.load(Ordering::Acquire), 2);
 }
+
+#[test]
+fn watch_dismissal_handles_foreground_locked_escape_and_outside_clicks() {
+    use super::window::{popup_button_presses, should_dismiss_popup_watch};
+
+    // Held button at popup open must not trigger dismissal when still held or released.
+    assert_eq!(
+        popup_button_presses([-32768, 0, 0, 0], [-32768, 0, 0, 0]),
+        [false, false, false, false]
+    );
+    assert_eq!(
+        popup_button_presses([-32768, 0, 0, 0], [0, 0, 0, 0]),
+        [false, false, false, false]
+    );
+    // Fresh Escape pulse (low bit set) or down edge triggers press detection.
+    assert_eq!(
+        popup_button_presses([0, 0, 0, 0], [0, 0, 0, 1]),
+        [false, false, false, true]
+    );
+    // Unfocused popup (Windows foreground lock held by Explorer) dismisses on Escape.
+    assert!(should_dismiss_popup_watch(false, false, true, false));
+    // Active popup leaves Escape to WM_KEYDOWN so search/submenu pop one level at a time.
+    assert!(!should_dismiss_popup_watch(false, false, true, true));
+    // Outside click and foreground switch always dismiss.
+    assert!(should_dismiss_popup_watch(true, false, false, true));
+    assert!(should_dismiss_popup_watch(false, true, false, false));
+    // Inside click with stable focus does not dismiss.
+    assert!(!should_dismiss_popup_watch(false, false, false, true));
+}
