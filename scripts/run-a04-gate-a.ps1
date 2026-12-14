@@ -222,10 +222,10 @@ function Parse-A04Timings([string[]] $Lines) {
             $r.failed = [int]$Matches[3]
             $r.capped = [int]$Matches[4]
             $mid = $Matches[5]
-            if ($mid -match '跳过内置\s+(\d+)') { $r.skipped = [int]$Matches[1] }
-            if ($mid -match '可跳过内置\s+(\d+)') { $r.would_skip = [int]$Matches[1] }
             $r.image_kib = [double]$Matches[6]
             $r.icons_ms = [double]$Matches[7]
+            if ($mid -match '(?<!可)跳过内置\s+(\d+)') { $r.skipped = [int]$Matches[1] }
+            if ($mid -match '可跳过内置\s+(\d+)') { $r.would_skip = [int]$Matches[1] }
         }
     }
     return $r

@@ -9,6 +9,7 @@
 - [`a02-samples-template.csv`](./a02-samples-template.csv)：`A-02` 原始单次样本记录表头。
 - [`a02-samples.csv`](./a02-samples.csv)：`A-02` 完整 210 条匿名实机原始样本（`210/210` 有效、零超时/零回退/零崩溃）。
 - [`a02-report.md`](./a02-report.md) / [`a02-report.json`](./a02-report.json)：由 [`scripts/run-a02-baseline.ps1`](../../../scripts/run-a02-baseline.ps1) 生成的三态 P50/P95 汇总、四时间点内存与句柄、自动闲置回收实测与模块 SHA-256 隔离核验。
+- [`a04-gate-a-report.md`](./a04-gate-a-report.md) / [`a04-gate-a-report.json`](./a04-gate-a-report.json)：由 [`scripts/run-a04-gate-a.ps1`](../../../scripts/run-a04-gate-a.ps1) 生成的 **A-04 Gate A** 对照报告（`off` / `observe_only` / `enabled` 各 30 轮交替热态样本；图标耗时 P50 从 `11.22 ms` 降至 `9.59 ms`，降幅 **`14.53% < 20%`**，主要原因为本机 17 个有效转换图标均为第三方应用图标，按 Gate A 止损规则保持默认 `icon_skip_mode = "off"`）。
 
 ## 2. 本次 A-01 / A-02 关键发现
 
