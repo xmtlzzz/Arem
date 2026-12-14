@@ -37,10 +37,10 @@ crates/arem-win/src/native_menu/
 ├── mod.rs      # 公开导出与模块入口
 ├── theme.rs    # ThemeConfig -> NativeMenuPalette、高对比度检测与系统色映射
 ├── layout.rs   # 快捷栏/搜索栏/面包屑/紧凑压缩/平衡多列/单列滚动/累计 DPI 取整/键盘导航
-├── icons.rs    # 预乘 Alpha 双线性 RGBA 合成、DPI 无关 SDF 语义图标光栅化、会话图标缓存
+├── icons.rs    # 预乘 Alpha 双线性 RGBA 合成、DPI 无关 SDF 语义图标光栅化、进程级有界图标缓存（纯 CPU、零 GDI/USER 句柄）
 ├── state.rs    # 纯逻辑交互状态机：快捷栏、CN/EN 搜索+IME、多级子菜单栈、B-03 延迟展开代次钩子、点击/键盘/滚轮/边缘滚动
 ├── render.rs   # RAII 离屏 32-bit BGRA DIBSection、ClearType GDI 文本绘制、零句柄泄漏渲染器
-└── window.rs   # 轻量 WS_POPUP 窗口过程、IME/DPI/鼠标/键盘/滚轮/边缘定时器、屏幕阅读器回退检测与离屏冒烟入口
+└── window.rs   # 轻量 WS_POPUP 窗口过程（窗口类每进程注册一次）、IME/DPI/鼠标/键盘/滚轮/边缘定时器、屏幕阅读器回退检测与离屏冒烟入口
 ```
 
 ## 5. 为 B-03 / B-04 预留的衔接接口

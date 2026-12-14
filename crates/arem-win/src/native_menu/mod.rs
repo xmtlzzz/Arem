@@ -14,8 +14,10 @@ pub mod window;
 mod tests;
 
 pub use icons::{
-    DecodedRgba, NativeIconCache, SemanticGlyph, composite_rgba_icon, composite_rgba_icon_clipped,
-    rasterize_glyph,
+    DecodedRgba, IconCacheStats, NativeIconCache, SHARED_GLYPH_BYTES, SHARED_GLYPH_CAP,
+    SHARED_ICON_CACHE_MAX_BYTES, SHARED_NATIVE_DECODED_BYTES, SHARED_NATIVE_DECODED_CAP,
+    SHARED_PROGRAM_EXTRACTED_BYTES, SHARED_PROGRAM_EXTRACTED_CAP, SemanticGlyph, SharedIconCache,
+    composite_rgba_icon, composite_rgba_icon_clipped, rasterize_glyph, shared_icon_cache,
 };
 pub use layout::{
     BREADCRUMB_HEIGHT, COLUMN_GAP, EDGE_SCROLL_STEP, EDGE_SCROLL_ZONE, LayoutSpec,

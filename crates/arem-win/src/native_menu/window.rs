@@ -1,11 +1,13 @@
 //! Lightweight custom Win32 popup window, IME/DPI/input event loop, accessibility fallback
 //! eligibility check, and strictly offscreen smoke verification.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use arem_core::{BackdropStyle, MenuActionBinding, MenuView, ThemeConfig, ThemePreset};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient, UpdateWindow,
 };
@@ -25,8 +27,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE, SW_SHOW,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, UnregisterClassW, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
+    SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
@@ -136,6 +138,39 @@ pub fn native_renderer_support_with(
 /// Enables Per-Monitor-V2 DPI awareness for standalone executables (ignores if already set).
 pub fn enable_per_monitor_dpi_v2() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// One-time-per-process registration of the popup window class.
+///
+/// A registered class atom is a process resource, not a per-window GDI/USER handle, so keeping
+/// it alive removes `RegisterClassExW`/`UnregisterClassW` churn from every open/close cycle
+/// without affecting the handle-leak guarantees: each `WindowGuard` still destroys its `HWND`,
+/// timers, fonts, and DIB surface on close.
+static POPUP_WINDOW_CLASS: OnceLock<()> = OnceLock::new();
+
+fn ensure_popup_window_class(instance: HMODULE) -> Result<(), WinError> {
+    if POPUP_WINDOW_CLASS.get().is_some() {
+        return Ok(());
+    }
+    let window_class = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(popup_wnd_proc),
+        hInstance: instance.into(),
+        hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
+        lpszClassName: w!("AremNativePopupWindow"),
+        ..Default::default()
+    };
+    let atom = unsafe { RegisterClassExW(&window_class) };
+    if atom == 0 {
+        let error = windows_core::Error::from_thread();
+        // Another thread won the one-time registration race; the class is already usable.
+        if error.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+            return Err(error.into());
+        }
+    }
+    let _ = POPUP_WINDOW_CLASS.set(());
+    Ok(())
 }
 
 /// Thread-safe cancellation handle usable from the Explorer pipe worker.
@@ -383,7 +418,7 @@ impl NativePopupWindow {
         let mut palette = NativeMenuPalette::resolve(theme, None);
         palette_overrides.apply(&mut palette);
         let state = NativeMenuState::new(view, palette, Some(work_logical));
-        let mut renderer = NativeMenuRenderer::new();
+        let mut renderer = NativeMenuRenderer::with_shared_icons();
         renderer.render(&state, dpi)?;
 
         let mut popup = Self {
@@ -442,19 +477,7 @@ impl NativePopupWindow {
 
         let instance = unsafe { GetModuleHandleW(None)? };
         let class_name = w!("AremNativePopupWindow");
-        let wc = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(popup_wnd_proc),
-            hInstance: instance.into(),
-            hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
-            lpszClassName: class_name,
-            ..Default::default()
-        };
-        let atom = unsafe { RegisterClassExW(&wc) };
-        if atom == 0 {
-            return Err(windows_core::Error::from_thread().into());
-        }
+        ensure_popup_window_class(instance)?;
 
         let (logical_w, logical_h) = self.state.layout().size;
         let placement = if self.offscreen {
@@ -610,7 +633,6 @@ impl NativePopupWindow {
             Ok(())
         });
 
-        let _ = unsafe { UnregisterClassW(class_name, Some(instance.into())) };
         // Drain any WM_QUIT posted by early finish paths so a subsequent modal loop on
         // the same thread (such as multi-cycle tests) never exits prematurely.
         let mut quit = MSG::default();

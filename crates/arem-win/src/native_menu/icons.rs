@@ -1,7 +1,9 @@
 //! Premultiplied alpha RGBA icon compositing, DPI-scaled procedural glyphs, and session caching.
 
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use arem_core::{MenuIconData, MenuIconRef};
 
@@ -640,23 +642,362 @@ fn sd_rect_outline(
     sd_rounded_box(px, py, cx, cy, hx, hy, radius).abs() - half_stroke
 }
 
-/// Session-scoped icon cache resolving `MenuIconRef` in contract priority order.
-#[derive(Default)]
-pub struct NativeIconCache {
-    native_decoded: HashMap<(u32, u32, Arc<str>), Option<Arc<DecodedRgba>>>,
-    program_extracted: HashMap<(String, u32), Option<Arc<DecodedRgba>>>,
-    glyphs: HashMap<(SemanticGlyph, u32, Color), Arc<DecodedRgba>>,
+/// Entry cap for decoded `native` RGBA icons in the bounded shared cache.
+pub const SHARED_NATIVE_DECODED_CAP: usize = 128;
+/// Entry cap for Shell/disk-extracted `launch_program` icons in the bounded shared cache.
+pub const SHARED_PROGRAM_EXTRACTED_CAP: usize = 64;
+/// Entry cap for rasterized semantic glyphs in the bounded shared cache.
+pub const SHARED_GLYPH_CAP: usize = 128;
+
+/// RGBA payload budget for decoded native icons.
+pub const SHARED_NATIVE_DECODED_BYTES: usize = 384 * 1024;
+/// RGBA payload budget for extracted program icons.
+pub const SHARED_PROGRAM_EXTRACTED_BYTES: usize = 192 * 1024;
+/// RGBA payload budget for rasterized glyphs.
+pub const SHARED_GLYPH_BYTES: usize = 128 * 1024;
+
+/// Hard upper bound on RGBA payload retained by one shared icon cache (704 KiB), leaving
+/// ample room under the 1 MiB budget for hash-map and reference-count overhead.
+///
+/// Entry counts alone cannot bound memory for large icons, so every bucket also enforces
+/// a byte budget and evicts in deterministic insertion (FIFO) order.
+pub const SHARED_ICON_CACHE_MAX_BYTES: usize =
+    SHARED_NATIVE_DECODED_BYTES + SHARED_PROGRAM_EXTRACTED_BYTES + SHARED_GLYPH_BYTES;
+
+/// Point-in-time occupancy of a [`SharedIconCache`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IconCacheStats {
+    pub native_decoded: usize,
+    pub program_extracted: usize,
+    pub glyphs: usize,
+    /// RGBA payload bytes retained across all three buckets (excluding map overhead).
+    pub bytes: usize,
 }
 
-impl NativeIconCache {
-    pub fn new() -> Self {
-        Self::default()
+impl IconCacheStats {
+    pub fn entries(self) -> usize {
+        self.native_decoded + self.program_extracted + self.glyphs
+    }
+}
+
+/// Heap footprint of a cached artifact, used to enforce per-bucket byte budgets.
+trait CacheFootprint {
+    fn footprint_bytes(&self) -> usize;
+}
+
+impl CacheFootprint for Arc<DecodedRgba> {
+    fn footprint_bytes(&self) -> usize {
+        self.rgba.len()
+    }
+}
+
+impl CacheFootprint for Option<Arc<DecodedRgba>> {
+    fn footprint_bytes(&self) -> usize {
+        self.as_ref().map_or(0, |icon| icon.rgba.len())
+    }
+}
+
+/// Insertion-ordered map with hard entry-count and byte caps and deterministic FIFO eviction.
+///
+/// Hits deliberately do not reorder entries: recency tracking would either allocate on every
+/// lookup or scan the order deque on the hot path, while FIFO already keeps every working set
+/// smaller than the caps fully resident.
+struct BoundedCache<K, V> {
+    entries: HashMap<K, V>,
+    order: VecDeque<K>,
+    bytes: usize,
+    max_entries: usize,
+    max_bytes: usize,
+}
+
+impl<K, V> BoundedCache<K, V>
+where
+    K: Eq + Hash + Clone,
+    V: CacheFootprint,
+{
+    fn new(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            bytes: 0,
+            max_entries: max_entries.max(1),
+            max_bytes,
+        }
     }
 
-    pub fn clear(&mut self) {
+    fn get(&self, key: &K) -> Option<&V> {
+        self.entries.get(key)
+    }
+
+    fn insert(&mut self, key: K, value: V) {
+        let footprint = value.footprint_bytes();
+        if let Some(previous) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(previous.footprint_bytes());
+            if let Some(position) = self.order.iter().position(|entry| entry == &key) {
+                self.order.remove(position);
+            }
+        }
+        // A single artifact larger than the whole bucket is not cacheable; keep the
+        // resident working set instead of evicting it for one oversized entry.
+        if footprint > self.max_bytes {
+            return;
+        }
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries || self.bytes + footprint > self.max_bytes)
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.footprint_bytes());
+            }
+        }
+        self.bytes += footprint;
+        self.entries.insert(key.clone(), value);
+        self.order.push_back(key);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
+/// Three bounded buckets of pure CPU pixel artifacts (no GDI/USER/kernel handles).
+struct IconCacheStore {
+    native_decoded: BoundedCache<(u32, u32, u32, u64), Option<Arc<DecodedRgba>>>,
+    program_extracted: BoundedCache<(u64, u32), Option<Arc<DecodedRgba>>>,
+    glyphs: BoundedCache<(SemanticGlyph, u32, Color), Arc<DecodedRgba>>,
+}
+
+impl IconCacheStore {
+    fn new() -> Self {
+        Self {
+            native_decoded: BoundedCache::new(
+                SHARED_NATIVE_DECODED_CAP,
+                SHARED_NATIVE_DECODED_BYTES,
+            ),
+            program_extracted: BoundedCache::new(
+                SHARED_PROGRAM_EXTRACTED_CAP,
+                SHARED_PROGRAM_EXTRACTED_BYTES,
+            ),
+            glyphs: BoundedCache::new(SHARED_GLYPH_CAP, SHARED_GLYPH_BYTES),
+        }
+    }
+
+    fn clear(&mut self) {
         self.native_decoded.clear();
         self.program_extracted.clear();
         self.glyphs.clear();
+    }
+
+    fn stats(&self) -> IconCacheStats {
+        IconCacheStats {
+            native_decoded: self.native_decoded.len(),
+            program_extracted: self.program_extracted.len(),
+            glyphs: self.glyphs.len(),
+            bytes: self.native_decoded.bytes()
+                + self.program_extracted.bytes()
+                + self.glyphs.bytes(),
+        }
+    }
+}
+
+/// Content fingerprint for a base64 RGBA icon payload.
+///
+/// Hashing keeps cache keys (`u32` dimensions + encoded length + 64-bit fingerprint) small
+/// instead of retaining the multi-kilobyte base64 string. A fingerprint collision would only
+/// substitute one already-decoded icon for another; with at most 128 resident entries and a
+/// 64-bit SipHash this is not a practical concern.
+fn content_fingerprint(bytes: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn native_key(data: &MenuIconData) -> (u32, u32, u32, u64) {
+    (
+        data.width,
+        data.height,
+        data.rgba_base64.len() as u32,
+        content_fingerprint(data.rgba_base64.as_bytes()),
+    )
+}
+
+fn program_key(program: &str, size: u32) -> (u64, u32) {
+    // Preserve the case-insensitive identity of the previous session cache without
+    // allocating a lowercase `String` on every warm lookup.
+    let mut hasher = DefaultHasher::new();
+    for byte in program.bytes() {
+        hasher.write_u8(byte.to_ascii_lowercase());
+    }
+    (hasher.finish(), if size <= 16 { 16 } else { 32 })
+}
+
+/// Thread-safe, bounded cache for decoded native icons, extracted program icons, and
+/// rasterized semantic glyphs.
+///
+/// Values are reference-counted CPU pixel buffers only, so caching never holds a GDI, USER,
+/// or kernel handle. The process-wide instance returned by [`shared_icon_cache`] backs every
+/// warm native popup open; renderers created with `NativeMenuRenderer::new()` use an isolated
+/// instance so standalone rendering and unit tests stay deterministic.
+pub struct SharedIconCache {
+    inner: Mutex<IconCacheStore>,
+}
+
+impl Default for SharedIconCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SharedIconCache {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(IconCacheStore::new()),
+        }
+    }
+
+    pub fn clear(&self) {
+        self.lock().clear();
+    }
+
+    pub fn stats(&self) -> IconCacheStats {
+        self.lock().stats()
+    }
+
+    /// Resolves a `MenuIconRef` with the shared contract precedence:
+    /// `native` RGBA -> `launch_program` executable icon -> semantic procedural glyph -> fallback.
+    pub fn resolve(
+        &self,
+        icon: &MenuIconRef,
+        fallback: Option<SemanticGlyph>,
+        size: u32,
+        tint: Color,
+    ) -> Option<Arc<DecodedRgba>> {
+        if let Some(native) = &icon.native
+            && let Some(decoded) = self.native(native)
+        {
+            return Some(decoded);
+        }
+        if let Some(program) = icon
+            .launch_program
+            .as_deref()
+            .map(str::trim)
+            .filter(|program| !program.is_empty())
+            && let Some(decoded) = self.program(program, size)
+        {
+            return Some(decoded);
+        }
+        let glyph = SemanticGlyph::from_key(icon.key.as_deref()).or(fallback)?;
+        Some(self.glyph(glyph, size, tint))
+    }
+
+    pub fn glyph(&self, glyph: SemanticGlyph, size: u32, color: Color) -> Arc<DecodedRgba> {
+        let key = (glyph, size.max(8), color);
+        {
+            let store = self.lock();
+            if let Some(cached) = store.glyphs.get(&key) {
+                return Arc::clone(cached);
+            }
+        }
+        let rasterized = Arc::new(rasterize_glyph(glyph, key.1, color));
+        self.lock().glyphs.insert(key, Arc::clone(&rasterized));
+        rasterized
+    }
+
+    fn native(&self, data: &MenuIconData) -> Option<Arc<DecodedRgba>> {
+        let key = native_key(data);
+        {
+            let store = self.lock();
+            if let Some(cached) = store.native_decoded.get(&key) {
+                return cached.clone();
+            }
+        }
+        // Decode outside the lock so another thread never waits on base64 work.
+        let decoded = DecodedRgba::from_menu_icon(data).map(Arc::new);
+        self.lock().native_decoded.insert(key, decoded.clone());
+        decoded
+    }
+
+    fn program(&self, program: &str, size: u32) -> Option<Arc<DecodedRgba>> {
+        let key = program_key(program, size);
+        {
+            let store = self.lock();
+            if let Some(cached) = store.program_extracted.get(&key) {
+                return cached.clone();
+            }
+        }
+        // Shell/disk extraction is the expensive path; never hold the cache lock across it.
+        let decoded = crate::icon::extract_path_icon_rgba(program, key.1)
+            .and_then(|data| DecodedRgba::from_menu_icon(&data))
+            .map(Arc::new);
+        self.lock().program_extracted.insert(key, decoded.clone());
+        decoded
+    }
+
+    fn lock(&self) -> MutexGuard<'_, IconCacheStore> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Returns the process-wide bounded icon cache reused by every warm native popup open.
+pub fn shared_icon_cache() -> Arc<SharedIconCache> {
+    static PROCESS_ICON_CACHE: OnceLock<Arc<SharedIconCache>> = OnceLock::new();
+    Arc::clone(PROCESS_ICON_CACHE.get_or_init(|| Arc::new(SharedIconCache::new())))
+}
+
+/// Renderer-facing icon cache wrapping a [`SharedIconCache`].
+///
+/// [`Self::new`] creates an isolated cache (deterministic for unit tests), while
+/// [`Self::shared`] reuses the process-wide instance for warm popup opens.
+pub struct NativeIconCache {
+    cache: Arc<SharedIconCache>,
+}
+
+impl Default for NativeIconCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeIconCache {
+    /// Isolated cache used by standalone renderers and deterministic tests.
+    pub fn new() -> Self {
+        Self {
+            cache: Arc::new(SharedIconCache::new()),
+        }
+    }
+
+    /// Process-wide cache shared by every native popup warm open.
+    pub fn shared() -> Self {
+        Self {
+            cache: shared_icon_cache(),
+        }
+    }
+
+    /// Wraps an explicit cache, for renderers and tests that need an isolated shared instance.
+    pub fn from_shared(cache: Arc<SharedIconCache>) -> Self {
+        Self { cache }
+    }
+
+    pub fn stats(&self) -> IconCacheStats {
+        self.cache.stats()
+    }
+
+    pub fn clear(&mut self) {
+        self.cache.clear();
     }
 
     /// Resolves a `MenuIconRef` with the shared contract precedence:
@@ -668,50 +1009,10 @@ impl NativeIconCache {
         size: u32,
         tint: Color,
     ) -> Option<Arc<DecodedRgba>> {
-        if let Some(native) = &icon.native
-            && let Some(decoded) = self.decode_native(native)
-        {
-            return Some(decoded);
-        }
-        if let Some(program) = icon
-            .launch_program
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Some(decoded) = self.extract_program(program, size)
-        {
-            return Some(decoded);
-        }
-        let glyph = SemanticGlyph::from_key(icon.key.as_deref()).or(fallback)?;
-        Some(self.glyph(glyph, size, tint))
+        self.cache.resolve(icon, fallback, size, tint)
     }
 
     pub fn glyph(&mut self, glyph: SemanticGlyph, size: u32, color: Color) -> Arc<DecodedRgba> {
-        let size = size.max(8);
-        self.glyphs
-            .entry((glyph, size, color))
-            .or_insert_with(|| Arc::new(rasterize_glyph(glyph, size, color)))
-            .clone()
-    }
-
-    fn decode_native(&mut self, data: &MenuIconData) -> Option<Arc<DecodedRgba>> {
-        let key = (data.width, data.height, data.rgba_base64.clone());
-        self.native_decoded
-            .entry(key)
-            .or_insert_with(|| DecodedRgba::from_menu_icon(data).map(Arc::new))
-            .clone()
-    }
-
-    fn extract_program(&mut self, program: &str, size: u32) -> Option<Arc<DecodedRgba>> {
-        let bucket = if size <= 16 { 16 } else { 32 };
-        let key = (program.to_ascii_lowercase(), bucket);
-        self.program_extracted
-            .entry(key)
-            .or_insert_with(|| {
-                crate::icon::extract_path_icon_rgba(program, bucket)
-                    .and_then(|data| DecodedRgba::from_menu_icon(&data))
-                    .map(Arc::new)
-            })
-            .clone()
+        self.cache.glyph(glyph, size, color)
     }
 }

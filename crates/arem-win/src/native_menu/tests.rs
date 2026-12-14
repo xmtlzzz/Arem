@@ -6,6 +6,7 @@ use arem_core::{
     NativeMenuItem, ResolvedAction, ResolvedEntry, ResolvedOrigin, ThemeConfig, ThemePreset,
     UiLocale, default_nilesoft_config_for,
 };
+use std::sync::Arc;
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
 };
@@ -1910,4 +1911,282 @@ fn watch_dismissal_handles_foreground_locked_escape_and_outside_clicks() {
     assert!(should_dismiss_popup_watch(false, true, false, false));
     // Inside click with stable focus does not dismiss.
     assert!(!should_dismiss_popup_watch(false, false, false, true));
+}
+
+const PROBE_GLYPHS: [SemanticGlyph; 8] = [
+    SemanticGlyph::Cut,
+    SemanticGlyph::Copy,
+    SemanticGlyph::Paste,
+    SemanticGlyph::Rename,
+    SemanticGlyph::Delete,
+    SemanticGlyph::Folder,
+    SemanticGlyph::Terminal,
+    SemanticGlyph::Settings,
+];
+
+fn probe_native_icon() -> MenuIconData {
+    let mut rgba = vec![0u8; 16 * 16 * 4];
+    for (index, pixel) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        pixel.copy_from_slice(&[
+            (index as u8).wrapping_mul(7),
+            (index as u8).wrapping_mul(3),
+            (index as u8).wrapping_mul(11),
+            0xC0,
+        ]);
+    }
+    MenuIconData::from_rgba(16, 16, &rgba).expect("valid probe native icon")
+}
+
+fn shared_cache_probe_view() -> MenuView {
+    let mut actions = Vec::new();
+    let items = vec![
+        synthetic_action(
+            "probe-native",
+            "Native Icon",
+            true,
+            false,
+            MenuIconRef {
+                native: Some(probe_native_icon()),
+                ..Default::default()
+            },
+            &mut actions,
+        ),
+        synthetic_action(
+            "probe-glyph",
+            "Glyph Icon",
+            true,
+            false,
+            MenuIconRef {
+                key: Some("copy".into()),
+                ..Default::default()
+            },
+            &mut actions,
+        ),
+        synthetic_action(
+            "probe-program",
+            "Program Icon",
+            true,
+            false,
+            MenuIconRef {
+                launch_program: Some("notepad.exe".into()),
+                ..Default::default()
+            },
+            &mut actions,
+        ),
+    ];
+    MenuView {
+        quick_actions: Vec::new(),
+        items,
+        search_enabled: false,
+        actions,
+    }
+}
+
+#[test]
+fn shared_icon_cache_reuses_native_program_and_glyph_artifacts_across_renderers() {
+    let shared = Arc::new(SharedIconCache::new());
+    let view = shared_cache_probe_view();
+    let palette = NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::DarkFluent));
+
+    let mut first =
+        NativeMenuRenderer::with_icon_cache(NativeIconCache::from_shared(Arc::clone(&shared)));
+    let first_state = NativeMenuState::new(view.clone(), palette, Some((1280.0, 720.0)));
+    first
+        .render(&first_state, 96)
+        .expect("first shared-cache render");
+    let after_first = shared.stats();
+    assert_eq!(after_first.native_decoded, 1);
+    assert_eq!(after_first.program_extracted, 1);
+    assert!(after_first.glyphs >= 1);
+    let first_frame = first.surface().expect("first frame").pixels().to_vec();
+
+    let mut second =
+        NativeMenuRenderer::with_icon_cache(NativeIconCache::from_shared(Arc::clone(&shared)));
+    let second_state = NativeMenuState::new(view, palette, Some((1280.0, 720.0)));
+    second
+        .render(&second_state, 96)
+        .expect("warm shared-cache render");
+    assert_eq!(
+        shared.stats(),
+        after_first,
+        "a warm open must not re-decode, re-extract, or re-rasterize any artifact"
+    );
+    assert_eq!(
+        second.surface().expect("second frame").pixels(),
+        first_frame.as_slice(),
+        "artifacts served from the shared cache must render identically"
+    );
+
+    // Independent cache handles backed by the same store return the exact same allocations.
+    let tint = Color::rgb(240, 240, 240);
+    let mut handle_a = NativeIconCache::from_shared(Arc::clone(&shared));
+    let mut handle_b = NativeIconCache::from_shared(Arc::clone(&shared));
+    let native_ref = MenuIconRef {
+        native: Some(probe_native_icon()),
+        ..Default::default()
+    };
+    let native_a = handle_a
+        .resolve(&native_ref, None, 16, tint)
+        .expect("native resolve a");
+    let native_b = handle_b
+        .resolve(&native_ref, None, 16, tint)
+        .expect("native resolve b");
+    assert!(
+        Arc::ptr_eq(&native_a, &native_b),
+        "native icons must be shared, not re-decoded"
+    );
+    let glyph_a = handle_a.glyph(SemanticGlyph::Copy, 16, tint);
+    let glyph_b = handle_b.glyph(SemanticGlyph::Copy, 16, tint);
+    assert!(
+        Arc::ptr_eq(&glyph_a, &glyph_b),
+        "glyphs must be shared, not re-rasterized"
+    );
+    let program_ref = MenuIconRef {
+        launch_program: Some("notepad.exe".into()),
+        ..Default::default()
+    };
+    let program_a = handle_a.resolve(&program_ref, None, 16, tint);
+    let program_b = handle_b.resolve(&program_ref, None, 16, tint);
+    assert_eq!(program_a.is_some(), program_b.is_some());
+    if let (Some(program_a), Some(program_b)) = (program_a, program_b) {
+        assert!(
+            Arc::ptr_eq(&program_a, &program_b),
+            "program icons must be shared, not re-extracted"
+        );
+    }
+}
+
+#[test]
+fn shared_icon_cache_enforces_entry_and_byte_caps() {
+    let shared = Arc::new(SharedIconCache::new());
+    let mut cache = NativeIconCache::from_shared(Arc::clone(&shared));
+    let tint = Color::rgb(220, 220, 220);
+
+    for index in 0..(SHARED_GLYPH_CAP + 24) {
+        let glyph = PROBE_GLYPHS[index % PROBE_GLYPHS.len()];
+        let color = Color::rgb(index as u8, 0x40, 0xC0);
+        cache.glyph(glyph, 16, color);
+    }
+    let stats = shared.stats();
+    assert_eq!(
+        stats.glyphs, SHARED_GLYPH_CAP,
+        "glyph entries must stop at the cap"
+    );
+    assert!(stats.bytes <= SHARED_ICON_CACHE_MAX_BYTES);
+
+    for index in 0..(SHARED_NATIVE_DECODED_CAP + 16) {
+        let rgba = [index as u8, 0x10, 0x20, 0xFF].repeat(4);
+        let native = MenuIconData::from_rgba(2, 2, &rgba).expect("2x2 probe icon");
+        cache.resolve(
+            &MenuIconRef {
+                native: Some(native),
+                ..Default::default()
+            },
+            None,
+            16,
+            tint,
+        );
+    }
+    assert_eq!(
+        shared.stats().native_decoded,
+        SHARED_NATIVE_DECODED_CAP,
+        "native icon entries must stop at the cap"
+    );
+
+    for index in 0..(SHARED_PROGRAM_EXTRACTED_CAP + 8) {
+        // Extensionless, non-existent names fail lookup before Shell extraction, so the
+        // bucket holds deterministic zero-byte negative entries and the entry cap binds.
+        let program = format!("arem-shared-cache-probe-{index}");
+        cache.resolve(
+            &MenuIconRef {
+                launch_program: Some(program),
+                ..Default::default()
+            },
+            None,
+            16,
+            tint,
+        );
+    }
+    let stats = shared.stats();
+    assert_eq!(
+        stats.program_extracted, SHARED_PROGRAM_EXTRACTED_CAP,
+        "program icon entries must stop at the cap"
+    );
+    assert!(stats.bytes <= SHARED_ICON_CACHE_MAX_BYTES);
+
+    // 64x64 icons are 16 KiB each, so the byte budget must evict below the entry cap.
+    for index in 0..40u8 {
+        let mut rgba = vec![0u8; 64 * 64 * 4];
+        rgba[0] = index;
+        rgba[1] = index.wrapping_add(1);
+        let native = MenuIconData::from_rgba(64, 64, &rgba).expect("64x64 probe icon");
+        cache.resolve(
+            &MenuIconRef {
+                native: Some(native),
+                ..Default::default()
+            },
+            None,
+            32,
+            tint,
+        );
+    }
+    let stats = shared.stats();
+    assert!(
+        stats.bytes <= SHARED_ICON_CACHE_MAX_BYTES,
+        "retained payload must stay inside the cache budget, got {} bytes",
+        stats.bytes
+    );
+    assert!(
+        stats.native_decoded <= SHARED_NATIVE_DECODED_BYTES.div_ceil(64 * 64 * 4),
+        "byte budget must bound large native icons, got {} entries",
+        stats.native_decoded
+    );
+}
+
+#[test]
+fn shared_icon_cache_is_thread_safe_and_bounded_under_contention() {
+    let shared = Arc::new(SharedIconCache::new());
+    let handles: Vec<_> = (0..4)
+        .map(|_| {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let mut cache = NativeIconCache::from_shared(shared);
+                let tint = Color::rgb(200, 200, 200);
+                for index in 0..(SHARED_GLYPH_CAP + 16) {
+                    let glyph = PROBE_GLYPHS[index % PROBE_GLYPHS.len()];
+                    cache.glyph(glyph, 8 + (index / PROBE_GLYPHS.len()) as u32, tint);
+                }
+            })
+        })
+        .collect();
+    for handle in handles {
+        handle.join().expect("shared icon cache worker");
+    }
+    let stats = shared.stats();
+    assert!(stats.glyphs <= SHARED_GLYPH_CAP);
+    assert!(stats.bytes <= SHARED_ICON_CACHE_MAX_BYTES);
+}
+
+#[test]
+fn process_shared_icon_cache_is_a_singleton() {
+    let first = shared_icon_cache();
+    let second = shared_icon_cache();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert!(
+        first.stats().entries()
+            <= SHARED_NATIVE_DECODED_CAP + SHARED_PROGRAM_EXTRACTED_CAP + SHARED_GLYPH_CAP
+    );
+}
+
+#[test]
+fn renderer_local_icon_caches_stay_isolated() {
+    let mut first = NativeIconCache::new();
+    let second = NativeIconCache::new();
+    first.glyph(SemanticGlyph::Check, 16, Color::rgb(12, 34, 56));
+    assert_eq!(first.stats().entries(), 1);
+    assert_eq!(
+        second.stats().entries(),
+        0,
+        "renderer-local caches must not share state"
+    );
 }

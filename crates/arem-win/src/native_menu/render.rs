@@ -278,6 +278,25 @@ impl NativeMenuRenderer {
         }
     }
 
+    /// Renderer that reuses the process-wide bounded icon cache, so warm native popup opens
+    /// never re-decode native RGBA, re-extract Shell/disk program icons, or re-rasterize glyphs.
+    pub fn with_shared_icons() -> Self {
+        Self {
+            surface: None,
+            fonts: None,
+            icons: NativeIconCache::shared(),
+        }
+    }
+
+    /// Renderer backed by an explicit icon cache, for isolated shared instances in tests.
+    pub fn with_icon_cache(icons: NativeIconCache) -> Self {
+        Self {
+            surface: None,
+            fonts: None,
+            icons,
+        }
+    }
+
     pub fn surface(&self) -> Option<&OffscreenSurface> {
         self.surface.as_ref()
     }
@@ -310,7 +329,7 @@ impl NativeMenuRenderer {
         // Phase 1: Fill background, frame border, chrome shapes, hover pills, and alpha icons.
         {
             let pixels = surface.pixels_mut();
-            fill_solid(pixels, palette.background);
+            fill_solid(pixels, width as usize, height as usize, palette.background);
             let border_px = if palette.high_contrast {
                 scale_px(2.0, dpi).max(2)
             } else {
@@ -662,10 +681,13 @@ impl NativeMenuRenderer {
             if saved_dc != 0 {
                 let _ = RestoreDC(dc, saved_dc);
             }
+            // Publish the batched ClearType text into the DIB before the frame is sampled or
+            // blitted (including from another thread), matching the pre-cache behavior.
             let _ = GdiFlush();
         }
 
-        // Phase 3: IME composition underline drawn cleanly on top after GDI flush.
+        // Phase 3: IME composition underline drawn cleanly on top of the ClearType text.
+        // `pixels_mut` also flushes before the CPU touches the DIB bits.
         if let Some((x0, x1, y, color)) = ime_underline {
             let pixels = surface.pixels_mut();
             let thickness = scale_px(1.5, dpi).max(1);
@@ -1142,10 +1164,31 @@ fn rect_to_px(rect: RectF, scale: f32) -> (i32, i32, i32, i32) {
     (left, top, right, bottom)
 }
 
-fn fill_solid(pixels: &mut [u8], color: Color) {
+fn fill_solid(pixels: &mut [u8], width: usize, height: usize, color: Color) {
+    if width == 0 || height == 0 {
+        return;
+    }
     let bgra = color.opaque().to_bgra();
-    for chunk in pixels.as_chunks_mut::<4>().0 {
+    let stride = width * 4;
+    let Some(len) = stride.checked_mul(height) else {
+        return;
+    };
+    let Some(pixels) = pixels.get_mut(..len) else {
+        return;
+    };
+    let Some(first_row) = pixels.get_mut(..stride) else {
+        return;
+    };
+    for chunk in first_row.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&bgra);
+    }
+    // Duplicate the first row in exponentially growing blocks (memmove per block) instead
+    // of storing the same pixel four bytes at a time.
+    let mut filled = 1usize;
+    while filled < height {
+        let rows = (height - filled).min(filled);
+        pixels.copy_within(0..rows * stride, filled * stride);
+        filled += rows;
     }
 }
 
