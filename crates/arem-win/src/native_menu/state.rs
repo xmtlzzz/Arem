@@ -48,6 +48,17 @@ pub enum HitTarget {
     Outside,
 }
 
+/// Outcome of pointer movement over the menu surface, including hover-expand cancellation state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HoverMoveOutcome {
+    /// Whether visual hover/selection state changed and requires repaint.
+    pub repainted: bool,
+    /// Whether an in-flight hover-triggered deferred expansion was cancelled by hovering away.
+    pub cancelled_expand: bool,
+    /// Hovered unloaded deferred submenu `(visible_item_index, deferred_index)`, if any.
+    pub hovered_deferred: Option<(usize, usize)>,
+}
+
 /// One level in the navigated submenu stack.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubmenuLevel {
@@ -130,6 +141,7 @@ pub struct NativeMenuState {
     filtered_items: Vec<MenuViewItem>,
     expand_generation: u64,
     pending_expand: Option<DeferredExpandRequest>,
+    pending_expand_is_hover: bool,
     layout: NativeMenuLayout,
 }
 
@@ -155,6 +167,7 @@ impl NativeMenuState {
             filtered_items: Vec::new(),
             expand_generation: 0,
             pending_expand: None,
+            pending_expand_is_hover: false,
             layout: NativeMenuLayout {
                 size: (palette.min_width, 108.0),
                 column_width: palette.min_width,
@@ -398,8 +411,68 @@ impl NativeMenuState {
     /// Cancels any pending B-03 deferred expansion request (called on dismiss or branch switch).
     pub fn cancel_pending_expand(&mut self) {
         if self.pending_expand.take().is_some() {
+            self.pending_expand_is_hover = false;
             self.expand_generation = self.expand_generation.wrapping_add(1);
         }
+    }
+
+    /// Returns `(visible_item_index, deferred_index)` when the currently selected item is an
+    /// unloaded enabled deferred submenu and search filtering is not active.
+    pub fn hovered_deferred_item(&self) -> Option<(usize, usize)> {
+        if self.filtering() {
+            return None;
+        }
+        let ActiveSelection::Item(idx) = self.selection? else {
+            return None;
+        };
+        let MenuViewItem::SubMenu(sub) = self.visible_items().get(idx)? else {
+            return None;
+        };
+        (sub.enabled && sub.children.is_empty())
+            .then_some(sub.deferred_index)
+            .flatten()
+            .map(|deferred_idx| (idx, deferred_idx))
+    }
+
+    /// Triggers an in-place deferred submenu expansion for a hovered deferred submenu row
+    /// without abruptly replacing the current root list; hovering away cancels the request.
+    pub fn request_hover_expand(&mut self, item_index: usize) -> StateOutcome {
+        if self.filtering() {
+            return StateOutcome::None;
+        }
+        let deferred_idx = match self.visible_items().get(item_index) {
+            Some(MenuViewItem::SubMenu(sub)) if sub.enabled && sub.children.is_empty() => {
+                match sub.deferred_index {
+                    Some(idx) => idx,
+                    None => return StateOutcome::None,
+                }
+            }
+            _ => return StateOutcome::None,
+        };
+        if self.pending_expand_is_hover
+            && self
+                .pending_expand
+                .as_ref()
+                .is_some_and(|req| req.deferred_index == deferred_idx)
+        {
+            return StateOutcome::None;
+        }
+        self.cancel_pending_expand();
+        self.expand_generation = self.expand_generation.wrapping_add(1);
+        let request = DeferredExpandRequest {
+            deferred_index: deferred_idx,
+            generation: self.expand_generation,
+            submenu_path: self
+                .submenu_stack
+                .iter()
+                .map(|l| l.parent_index)
+                .chain(std::iter::once(item_index))
+                .collect(),
+        };
+        self.pending_expand = Some(request.clone());
+        self.pending_expand_is_hover = true;
+        self.selection = Some(ActiveSelection::Item(item_index));
+        StateOutcome::RequestExpand(request)
     }
 
     /// Applies an asynchronous B-03 deferred submenu expansion response.
@@ -411,11 +484,19 @@ impl NativeMenuState {
         deferred_index: usize,
         entries: &[ResolvedEntry],
     ) -> bool {
-        if generation != self.expand_generation {
+        if generation == 0 || generation != self.expand_generation {
             return false;
         }
-        let projected = self.view.project_branch(entries);
-        if !attach_deferred_children(&mut self.view.items, deferred_index, projected) {
+        if let Some(pending) = &self.pending_expand
+            && (pending.generation != generation || pending.deferred_index != deferred_index)
+        {
+            return false;
+        }
+        if !has_deferred_submenu(&self.view.items, deferred_index) {
+            return false;
+        }
+        let mut projected = Some(self.view.project_branch(entries));
+        if !attach_deferred_children(&mut self.view.items, deferred_index, &mut projected) {
             return false;
         }
         if let Some(level) = self
@@ -431,6 +512,7 @@ impl NativeMenuState {
             .is_some_and(|req| req.deferred_index == deferred_index)
         {
             self.pending_expand = None;
+            self.pending_expand_is_hover = false;
         }
         if self.filtering() {
             self.refresh_search_results();
@@ -602,6 +684,13 @@ impl NativeMenuState {
 
     /// Updates hover focus from logical pointer coordinates.
     pub fn on_mouse_move(&mut self, logical_x: f32, logical_y: f32) -> bool {
+        self.on_mouse_move_with_hover(logical_x, logical_y)
+            .repainted
+    }
+
+    /// Updates hover focus from logical pointer coordinates and reports hover-expand target and
+    /// cancellation when hovering away from a deferred submenu row.
+    pub fn on_mouse_move_with_hover(&mut self, logical_x: f32, logical_y: f32) -> HoverMoveOutcome {
         let hit = self.hit_test(logical_x, logical_y);
         let prev_sel = self.selection;
         let prev_bread = self.breadcrumb_hovered;
@@ -623,15 +712,52 @@ impl NativeMenuState {
             }
             HitTarget::BreadcrumbBack | HitTarget::SearchBox | HitTarget::Outside => {}
         }
-        self.selection != prev_sel || self.breadcrumb_hovered != prev_bread
+        let hovered_deferred = if !self.filtering()
+            && let HitTarget::Item(idx) = hit
+            && let Some(MenuViewItem::SubMenu(sub)) = self.visible_items().get(idx)
+            && sub.enabled
+            && sub.children.is_empty()
+            && let Some(deferred_idx) = sub.deferred_index
+        {
+            Some((idx, deferred_idx))
+        } else {
+            None
+        };
+        let mut cancelled_expand = false;
+        if self.pending_expand_is_hover
+            && let Some(pending) = &self.pending_expand
+            && hovered_deferred.map(|(_, d)| d) != Some(pending.deferred_index)
+        {
+            self.cancel_pending_expand();
+            cancelled_expand = true;
+        }
+        HoverMoveOutcome {
+            repainted: self.selection != prev_sel || self.breadcrumb_hovered != prev_bread,
+            cancelled_expand,
+            hovered_deferred,
+        }
     }
 
     pub fn on_mouse_leave(&mut self) -> bool {
+        self.on_mouse_leave_with_hover().repainted
+    }
+
+    pub fn on_mouse_leave_with_hover(&mut self) -> HoverMoveOutcome {
+        let mut repainted = false;
         if self.breadcrumb_hovered {
             self.breadcrumb_hovered = false;
-            return true;
+            repainted = true;
         }
-        false
+        let mut cancelled_expand = false;
+        if self.pending_expand_is_hover && self.pending_expand.is_some() {
+            self.cancel_pending_expand();
+            cancelled_expand = true;
+        }
+        HoverMoveOutcome {
+            repainted,
+            cancelled_expand,
+            hovered_deferred: None,
+        }
     }
 
     /// Handles left-click activation at logical coordinates.
@@ -900,6 +1026,7 @@ impl NativeMenuState {
                 submenu_path: self.submenu_stack.iter().map(|l| l.parent_index).collect(),
             };
             self.pending_expand = Some(request.clone());
+            self.pending_expand_is_hover = false;
             self.selection = None;
             return StateOutcome::RequestExpand(request);
         }
@@ -949,6 +1076,9 @@ impl NativeMenuState {
     }
 
     fn refresh_search_results(&mut self) {
+        if self.pending_expand_is_hover {
+            self.cancel_pending_expand();
+        }
         self.filtered_rows.clear();
         self.filtered_items.clear();
         let lowered = self.query.to_lowercase();
@@ -1072,21 +1202,38 @@ fn collect_search_matches<'a>(
     }
 }
 
+fn has_deferred_submenu(items: &[MenuViewItem], deferred_index: usize) -> bool {
+    for item in items {
+        let MenuViewItem::SubMenu(sub) = item else {
+            continue;
+        };
+        if sub.deferred_index == Some(deferred_index)
+            || has_deferred_submenu(&sub.children, deferred_index)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn attach_deferred_children(
     items: &mut [MenuViewItem],
     deferred_index: usize,
-    children: Vec<MenuViewItem>,
+    children: &mut Option<Vec<MenuViewItem>>,
 ) -> bool {
     for item in items {
         let MenuViewItem::SubMenu(sub) = item else {
             continue;
         };
         if sub.deferred_index == Some(deferred_index) {
-            sub.children = children;
-            sub.deferred_index = None;
-            return true;
+            if let Some(resolved) = children.take() {
+                sub.children = resolved;
+                sub.deferred_index = None;
+                return true;
+            }
+            return false;
         }
-        if attach_deferred_children(&mut sub.children, deferred_index, children.clone()) {
+        if attach_deferred_children(&mut sub.children, deferred_index, children) {
             return true;
         }
     }

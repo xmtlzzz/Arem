@@ -5,6 +5,7 @@
 pub mod icons;
 pub mod layout;
 pub mod render;
+pub mod session;
 pub mod state;
 pub mod theme;
 pub mod window;
@@ -23,13 +24,18 @@ pub use layout::{
     item_enabled, scale_px,
 };
 pub use render::{NativeMenuRenderer, OffscreenSurface};
+pub use session::{
+    BranchResolver, BranchSessionStats, DeliverOutcome, ExpandDispatch, FocusRestorer,
+    NativeBranchFetch, NativeBranchSession, NativeDispatchGuard, NativePopupOutcome, ReadyNotifier,
+    ResolvedBranchUpdate, Win32FocusRestorer, finalize_popup_outcome, restore_menu_origin,
+};
 pub use state::{
-    ActiveSelection, DeferredExpandRequest, FilteredRow, HitTarget, MenuKey, NativeMenuState,
-    StateOutcome, SubmenuLevel,
+    ActiveSelection, DeferredExpandRequest, FilteredRow, HitTarget, HoverMoveOutcome, MenuKey,
+    NativeMenuState, StateOutcome, SubmenuLevel,
 };
 pub use theme::{Color, NativeMenuPalette, is_system_high_contrast};
 pub use window::{
     NativePopupWindow, NativeRendererFallbackReason, NativeRendererSupport, OffscreenSmokeReport,
-    enable_per_monitor_dpi_v2, is_screen_reader_active, native_renderer_support,
-    native_renderer_support_with, run_offscreen_smoke,
+    WM_APP_BRANCH_READY, enable_per_monitor_dpi_v2, is_screen_reader_active,
+    native_renderer_support, native_renderer_support_with, run_offscreen_smoke,
 };
