@@ -2,9 +2,11 @@
 
 pub mod apps;
 mod find;
+pub mod icon_skip;
 mod scene;
 pub mod view;
 pub use find::validate_native_find;
+pub use icon_skip::{BUILTIN_ICON_KEYS, IconSkipManifest, is_builtin_icon_key};
 pub use view::{
     MenuActionBinding, MenuActionRow, MenuCommandRef, MenuIconRef, MenuQuickButton, MenuSubMenuRow,
     MenuView, MenuViewItem,
@@ -626,6 +628,7 @@ fn resolve_native<'a>(
         let normalized = std::cell::OnceCell::new();
         let mut title = base_title.clone();
         let mut icon = None;
+        let mut explicit_builtin_icon = false;
         let mut placement = NativePlacement::Section(MenuPosition::Middle);
         let mut keep = item.checked;
         let mut separator = None;
@@ -654,7 +657,9 @@ fn resolve_native<'a>(
                     keep = true;
                     title = fill(new_title);
                     if let Some(new_icon) = new_icon {
-                        icon = Some(fill(new_icon));
+                        let resolved_icon = fill(new_icon);
+                        explicit_builtin_icon = icon_skip::is_builtin_icon_key(&resolved_icon);
+                        icon = Some(resolved_icon);
                     }
                 }
                 NativeOperation::MoveToSubmenu {
@@ -696,7 +701,9 @@ fn resolve_native<'a>(
                 id: format!("native:{}", item.command_id),
                 title,
                 icon,
-                native_icon: item.icon_rgba.clone(),
+                native_icon: (!explicit_builtin_icon)
+                    .then(|| item.icon_rgba.clone())
+                    .flatten(),
                 enabled,
                 checked: item.checked,
                 origin: native_origin(item),
@@ -716,7 +723,9 @@ fn resolve_native<'a>(
                 id: format!("native-submenu:{}:{index}", item.command_id),
                 title,
                 icon,
-                native_icon: item.icon_rgba.clone(),
+                native_icon: (!explicit_builtin_icon)
+                    .then(|| item.icon_rgba.clone())
+                    .flatten(),
                 enabled,
                 children,
             })

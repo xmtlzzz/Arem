@@ -62,6 +62,9 @@ pub enum IpcResponse {
         enabled: bool,
         #[serde(default)]
         lazy_submenus: bool,
+        /// Optional built-in icon skip manifest negotiated for this config generation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon_skip: Option<crate::menu::IconSkipManifest>,
     },
     /// Intermediate frame. The client answers on the original connection, on the owning thread.
     Expand {
@@ -204,9 +207,53 @@ mod tests {
             IpcResponse::Pong {
                 enabled: true,
                 lazy_submenus: false,
+                icon_skip: None,
                 ..
             }
         ));
+        // A new Pong without icon_skip omits the field cleanly for legacy hooks.
+        let plain_pong = IpcResponse::Pong {
+            version: "0.2.2".into(),
+            enabled: true,
+            lazy_submenus: true,
+            icon_skip: None,
+        };
+        let plain_json = serde_json::to_string(&plain_pong).unwrap();
+        assert!(!plain_json.contains("icon_skip"));
+        // A new Pong with icon_skip round-trips and remains readable by legacy decoders.
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyPong {
+            Pong {
+                version: String,
+                enabled: bool,
+                #[serde(default)]
+                lazy_submenus: bool,
+            },
+        }
+        let manifest_pong = IpcResponse::Pong {
+            version: "0.2.2".into(),
+            enabled: true,
+            lazy_submenus: true,
+            icon_skip: Some(crate::IconSkipManifest {
+                generation: 4,
+                mode: crate::IconSkipMode::Enabled,
+                verbs: vec!["copy".into(), "cut".into()],
+            }),
+        };
+        let manifest_json = serde_json::to_string(&manifest_pong).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IpcResponse>(&manifest_json).unwrap(),
+            manifest_pong
+        );
+        assert_eq!(
+            serde_json::from_str::<LegacyPong>(&manifest_json).unwrap(),
+            LegacyPong::Pong {
+                version: "0.2.2".into(),
+                enabled: true,
+                lazy_submenus: true,
+            }
+        );
         let item = crate::NativeMenuItem {
             command_id: 9,
             ..Default::default()
@@ -224,9 +271,11 @@ mod tests {
             icons_us: 42,
             icon_stats: Some(crate::IconCaptureStats {
                 candidates: 5,
-                converted: 3,
+                converted: 2,
                 failed: 1,
                 budget_capped: 1,
+                skipped_builtin: 1,
+                would_skip_builtin: 0,
                 image_bytes: 3072,
             }),
             ..Default::default()
@@ -236,6 +285,12 @@ mod tests {
             serde_json::from_str::<crate::MenuCaptureStats>(&stats_json).unwrap(),
             stats
         );
+        let pre_a04_stats: crate::IconCaptureStats = serde_json::from_str(
+            r#"{"candidates":4,"converted":3,"failed":1,"budget_capped":0,"image_bytes":1024}"#,
+        )
+        .unwrap();
+        assert_eq!(pre_a04_stats.skipped_builtin, 0);
+        assert_eq!(pre_a04_stats.would_skip_builtin, 0);
     }
 
     #[test]

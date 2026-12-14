@@ -32,7 +32,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{BOOL, PCWSTR, s, w};
 
 use crate::catch_ffi;
-use crate::hmenu::capture_timed;
+use crate::hmenu::capture_timed_with_policy;
 use crate::state::{HookGuard, matches_shell_menu, take_fresh_shell_context};
 
 const MODULE_NAMES: [PCWSTR; 5] = [
@@ -607,16 +607,21 @@ fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Opti
         }),
     };
     let Ok(IpcResponse::Pong {
+        version,
         enabled: true,
         lazy_submenus,
-        ..
+        icon_skip,
     }) = PipeClient::request(PIPE_NAME, &ping, 60)
     else {
         return None;
     };
     let probe_us = probe.elapsed().as_micros() as u64;
+    // Cross-version or legacy apps always receive full icon capture.
+    let icon_skip = (version == env!("CARGO_PKG_VERSION"))
+        .then_some(icon_skip)
+        .flatten();
     let (native_items, mut capture, mut session) =
-        unsafe { capture_timed(menu, owner, lazy_submenus) };
+        unsafe { capture_timed_with_policy(menu, owner, lazy_submenus, icon_skip.as_ref()) };
     if native_items.is_empty() {
         return None;
     }

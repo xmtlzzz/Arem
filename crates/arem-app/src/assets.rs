@@ -101,6 +101,13 @@ mod tests {
             let path = crate::theme::semantic_icon(Some(command.verb)).path();
             assert!(AppAssets.load(&path).unwrap().is_some(), "{path}");
         }
+        for key in arem_core::BUILTIN_ICON_KEYS {
+            let path = crate::theme::semantic_icon(Some(key)).path();
+            assert!(
+                AppAssets.load(&path).unwrap().is_some(),
+                "missing bundled asset for BUILTIN_ICON_KEYS entry `{key}` ({path})"
+            );
+        }
         let icons = AppAssets.list("icons/").unwrap();
         assert!(icons.len() >= Assets.list("icons/").unwrap().len());
         assert!(icons.len() < gpui_kit::assets::AllAssets.list("icons/").unwrap().len());

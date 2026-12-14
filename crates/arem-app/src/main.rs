@@ -49,10 +49,12 @@ struct MenuPolicy {
     enabled: bool,
     behavior: BehaviorConfig,
     lazy_submenus: bool,
+    icon_skip: Option<arem_core::IconSkipManifest>,
 }
 
 impl MenuPolicy {
-    fn new(settings: &Settings) -> Self {
+    fn new(settings: &Settings, generation: u64) -> Self {
+        let icon_pack_active = !settings.appearance.icon_pack.trim().is_empty();
         Self {
             enabled: settings.core.enabled,
             behavior: settings.core.behavior.clone(),
@@ -71,6 +73,12 @@ impl MenuPolicy {
                         ),
                         _ => true,
                     }),
+            icon_skip: arem_core::IconSkipManifest::build(
+                &settings.core,
+                generation,
+                icon_pack_active,
+                false,
+            ),
         }
     }
 
@@ -104,6 +112,7 @@ struct AppState {
     runtime_enabled: bool,
     generation: u64,
     revision: u64,
+    policy_generation: u64,
     status: Option<Status>,
     policy: Arc<Mutex<MenuPolicy>>,
     stopping: Arc<AtomicBool>,
@@ -120,7 +129,7 @@ struct AppState {
 
 impl AppState {
     fn new(settings: Settings) -> Self {
-        let policy = Arc::new(Mutex::new(MenuPolicy::new(&settings)));
+        let policy = Arc::new(Mutex::new(MenuPolicy::new(&settings, 1)));
         Self {
             actions: Arc::new(()),
             notify_resident: false,
@@ -133,6 +142,7 @@ impl AppState {
             draft: settings,
             generation: 0,
             revision: 0,
+            policy_generation: 1,
             status: None,
             policy,
             stopping: Arc::new(AtomicBool::new(false)),
@@ -156,6 +166,7 @@ impl AppState {
     }
 
     fn publish_enablement(&mut self) {
+        self.policy_generation = self.policy_generation.wrapping_add(1).max(1);
         *self.policy.lock().unwrap_or_else(PoisonError::into_inner) = self.runtime_policy();
         if let Some(tray) = &self.tray {
             tray.set_enabled(self.runtime_enabled);
@@ -183,7 +194,7 @@ impl AppState {
     fn runtime_policy(&self) -> MenuPolicy {
         MenuPolicy {
             enabled: self.runtime_enabled,
-            ..MenuPolicy::new(&self.applied)
+            ..MenuPolicy::new(&self.applied, self.policy_generation)
         }
     }
 
@@ -382,9 +393,17 @@ fn start_services(
     state.bridge = Some(bridge.clone());
     let policy = state.policy.clone();
     let stopping = state.stopping.clone();
+    let inspector_armed = state.inspection.armed_until_flag();
     let pipe = listener.and_then(|listener| {
         listener.serve_with_submenus(move |request, load| {
-            handle_ipc(request, &pipe_bridge, &policy, &stopping, load)
+            handle_ipc(
+                request,
+                &pipe_bridge,
+                &policy,
+                &stopping,
+                &inspector_armed,
+                load,
+            )
         })
     });
     let tray = TrayHandle::spawn().and_then(|(tray, events)| {
@@ -466,6 +485,7 @@ fn handle_ipc(
     bridge: &UiSender,
     policy: &Mutex<MenuPolicy>,
     stopping: &AtomicBool,
+    inspector_armed: &std::sync::atomic::AtomicU64,
     load: &mut arem_win::pipe::BranchLoader<'_>,
 ) -> IpcResponse {
     // A waiting popup must never hold the policy lock across UI dispatch.
@@ -495,6 +515,12 @@ fn handle_ipc(
                     ..Default::default()
                 })
             });
+            let icon_skip = (enabled
+                && reason.is_none()
+                && prepare
+                && !inspection::is_armed_flag(inspector_armed))
+            .then(|| active.icon_skip.clone())
+            .flatten();
             drop(active);
             if let Some(reason) = reason {
                 diagnostics::record_bypass(reason);
@@ -507,6 +533,7 @@ fn handle_ipc(
                 lazy_submenus,
                 version: env!("CARGO_PKG_VERSION").into(),
                 enabled: enabled && reason.is_none(),
+                icon_skip,
             }
         }
         IpcRequest::OpenStudio => {
@@ -1008,13 +1035,13 @@ mod tests {
         let mut settings = Settings::default();
         let mut context = MenuContext::sample_shift_file();
         settings.core.behavior.escape_key = EscapeKey::CtrlShift;
-        assert_eq!(MenuPolicy::new(&settings).fallback(&context), None);
+        assert_eq!(MenuPolicy::new(&settings, 1).fallback(&context), None);
         context.ctrl_down = true;
-        assert!(MenuPolicy::new(&settings).fallback(&context).is_some());
+        assert!(MenuPolicy::new(&settings, 1).fallback(&context).is_some());
         settings.core.behavior.escape_key = EscapeKey::None;
-        assert_eq!(MenuPolicy::new(&settings).fallback(&context), None);
+        assert_eq!(MenuPolicy::new(&settings, 1).fallback(&context), None);
         settings.core.enabled = false;
-        assert!(MenuPolicy::new(&settings).fallback(&context).is_some());
+        assert!(MenuPolicy::new(&settings, 1).fallback(&context).is_some());
     }
 
     #[test]
@@ -1031,7 +1058,7 @@ mod tests {
             .excluded_processes
             .push("skip.exe".into());
         let settings = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
-        let policy = MenuPolicy::new(&settings);
+        let policy = MenuPolicy::new(&settings, 1);
         let mut context = MenuContext::sample_file();
         assert_eq!(policy.fallback(&context), None);
         context.window_class = "WorkerW".into();
@@ -1050,10 +1077,18 @@ mod tests {
             sender,
             waker: Arc::new(Mutex::new(None)),
         };
-        let policy = Mutex::new(MenuPolicy::new(&Settings::default()));
+        let policy = Mutex::new(MenuPolicy::new(&Settings::default(), 1));
         let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
         let _server = PipeServer::start(&name, move |request| {
-            handle_ipc(request, &bridge, &policy, &stopping, &mut |_| vec![])
+            handle_ipc(
+                request,
+                &bridge,
+                &policy,
+                &stopping,
+                &armed,
+                &mut |_| vec![],
+            )
         })
         .unwrap();
         std::thread::scope(|scope| {
@@ -1111,9 +1146,10 @@ mod tests {
             .excluded_window_classes
             .push("WorkerW".to_owned());
         settings.core.behavior.escape_key = EscapeKey::Alt;
-        let policy = Mutex::new(MenuPolicy::new(&settings));
+        let policy = Mutex::new(MenuPolicy::new(&settings, 1));
         let stopping = AtomicBool::new(false);
-        let request = |msg| handle_ipc(msg, &bridge, &policy, &stopping, &mut |_| vec![]);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        let request = |msg| handle_ipc(msg, &bridge, &policy, &stopping, &armed, &mut |_| vec![]);
         let check = |class: &str, alt_down| {
             let popup = Some(arem_core::ipc::PopupProbe {
                 window_class: class.into(),
@@ -1162,14 +1198,23 @@ mod tests {
         let policy = Mutex::new(MenuPolicy {
             enabled: true,
             lazy_submenus: true,
+            icon_skip: None,
             behavior: arem_core::BehaviorConfig {
                 escape_key: EscapeKey::Shift,
                 ..Default::default()
             },
         });
         let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
         let _server = PipeServer::start(&name, move |request| {
-            handle_ipc(request, &bridge, &policy, &stopping, &mut |_| vec![])
+            handle_ipc(
+                request,
+                &bridge,
+                &policy,
+                &stopping,
+                &armed,
+                &mut |_| vec![],
+            )
         })
         .unwrap();
         assert_eq!(
@@ -1178,6 +1223,7 @@ mod tests {
                 lazy_submenus: true,
                 version: env!("CARGO_PKG_VERSION").into(),
                 enabled: true,
+                icon_skip: None,
             }
         );
         let bypass = IpcRequest::ShowContextMenu {
@@ -1213,5 +1259,86 @@ mod tests {
                 IpcResponse::Dismissed { request_id: 22 }
             );
         });
+    }
+
+    #[test]
+    fn pong_negotiates_icon_skip_manifest_and_suppresses_for_inspector_or_icon_pack() {
+        let (sender, _events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let mut settings = Settings::default();
+        settings.core.behavior.compact_quick_actions = true;
+        settings.core.behavior.icon_skip_mode = arem_core::IconSkipMode::Enabled;
+
+        let policy = Mutex::new(MenuPolicy::new(&settings, 9));
+        let stopping = AtomicBool::new(false);
+        let recorder = crate::inspection::Recorder::default();
+        let armed = recorder.armed_until_flag();
+        let probe = || IpcRequest::Ping {
+            popup: Some(arem_core::ipc::PopupProbe {
+                window_class: "CabinetWClass".into(),
+                ..Default::default()
+            }),
+        };
+
+        let IpcResponse::Pong {
+            enabled: true,
+            icon_skip: Some(manifest),
+            ..
+        } = handle_ipc(
+            probe(),
+            &bridge,
+            &policy,
+            &stopping,
+            &armed,
+            &mut |_| vec![],
+        )
+        else {
+            panic!("expected negotiated icon skip manifest");
+        };
+        assert_eq!(manifest.generation, 9);
+        assert_eq!(manifest.mode, arem_core::IconSkipMode::Enabled);
+        assert!(manifest.contains_verb("cut"));
+
+        // Armed Inspector suppresses skipping completely so full snapshot icons are preserved.
+        let capture = recorder.arm();
+        let IpcResponse::Pong {
+            enabled: true,
+            icon_skip: None,
+            ..
+        } = handle_ipc(
+            probe(),
+            &bridge,
+            &policy,
+            &stopping,
+            &armed,
+            &mut |_| vec![],
+        )
+        else {
+            panic!("expected full capture while Inspector is armed");
+        };
+        drop(capture);
+
+        // Active file icon pack suppresses built-in skip manifest.
+        settings.appearance.icon_pack = "custom-pack".into();
+        *policy.lock().unwrap() = MenuPolicy::new(&settings, 10);
+        let IpcResponse::Pong {
+            enabled: true,
+            icon_skip: None,
+            ..
+        } = handle_ipc(
+            probe(),
+            &bridge,
+            &policy,
+            &stopping,
+            &armed,
+            &mut |_| vec![],
+        )
+        else {
+            panic!("expected full capture while file icon pack is active");
+        };
     }
 }

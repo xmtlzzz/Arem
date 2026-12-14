@@ -1,9 +1,12 @@
+use std::collections::HashMap;
 use std::mem::size_of;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use arem_core::context::{IconCaptureStats, MenuCaptureStats, infer_verb, native_display_title};
-use arem_core::{MenuIconData, NativeMenuItem};
+use arem_core::context::{
+    IconCaptureStats, MenuCaptureStats, infer_verb, native_display_title, native_title_key,
+};
+use arem_core::{IconSkipManifest, IconSkipMode, MenuIconData, NativeMenuItem};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -86,6 +89,7 @@ pub(crate) struct CaptureBudget {
     icons: usize,
     icon_time: Duration,
     icon_stats: IconCaptureStats,
+    icon_skip: Option<IconSkipManifest>,
     initialization_time: Duration,
     initialized_submenus: u32,
     owner: HWND,
@@ -133,15 +137,25 @@ unsafe fn capture_hmenu(hmenu: HMENU, hwnd_owner: HWND) -> Vec<NativeMenuItem> {
     unsafe { capture_timed(hmenu, hwnd_owner, false) }.0
 }
 
+#[cfg(test)]
+pub unsafe fn capture_timed(
+    hmenu: HMENU,
+    hwnd_owner: HWND,
+    defer: bool,
+) -> (Vec<NativeMenuItem>, MenuCaptureStats, CaptureBudget) {
+    unsafe { capture_timed_with_policy(hmenu, hwnd_owner, defer, None) }
+}
+
 /// Asks the owner to initialize the popup and its submenus before reading them.
 ///
 /// # Safety
 /// Call on the menu's owning thread while the caller still owns the menu. Its owner must
 /// be prepared to handle `WM_INITMENUPOPUP`, `WM_MEASUREITEM`, and `WM_DRAWITEM` synchronously.
-pub unsafe fn capture_timed(
+pub unsafe fn capture_timed_with_policy(
     hmenu: HMENU,
     hwnd_owner: HWND,
     defer: bool,
+    icon_skip: Option<&IconSkipManifest>,
 ) -> (Vec<NativeMenuItem>, MenuCaptureStats, CaptureBudget) {
     let started = Instant::now();
     let mut budget = CaptureBudget {
@@ -149,6 +163,7 @@ pub unsafe fn capture_timed(
         icons: MAX_ICONS,
         icon_time: Duration::ZERO,
         icon_stats: IconCaptureStats::default(),
+        icon_skip: icon_skip.filter(|m| m.is_active()).cloned(),
         initialization_time: Duration::ZERO,
         initialized_submenus: 0,
         owner: hwnd_owner,
@@ -193,6 +208,56 @@ fn initialize_popup(menu: HMENU, owner: HWND, position: u32) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SkipDecision {
+    Capture,
+    Observe,
+    Skip,
+}
+
+#[derive(Default)]
+struct RootUniqueness {
+    verbs: HashMap<String, usize>,
+    titles: HashMap<String, usize>,
+}
+
+impl RootUniqueness {
+    fn scan(menu: HMENU, limit: usize) -> Self {
+        let mut counts = Self::default();
+        let count = unsafe { GetMenuItemCount(Some(menu)) };
+        let capped = (count.max(0) as usize).min(limit);
+        for position in 0..capped as u32 {
+            let mut info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_STRING,
+                ..Default::default()
+            };
+            if unsafe { GetMenuItemInfoW(menu, position, true, &mut info) }.is_err()
+                || info.fType.0 & MFT_SEPARATOR.0 != 0
+            {
+                continue;
+            }
+            let raw_title = read_title(menu, position, info.cch);
+            let title = native_display_title(&raw_title);
+            let title_key = native_title_key(&title);
+            if !title_key.is_empty() {
+                *counts.titles.entry(title_key).or_insert(0) += 1;
+            }
+            if let Some(verb) = infer_verb(&title) {
+                *counts.verbs.entry(verb.to_ascii_lowercase()).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    fn is_unique(&self, verb: &str, title: &str) -> bool {
+        let title_key = native_title_key(title);
+        !title_key.is_empty()
+            && self.verbs.get(&verb.to_ascii_lowercase()) == Some(&1)
+            && self.titles.get(&title_key) == Some(&1)
+    }
+}
+
 fn capture_level(
     menu: HMENU,
     owner: HWND,
@@ -201,6 +266,12 @@ fn capture_level(
     canvas: &mut Option<MenuIconCanvas>,
 ) -> Vec<NativeMenuItem> {
     let count = unsafe { GetMenuItemCount(Some(menu)) };
+    let root_uniqueness = (depth == 0
+        && budget
+            .icon_skip
+            .as_ref()
+            .is_some_and(IconSkipManifest::is_active))
+    .then(|| RootUniqueness::scan(menu, budget.items));
     let mut items = Vec::with_capacity((count.max(0) as usize).min(budget.items));
     for position in 0..count.max(0) as u32 {
         if budget.items == 0 {
@@ -235,10 +306,20 @@ fn capture_level(
         let raw_title = read_title(menu, position, info.cch);
         let title = native_display_title(&raw_title);
         let verb = infer_verb(&title).map(str::to_owned);
-        let started = Instant::now();
-        let icon_rgba = capture_item_icon(menu, owner, &info, budget, canvas);
-        budget.icon_time += started.elapsed();
         let submenu = info.hSubMenu;
+        let skip_decision = decide_icon_skip(
+            depth,
+            submenu.is_invalid(),
+            info.fState.contains(MFS_CHECKED),
+            &raw_title,
+            &title,
+            verb.as_deref(),
+            budget.icon_skip.as_ref(),
+            root_uniqueness.as_ref(),
+        );
+        let started = Instant::now();
+        let icon_rgba = capture_item_icon(menu, owner, &info, budget, canvas, skip_decision);
+        budget.icon_time += started.elapsed();
         let enabled = info.fState.0 & (MFS_DISABLED | MFS_GRAYED).0 == 0;
         let row = MenuRow {
             menu,
@@ -287,12 +368,40 @@ fn capture_level(
     items
 }
 
+#[allow(clippy::too_many_arguments)]
+fn decide_icon_skip(
+    depth: usize,
+    is_leaf: bool,
+    checked: bool,
+    raw_title: &str,
+    title: &str,
+    verb: Option<&str>,
+    manifest: Option<&IconSkipManifest>,
+    uniqueness: Option<&RootUniqueness>,
+) -> SkipDecision {
+    if depth != 0 || !is_leaf || checked || raw_title.trim().is_empty() {
+        return SkipDecision::Capture;
+    }
+    let (Some(verb), Some(manifest), Some(uniqueness)) = (verb, manifest, uniqueness) else {
+        return SkipDecision::Capture;
+    };
+    if !manifest.contains_verb(verb) || !uniqueness.is_unique(verb, title) {
+        return SkipDecision::Capture;
+    }
+    match manifest.mode {
+        IconSkipMode::Off => SkipDecision::Capture,
+        IconSkipMode::ObserveOnly => SkipDecision::Observe,
+        IconSkipMode::Enabled => SkipDecision::Skip,
+    }
+}
+
 fn capture_item_icon(
     menu: HMENU,
     owner: HWND,
     info: &MENUITEMINFOW,
     budget: &mut CaptureBudget,
     canvas: &mut Option<MenuIconCanvas>,
+    skip_decision: SkipDecision,
 ) -> Option<MenuIconData> {
     let checkmark = if info.fState.contains(MFS_CHECKED) {
         info.hbmpChecked
@@ -317,6 +426,16 @@ fn capture_item_icon(
     }
 
     budget.icon_stats.candidates += 1;
+    match skip_decision {
+        SkipDecision::Capture => {}
+        SkipDecision::Observe => {
+            budget.icon_stats.would_skip_builtin += 1;
+        }
+        SkipDecision::Skip => {
+            budget.icon_stats.skipped_builtin += 1;
+            return None;
+        }
+    }
     let mut attempted = false;
 
     for bitmap in bitmaps.into_iter().flatten() {
@@ -1438,6 +1557,8 @@ mod tests {
                 converted: 0,
                 failed: 0,
                 budget_capped: 0,
+                skipped_builtin: 0,
+                would_skip_builtin: 0,
                 image_bytes: 0,
             })
         );
@@ -1501,7 +1622,140 @@ mod tests {
         assert_eq!(dense_icon_stats.image_bytes, MAX_ICONS as u64 * 16 * 16 * 4);
         assert_eq!(
             dense_icon_stats.candidates,
-            dense_icon_stats.converted + dense_icon_stats.failed + dense_icon_stats.budget_capped
+            dense_icon_stats.converted
+                + dense_icon_stats.failed
+                + dense_icon_stats.budget_capped
+                + dense_icon_stats.skipped_builtin
         );
+    }
+
+    #[test]
+    fn builtin_icon_skip_observes_and_skips_only_unique_leaf_manifest_verbs() {
+        let bitmap = menu_bitmap([10, 80, 200, 255]);
+        let set_bmp = |menu: HMENU, id: u32| {
+            let info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP,
+                hbmpItem: *bitmap,
+                ..Default::default()
+            };
+            unsafe { SetMenuItemInfoW(menu, id, false, &info).unwrap() };
+        };
+
+        let build_sample_menu = || {
+            let root = Menu(unsafe { CreatePopupMenu() }.unwrap());
+            let sub = unsafe { CreatePopupMenu() }.unwrap();
+            unsafe {
+                // Nested child with verb "cut" inside submenu must NEVER be skipped.
+                AppendMenuW(sub, MF_STRING, 601, w!("&Cut")).unwrap();
+                set_bmp(sub, 601);
+
+                // Unique top-level manifest verbs: Cut (501) & Copy (502, disabled).
+                AppendMenuW(root.0, MF_STRING, 501, w!("剪切(&T)")).unwrap();
+                set_bmp(root.0, 501);
+                AppendMenuW(root.0, MF_STRING | MF_GRAYED, 502, w!("&Copy")).unwrap();
+                set_bmp(root.0, 502);
+
+                // Duplicate verb/title "Delete" (503, 504): ambiguity must prevent skipping BOTH.
+                AppendMenuW(root.0, MF_STRING, 503, w!("&Delete")).unwrap();
+                set_bmp(root.0, 503);
+                AppendMenuW(root.0, MF_STRING, 504, w!("删除(&D)")).unwrap();
+                set_bmp(root.0, 504);
+
+                // Checked item "Paste" (505): keep=true in MenuEngine, must NOT be skipped.
+                AppendMenuW(root.0, MF_STRING | MF_CHECKED, 505, w!("&Paste")).unwrap();
+                set_bmp(root.0, 505);
+
+                // Third-party items (Notepad++, Bandizip): must ALWAYS retain full icon.
+                AppendMenuW(root.0, MF_STRING, 506, w!("Edit with Notepad++")).unwrap();
+                set_bmp(root.0, 506);
+                AppendMenuW(root.0, MF_STRING, 507, w!("Bandizip")).unwrap();
+                set_bmp(root.0, 507);
+
+                // Submenu whose title happens to match a manifest verb ("Properties"): never skip.
+                AppendMenuW(root.0, MF_POPUP, sub.0 as usize, w!("&Properties")).unwrap();
+                let sub_info = MENUITEMINFOW {
+                    cbSize: size_of::<MENUITEMINFOW>() as u32,
+                    fMask: MIIM_BITMAP,
+                    hbmpItem: *bitmap,
+                    ..Default::default()
+                };
+                SetMenuItemInfoW(root.0, 7, true, &sub_info).unwrap();
+            }
+            root
+        };
+
+        let make_manifest = |mode| IconSkipManifest {
+            generation: 5,
+            mode,
+            verbs: vec![
+                "copy".into(),
+                "cut".into(),
+                "delete".into(),
+                "paste".into(),
+                "properties".into(),
+            ],
+        };
+
+        let owner = MenuOwner::new(w!("AremIconSkipTestWindow"));
+
+        // 1. Baseline (no manifest / legacy): all 9 bitmaps converted.
+        let m_base = build_sample_menu();
+        let (base_items, base_stats, _) =
+            unsafe { capture_timed_with_policy(m_base.0, owner.hwnd, false, None) };
+        let base_icons = base_stats.icon_stats.unwrap();
+        assert_eq!(base_icons.candidates, 9);
+        assert_eq!(base_icons.converted, 9);
+        assert_eq!(base_icons.skipped_builtin, 0);
+        assert_eq!(base_icons.would_skip_builtin, 0);
+
+        // 2. ObserveOnly: counts 2 eligible rows (Cut, Copy), yet output is 100% identical to baseline.
+        let m_obs = build_sample_menu();
+        let obs_manifest = make_manifest(IconSkipMode::ObserveOnly);
+        let (obs_items, obs_stats, _) =
+            unsafe { capture_timed_with_policy(m_obs.0, owner.hwnd, false, Some(&obs_manifest)) };
+        let obs_icons = obs_stats.icon_stats.unwrap();
+        assert_eq!(obs_items, base_items);
+        assert_eq!(obs_icons.candidates, 9);
+        assert_eq!(obs_icons.converted, 9);
+        assert_eq!(obs_icons.skipped_builtin, 0);
+        assert_eq!(obs_icons.would_skip_builtin, 2);
+
+        // 3. Enabled: skips ONLY Cut (101) and Copy (102); keeps commands, enabled states, duplicates,
+        // checked, third-party icons, submenu icon, and nested Cut child icon intact.
+        let m_skip = build_sample_menu();
+        let skip_manifest = make_manifest(IconSkipMode::Enabled);
+        let (skip_items, skip_stats, budget) =
+            unsafe { capture_timed_with_policy(m_skip.0, owner.hwnd, false, Some(&skip_manifest)) };
+        let skip_icons = skip_stats.icon_stats.unwrap();
+        assert_eq!(skip_icons.candidates, 9);
+        assert_eq!(skip_icons.converted, 7);
+        assert_eq!(skip_icons.skipped_builtin, 2);
+        assert_eq!(skip_icons.would_skip_builtin, 0);
+        assert_eq!(
+            skip_icons.candidates,
+            skip_icons.converted
+                + skip_icons.failed
+                + skip_icons.budget_capped
+                + skip_icons.skipped_builtin
+        );
+        // Command IDs, enabled states, titles, verbs, and valid_command remain 100% intact.
+        assert_eq!(skip_items[0].command_id, 501);
+        assert!(skip_items[0].enabled);
+        assert_eq!(skip_items[0].icon_rgba, None);
+        assert!(budget.valid_command(501));
+        assert_eq!(skip_items[1].command_id, 502);
+        assert!(!skip_items[1].enabled);
+        assert_eq!(skip_items[1].icon_rgba, None);
+        assert!(!budget.valid_command(502));
+        // Duplicates (103, 104), checked (105), Notepad++ (106), Bandizip (107), submenu & nested child all kept!
+        for (idx, item) in skip_items.iter().enumerate().take(8).skip(2) {
+            assert!(
+                item.icon_rgba.is_some(),
+                "item {idx} ({}) must retain original icon",
+                item.title
+            );
+        }
+        assert!(skip_items[7].children[0].icon_rgba.is_some());
     }
 }

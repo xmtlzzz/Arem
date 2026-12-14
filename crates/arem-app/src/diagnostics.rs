@@ -357,14 +357,29 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
 }
 
 fn format_icon_summary(zh: bool, icons: IconCaptureStats, kib: f64, ms: f64) -> String {
+    let skip_part = if icons.skipped_builtin > 0 {
+        if zh {
+            format!(" · 跳过内置 {}", icons.skipped_builtin)
+        } else {
+            format!(" · skipped_builtin {}", icons.skipped_builtin)
+        }
+    } else if icons.would_skip_builtin > 0 {
+        if zh {
+            format!(" · 可跳过内置 {}", icons.would_skip_builtin)
+        } else {
+            format!(" · would_skip {}", icons.would_skip_builtin)
+        }
+    } else {
+        String::new()
+    };
     if zh {
         format!(
-            "上次图标采集 · 候选 {} · 转换 {} · 失败 {} · 超预算 {} · {kib:.1} KiB · 耗时 {ms:.2} ms",
+            "上次图标采集 · 候选 {} · 转换 {} · 失败 {} · 超预算 {}{skip_part} · {kib:.1} KiB · 耗时 {ms:.2} ms",
             icons.candidates, icons.converted, icons.failed, icons.budget_capped
         )
     } else {
         format!(
-            "Last icon capture · candidates {} · converted {} · failed {} · capped {} · {kib:.1} KiB · {ms:.2} ms",
+            "Last icon capture · candidates {} · converted {} · failed {} · capped {}{skip_part} · {kib:.1} KiB · {ms:.2} ms",
             icons.candidates, icons.converted, icons.failed, icons.budget_capped
         )
     }
@@ -493,6 +508,8 @@ mod tests {
             converted: 15,
             failed: 2,
             budget_capped: 1,
+            skipped_builtin: 0,
+            would_skip_builtin: 0,
             image_bytes: 15 * 1024,
         };
         history.record(
@@ -516,5 +533,19 @@ mod tests {
         assert!(en.contains("failed 2"));
         assert!(en.contains("capped 1"));
         assert!(en.contains("15.0 KiB"));
+        assert!(!en.contains("skipped_builtin"));
+
+        let skipped = IconCaptureStats {
+            skipped_builtin: 4,
+            ..stats
+        };
+        assert!(format_icon_summary(false, skipped, 11.0, 1.4).contains("skipped_builtin 4"));
+        assert!(format_icon_summary(true, skipped, 11.0, 1.4).contains("跳过内置 4"));
+        let observed = IconCaptureStats {
+            would_skip_builtin: 3,
+            ..stats
+        };
+        assert!(format_icon_summary(false, observed, 15.0, 2.3).contains("would_skip 3"));
+        assert!(format_icon_summary(true, observed, 15.0, 2.3).contains("可跳过内置 3"));
     }
 }

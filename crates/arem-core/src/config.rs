@@ -54,6 +54,10 @@ pub struct BehaviorConfig {
     /// Suppress unedited root commands already available in the quick bar.
     pub compact_quick_actions: bool,
     pub show_native_items: bool,
+    /// Opt-in policy for skipping Explorer bitmap/owner-draw conversion on native
+    /// commands whose visual display is provably replaced by a bundled built-in icon.
+    #[serde(skip_serializing_if = "IconSkipMode::is_off")]
+    pub icon_skip_mode: IconSkipMode,
     #[serde(skip_serializing_if = "crate::menu::apps::HiddenMenus::is_empty")]
     pub hidden_menus: crate::menu::apps::HiddenMenus,
     pub enable_search: bool,
@@ -75,6 +79,7 @@ impl Default for BehaviorConfig {
             show_quick_actions: true,
             compact_quick_actions: false,
             show_native_items: true,
+            icon_skip_mode: IconSkipMode::Off,
             hidden_menus: Default::default(),
             enable_search: true,
             excluded_processes: Vec::new(),
@@ -98,6 +103,26 @@ pub enum MenuScene {
 
 impl MenuScene {
     fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
+/// Controls whether Explorer skips bitmap/owner-draw icon extraction for native
+/// commands guaranteed to render with a bundled built-in icon.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IconSkipMode {
+    /// Always capture all icons (default safe baseline).
+    #[default]
+    Off,
+    /// Compute the safe manifest and count `would_skip_builtin`, while still performing full capture.
+    ObserveOnly,
+    /// Skip icon bitmap/owner-draw conversion for manifest-approved built-in commands.
+    Enabled,
+}
+
+impl IconSkipMode {
+    pub fn is_off(&self) -> bool {
         *self == Self::Off
     }
 }

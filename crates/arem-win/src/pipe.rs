@@ -912,6 +912,7 @@ mod tests {
                 lazy_submenus: false,
                 version: "test".into(),
                 enabled: true,
+                icon_skip: None,
             },
             _ => IpcResponse::Ack,
         })
@@ -1084,6 +1085,7 @@ mod tests {
                 lazy_submenus: false,
                 version: "test".into(),
                 enabled: true,
+                icon_skip: None,
             },
             IpcRequest::ShowContextMenu {
                 request_id,
@@ -1103,7 +1105,8 @@ mod tests {
             IpcResponse::Pong {
                 lazy_submenus: false,
                 version: "test".into(),
-                enabled: true
+                enabled: true,
+                icon_skip: None,
             }
         );
         let payload = "预览".repeat(BUFFER_BYTES as usize / 2);
@@ -1215,6 +1218,7 @@ mod tests {
                 lazy_submenus: false,
                 version: String::new(),
                 enabled: responded.0 != 0,
+                icon_skip: None,
             }
         })
         .unwrap();

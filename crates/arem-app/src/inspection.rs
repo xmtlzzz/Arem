@@ -4,12 +4,24 @@ use crate::popup::PopupTicket;
 use arem_core::{MenuContext, NativeMenuItem};
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
-use std::sync::Weak as Request;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak as Request};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const ARM_TIMEOUT: Duration = Duration::from_secs(60);
 type Slot = RefCell<Recording>;
-pub(crate) struct Capture(Rc<Slot>);
+pub(crate) struct Capture {
+    slot: Rc<Slot>,
+    armed_until_ms: Arc<AtomicU64>,
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        if matches!(&*self.slot.borrow(), Recording::Armed(_)) {
+            self.armed_until_ms.store(0, Ordering::Release);
+        }
+    }
+}
 
 enum Recording {
     Armed(Instant),
@@ -22,19 +34,41 @@ enum Recording {
 pub(crate) struct Recorder {
     next: RefCell<Weak<Slot>>,
     current: RefCell<Weak<Slot>>,
+    armed_until_ms: Arc<AtomicU64>,
 }
 
 pub(crate) struct Ticket(Weak<Slot>);
 
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+pub(crate) fn is_armed_flag(armed_until_ms: &AtomicU64) -> bool {
+    armed_until_ms.load(Ordering::Acquire) > now_unix_ms()
+}
+
 impl Recorder {
+    pub fn armed_until_flag(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.armed_until_ms)
+    }
+
     pub fn arm(&self) -> Capture {
         let slot = Rc::new(RefCell::new(Recording::Armed(Instant::now())));
         self.next.replace(Rc::downgrade(&slot));
-        Capture(slot)
+        let deadline = now_unix_ms().saturating_add(ARM_TIMEOUT.as_millis() as u64);
+        self.armed_until_ms.store(deadline, Ordering::Release);
+        Capture {
+            slot,
+            armed_until_ms: Arc::clone(&self.armed_until_ms),
+        }
     }
 
     pub fn begin(&self, request: Request<PopupTicket>, ctx: &MenuContext) -> Option<Ticket> {
         let slot = self.next.take().upgrade()?;
+        self.armed_until_ms.store(0, Ordering::Release);
         let mut stage = slot.borrow_mut();
         if matches!(&*stage, Recording::Armed(at) if at.elapsed() < ARM_TIMEOUT) {
             *stage = Recording::Active(request, ctx.clone());
@@ -77,11 +111,11 @@ impl Ticket {
 
 impl Capture {
     pub fn expired(&self) -> bool {
-        matches!(&*self.0.borrow(), Recording::Armed(at) if at.elapsed() >= ARM_TIMEOUT)
+        matches!(&*self.slot.borrow(), Recording::Armed(at) if at.elapsed() >= ARM_TIMEOUT)
     }
 
     pub fn take(&self) -> Option<MenuContext> {
-        let mut stage = self.0.borrow_mut();
+        let mut stage = self.slot.borrow_mut();
         if matches!(&*stage, Recording::Complete(_))
             && let Recording::Complete(ctx) = std::mem::replace(&mut *stage, Recording::Done)
         {
@@ -202,9 +236,15 @@ mod tests {
         drop(recorder.arm());
         assert!(recorder.begin(id.clone(), &ctx).is_none());
         let expired = recorder.arm();
-        *expired.0.borrow_mut() = Recording::Armed(Instant::now() - ARM_TIMEOUT);
+        assert!(is_armed_flag(&recorder.armed_until_flag()));
+        *expired.slot.borrow_mut() = Recording::Armed(Instant::now() - ARM_TIMEOUT);
         assert!(expired.expired());
         assert!(recorder.begin(id, &ctx).is_none());
+        assert!(!is_armed_flag(&recorder.armed_until_flag()));
+        let dropped = recorder.arm();
+        assert!(is_armed_flag(&recorder.armed_until_flag()));
+        drop(dropped);
+        assert!(!is_armed_flag(&recorder.armed_until_flag()));
     }
     #[test]
     fn duplicate_branch_titles_mark_every_descendant_ambiguous() {

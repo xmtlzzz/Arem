@@ -2263,10 +2263,14 @@ mod scene_tests {
                 );
             }
             let shifted = sample_context(PreviewContext::ShiftFile, locale);
-            assert!(crate::MenuPolicy::new(&saved).fallback(&shifted).is_none());
+            assert!(
+                crate::MenuPolicy::new(&saved, 1)
+                    .fallback(&shifted)
+                    .is_none()
+            );
             settings.core.behavior.escape_key = EscapeKey::Shift;
             assert!(
-                crate::MenuPolicy::new(&settings)
+                crate::MenuPolicy::new(&settings, 1)
                     .fallback(&shifted)
                     .is_some()
             );

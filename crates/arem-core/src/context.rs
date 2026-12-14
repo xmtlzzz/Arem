@@ -176,6 +176,10 @@ pub struct IconCaptureStats {
     pub failed: u32,
     /// Eligible rows skipped solely because the per-menu icon budget was exhausted.
     pub budget_capped: u32,
+    /// Eligible rows skipped before bitmap/owner-draw conversion via a negotiated built-in icon manifest.
+    pub skipped_builtin: u32,
+    /// Eligible rows matching the negotiated manifest in observe-only mode (still converted for comparison).
+    pub would_skip_builtin: u32,
     /// Total straight RGBA8 image bytes (`width * height * 4`) converted across the menu.
     pub image_bytes: u64,
 }
