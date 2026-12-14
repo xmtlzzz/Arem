@@ -24,7 +24,8 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use arem_core::{
-    BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuContext, NativeRendererMode, PIPE_NAME,
+    BuiltinCommand, COMPAT_PIPE_NAME, IpcRequest, IpcResponse, ItemAction, MenuContext,
+    NativeRendererMode, PIPE_NAME,
 };
 use arem_runtime::policy::MenuPolicy;
 use arem_runtime::settings::Settings;
@@ -216,7 +217,7 @@ impl AppState {
                 self.refresh_folders(false, cx);
                 self.publish_policy();
                 if self.notify_resident {
-                    lifecycle::notify_resident(cx);
+                    lifecycle::notify_resident(cx.entity(), cx);
                 }
                 if let Some(error) = warning {
                     self.set_status(Text::BackupFailed, error, true, cx);
@@ -518,10 +519,19 @@ fn handle_ipc_with(
         IpcRequest::ReloadConfig => {
             let (sender, receiver) = mpsc::sync_channel(1);
             if bridge.send(UiEvent::Reload(sender)) {
-                let _ = wait_for_ui(&receiver, Instant::now() + Duration::from_secs(5), stopping);
+                return wait_for_ui(&receiver, Instant::now() + Duration::from_secs(5), stopping)
+                    .unwrap_or(IpcResponse::ReloadResult {
+                        ok: false,
+                        error: Some("The Arem UI did not confirm the reload.".into()),
+                    });
             }
-            IpcResponse::Ack
+            IpcResponse::ReloadResult {
+                ok: false,
+                error: Some("The Arem UI is unavailable.".into()),
+            }
         }
+        IpcRequest::ArmInspector | IpcRequest::CancelInspector => IpcResponse::Ack,
+        IpcRequest::TakeInspectorSnapshot => IpcResponse::InspectorSnapshot { context: None },
         IpcRequest::ShowContextMenu {
             request_id,
             context,
@@ -757,10 +767,21 @@ fn handle_event(state: &Entity<AppState>, event: UiEvent, cx: &mut App) -> bool 
         UiEvent::PrepareGraphics => popup::prepare(state, cx),
         UiEvent::OpenStudio | UiEvent::Tray(TrayEvent::OpenStudio) => open_studio(state, false, cx),
         UiEvent::Reload(sender) => {
-            reload_config(state, cx);
-            let _ = sender.send(IpcResponse::Ack);
+            let response = match reload_config(state, cx) {
+                Ok(()) => IpcResponse::ReloadResult {
+                    ok: true,
+                    error: None,
+                },
+                Err(error) => IpcResponse::ReloadResult {
+                    ok: false,
+                    error: Some(error),
+                },
+            };
+            let _ = sender.send(response);
         }
-        UiEvent::Tray(TrayEvent::ReloadConfig) => reload_config(state, cx),
+        UiEvent::Tray(TrayEvent::ReloadConfig) => {
+            let _ = reload_config(state, cx);
+        }
         UiEvent::Show(context, reply) => {
             let current = state.read(cx);
             if !reply.pending() {
@@ -829,10 +850,8 @@ fn stop_services(state: &Entity<AppState>, cx: &mut App) {
     popup::shutdown(state, cx);
 }
 
-fn reload_config(state: &Entity<AppState>, cx: &mut App) {
-    if let Err(err) = state.update(cx, AppState::reload) {
-        tracing::warn!(%err, "Could not reload Arem configuration");
-    }
+fn reload_config(state: &Entity<AppState>, cx: &mut App) -> Result<(), String> {
+    state.update(cx, AppState::reload)
 }
 
 fn open_studio(state: &Entity<AppState>, preview_after_open: bool, cx: &mut App) {
@@ -954,6 +973,217 @@ fn dispatch_action(
     }
 }
 
+/// The compatibility renderer only answers probes and live menus. It owns
+/// `COMPAT_PIPE_NAME`, never the resident pipe, the tray, the taskbar listener
+/// or the Studio window.
+fn handle_compat_ipc(
+    request: IpcRequest,
+    bridge: &UiSender,
+    policy: &Mutex<MenuPolicy>,
+    stopping: &AtomicBool,
+    inspector_armed: &std::sync::atomic::AtomicU64,
+    load: &mut arem_win::pipe::BranchLoader<'_>,
+) -> IpcResponse {
+    let policy = || policy.lock().unwrap_or_else(PoisonError::into_inner);
+    match request {
+        IpcRequest::Ping { popup } => {
+            let active = policy();
+            let lazy_submenus = active.lazy_submenus;
+            let enabled =
+                active.enabled && !stopping.load(Ordering::Acquire) && !diagnostics::cooling_down();
+            let popup = popup.filter(|_| enabled);
+            let prepare = popup.is_some();
+            let reason = popup.and_then(|probe| {
+                active.fallback(&MenuContext {
+                    window_class: probe.window_class,
+                    source_process: "explorer.exe".into(),
+                    shift_down: probe.shift_down,
+                    ctrl_down: probe.ctrl_down,
+                    alt_down: probe.alt_down,
+                    win_down: probe.win_down,
+                    ..Default::default()
+                })
+            });
+            let icon_skip = (enabled
+                && reason.is_none()
+                && prepare
+                && !inspection::is_armed_flag(inspector_armed))
+            .then(|| active.icon_skip.clone())
+            .flatten();
+            drop(active);
+            if let Some(reason) = reason {
+                diagnostics::record_bypass(reason);
+            } else if prepare {
+                bridge.prepare_graphics();
+            }
+            IpcResponse::Pong {
+                version: env!("CARGO_PKG_VERSION").into(),
+                enabled: enabled && reason.is_none(),
+                lazy_submenus,
+                icon_skip,
+            }
+        }
+        IpcRequest::ShowContextMenu {
+            request_id,
+            context,
+        } => {
+            let sample = diagnostics::Request::start(&context);
+            let fallback = {
+                let active = policy();
+                active
+                    .fallback(&context)
+                    .or_else(|| diagnostics::cooling_down().then_some(diagnostics::COOLDOWN_REASON))
+            };
+            if let Some(reason) = fallback {
+                return sample.finish(
+                    None,
+                    IpcResponse::FallbackNative {
+                        request_id,
+                        reason: reason.into(),
+                    },
+                );
+            }
+            show_gpui(request_id, context, sample, bridge, stopping, load)
+        }
+        // No tray, Studio, taskbar or configuration service in this process.
+        _ => IpcResponse::Ack,
+    }
+}
+
+fn start_compat_services(
+    service: &mut AppState,
+    listener: arem_win::pipe::PipeListener,
+) -> Result<mpsc::Receiver<UiEvent>, arem_win::WinError> {
+    let (sender, receiver) = mpsc::channel();
+    let bridge = UiSender {
+        graphics: Arc::default(),
+        sender,
+        waker: Arc::default(),
+    };
+    let pipe_bridge = bridge.clone();
+    service.bridge = Some(bridge);
+    let policy = service.policy.clone();
+    let stopping = service.stopping.clone();
+    let inspector_armed = service.inspection.armed_until_flag();
+    let pipe = listener.serve_with_submenus(move |request, load| {
+        handle_compat_ipc(
+            request,
+            &pipe_bridge,
+            &policy,
+            &stopping,
+            &inspector_armed,
+            load,
+        )
+    })?;
+    service.pipe = Some(pipe);
+    Ok(receiver)
+}
+
+/// Runs the on-demand GPUI compatibility renderer. The caller has already
+/// claimed `COMPAT_PIPE_NAME`.
+fn run_compat_server(listener: arem_win::pipe::PipeListener) {
+    let settings = Settings::load().unwrap_or_else(|error| {
+        tracing::warn!(?error, "Using defaults for the compatibility renderer");
+        Settings::default()
+    });
+    let mut service = AppState::new(settings);
+    let receiver = match start_compat_services(&mut service, listener) {
+        Ok(receiver) => receiver,
+        Err(error) => {
+            tracing::error!(%error, "Could not serve the compatibility pipe");
+            return;
+        }
+    };
+    let application = gpui_kit::application()
+        .with_assets(assets::AppAssets)
+        .with_quit_mode(QuitMode::Explicit);
+    application.run(move |cx| {
+        gpui_kit::init(cx);
+        sync_component_locale(service.applied.core.behavior.locale);
+        theme::sync_gpui_theme(&service.applied.core.theme, cx);
+        let state = cx.new(|_| service);
+        start_dispatch(&state, receiver, Vec::new(), cx);
+        state.update(cx, |state, cx| state.refresh_folders(false, cx));
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |cx| {
+            let mut idle_since = Instant::now();
+            loop {
+                timer.timer(Duration::from_secs(1)).await;
+                let quit = cx.update(|cx| {
+                    let data = state.read(cx);
+                    let idle = cx.windows().is_empty()
+                        && data.popup.idle()
+                        && Arc::strong_count(&data.actions) == 1;
+                    if idle {
+                        idle_since.elapsed() >= Duration::from_secs(20)
+                    } else {
+                        idle_since = Instant::now();
+                        false
+                    }
+                });
+                if quit {
+                    cx.update(|cx| {
+                        stop_services(&state, cx);
+                        cx.quit();
+                    });
+                    break;
+                }
+            }
+        })
+        .detach();
+    });
+}
+
+/// Preserve the public `arem-app.exe --runtime` boot entry while letting a
+/// configured, installed runtime take ownership of the resident service.
+fn delegate_to_runtime() -> bool {
+    let Ok(settings) = Settings::load() else {
+        return false;
+    };
+    if settings.core.behavior.native_renderer == NativeRendererMode::Off {
+        return false;
+    }
+    let Ok(executable) = std::env::current_exe() else {
+        return false;
+    };
+    let runtime = executable.with_file_name("arem-runtime.exe");
+    if !runtime.is_file() {
+        return false;
+    }
+    match PipeServer::try_bind(PIPE_NAME) {
+        Ok(Some(listener)) => drop(listener),
+        // Another resident instance already owns the name and handles requests.
+        Ok(None) | Err(_) => return false,
+    }
+    match std::process::Command::new(runtime)
+        .arg("--runtime")
+        .arg(format!("--after-pid={}", std::process::id()))
+        .spawn()
+    {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "Could not hand the resident service to arem-runtime.exe");
+            false
+        }
+    }
+}
+
+fn init_tracing() {
+    use tracing_subscriber::{filter::Targets, prelude::*};
+    let filter = std::env::var("RUST_LOG")
+        .ok()
+        .and_then(|value| value.parse::<Targets>().ok())
+        .unwrap_or_else(|| {
+            Targets::new()
+                .with_default(tracing::Level::WARN)
+                .with_target("arem_app", tracing::Level::INFO)
+        });
+    let _ = tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_target(false))
+        .try_init();
+}
+
 fn main() {
     // Keep validation independent of the resident instance, tray and Explorer.
     let mut args = std::env::args_os().skip(1);
@@ -1028,6 +1258,8 @@ fn main() {
     let mut editor = false;
     let mut preview = false;
     let mut standalone_studio = false;
+    let mut compat_server = false;
+    let mut in_process = false;
     for arg in std::env::args_os().skip(1) {
         if arg == "--daemon" || arg == "--runtime" {
             daemon = true;
@@ -1042,6 +1274,27 @@ fn main() {
         if arg == "--standalone-studio" {
             standalone_studio = true;
         }
+        if arg == "--compat-server" {
+            compat_server = true;
+        }
+        if arg == "--in-process" {
+            in_process = true;
+        }
+    }
+    init_tracing();
+    if compat_server {
+        // The compatibility renderer is a short-lived, pipe-only process. It
+        // must never claim PIPE_NAME, create a tray, listen to the taskbar or
+        // open Studio.
+        match PipeServer::try_bind(COMPAT_PIPE_NAME) {
+            Ok(Some(listener)) => run_compat_server(listener),
+            Ok(None) => {}
+            Err(error) => tracing::error!(%error, "Could not claim the compatibility pipe"),
+        }
+        return;
+    }
+    if daemon && !editor && !preview && !standalone_studio && !in_process && delegate_to_runtime() {
+        return;
     }
     if daemon && !lifecycle::wait_for_previous() {
         return;
@@ -1075,20 +1328,6 @@ fn main() {
         let _ = std::fs::write(&path, format!("{info}\n\n{backtrace}\n"));
         default_hook(info);
     }));
-
-    use tracing_subscriber::{filter::Targets, prelude::*};
-    let filter = std::env::var("RUST_LOG")
-        .ok()
-        .and_then(|value| value.parse::<Targets>().ok())
-        .unwrap_or_else(|| {
-            Targets::new()
-                .with_default(tracing::Level::WARN)
-                .with_target("arem_app", tracing::Level::INFO)
-        });
-    let _ = tracing_subscriber::registry()
-        .with(filter)
-        .with(tracing_subscriber::fmt::layer().with_target(false))
-        .try_init();
 
     let (settings, mut load_error): (Settings, Option<Message>) = match Settings::load() {
         Ok(settings) => (settings, None),
@@ -1180,6 +1419,49 @@ mod tests {
     use arem_win::{PipeClient, PipeServer, WinError};
     use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
     use std::time::Duration;
+
+    #[test]
+    fn reload_request_confirms_the_new_settings_or_reports_the_reason() {
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::new(Mutex::new(None)),
+        };
+        let policy = Mutex::new(MenuPolicy::new(&Settings::default(), 1));
+        let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        let mut loader = |_| vec![];
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                handle_ipc(
+                    IpcRequest::ReloadConfig,
+                    &bridge,
+                    &policy,
+                    &stopping,
+                    &armed,
+                    &mut loader,
+                )
+            });
+            let UiEvent::Reload(reply) = events.recv_timeout(Duration::from_secs(2)).unwrap()
+            else {
+                panic!("expected a reload event");
+            };
+            reply
+                .send(IpcResponse::ReloadResult {
+                    ok: false,
+                    error: Some("line 4: unknown key".into()),
+                })
+                .unwrap();
+            assert_eq!(
+                client.join().unwrap(),
+                IpcResponse::ReloadResult {
+                    ok: false,
+                    error: Some("line 4: unknown key".into()),
+                }
+            );
+        });
+    }
 
     #[test]
     fn unpolled_menu_times_out_even_when_studio_control_requests_are_serviced() {

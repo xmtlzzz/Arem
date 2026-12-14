@@ -1,6 +1,14 @@
 use super::*;
 use crate::inspection::{self, Capture, Row};
-use arem_core::{NativeItemRule, NativeOperation, menu::matching_native_rules};
+use arem_core::{
+    IpcRequest, IpcResponse, NativeItemRule, NativeOperation, PIPE_NAME,
+    menu::matching_native_rules,
+};
+use arem_win::PipeClient;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 mod checks;
 
@@ -9,9 +17,25 @@ pub(super) struct Inspector {
     check: Option<checks::Check>,
     pub(super) capture: Option<Capture>,
     pub(super) snapshot: Option<MenuContext>,
+    remote: Option<RemoteCapture>,
+    remote_dirty: bool,
     selected: Option<usize>,
     filter: String,
     editing: Option<String>,
+}
+
+#[derive(Clone)]
+enum RemoteOutcome {
+    Waiting,
+    Captured(MenuContext),
+    Cancelled,
+    TimedOut,
+    Failed(String),
+}
+
+struct RemoteCapture {
+    cancel: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
 }
 
 impl Inspector {
@@ -27,10 +51,93 @@ impl Inspector {
     }
 
     pub(super) fn tab_changed(&mut self) {
+        self.cancel_remote();
         self.capture = None;
         self.filter.clear();
         self.editing = None;
     }
+
+    pub(super) fn armed(&self) -> bool {
+        self.capture.is_some() || self.remote.is_some()
+    }
+
+    /// Signals the polling thread and asks the resident runtime to drop any
+    /// pending or completed snapshot immediately.
+    pub(super) fn cancel_remote(&mut self) {
+        if let Some(remote) = self.remote.take() {
+            remote.cancel.store(true, Ordering::Release);
+            if let Some(worker) = remote.worker {
+                let _ = worker.join();
+            }
+            // Send only after the worker stopped, so a re-arm can never race an
+            // older cancellation.
+            cancel_runtime_now();
+        }
+    }
+
+    /// Release-path variant that never blocks the UI thread while the process
+    /// is shutting down. No new arm can follow, so the late cancel is safe.
+    pub(super) fn cancel_remote_async(&mut self) {
+        if let Some(remote) = self.remote.take() {
+            remote.cancel.store(true, Ordering::Release);
+            let _ = std::thread::Builder::new()
+                .name("arem-inspector-release".into())
+                .spawn(move || {
+                    if let Some(worker) = remote.worker {
+                        let _ = worker.join();
+                    }
+                    cancel_runtime_now();
+                });
+        }
+    }
+}
+
+fn cancel_runtime_now() {
+    let _ = PipeClient::request(PIPE_NAME, &IpcRequest::CancelInspector, 1_500);
+}
+
+fn remote_inspector_loop(cancel: Arc<AtomicBool>, outcome: Arc<Mutex<RemoteOutcome>>) {
+    let publish = |value: RemoteOutcome| {
+        *outcome.lock().unwrap_or_else(PoisonError::into_inner) = value;
+    };
+    let request = |request: IpcRequest| PipeClient::request(PIPE_NAME, &request, 1_500);
+    if let Err(error) = request(IpcRequest::ArmInspector) {
+        let _ = request(IpcRequest::CancelInspector);
+        publish(RemoteOutcome::Failed(error.to_string()));
+        return;
+    }
+    let deadline = Instant::now() + inspection::ARM_TIMEOUT;
+    while Instant::now() < deadline {
+        if cancel.load(Ordering::Acquire) {
+            publish(RemoteOutcome::Cancelled);
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        if cancel.load(Ordering::Acquire) {
+            publish(RemoteOutcome::Cancelled);
+            return;
+        }
+        match request(IpcRequest::TakeInspectorSnapshot) {
+            Ok(IpcResponse::InspectorSnapshot {
+                context: Some(context),
+            }) => {
+                if cancel.load(Ordering::Acquire) {
+                    publish(RemoteOutcome::Cancelled);
+                } else {
+                    publish(RemoteOutcome::Captured(context));
+                }
+                return;
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let _ = request(IpcRequest::CancelInspector);
+                publish(RemoteOutcome::Failed(error.to_string()));
+                return;
+            }
+        }
+    }
+    let _ = request(IpcRequest::CancelInspector);
+    publish(RemoteOutcome::TimedOut);
 }
 
 #[derive(Clone)]
@@ -195,31 +302,141 @@ impl StudioView {
     }
 
     pub(super) fn reset_capture(&mut self, arm: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.inspector.cancel_remote();
         self.inspector = Inspector::default();
         self.clear_fields();
         self.execute_preview = false;
         self.preview_log.clear();
         self.update_preview(true, window, cx);
         if arm {
-            self.inspector.capture = Some(self.state.read(cx).inspection.arm());
-            let timer = cx.background_executor().timer(inspection::ARM_TIMEOUT);
-            cx.spawn(async move |view, cx| {
-                timer.await;
-                let _ = view.update(cx, |view, cx| {
-                    if view
-                        .inspector
-                        .capture
-                        .as_ref()
-                        .is_some_and(Capture::expired)
-                    {
-                        view.inspector.capture = None;
-                        cx.notify();
-                    }
-                });
-            })
-            .detach();
+            if self.state.read(cx).notify_resident {
+                self.start_remote_capture(cx);
+            } else {
+                self.inspector.capture = Some(self.state.read(cx).inspection.arm());
+                let timer = cx.background_executor().timer(inspection::ARM_TIMEOUT);
+                cx.spawn(async move |view, cx| {
+                    timer.await;
+                    let _ = view.update(cx, |view, cx| {
+                        if view
+                            .inspector
+                            .capture
+                            .as_ref()
+                            .is_some_and(Capture::expired)
+                        {
+                            view.inspector.capture = None;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
         }
         cx.notify();
+    }
+
+    /// In editor mode Studio never owns `PIPE_NAME`. Arm the resident runtime
+    /// and poll only while this window is alive; every exit path cancels the
+    /// runtime copy.
+    fn start_remote_capture(&mut self, cx: &mut Context<Self>) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let outcome = Arc::new(Mutex::new(RemoteOutcome::Waiting));
+        self.inspector.remote = Some(RemoteCapture {
+            cancel: Arc::clone(&cancel),
+            worker: None,
+        });
+        let worker_cancel = Arc::clone(&cancel);
+        let worker_outcome = Arc::clone(&outcome);
+        let worker = std::thread::Builder::new()
+            .name("arem-inspector-poll".into())
+            .spawn(move || remote_inspector_loop(worker_cancel, worker_outcome));
+        let worker = match worker {
+            Ok(worker) => worker,
+            Err(error) => {
+                self.inspector.remote = None;
+                AppState::report(
+                    &self.state,
+                    Text::InspectorCaptureFailed,
+                    error.to_string(),
+                    true,
+                    cx,
+                );
+                return;
+            }
+        };
+        if let Some(remote) = self.inspector.remote.as_mut() {
+            remote.worker = Some(worker);
+        }
+
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            loop {
+                timer.timer(Duration::from_millis(250)).await;
+                let current = view.update(cx, |view, _| {
+                    view.inspector
+                        .remote
+                        .as_ref()
+                        .is_some_and(|remote| Arc::ptr_eq(&remote.cancel, &cancel))
+                });
+                if !current.unwrap_or(false) {
+                    cancel.store(true, Ordering::Release);
+                    break;
+                }
+                let outcome = outcome
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone();
+                match outcome {
+                    RemoteOutcome::Waiting => {}
+                    RemoteOutcome::Captured(context) => {
+                        let _ = view.update(cx, |view, cx| {
+                            if view
+                                .inspector
+                                .remote
+                                .as_ref()
+                                .is_some_and(|remote| Arc::ptr_eq(&remote.cancel, &cancel))
+                            {
+                                view.inspector.remote = None;
+                                view.inspector.snapshot = Some(context);
+                                view.inspector.remote_dirty = true;
+                                view.clear_fields();
+                                view.execute_preview = false;
+                                view.preview_log.clear();
+                                cx.notify();
+                            }
+                        });
+                        break;
+                    }
+                    RemoteOutcome::Cancelled => {
+                        let _ = view.update(cx, |view, cx| {
+                            view.inspector.remote = None;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    RemoteOutcome::TimedOut => {
+                        let _ = view.update(cx, |view, cx| {
+                            view.inspector.remote = None;
+                            cx.notify();
+                        });
+                        break;
+                    }
+                    RemoteOutcome::Failed(error) => {
+                        let _ = view.update(cx, |view, cx| {
+                            view.inspector.remote = None;
+                            AppState::report(
+                                &view.state,
+                                Text::InspectorCaptureFailed,
+                                error,
+                                true,
+                                cx,
+                            );
+                        });
+                        break;
+                    }
+                }
+            }
+        })
+        .detach();
     }
 
     fn inspect_edit(&mut self, id: String, cx: &mut Context<Self>) {
@@ -265,7 +482,10 @@ impl StudioView {
         let locale = self.locale(cx);
         let t = |key: Text| key.get(locale);
         let palette = StudioPalette::new(cx);
-        let armed = self.inspector.capture.is_some();
+        if std::mem::take(&mut self.inspector.remote_dirty) {
+            self.update_preview(true, window, cx);
+        }
+        let armed = self.inspector.armed();
         let has_menu = self.inspector.snapshot.is_some();
 
         let status = if armed {

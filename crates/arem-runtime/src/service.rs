@@ -1,0 +1,1031 @@
+//! Renderer-neutral request dispatch for the lightweight resident runtime.
+//!
+//! The service owns no tray, window or pipe. All side effects go through
+//! [`RuntimeHost`], so every decision (native trial, compatibility delegation,
+//! reload rollback, one-shot inspector state and launcher hand-off) is
+//! exercisable without Explorer, GPUI or a real foreground menu.
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant};
+
+use arem_core::{
+    BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuContext, NativeRendererMode, UiLocale,
+};
+use arem_win::TrayEvent;
+use arem_win::pipe::BranchLoader;
+
+use crate::diagnostics::{self, RendererKind};
+use crate::folders;
+use crate::inspector::{RuntimeInspectorCapture, RuntimeInspectorSlot};
+use crate::native_bridge::{
+    self, NativeMenuBridge, NativeTrialFallbackReason, NativeTrialRun, PendingCustomAction,
+};
+use crate::policy::MenuPolicy;
+use crate::settings::Settings;
+use crate::ticket::{FIRST_SHOW, PopupReply};
+
+/// Loads settings for a reload. Injectable so a failed reload is deterministic.
+pub type SettingsLoader = Arc<dyn Fn() -> Result<Settings, String> + Send + Sync>;
+/// Refreshes the folder index from an immutable settings snapshot.
+pub type FolderScanner = Arc<dyn Fn(&Settings) -> folders::Index + Send + Sync>;
+
+/// Side effects that belong to the host process: launchers, the on-demand GPUI
+/// compatibility server, Win32 popups, tray/taskbar lifetime and custom commands.
+pub trait RuntimeHost: Send + Sync {
+    fn launch_studio(&self);
+    fn launch_preview(&self);
+    fn show_compat(
+        &self,
+        request_id: u64,
+        context: &MenuContext,
+        first_show: Duration,
+        load: &mut BranchLoader<'_>,
+    ) -> Result<IpcResponse, String>;
+    #[allow(clippy::too_many_arguments)]
+    fn native_popup(
+        &self,
+        bridge: &NativeMenuBridge,
+        context: &MenuContext,
+        settings: &Settings,
+        reply: PopupReply,
+        receiver: mpsc::Receiver<IpcResponse>,
+        stopping: &AtomicBool,
+        load: &mut BranchLoader<'_>,
+    ) -> NativeTrialRun;
+    fn execute_custom(&self, pending: PendingCustomAction);
+    /// Applies a validated settings snapshot to the tray, taskbar listener and
+    /// language/enablement state. Never called for a failed reload.
+    fn apply_settings(&self, settings: &Settings, enabled: bool);
+    fn shutdown(&self);
+}
+
+struct RuntimeState {
+    settings: Settings,
+    enabled: bool,
+    policy: MenuPolicy,
+    generation: u64,
+    capture: Option<RuntimeInspectorCapture>,
+}
+
+/// Shared resident dispatch state. Cloning shares the same live settings and
+/// one-shot inspector slot.
+#[derive(Clone)]
+pub struct RuntimeService {
+    state: Arc<Mutex<RuntimeState>>,
+    host: Arc<dyn RuntimeHost>,
+    inspector: RuntimeInspectorSlot,
+    stopping: Arc<AtomicBool>,
+    loader: SettingsLoader,
+    scanner: FolderScanner,
+    next_taskbar_id: Arc<AtomicU64>,
+}
+
+impl RuntimeService {
+    pub fn new(settings: Settings, host: Arc<dyn RuntimeHost>) -> Self {
+        Self::with_parts(
+            settings,
+            host,
+            Arc::new(|| Settings::load().map_err(|error| error.get(UiLocale::EnUs).to_owned())),
+            Arc::new(|settings| folders::scan_settings(settings, None)),
+        )
+    }
+
+    pub fn with_parts(
+        settings: Settings,
+        host: Arc<dyn RuntimeHost>,
+        loader: SettingsLoader,
+        scanner: FolderScanner,
+    ) -> Self {
+        let enabled = settings.core.enabled;
+        let policy = MenuPolicy::new(&settings, 1);
+        Self {
+            state: Arc::new(Mutex::new(RuntimeState {
+                settings,
+                enabled,
+                policy,
+                generation: 1,
+                capture: None,
+            })),
+            host,
+            inspector: RuntimeInspectorSlot::new(),
+            stopping: Arc::new(AtomicBool::new(false)),
+            loader,
+            scanner,
+            next_taskbar_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    /// Publishes the initial tray/taskbar state and starts the one background
+    /// folder scan. There is no polling loop and no background update service.
+    pub fn start(&self) {
+        let (settings, enabled, generation) = {
+            let state = self.lock();
+            (state.settings.clone(), state.enabled, state.generation)
+        };
+        self.host.apply_settings(&settings, enabled);
+        self.spawn_folder_scan(generation);
+    }
+
+    pub fn handle(&self, request: IpcRequest, load: &mut BranchLoader<'_>) -> IpcResponse {
+        match request {
+            IpcRequest::MenuTimings => {
+                let locale = self.lock().policy.behavior.locale;
+                IpcResponse::MenuTimings {
+                    rows: diagnostics::summary(locale),
+                }
+            }
+            IpcRequest::Ping { .. } => self.ping(),
+            IpcRequest::OpenStudio => {
+                self.host.launch_studio();
+                IpcResponse::Ack
+            }
+            IpcRequest::PreviewPopup => {
+                self.host.launch_preview();
+                IpcResponse::Ack
+            }
+            IpcRequest::ReloadConfig => self.reload(),
+            IpcRequest::ArmInspector => {
+                self.arm_inspector();
+                IpcResponse::Ack
+            }
+            IpcRequest::TakeInspectorSnapshot => {
+                let context = self.inspector.take_snapshot();
+                self.lock().capture = None;
+                IpcResponse::InspectorSnapshot { context }
+            }
+            IpcRequest::CancelInspector => {
+                self.cancel_inspector();
+                IpcResponse::Ack
+            }
+            IpcRequest::ShowContextMenu {
+                request_id,
+                context,
+            } => self.show_context_menu(request_id, context, load),
+        }
+    }
+
+    /// Handles one tray event. Returns `true` when the resident host must exit.
+    pub fn handle_tray(&self, event: TrayEvent) -> bool {
+        match event {
+            TrayEvent::OpenStudio => self.host.launch_studio(),
+            TrayEvent::PreviewMenu => self.host.launch_preview(),
+            TrayEvent::ReloadConfig => {
+                let _ = self.reload();
+            }
+            TrayEvent::ToggleEnabled => self.toggle_enabled(),
+            TrayEvent::Exit => {
+                self.shutdown();
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Replaces the active settings only after a complete load succeeds.
+    pub fn reload(&self) -> IpcResponse {
+        let loaded = match (self.loader)() {
+            Ok(settings) => settings,
+            Err(error) => {
+                tracing::warn!(%error, "Keeping the previous valid runtime settings");
+                return IpcResponse::ReloadResult {
+                    ok: false,
+                    error: Some(error),
+                };
+            }
+        };
+        let (settings, enabled, generation) = {
+            let mut state = self.lock();
+            let mut settings = loaded;
+            // Keep the previous index until the new background scan completes.
+            settings.folders = state.settings.folders.clone();
+            state.generation = state.generation.wrapping_add(1).max(1);
+            let generation = state.generation;
+            state.settings = settings.clone();
+            state.enabled = settings.core.enabled;
+            state.policy = MenuPolicy::new(&settings, generation);
+            (settings, state.enabled, generation)
+        };
+        self.host.apply_settings(&settings, enabled);
+        self.spawn_folder_scan(generation);
+        IpcResponse::ReloadResult {
+            ok: true,
+            error: None,
+        }
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.lock().settings.clone()
+    }
+
+    pub fn enabled(&self) -> bool {
+        self.lock().enabled
+    }
+
+    pub fn shutdown(&self) {
+        self.stopping.store(true, Ordering::Release);
+        self.cancel_inspector();
+        self.host.shutdown();
+    }
+
+    fn ping(&self) -> IpcResponse {
+        let state = self.lock();
+        let armed = self.inspector.is_armed();
+        let enabled =
+            state.enabled && !self.stopping.load(Ordering::Acquire) && !diagnostics::cooling_down();
+        // An armed one-shot inspector needs the complete icon set.
+        let icon_skip = (enabled && !armed)
+            .then(|| state.policy.icon_skip.clone())
+            .flatten();
+        IpcResponse::Pong {
+            version: env!("CARGO_PKG_VERSION").into(),
+            enabled,
+            lazy_submenus: state.policy.lazy_submenus,
+            icon_skip,
+        }
+    }
+
+    fn arm_inspector(&self) {
+        // Retire the previous guard before arming again. Dropping an armed
+        // guard would otherwise disarm the freshly created capture.
+        let previous = self.lock().capture.take();
+        drop(previous);
+        self.inspector.cancel();
+        let capture = self.inspector.arm();
+        self.lock().capture = Some(capture);
+    }
+
+    fn cancel_inspector(&self) {
+        self.inspector.cancel();
+        self.lock().capture = None;
+    }
+
+    fn toggle_enabled(&self) {
+        let (settings, enabled) = {
+            let mut state = self.lock();
+            state.enabled = !state.enabled;
+            state.policy.enabled = state.enabled;
+            (state.settings.clone(), state.enabled)
+        };
+        // Reapply the full snapshot so the tray check mark and taskbar listener
+        // follow the pause/resume state immediately.
+        self.host.apply_settings(&settings, enabled);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn show_context_menu(
+        &self,
+        request_id: u64,
+        context: MenuContext,
+        load: &mut BranchLoader<'_>,
+    ) -> IpcResponse {
+        let first_deadline = Instant::now() + FIRST_SHOW;
+        let sample = diagnostics::Request::start(&context);
+        let (fallback, settings, native_mode) = {
+            let state = self.lock();
+            (
+                state.policy.fallback(&context).or_else(|| {
+                    diagnostics::cooling_down().then_some(diagnostics::COOLDOWN_REASON)
+                }),
+                Arc::clone(&state.policy.settings),
+                state.settings.core.behavior.native_renderer,
+            )
+        };
+        if let Some(reason) = fallback {
+            diagnostics::record_bypass(reason);
+            return sample.finish(
+                None,
+                IpcResponse::FallbackNative {
+                    request_id,
+                    reason: reason.into(),
+                },
+            );
+        }
+
+        let armed = self.inspector.is_armed();
+        if armed {
+            // Capture the root menu even when the Win32 gate rejects this scene
+            // and the compatibility renderer shows it instead.
+            self.inspector.record_if_armed(&context);
+        }
+
+        if native_mode != NativeRendererMode::TrialLocalFiles {
+            diagnostics::record_native_fallback("native_off");
+            return self.compat(
+                request_id,
+                &context,
+                first_deadline,
+                load,
+                sample,
+                "native_off",
+            );
+        }
+        match native_bridge::check_runtime_native_trial_eligibility(
+            settings.as_ref(),
+            &context,
+            armed,
+        ) {
+            Ok(()) => {
+                let bridge = NativeMenuBridge::new(
+                    request_id,
+                    settings.as_ref().clone(),
+                    context.clone(),
+                    armed.then(|| self.inspector.hook()),
+                );
+                if bridge.is_empty() {
+                    diagnostics::record_native_fallback(
+                        NativeTrialFallbackReason::EmptyMenu.code(),
+                    );
+                    return sample.with_renderer(RendererKind::Win32Native).finish(
+                        None,
+                        IpcResponse::FallbackNative {
+                            request_id,
+                            reason: "Arem resolved an empty menu".into(),
+                        },
+                    );
+                }
+                let remaining = first_deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return sample.finish(
+                        None,
+                        IpcResponse::FallbackNative {
+                            request_id,
+                            reason: "Arem menu did not appear in time".into(),
+                        },
+                    );
+                }
+                let (reply, receiver) = PopupReply::with_timeout(request_id, remaining);
+                match self.host.native_popup(
+                    &bridge,
+                    &context,
+                    settings.as_ref(),
+                    reply,
+                    receiver,
+                    &self.stopping,
+                    load,
+                ) {
+                    NativeTrialRun::Completed {
+                        outcome,
+                        shown_at,
+                        build,
+                    } => {
+                        let result = bridge.finish_to_ipc(outcome);
+                        tracing::debug!(activation = ?result.activation, "Runtime native menu completed");
+                        self.dispatch_custom(result.custom_execution);
+                        sample
+                            .with_renderer(RendererKind::Win32Native)
+                            .with_build(build)
+                            .finish(shown_at, result.response)
+                    }
+                    NativeTrialRun::TryGpuiFallback {
+                        reason,
+                        reply,
+                        receiver,
+                        ..
+                    } => {
+                        drop(reply);
+                        drop(receiver);
+                        diagnostics::record_native_fallback(reason.code());
+                        self.compat(
+                            request_id,
+                            &context,
+                            first_deadline,
+                            load,
+                            sample,
+                            reason.code(),
+                        )
+                    }
+                    NativeTrialRun::FallbackInstant { reason } => {
+                        sample.with_renderer(RendererKind::Win32Native).finish(
+                            None,
+                            IpcResponse::FallbackNative {
+                                request_id,
+                                reason: reason.into(),
+                            },
+                        )
+                    }
+                }
+            }
+            Err(reason) => {
+                diagnostics::record_native_fallback(reason.code());
+                self.compat(
+                    request_id,
+                    &context,
+                    first_deadline,
+                    load,
+                    sample,
+                    reason.code(),
+                )
+            }
+        }
+    }
+
+    fn compat(
+        &self,
+        request_id: u64,
+        context: &MenuContext,
+        first_deadline: Instant,
+        load: &mut BranchLoader<'_>,
+        sample: diagnostics::Request,
+        reason: &'static str,
+    ) -> IpcResponse {
+        let remaining = first_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return sample.finish(
+                None,
+                IpcResponse::FallbackNative {
+                    request_id,
+                    reason: "Arem menu did not appear in time".into(),
+                },
+            );
+        }
+        match self.host.show_compat(request_id, context, remaining, load) {
+            Ok(response) => {
+                tracing::debug!(reason, "Delegated menu to the compatibility renderer");
+                sample
+                    .with_renderer(RendererKind::Gpui)
+                    .finish(None, response)
+            }
+            Err(error) => {
+                tracing::warn!(reason, %error, "Compatibility renderer unavailable");
+                diagnostics::record_native_fallback("compat_unavailable");
+                sample.finish(
+                    None,
+                    IpcResponse::FallbackNative {
+                        request_id,
+                        reason: "Arem compatibility renderer is unavailable".into(),
+                    },
+                )
+            }
+        }
+    }
+
+    /// Taskbar menus prefer Win32 and only use the compatibility server when the
+    /// theme/accessibility gate rejects the native renderer.
+    pub fn show_taskbar(&self, context: &MenuContext) {
+        let (settings, enabled) = {
+            let state = self.lock();
+            (state.settings.clone(), state.enabled)
+        };
+        if !enabled || self.stopping.load(Ordering::Acquire) || diagnostics::cooling_down() {
+            return;
+        }
+        if self.lock().policy.fallback(context).is_some() {
+            return;
+        }
+        let request_id = self.next_taskbar_id.fetch_add(1, Ordering::Relaxed);
+        let first_deadline = Instant::now() + FIRST_SHOW;
+        let mut load = |_: usize| -> Vec<arem_core::NativeMenuItem> { Vec::new() };
+        if native_bridge::native_taskbar_eligible(&settings) {
+            let armed = self.inspector.is_armed();
+            if armed {
+                self.inspector.record_if_armed(context);
+            }
+            let bridge = NativeMenuBridge::new(
+                request_id,
+                settings.clone(),
+                context.clone(),
+                armed.then(|| self.inspector.hook()),
+            );
+            let (reply, receiver) = PopupReply::with_timeout(request_id, FIRST_SHOW);
+            match self.host.native_popup(
+                &bridge,
+                context,
+                &settings,
+                reply,
+                receiver,
+                &self.stopping,
+                &mut load,
+            ) {
+                NativeTrialRun::Completed {
+                    outcome,
+                    shown_at,
+                    build,
+                } => {
+                    let result = bridge.finish_to_ipc(outcome);
+                    self.dispatch_custom(result.custom_execution);
+                    let _ = diagnostics::Request::start(context)
+                        .with_renderer(RendererKind::Win32Native)
+                        .with_build(build)
+                        .finish(shown_at, result.response);
+                    return;
+                }
+                NativeTrialRun::TryGpuiFallback { reason, .. } => {
+                    diagnostics::record_native_fallback(reason.code());
+                }
+                NativeTrialRun::FallbackInstant { .. } => return,
+            }
+        }
+        let sample = diagnostics::Request::start(context);
+        diagnostics::record_native_fallback("taskbar");
+        let _ = self.compat(
+            request_id,
+            context,
+            first_deadline,
+            &mut load,
+            sample,
+            "taskbar",
+        );
+    }
+
+    fn dispatch_custom(&self, pending: Option<PendingCustomAction>) {
+        let Some(pending) = pending else {
+            return;
+        };
+        let builtin = match &pending.action {
+            ItemAction::Builtin { command } => Some(*command),
+            _ => None,
+        };
+        match builtin {
+            Some(BuiltinCommand::OpenStudio) => self.host.launch_studio(),
+            Some(BuiltinCommand::ReloadConfig) => {
+                let _ = self.reload();
+            }
+            _ => self.host.execute_custom(pending),
+        }
+    }
+
+    fn spawn_folder_scan(&self, generation: u64) {
+        let settings = self.settings();
+        let state = Arc::clone(&self.state);
+        let scanner = Arc::clone(&self.scanner);
+        let spawned = std::thread::Builder::new()
+            .name("arem-runtime-folders".into())
+            .spawn(move || {
+                let index = scanner(&settings);
+                let mut state = state.lock().unwrap_or_else(|err| err.into_inner());
+                if state.generation != generation {
+                    return;
+                }
+                state.settings.folders = Arc::new(index);
+                let settings = state.settings.clone();
+                let generation = state.generation;
+                state.policy = MenuPolicy::new(&settings, generation);
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "Could not start the folder index refresh");
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use arem_core::{IpcResponse, NativeMenuItem, NativeRendererMode, TargetKind};
+    use arem_win::native_menu::{ExpandDispatch, NativePopupOutcome};
+    use arem_win::pipe::{BranchLoader, PipeServer};
+
+    type NativeFn = Arc<
+        dyn Fn(
+                &NativeMenuBridge,
+                &MenuContext,
+                PopupReply,
+                mpsc::Receiver<IpcResponse>,
+            ) -> NativeTrialRun
+            + Send
+            + Sync,
+    >;
+
+    #[derive(Default)]
+    struct Counts {
+        studio: AtomicUsize,
+        preview: AtomicUsize,
+        compat: AtomicUsize,
+        native: AtomicUsize,
+        custom: AtomicUsize,
+        applied: AtomicUsize,
+        shutdown: AtomicUsize,
+    }
+
+    struct FakeHost {
+        counts: Arc<Counts>,
+        native: NativeFn,
+    }
+
+    impl FakeHost {
+        fn new(native: NativeFn) -> (Arc<Self>, Arc<Counts>) {
+            let counts = Arc::new(Counts::default());
+            (
+                Arc::new(Self {
+                    counts: Arc::clone(&counts),
+                    native,
+                }),
+                counts,
+            )
+        }
+    }
+
+    impl RuntimeHost for FakeHost {
+        fn launch_studio(&self) {
+            self.counts.studio.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn launch_preview(&self) {
+            self.counts.preview.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn show_compat(
+            &self,
+            request_id: u64,
+            context: &MenuContext,
+            _first_show: Duration,
+            load: &mut BranchLoader<'_>,
+        ) -> Result<IpcResponse, String> {
+            self.counts.compat.fetch_add(1, Ordering::Relaxed);
+            let command_id = if context
+                .native_items
+                .first()
+                .is_some_and(|item| item.deferred)
+            {
+                load(0).first().map_or(77, |item| item.command_id)
+            } else {
+                77
+            };
+            Ok(IpcResponse::InvokeNative {
+                request_id,
+                command_id,
+            })
+        }
+
+        fn native_popup(
+            &self,
+            bridge: &NativeMenuBridge,
+            context: &MenuContext,
+            _settings: &Settings,
+            reply: PopupReply,
+            receiver: mpsc::Receiver<IpcResponse>,
+            _stopping: &AtomicBool,
+            _load: &mut BranchLoader<'_>,
+        ) -> NativeTrialRun {
+            self.counts.native.fetch_add(1, Ordering::Relaxed);
+            (self.native)(bridge, context, reply, receiver)
+        }
+
+        fn execute_custom(&self, _pending: PendingCustomAction) {
+            self.counts.custom.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn apply_settings(&self, _settings: &Settings, _enabled: bool) {
+            self.counts.applied.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn shutdown(&self) {
+            self.counts.shutdown.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn dismiss(
+        _bridge: &NativeMenuBridge,
+        _context: &MenuContext,
+        _reply: PopupReply,
+        _receiver: mpsc::Receiver<IpcResponse>,
+    ) -> NativeTrialRun {
+        NativeTrialRun::Completed {
+            outcome: NativePopupOutcome::Dismissed,
+            shown_at: Some(Instant::now()),
+            build: None,
+        }
+    }
+
+    fn lazy_capture(
+        bridge: &NativeMenuBridge,
+        _context: &MenuContext,
+        _reply: PopupReply,
+        _receiver: mpsc::Receiver<IpcResponse>,
+    ) -> NativeTrialRun {
+        if let ExpandDispatch::Pending(_) = bridge.session().request_expand(0)
+            && let Some(fetch) = bridge.session().take_next_fetch()
+        {
+            let _ = bridge.session().deliver_reply(
+                fetch.generation,
+                fetch.deferred_index,
+                vec![NativeMenuItem {
+                    command_id: 9123,
+                    title: "Lazy Child".into(),
+                    raw_title: "Lazy Child".into(),
+                    enabled: true,
+                    ..Default::default()
+                }],
+            );
+        }
+        dismiss(bridge, _context, _reply, _receiver)
+    }
+
+    fn native_failure(
+        _bridge: &NativeMenuBridge,
+        context: &MenuContext,
+        reply: PopupReply,
+        receiver: mpsc::Receiver<IpcResponse>,
+    ) -> NativeTrialRun {
+        NativeTrialRun::TryGpuiFallback {
+            reason: NativeTrialFallbackReason::WindowInitFailed,
+            context: context.clone(),
+            reply,
+            receiver,
+        }
+    }
+
+    fn trial_settings() -> Settings {
+        let mut settings = Settings::default();
+        settings.core.behavior.native_renderer = NativeRendererMode::TrialLocalFiles;
+        settings
+    }
+
+    fn txt_context() -> MenuContext {
+        let mut context = MenuContext::sample_file();
+        context.paths = vec![r"C:\Users\Alex\Projects\Arem Studio\notes.txt".into()];
+        context.targets = vec![TargetKind::File];
+        context.virtual_context = None;
+        context
+    }
+
+    fn deferred_txt_context() -> MenuContext {
+        let mut context = txt_context();
+        context.native_items = vec![NativeMenuItem {
+            deferred: true,
+            title: "7-Zip".into(),
+            raw_title: "7-Zip".into(),
+            enabled: true,
+            ..Default::default()
+        }];
+        context
+    }
+
+    fn service(settings: Settings, native: NativeFn) -> (RuntimeService, Arc<Counts>) {
+        let (host, counts) = FakeHost::new(native);
+        let service = RuntimeService::with_parts(
+            settings,
+            host,
+            Arc::new(|| Ok(trial_settings())),
+            Arc::new(|_| folders::Index::default()),
+        );
+        (service, counts)
+    }
+
+    #[test]
+    fn reload_switches_atomically_and_a_broken_file_keeps_the_last_valid_settings() {
+        let native: NativeFn = Arc::new(dismiss);
+        let (host, counts) = FakeHost::new(native);
+        let mut replacement = trial_settings();
+        replacement.core.items[0].title = "Reloaded title".into();
+        replacement.core.behavior.locale = UiLocale::EnUs;
+        let loaded = Arc::new(Mutex::new(Ok(replacement)));
+        let loader_state = Arc::clone(&loaded);
+        let service = RuntimeService::with_parts(
+            trial_settings(),
+            host,
+            Arc::new(move || {
+                loader_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            }),
+            Arc::new(|_| folders::Index::default()),
+        );
+        service.start();
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 1);
+        let response = service.reload();
+        assert_eq!(
+            response,
+            IpcResponse::ReloadResult {
+                ok: true,
+                error: None
+            }
+        );
+        assert_eq!(service.settings().core.items[0].title, "Reloaded title");
+        assert_eq!(service.settings().core.behavior.locale, UiLocale::EnUs);
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 2);
+
+        let before = service.settings();
+        *loaded.lock().unwrap_or_else(PoisonError::into_inner) = Err("line 4: unknown key".into());
+        let response = service.reload();
+        let IpcResponse::ReloadResult {
+            ok: false,
+            error: Some(error),
+        } = response
+        else {
+            panic!("expected a failed ReloadResult");
+        };
+        assert!(error.contains("line 4"));
+        assert_eq!(service.settings(), before);
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn inspector_captures_lazy_branches_once_and_cancel_discards_the_runtime_copy() {
+        let native: NativeFn = Arc::new(lazy_capture);
+        let (service, _counts) = service(trial_settings(), native);
+        let mut loader = |_| vec![];
+        assert_eq!(
+            service.handle(IpcRequest::ArmInspector, &mut loader),
+            IpcResponse::Ack
+        );
+        // Re-arming must not let the previous guard disarm the new capture.
+        assert_eq!(
+            service.handle(IpcRequest::ArmInspector, &mut loader),
+            IpcResponse::Ack
+        );
+        let response = service.handle(
+            IpcRequest::ShowContextMenu {
+                request_id: 501,
+                context: deferred_txt_context(),
+            },
+            &mut loader,
+        );
+        assert_eq!(response, IpcResponse::Dismissed { request_id: 501 });
+        let IpcResponse::InspectorSnapshot {
+            context: Some(snapshot),
+        } = service.handle(IpcRequest::TakeInspectorSnapshot, &mut loader)
+        else {
+            panic!("expected a captured snapshot");
+        };
+        assert_eq!(snapshot.native_items[0].children[0].title, "Lazy Child");
+        assert_eq!(
+            service.handle(IpcRequest::TakeInspectorSnapshot, &mut loader),
+            IpcResponse::InspectorSnapshot { context: None }
+        );
+
+        assert_eq!(
+            service.handle(IpcRequest::ArmInspector, &mut loader),
+            IpcResponse::Ack
+        );
+        let _ = service.handle(
+            IpcRequest::ShowContextMenu {
+                request_id: 502,
+                context: txt_context(),
+            },
+            &mut loader,
+        );
+        assert_eq!(
+            service.handle(IpcRequest::CancelInspector, &mut loader),
+            IpcResponse::Ack
+        );
+        assert_eq!(
+            service.handle(IpcRequest::TakeInspectorSnapshot, &mut loader),
+            IpcResponse::InspectorSnapshot { context: None }
+        );
+    }
+
+    #[test]
+    fn eligible_txt_stays_native_and_ineligible_scenes_or_init_failures_delegate() {
+        let native_fn: NativeFn = Arc::new(dismiss);
+        let (native, native_counts) = service(trial_settings(), native_fn);
+        let mut loader = |_| vec![];
+        assert_eq!(
+            native.handle(
+                IpcRequest::ShowContextMenu {
+                    request_id: 601,
+                    context: txt_context(),
+                },
+                &mut loader,
+            ),
+            IpcResponse::Dismissed { request_id: 601 }
+        );
+        let mut folder = MenuContext::sample_folder();
+        folder.paths = vec![r"D:\Work\Arem".into()];
+        folder.targets = vec![TargetKind::Directory];
+        folder.virtual_context = None;
+        assert_eq!(
+            native.handle(
+                IpcRequest::ShowContextMenu {
+                    request_id: 604,
+                    context: folder,
+                },
+                &mut loader,
+            ),
+            IpcResponse::Dismissed { request_id: 604 }
+        );
+        assert_eq!(native_counts.native.load(Ordering::Relaxed), 2);
+        assert_eq!(native_counts.compat.load(Ordering::Relaxed), 0);
+
+        let compat_fn: NativeFn = Arc::new(dismiss);
+        let (compat, compat_counts) = service(trial_settings(), compat_fn);
+        let mut context = deferred_txt_context();
+        context.paths[0] = r"C:\Users\Alex\Projects\Arem Studio\notes.md".into();
+        let response = compat.handle(
+            IpcRequest::ShowContextMenu {
+                request_id: 602,
+                context,
+            },
+            &mut |_| {
+                vec![NativeMenuItem {
+                    command_id: 8123,
+                    ..Default::default()
+                }]
+            },
+        );
+        assert_eq!(
+            response,
+            IpcResponse::InvokeNative {
+                request_id: 602,
+                command_id: 8123
+            }
+        );
+        assert_eq!(compat_counts.native.load(Ordering::Relaxed), 0);
+        assert_eq!(compat_counts.compat.load(Ordering::Relaxed), 1);
+
+        let failed_fn: NativeFn = Arc::new(native_failure);
+        let (failed, failed_counts) = service(trial_settings(), failed_fn);
+        let response = failed.handle(
+            IpcRequest::ShowContextMenu {
+                request_id: 603,
+                context: txt_context(),
+            },
+            &mut |_| vec![],
+        );
+        assert_eq!(
+            response,
+            IpcResponse::InvokeNative {
+                request_id: 603,
+                command_id: 77
+            }
+        );
+        assert_eq!(failed_counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(failed_counts.compat.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn launcher_requests_and_tray_events_do_not_create_a_second_runtime() {
+        let native: NativeFn = Arc::new(dismiss);
+        let (service, counts) = service(trial_settings(), native);
+        let mut loader = |_| vec![];
+        assert_eq!(
+            service.handle(IpcRequest::OpenStudio, &mut loader),
+            IpcResponse::Ack
+        );
+        assert_eq!(
+            service.handle(IpcRequest::PreviewPopup, &mut loader),
+            IpcResponse::Ack
+        );
+        assert_eq!(counts.studio.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.preview.load(Ordering::Relaxed), 1);
+        assert!(!service.handle_tray(TrayEvent::ToggleEnabled));
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 1);
+        assert!(service.handle_tray(TrayEvent::Exit));
+        assert_eq!(counts.shutdown.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn named_pipe_round_trip_arm_show_take_and_ping() {
+        let native: NativeFn = Arc::new(dismiss);
+        let (service, counts) = service(trial_settings(), native);
+        let service = Arc::new(service);
+        let name = format!(
+            r"\\.\pipe\arem-service-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let server = PipeServer::try_bind(&name)
+            .unwrap()
+            .unwrap()
+            .serve_with_submenus({
+                let service = Arc::clone(&service);
+                move |request, load| service.handle(request, load)
+            })
+            .unwrap();
+        assert!(matches!(
+            arem_win::PipeClient::request(&name, &IpcRequest::Ping { popup: None }, 1_000).unwrap(),
+            IpcResponse::Pong { enabled: true, .. }
+        ));
+        assert_eq!(
+            arem_win::PipeClient::request(&name, &IpcRequest::ArmInspector, 1_000).unwrap(),
+            IpcResponse::Ack
+        );
+        assert_eq!(
+            arem_win::PipeClient::request(
+                &name,
+                &IpcRequest::ShowContextMenu {
+                    request_id: 701,
+                    context: txt_context(),
+                },
+                2_000,
+            )
+            .unwrap(),
+            IpcResponse::Dismissed { request_id: 701 }
+        );
+        let IpcResponse::InspectorSnapshot {
+            context: Some(snapshot),
+        } = arem_win::PipeClient::request(&name, &IpcRequest::TakeInspectorSnapshot, 1_000)
+            .unwrap()
+        else {
+            panic!("expected the one-shot snapshot over the pipe");
+        };
+        assert_eq!(snapshot.paths, txt_context().paths);
+        assert!(matches!(
+            arem_win::PipeClient::request(&name, &IpcRequest::TakeInspectorSnapshot, 1_000)
+                .unwrap(),
+            IpcResponse::InspectorSnapshot { context: None }
+        ));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        drop(server);
+    }
+}

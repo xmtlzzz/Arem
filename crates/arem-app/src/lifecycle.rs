@@ -1,6 +1,6 @@
 //! Keep the resident command path usable before GPUI is initialized.
 use super::{
-    AppState, IpcRequest, IpcResponse, PIPE_NAME, Settings, TrayEvent, UiEvent, stop_services,
+    AppState, IpcRequest, IpcResponse, PIPE_NAME, Settings, Text, TrayEvent, UiEvent, stop_services,
 };
 use gpui_kit::{App, Entity, GraphicalEnvironment, WindowingRequest};
 use std::sync::atomic::Ordering;
@@ -54,12 +54,28 @@ pub fn ensure_graphics(cx: &App) -> gpui_kit::Result<()> {
     Ok(())
 }
 
-pub fn notify_resident(cx: &App) {
-    cx.background_executor().spawn(async {
-        if let Err(error) = arem_win::PipeClient::request(PIPE_NAME, &IpcRequest::ReloadConfig, 5500) {
-            tracing::warn!(%error, "Editor saved to disk but runtime did not acknowledge reload");
+pub fn notify_resident(state: Entity<AppState>, cx: &mut App) {
+    let request = cx
+        .background_executor()
+        .spawn(async { arem_win::PipeClient::request(PIPE_NAME, &IpcRequest::ReloadConfig, 5500) });
+    cx.spawn(async move |cx| {
+        let (ok, error) = match request.await {
+            Ok(IpcResponse::ReloadResult { ok, error }) => (ok, error),
+            // Older runtimes confirm a reload with a bare Ack.
+            Ok(_) => (true, None),
+            Err(error) => (false, Some(error.to_string())),
+        };
+        if ok {
+            return;
         }
-    }).detach();
+        let reason = error
+            .unwrap_or_else(|| "The resident runtime did not confirm the new settings.".to_owned());
+        tracing::warn!(%reason, "Saved settings were not applied by the runtime");
+        cx.update(|cx| {
+            AppState::report(&state, Text::ResidentReloadFailed, reason, true, cx);
+        });
+    })
+    .detach();
 }
 
 pub fn wait_for_graphics(
@@ -86,8 +102,11 @@ pub fn wait_for_graphics(
                     }
                     Err(_) => return Some(event), // Report the error in the normal UI path.
                 }
-                if let UiEvent::Reload(sender) = event {
-                    let _ = sender.send(IpcResponse::Ack);
+                if let UiEvent::Reload(sender) = &event {
+                    let _ = sender.send(IpcResponse::ReloadResult {
+                        ok: true,
+                        error: None,
+                    });
                 }
             }
             event => return Some(event),

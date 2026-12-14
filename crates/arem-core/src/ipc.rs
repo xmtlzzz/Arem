@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use crate::context::MenuContext;
 
 pub const PIPE_NAME: &str = r"\\.\pipe\arem-menu-v1";
+/// Dedicated pipe for the on-demand compatibility renderer.
+///
+/// The lightweight Win32 runtime owns [`PIPE_NAME`]; the GPUI compatibility
+/// server owns this pipe so a renderer fallback never competes for the resident
+/// service name.
+pub const COMPAT_PIPE_NAME: &str = r"\\.\pipe\arem-compat-v1";
 pub const MAX_IPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
 
 /// Only the input needed for bypass policy. No selection or menu data.
@@ -34,6 +40,12 @@ pub enum IpcRequest {
     OpenStudio,
     PreviewPopup,
     ReloadConfig,
+    /// Arms the resident runtime's one-shot, 60-second inspector slot.
+    ArmInspector,
+    /// Takes the one-shot snapshot. The runtime drops its copy immediately.
+    TakeInspectorSnapshot,
+    /// Cancels the pending arm and drops any capture held by the runtime.
+    CancelInspector,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +82,18 @@ pub enum IpcResponse {
     Expand {
         request_id: u64,
         index: usize,
+    },
+    /// Confirmation for a reload request. The previous valid settings stay
+    /// active when `ok` is false and `error` carries the reason.
+    ReloadResult {
+        ok: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
+    /// One-shot inspector capture supplied by the resident runtime.
+    InspectorSnapshot {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        context: Option<MenuContext>,
     },
     Ack,
 }
@@ -291,6 +315,99 @@ mod tests {
         .unwrap();
         assert_eq!(pre_a04_stats.skipped_builtin, 0);
         assert_eq!(pre_a04_stats.would_skip_builtin, 0);
+    }
+
+    #[test]
+    fn inspector_and_reload_extensions_round_trip_without_breaking_legacy_peers() {
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyRequest {
+            Ping {
+                #[serde(default)]
+                popup: Option<PopupProbe>,
+            },
+            MenuTimings,
+            OpenStudio,
+            PreviewPopup,
+            ReloadConfig,
+        }
+
+        for request in [
+            IpcRequest::ArmInspector,
+            IpcRequest::TakeInspectorSnapshot,
+            IpcRequest::CancelInspector,
+        ] {
+            let json = serde_json::to_string(&request).unwrap();
+            assert_eq!(serde_json::from_str::<IpcRequest>(&json).unwrap(), request);
+        }
+        assert_eq!(
+            serde_json::to_string(&IpcRequest::ArmInspector).unwrap(),
+            r#"{"type":"arm_inspector"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcRequest::TakeInspectorSnapshot).unwrap(),
+            r#"{"type":"take_inspector_snapshot"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&IpcRequest::CancelInspector).unwrap(),
+            r#"{"type":"cancel_inspector"}"#
+        );
+        // Every request an older hook can send stays decodable by this build.
+        for legacy in [
+            r#"{"type":"ping"}"#,
+            r#"{"type":"menu_timings"}"#,
+            r#"{"type":"open_studio"}"#,
+            r#"{"type":"preview_popup"}"#,
+            r#"{"type":"reload_config"}"#,
+        ] {
+            assert!(serde_json::from_str::<IpcRequest>(legacy).is_ok());
+        }
+        assert!(serde_json::from_str::<LegacyRequest>(r#"{"type":"ping"}"#).is_ok());
+        assert!(serde_json::from_str::<LegacyRequest>(r#"{"type":"reload_config"}"#).is_ok());
+
+        let ok = IpcResponse::ReloadResult {
+            ok: true,
+            error: None,
+        };
+        let ok_json = serde_json::to_string(&ok).unwrap();
+        assert_eq!(ok_json, r#"{"type":"reload_result","ok":true}"#);
+        assert_eq!(serde_json::from_str::<IpcResponse>(&ok_json).unwrap(), ok);
+        let failed = IpcResponse::ReloadResult {
+            ok: false,
+            error: Some("line 4: unknown key".into()),
+        };
+        let failed_json = serde_json::to_string(&failed).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IpcResponse>(&failed_json).unwrap(),
+            failed
+        );
+        // Legacy servers answer a reload with a bare Ack. Clients must accept it.
+        let legacy_ack = r#"{"type":"ack"}"#;
+        assert_eq!(
+            serde_json::from_str::<IpcResponse>(legacy_ack).unwrap(),
+            IpcResponse::Ack
+        );
+        // New servers still emit a plain Ack for legacy control requests.
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::Ack).unwrap(),
+            legacy_ack
+        );
+
+        let empty = IpcResponse::InspectorSnapshot { context: None };
+        let empty_json = serde_json::to_string(&empty).unwrap();
+        assert_eq!(empty_json, r#"{"type":"inspector_snapshot"}"#);
+        assert_eq!(
+            serde_json::from_str::<IpcResponse>(&empty_json).unwrap(),
+            empty
+        );
+        let captured = IpcResponse::InspectorSnapshot {
+            context: Some(MenuContext::sample_shift_file()),
+        };
+        let captured_json = serde_json::to_string(&captured).unwrap();
+        assert_eq!(
+            serde_json::from_str::<IpcResponse>(&captured_json).unwrap(),
+            captured
+        );
     }
 
     #[test]

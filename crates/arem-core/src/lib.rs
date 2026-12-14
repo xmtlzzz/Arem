@@ -19,7 +19,10 @@ pub use exec::{
     CommandPlan, ExecutionError, ExecutionOutcome, build_command_plan, execute_custom_action,
     execute_custom_action_with, join_args_line, launch_command, split_args_line,
 };
-pub use ipc::{IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PIPE_NAME, read_frame, write_frame};
+pub use ipc::{
+    COMPAT_PIPE_NAME, IpcRequest, IpcResponse, MAX_IPC_FRAME_BYTES, PIPE_NAME, read_frame,
+    write_frame,
+};
 pub use menu::{
     BUILTIN_ICON_KEYS, IconSkipManifest, MenuActionBinding, MenuActionRow, MenuCommandRef,
     MenuEngine, MenuIconRef, MenuQuickButton, MenuSubMenuRow, MenuView, MenuViewItem,

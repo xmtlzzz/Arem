@@ -12,6 +12,7 @@ pub mod message;
 pub mod native_bridge;
 pub mod notepad;
 pub mod policy;
+pub mod service;
 pub mod settings;
 pub mod taskbar;
 pub mod ticket;

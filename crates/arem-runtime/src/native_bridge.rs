@@ -17,7 +17,8 @@ use arem_win::WinError;
 use arem_win::native_menu::{
     NativeBranchSession, NativeDispatchGuard, NativePaletteOverrides, NativePopupCancelHandle,
     NativePopupOptions, NativePopupOutcome, NativePopupWindow, NativeRendererFallbackReason,
-    NativeRendererSupport, Win32FocusRestorer, native_renderer_support_with,
+    NativeRendererSupport, Win32FocusRestorer, native_renderer_support,
+    native_renderer_support_with,
 };
 use arem_win::pipe::BranchLoader;
 
@@ -211,6 +212,37 @@ pub fn check_native_trial_eligibility(
     )
 }
 
+/// Eligibility for the standalone Win32 runtime.
+///
+/// Unlike the in-process GPUI trial, an armed inspector must not force a GPUI
+/// fallback: the runtime captures the menu it shows natively, including lazy
+/// branches, and publishes the one-shot snapshot over IPC. Theme, scene,
+/// accessibility and icon-pack gates still apply, and a rejection is forwarded
+/// to the compatibility renderer after the root context has been recorded.
+pub fn check_runtime_native_trial_eligibility(
+    settings: &Settings,
+    context: &MenuContext,
+    _inspector_armed: bool,
+) -> Result<(), NativeTrialFallbackReason> {
+    check_native_trial_eligibility(settings, context, false)
+}
+
+/// Taskbar menus have no selection and no Explorer lazy branches, so the
+/// local-file scene gate does not apply. Theme, accessibility and icon-pack
+/// gates still decide whether Win32 can render the menu.
+pub fn native_taskbar_eligible(settings: &Settings) -> bool {
+    settings.core.behavior.native_renderer != NativeRendererMode::Off
+        && matches!(
+            native_renderer_support(&settings.core.theme),
+            NativeRendererSupport::Supported { .. }
+        )
+        && settings.appearance.icon_pack.trim().is_empty()
+        && !settings
+            .appearance
+            .opacity
+            .is_some_and(|opacity| opacity < 0.999)
+}
+
 /// Configuration-only gate used by `Ping` to avoid prestarting GPUI at all.
 pub fn native_trial_config_eligible(settings: &Settings, inspector_armed: bool) -> bool {
     native_trial_config_eligible_with(
@@ -289,6 +321,7 @@ impl NativeMenuBridge {
 
         let resolver_state = Arc::clone(&state);
         let resolver_settings = settings;
+        let resolver_inspector = inspector.clone();
         let session = NativeBranchSession::new(move |deferred_index, raw_items| {
             let mut guard = resolver_state.lock().unwrap_or_else(|err| err.into_inner());
             let Some(slot) = guard.context.native_items.get_mut(deferred_index) else {
@@ -306,6 +339,11 @@ impl NativeMenuBridge {
             let branch =
                 find_deferred_children(&resolved.entries, deferred_index).unwrap_or_default();
             guard.resolved = resolved;
+            // Publish the merged tree before the popup can close, so a one-shot
+            // runtime inspector captures lazily loaded children exactly once.
+            if let Some(hook) = &resolver_inspector {
+                (hook.as_ref())(&guard.context);
+            }
             branch
         });
 
@@ -1086,6 +1124,39 @@ mod tests {
         assert!(!native_trial_config_eligible_with(
             &off, false, false, false
         ));
+    }
+
+    #[test]
+    fn runtime_trial_allows_an_armed_inspector_and_taskbar_uses_the_renderer_gate() {
+        let settings = trial_settings();
+        let txt = local_txt_context();
+        // The in-process GPUI trial still refuses to race a local inspector.
+        assert_eq!(
+            check_native_trial_eligibility(&settings, &txt, true),
+            Err(NativeTrialFallbackReason::InspectorArmed)
+        );
+        // The standalone runtime captures natively while armed.
+        assert_eq!(
+            check_runtime_native_trial_eligibility(&settings, &txt, true),
+            Ok(())
+        );
+        let mut markdown = txt.clone();
+        markdown.paths[0] = r"C:\Users\Alex\Projects\Arem Studio\notes.md".into();
+        assert_eq!(
+            check_runtime_native_trial_eligibility(&settings, &markdown, true),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+
+        assert!(native_taskbar_eligible(&settings));
+        let mut off = settings.clone();
+        off.core.behavior.native_renderer = NativeRendererMode::Off;
+        assert!(!native_taskbar_eligible(&off));
+        let mut icon_pack = settings.clone();
+        icon_pack.appearance.icon_pack = "Ocean".into();
+        assert!(!native_taskbar_eligible(&icon_pack));
+        let mut transparent = settings.clone();
+        transparent.core.theme.backdrop = BackdropStyle::Transparent;
+        assert!(!native_taskbar_eligible(&transparent));
     }
 
     #[test]

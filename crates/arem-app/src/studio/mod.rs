@@ -267,6 +267,7 @@ pub(crate) struct StudioView {
     search_query: String,
     search_jump: Option<(SearchTarget, ScrollAnchor)>,
     _search_sub: Subscription,
+    _release_sub: Subscription,
     preview_override: Option<bool>,
     quick_templates_open: bool,
     item_level: Vec<usize>,
@@ -327,6 +328,7 @@ impl StudioView {
                 cx.notify();
             }
         });
+        let release_sub = cx.on_release(|view, _| view.inspector.cancel_remote_async());
         let observer = cx.observe_in(&state, window, |view, state, window, cx| {
             let data = state.read(cx);
             let generation = data.generation;
@@ -372,6 +374,7 @@ impl StudioView {
             search_query: String::new(),
             search_jump: None,
             _search_sub: search_sub,
+            _release_sub: release_sub,
             preview_override: None,
             quick_templates_open: false,
             item_level: Vec::new(),

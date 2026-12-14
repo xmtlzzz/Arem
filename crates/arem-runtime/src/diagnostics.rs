@@ -423,6 +423,9 @@ fn native_fallback_label(reason: &'static str) -> (&'static str, &'static str) {
         "unsupported_scene" => ("场景不在小范围试用内", "Scene outside the trial scope"),
         "empty_menu" => ("菜单为空", "Empty resolved menu"),
         "window_init_failed" => ("原生窗口初始化失败", "Native window initialization failed"),
+        "native_off" => ("Win32 渲染未启用", "Win32 renderer is off"),
+        "compat_unavailable" => ("兼容渲染器不可用", "Compatibility renderer unavailable"),
+        "taskbar" => ("任务栏菜单回退", "Taskbar menu fallback"),
         _ => ("其他原因", "Other reason"),
     }
 }
