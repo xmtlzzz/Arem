@@ -1,5 +1,6 @@
 //! Local, opt-in icon packs. Neither rule text nor expanded shell values are
-//! interpreted as paths. No filesystem work takes place on the redraw thread.
+//! interpreted as paths. Image loading runs on the background executor; the
+//! bounded audit API is synchronous so Studio can cache and display issues.
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::io::Read;
@@ -18,6 +19,36 @@ use arem_runtime::settings::Appearance;
 const MAX_FILE: usize = 256 * 1024;
 const MAX_PACK: usize = 8 * 1024 * 1024;
 type Images = BTreeMap<String, Arc<RenderImage>>;
+
+/// Why a pack file (or the pack itself) cannot provide a usable icon.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PackIssueReason {
+    /// The pack directory does not exist or is not a plain local directory.
+    PackMissing,
+    /// The pack name (or an icon file key) contains unsupported characters.
+    InvalidPackName,
+    /// The pack directory exists but contains no usable icon.
+    EmptyPack,
+    /// The file is not a decodable SVG/PNG/ICO or uses an unsupported format.
+    CorruptOrUnsupportedFile,
+    /// The file is a reparse point, not a regular file, or exceeds the size budget.
+    OversizedOrUnsafeFile,
+}
+
+/// One unusable file discovered while auditing a pack.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackIconIssue {
+    pub file: String,
+    pub key: Option<String>,
+    pub reason: PackIssueReason,
+}
+
+/// Result of scanning a pack without ever emitting a placeholder bitmap.
+#[derive(Clone, Debug, Default)]
+pub struct PackAudit {
+    pub loaded_keys: Vec<String>,
+    pub issues: Vec<PackIconIssue>,
+}
 
 #[derive(Clone, Hash, Eq, PartialEq)]
 pub(crate) struct IconPack {
@@ -69,17 +100,43 @@ impl IconPack {
     }
 
     fn read(&self, root: &Path, renderer: &SvgRenderer) -> Images {
+        self.scan(root, renderer).0
+    }
+
+    /// Scan the pack and keep only successfully decoded images. Every unusable
+    /// file is reported in the audit instead of becoming a black placeholder.
+    fn scan(&self, root: &Path, renderer: &SvgRenderer) -> (Images, PackAudit) {
         let mut images = Images::new();
+        let mut audit = PackAudit::default();
+        if !valid_name(&self.name) {
+            audit.issues.push(PackIconIssue {
+                file: self.name.clone(),
+                key: None,
+                reason: PackIssueReason::InvalidPackName,
+            });
+            return (images, audit);
+        }
         let directory = root.join(&self.name);
         if !plain_directory(root) || !plain_directory(&directory) {
-            return images;
+            audit.issues.push(PackIconIssue {
+                file: directory.display().to_string(),
+                key: None,
+                reason: PackIssueReason::PackMissing,
+            });
+            return (images, audit);
         }
-        let Ok(files) = fs::read_dir(directory) else {
-            return images;
+        let Ok(files) = fs::read_dir(&directory) else {
+            audit.issues.push(PackIconIssue {
+                file: self.name.clone(),
+                key: None,
+                reason: PackIssueReason::PackMissing,
+            });
+            return (images, audit);
         };
         let mut candidates = Vec::new();
         for file in files.take(512).flatten() {
-            let name = file.file_name().to_string_lossy().to_ascii_lowercase();
+            let display = file.file_name().to_string_lossy().into_owned();
+            let name = display.to_ascii_lowercase();
             let Some((stem, extension)) = name.rsplit_once('.') else {
                 continue;
             };
@@ -87,58 +144,164 @@ impl IconPack {
                 .iter()
                 .position(|ext| *ext == extension)
             else {
+                if matches!(
+                    extension,
+                    "jpg" | "jpeg" | "bmp" | "gif" | "webp" | "avif" | "tif" | "tiff" | "jxl"
+                ) {
+                    audit.issues.push(PackIconIssue {
+                        file: display,
+                        key: None,
+                        reason: PackIssueReason::CorruptOrUnsupportedFile,
+                    });
+                }
                 continue;
             };
-            let variant = if self.dark { ".dark" } else { ".light" };
-            let key = stem.strip_suffix(variant).unwrap_or(stem);
-            if valid_name(key) {
-                candidates.push((key.to_owned(), key == stem, rank, file.path()));
+            let opposite = if self.dark { ".light" } else { ".dark" };
+            if stem.ends_with(opposite) {
+                continue;
             }
+            let variant = if self.dark { ".dark" } else { ".light" };
+            let key = stem.strip_suffix(variant).unwrap_or(stem).to_owned();
+            candidates.push((
+                key.clone(),
+                key.as_str() == stem,
+                rank,
+                display,
+                file.path(),
+            ));
         }
         // A variant wins over the generic file, then SVG > PNG > ICO. A bad
         // file must not mask a usable lower priority replacement.
         candidates.sort_unstable();
-        let mut input = 0;
-        let mut pixels = 0;
-        for (key, _, _, path) in candidates {
+        let mut input = 0usize;
+        let mut pixels = 0usize;
+        for (key, _, _, file, path) in candidates {
             if images.len() >= 128 || input >= MAX_PACK {
                 break;
             }
-            if images.contains_key(&key) {
+            if !valid_name(&key) {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::InvalidPackName,
+                });
                 continue;
             }
             let Ok(meta) = path.symlink_metadata() else {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::CorruptOrUnsupportedFile,
+                });
                 continue;
             };
-            if !meta.is_file() || reparse_point(&meta) || meta.len() > MAX_FILE as u64 {
+            if !meta.is_file() || reparse_point(&meta) {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::OversizedOrUnsafeFile,
+                });
                 continue;
             }
-            let Ok(file) = fs::File::open(&path) else {
+            if meta.len() > MAX_FILE as u64 {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::OversizedOrUnsafeFile,
+                });
+                continue;
+            }
+            let Ok(handle) = fs::File::open(&path) else {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::CorruptOrUnsupportedFile,
+                });
                 continue;
             };
             let mut bytes = Vec::new();
-            if file
+            if handle
                 .take(MAX_FILE as u64 + 1)
                 .read_to_end(&mut bytes)
                 .is_err()
             {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::CorruptOrUnsupportedFile,
+                });
+                continue;
+            }
+            if bytes.len() > MAX_FILE {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::OversizedOrUnsafeFile,
+                });
                 continue;
             }
             input += bytes.len();
-            if bytes.len() > MAX_FILE || input > MAX_PACK {
+            if input > MAX_PACK {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::OversizedOrUnsafeFile,
+                });
                 continue;
             }
             let Some(image) = decode(&path, bytes, renderer) else {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::CorruptOrUnsupportedFile,
+                });
                 continue;
             };
-            pixels += image.as_bytes(0).map_or(0, <[u8]>::len);
-            if pixels > MAX_PACK {
+            if images.contains_key(&key) {
+                continue;
+            }
+            let decoded = image.as_bytes(0).map_or(0, <[u8]>::len);
+            if pixels.saturating_add(decoded) > MAX_PACK {
+                audit.issues.push(PackIconIssue {
+                    file,
+                    key: Some(key),
+                    reason: PackIssueReason::OversizedOrUnsafeFile,
+                });
                 break;
             }
+            pixels += decoded;
             images.insert(key, image);
         }
-        images
+        audit.issues.sort_by_key(|issue| issue.file.clone());
+        audit.loaded_keys = images.keys().cloned().collect();
+        if images.is_empty() && audit.issues.is_empty() {
+            audit.issues.push(PackIconIssue {
+                file: directory.display().to_string(),
+                key: None,
+                reason: PackIssueReason::EmptyPack,
+            });
+        }
+        (images, audit)
     }
+}
+
+/// Audit one pack folder. Only decodable icons appear in `loaded_keys`.
+pub fn audit_pack_in(root: &Path, pack_name: &str, dark: bool) -> PackAudit {
+    let pack = IconPack {
+        name: pack_name.trim().to_owned(),
+        dark,
+    };
+    let renderer = SvgRenderer::new(Arc::new(()));
+    pack.scan(root, &renderer).1
+}
+
+/// Audit the pack selected by `appearance` under `%APPDATA%\Arem\icons`.
+pub fn audit_pack(appearance: &Appearance, dark: bool) -> PackAudit {
+    let root = arem_core::default_config_path()
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("icons");
+    audit_pack_in(&root, &appearance.icon_pack, dark)
 }
 
 impl Asset for IconPack {
@@ -365,5 +528,58 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn audit_reports_corrupt_oversized_and_missing_packs_without_placeholder_icons() {
+        let root = std::env::temp_dir().join(format!(
+            "arem-icons-audit-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("Ocean");
+        fs::create_dir(&path).unwrap();
+        let png = include_bytes!("../../../../assets/arem-taskbar.png");
+        fs::write(path.join("copy.png"), png).unwrap();
+        fs::write(path.join("broken.png"), b"not a png").unwrap();
+        fs::write(path.join("unsafe.jpg"), png).unwrap();
+        fs::write(path.join("huge.svg"), vec![b'x'; MAX_FILE + 1]).unwrap();
+        fs::create_dir(root.join("Empty")).unwrap();
+
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let (images, audit) = pack(false).scan(&root, &renderer);
+        assert_eq!(images.len(), 1);
+        assert!(images.contains_key("copy"));
+        assert_eq!(audit.loaded_keys, vec!["copy".to_owned()]);
+        assert!(audit.issues.iter().any(|issue| {
+            issue.file == "broken.png" && issue.reason == PackIssueReason::CorruptOrUnsupportedFile
+        }));
+        assert!(audit.issues.iter().any(|issue| {
+            issue.file == "unsafe.jpg" && issue.reason == PackIssueReason::CorruptOrUnsupportedFile
+        }));
+        assert!(audit.issues.iter().any(|issue| {
+            issue.file == "huge.svg" && issue.reason == PackIssueReason::OversizedOrUnsafeFile
+        }));
+        assert!(
+            images
+                .values()
+                .all(|image| image.as_bytes(0).is_some_and(|bytes| !bytes.is_empty()))
+        );
+
+        let public = audit_pack_in(&root, "Ocean", false);
+        assert_eq!(public.loaded_keys, audit.loaded_keys);
+        let empty = audit_pack_in(&root, "Empty", false);
+        assert!(empty.loaded_keys.is_empty());
+        assert_eq!(empty.issues.len(), 1);
+        assert_eq!(empty.issues[0].reason, PackIssueReason::EmptyPack);
+        let missing = audit_pack_in(&root, "Absent", false);
+        assert!(missing.loaded_keys.is_empty());
+        assert_eq!(missing.issues.len(), 1);
+        assert_eq!(missing.issues[0].reason, PackIssueReason::PackMissing);
+        let invalid = audit_pack_in(&root, "../Escape", false);
+        assert_eq!(invalid.issues.len(), 1);
+        assert_eq!(invalid.issues[0].reason, PackIssueReason::InvalidPackName);
+        fs::remove_dir_all(&root).unwrap();
     }
 }

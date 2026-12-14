@@ -1,11 +1,13 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use arem_core::{BuiltinCommand, EscapeKey, PIPE_NAME, TaskbarMode, default_config_path};
 use arem_win::{ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSID};
+use gpui_kit::Stateful;
 
 use super::*;
-use arem_runtime::settings::MenuModule;
+use arem_runtime::settings::{ImportConflict, ImportItemKind, ImportPreview, MenuModule};
 
 pub(super) struct SystemPanel {
     pub snapshot: Option<SystemSnapshot>,
@@ -13,6 +15,13 @@ pub(super) struct SystemPanel {
     pending: Option<IntegrationAction>,
     import: Option<Entity<TextareaState>>,
     import_error: Option<Message>,
+    import_preview: Option<ImportPreview>,
+    selected_import_items: HashSet<String>,
+    selected_import_native: HashSet<String>,
+    selected_import_modules: HashSet<String>,
+    last_import_summary: Option<String>,
+    can_undo_last_import: bool,
+    post_import_config: Option<Settings>,
     module_file: String,
     pub(super) show_diagnostics: bool,
     pub(super) show_modules: bool,
@@ -64,6 +73,13 @@ impl SystemPanel {
             pending: None,
             import: None,
             import_error: None,
+            import_preview: None,
+            selected_import_items: HashSet::new(),
+            selected_import_native: HashSet::new(),
+            selected_import_modules: HashSet::new(),
+            last_import_summary: None,
+            can_undo_last_import: false,
+            post_import_config: None,
             module_file: String::new(),
             show_diagnostics: false,
             show_modules: false,
@@ -168,6 +184,8 @@ impl StudioView {
         let data = self.state.read(cx);
         let escape = data.draft.core.behavior.escape_key;
         let taskbar_mode = data.draft.core.behavior.taskbar_menu;
+        let taskbar_modifier_groups = data.draft.core.behavior.taskbar_modifier_groups;
+        let file_predicates = data.draft.core.behavior.file_predicates;
         let ipc = data.pipe.is_some();
         let tray = data.tray.is_some();
         let excluded_count = data.draft.core.behavior.excluded_processes.len()
@@ -484,6 +502,60 @@ impl StudioView {
                         cx,
                     ))
                     .child(div().px_4().pb_3().child(note(t(Text::TaskbarRules), cx)))
+                    .child(setting_row(
+                        if locale == UiLocale::ZhCn {
+                            "任务栏修饰键分组"
+                        } else {
+                            "Taskbar modifier-key groups"
+                        },
+                        Some(
+                            (if locale == UiLocale::ZhCn {
+                                "开启后在任务栏空白处按 Shift=窗口 / Alt=常用位置 / Ctrl=管理工具切换分组，不影响任务栏图标、托盘区与现有空白处配置"
+                            } else {
+                                "Switch blank-taskbar menu group by Shift (Windows), Alt (Places), or Ctrl (Admin); taskbar icons, tray, and existing background rules stay untouched"
+                            })
+                            .into(),
+                        ),
+                        switch(
+                            "taskbar-modifier-groups",
+                            t(Text::Enabled),
+                            taskbar_modifier_groups,
+                            |studio, enabled, _, cx| {
+                                studio.edit(cx, |settings| {
+                                    settings.core.behavior.taskbar_modifier_groups = enabled;
+                                });
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ))
+                    .child(setting_row(
+                        if locale == UiLocale::ZhCn {
+                            "只读文件条件探测"
+                        } else {
+                            "Read-only file predicates"
+                        },
+                        Some(
+                            (if locale == UiLocale::ZhCn {
+                                "关闭后立即跳过所有磁盘/目录属性探测并返回可解释结果，零磁盘等待"
+                            } else {
+                                "Disable to short-circuit all disk/directory probes with explainable reasons and zero disk I/O"
+                            })
+                            .into(),
+                        ),
+                        switch(
+                            "file-predicates",
+                            t(Text::Enabled),
+                            file_predicates,
+                            |studio, enabled, _, cx| {
+                                studio.edit(cx, |settings| {
+                                    settings.core.behavior.file_predicates = enabled;
+                                });
+                            },
+                            cx,
+                        ),
+                        cx,
+                    ))
                     .into_any_element(),
                 setting_row(
                     t(Text::BypassKey),
@@ -684,6 +756,38 @@ impl StudioView {
                     input.set_placeholder(t(Text::TomlPlaceholder), window, cx)
                 });
             }
+            let preview_card = self.system.import_preview.as_ref().map(|preview| {
+                import_preview_card(
+                    preview,
+                    &self.system.selected_import_items,
+                    &self.system.selected_import_native,
+                    &self.system.selected_import_modules,
+                    locale,
+                    cx,
+                )
+            });
+            let (still_current, can_undo_history) = {
+                let state = self.state.read(cx);
+                let still_current = self
+                    .system
+                    .post_import_config
+                    .as_ref()
+                    .is_some_and(|saved| {
+                        let draft = &state.draft;
+                        saved.core == draft.core
+                            && saved.appearance == draft.appearance
+                            && saved.imports == draft.imports
+                            && saved.subtitles == draft.subtitles
+                    });
+                (still_current, state.history.can_step(true))
+            };
+            let can_undo_last_import =
+                self.system.can_undo_last_import && still_current && can_undo_history;
+            let summary_card = self
+                .system
+                .last_import_summary
+                .as_deref()
+                .map(|summary| import_result_card(summary, can_undo_last_import, locale, cx));
             Some(
                 setting_block(
                     div()
@@ -715,6 +819,19 @@ impl StudioView {
                                         })),
                                 )
                                 .child(
+                                    Button::new("preview-import")
+                                        .small()
+                                        .secondary()
+                                        .label(if locale == UiLocale::ZhCn {
+                                            "预览片段导入"
+                                        } else {
+                                            "Preview Modular Import"
+                                        })
+                                        .on_click(cx.listener(|studio, _, _, cx| {
+                                            studio.preview_import(cx)
+                                        })),
+                                )
+                                .child(
                                     Button::new("import-toml")
                                         .small()
                                         .primary()
@@ -723,7 +840,9 @@ impl StudioView {
                                             cx.listener(|studio, _, _, cx| studio.import_toml(cx)),
                                         ),
                                 ),
-                        ),
+                        )
+                        .when_some(preview_card, |col, card| col.child(card))
+                        .when_some(summary_card, |col, card| col.child(card)),
                 )
                 .into_any_element(),
             )
@@ -947,6 +1066,13 @@ impl StudioView {
         self.system.pending = None;
         if matches!(action, IntegrationAction::Reset) {
             let defaults = Settings::preset(self.locale(cx));
+            self.system.import_preview = None;
+            self.system.selected_import_items.clear();
+            self.system.selected_import_native.clear();
+            self.system.selected_import_modules.clear();
+            self.system.last_import_summary = None;
+            self.system.can_undo_last_import = false;
+            self.system.post_import_config = None;
             self.state.update(cx, |state, cx| {
                 state.replace_draft(defaults, cx);
                 state.set_status(Text::DefaultsLoaded, Text::SaveToApply, false, cx);
@@ -1058,6 +1184,10 @@ impl StudioView {
                 if let Some(input) = self.system.import.as_ref() {
                     input.update(cx, |input, cx| input.set_value(text, window, cx));
                     self.system.import_error = None;
+                    self.system.import_preview = None;
+                    self.system.selected_import_items.clear();
+                    self.system.selected_import_native.clear();
+                    self.system.selected_import_modules.clear();
                     cx.notify();
                 }
             }
@@ -1082,6 +1212,13 @@ impl StudioView {
             match Settings::from_toml(&text) {
                 Ok(settings) => {
                     self.system.import_error = None;
+                    self.system.import_preview = None;
+                    self.system.selected_import_items.clear();
+                    self.system.selected_import_native.clear();
+                    self.system.selected_import_modules.clear();
+                    self.system.last_import_summary = None;
+                    self.system.can_undo_last_import = false;
+                    self.system.post_import_config = None;
                     self.state.update(cx, |state, cx| {
                         state.replace_draft(settings, cx);
                         state.set_status(Text::TomlDraftLoaded, Text::ReviewAndSave, false, cx);
@@ -1091,6 +1228,526 @@ impl StudioView {
             }
         }
         cx.notify();
+    }
+
+    fn preview_import(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = self.system.import.as_ref() else {
+            return;
+        };
+        let text = input.read(cx).value();
+        if text.trim().is_empty() {
+            self.system.import_preview = None;
+            self.system.import_error = Some(Text::EmptyToml.into());
+            cx.notify();
+            return;
+        }
+        let preview = self.state.read(cx).draft.preview_import_toml(&text);
+        match preview {
+            Ok(preview) => {
+                self.system.selected_import_items = preview.selectable_item_ids();
+                self.system.selected_import_native = preview.selectable_native_ids();
+                self.system.selected_import_modules = preview.selectable_modules();
+                self.system.import_preview = Some(preview);
+                self.system.import_error = None;
+                self.system.show_import = true;
+            }
+            Err(err) => {
+                self.system.import_preview = None;
+                self.system.import_error = Some(err.into());
+            }
+        }
+        cx.notify();
+    }
+
+    fn apply_import(&mut self, cx: &mut Context<Self>) {
+        let result = {
+            let Some(preview) = self.system.import_preview.as_ref() else {
+                return;
+            };
+            self.state.read(cx).draft.apply_import_selection(
+                preview,
+                &self.system.selected_import_items,
+                &self.system.selected_import_native,
+                &self.system.selected_import_modules,
+            )
+        };
+        let locale = self.locale(cx);
+        let summary = import_summary(
+            locale,
+            result.added_items,
+            result.added_native_rules,
+            result.added_modules,
+            result.skipped_conflicts.len(),
+        );
+        let changed = result.added_items + result.added_native_rules + result.added_modules > 0;
+        let post_import_config = if changed {
+            Some(result.next.clone())
+        } else {
+            None
+        };
+        if changed {
+            self.state.update(cx, |state, cx| {
+                // Merge is a deliberate one-shot gesture: never coalesce it with
+                // an in-flight text edit, so Undo restores the pre-import draft.
+                state.history.control = None;
+                state.replace_draft(result.next, cx);
+                state.set_status(Text::ImportToml, summary.clone(), false, cx);
+            });
+        } else {
+            self.state.update(cx, |state, cx| {
+                state.set_status(Text::ImportToml, summary.clone(), false, cx);
+            });
+        }
+        self.system.import_preview = None;
+        self.system.selected_import_items.clear();
+        self.system.selected_import_native.clear();
+        self.system.selected_import_modules.clear();
+        self.system.last_import_summary = Some(summary);
+        self.system.can_undo_last_import = changed;
+        self.system.post_import_config = post_import_config;
+        cx.notify();
+    }
+
+    fn cancel_import_preview(&mut self, cx: &mut Context<Self>) {
+        self.system.import_preview = None;
+        self.system.selected_import_items.clear();
+        self.system.selected_import_native.clear();
+        self.system.selected_import_modules.clear();
+        cx.notify();
+    }
+
+    fn undo_last_import(&mut self, cx: &mut Context<Self>) {
+        let can_undo = self.state.read(cx).history.can_step(true);
+        if can_undo {
+            self.state
+                .update(cx, |state, cx| state.step_history(true, cx));
+        }
+        self.system.can_undo_last_import = false;
+        self.system.last_import_summary = None;
+        self.system.post_import_config = None;
+        cx.notify();
+    }
+}
+
+struct ImportEntry<'a> {
+    index: usize,
+    kind: ImportItemKind,
+    id: &'a str,
+    label: &'a str,
+    selected: bool,
+    selectable: bool,
+    locale: UiLocale,
+}
+
+fn import_preview_card(
+    preview: &ImportPreview,
+    selected_items: &HashSet<String>,
+    selected_native: &HashSet<String>,
+    selected_modules: &HashSet<String>,
+    locale: UiLocale,
+    cx: &Context<StudioView>,
+) -> Div {
+    let palette = StudioPalette::new(cx);
+    let zh = locale == UiLocale::ZhCn;
+    let selectable_items = preview.selectable_item_ids();
+    let selectable_native = preview.selectable_native_ids();
+    let selectable_modules = preview.selectable_modules();
+
+    let mut entries = div().w_full().flex().flex_col().gap(px(1.));
+    if !preview.items.is_empty() {
+        entries = entries.child(section_micro_label(
+            if zh {
+                "自定义项目"
+            } else {
+                "Custom items"
+            },
+            cx,
+        ));
+        for (index, item) in preview.items.iter().enumerate() {
+            let label = if item.title.trim().is_empty() {
+                item.id.as_str()
+            } else {
+                item.title.as_str()
+            };
+            entries = entries.child(import_entry_row(
+                ImportEntry {
+                    index,
+                    kind: ImportItemKind::CustomItem,
+                    id: &item.id,
+                    label,
+                    selected: selected_items.contains(&item.id),
+                    selectable: selectable_items.contains(&item.id),
+                    locale,
+                },
+                cx,
+            ));
+        }
+    }
+    if !preview.native_rules.is_empty() {
+        entries = entries.child(section_micro_label(
+            if zh { "原生规则" } else { "Native rules" },
+            cx,
+        ));
+        for (index, rule) in preview.native_rules.iter().enumerate() {
+            let label = rule
+                .title
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .or(rule.verb.as_deref())
+                .unwrap_or(rule.id.as_str());
+            entries = entries.child(import_entry_row(
+                ImportEntry {
+                    index,
+                    kind: ImportItemKind::NativeRule,
+                    id: &rule.id,
+                    label,
+                    selected: selected_native.contains(&rule.id),
+                    selectable: selectable_native.contains(&rule.id),
+                    locale,
+                },
+                cx,
+            ));
+        }
+    }
+    if !preview.modules.is_empty() {
+        entries = entries.child(section_micro_label(if zh { "模块" } else { "Modules" }, cx));
+        for (index, module) in preview.modules.iter().enumerate() {
+            entries = entries.child(import_entry_row(
+                ImportEntry {
+                    index,
+                    kind: ImportItemKind::Module,
+                    id: &module.file,
+                    label: &module.file,
+                    selected: selected_modules.contains(&module.file),
+                    selectable: selectable_modules.contains(&module.file),
+                    locale,
+                },
+                cx,
+            ));
+        }
+    }
+
+    let total = preview.items.len() + preview.native_rules.len() + preview.modules.len();
+    let selected = selected_items.len() + selected_native.len() + selected_modules.len();
+    div()
+        .w_full()
+        .p(px(10.))
+        .rounded(px(8.))
+        .bg(palette.surface_subtle)
+        .border_1()
+        .border_color(palette.border)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text)
+                        .child(if zh {
+                            "片段导入预览"
+                        } else {
+                            "Modular import preview"
+                        }),
+                )
+                .child(count_pill(format!("{selected} / {total}"), false, cx)),
+        )
+        .child(entries)
+        .when(!preview.conflicts.is_empty(), |card| {
+            let mut conflicts = div().w_full().flex().flex_col().gap_2().child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(palette.warning)
+                    .child(if zh {
+                        format!("冲突 ({} 个，已自动跳过)", preview.conflicts.len())
+                    } else {
+                        format!("Conflicts ({} skipped)", preview.conflicts.len())
+                    }),
+            );
+            for (index, conflict) in preview.conflicts.iter().enumerate() {
+                conflicts = conflicts.child(import_conflict_row(index, conflict, locale, cx));
+            }
+            card.child(conflicts)
+        })
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    Button::new("merge-import")
+                        .small()
+                        .primary()
+                        .label(if zh {
+                            "合并导入选中项"
+                        } else {
+                            "Merge Selected"
+                        })
+                        .disabled(selected == 0)
+                        .on_click(cx.listener(|studio, _, _, cx| studio.apply_import(cx))),
+                )
+                .child(
+                    Button::new("cancel-import-preview")
+                        .small()
+                        .ghost()
+                        .label(if zh { "取消预览" } else { "Cancel Preview" })
+                        .on_click(cx.listener(|studio, _, _, cx| studio.cancel_import_preview(cx))),
+                ),
+        )
+}
+
+fn import_entry_row(entry: ImportEntry<'_>, cx: &Context<StudioView>) -> Stateful<Div> {
+    let palette = StudioPalette::new(cx);
+    let kind = entry.kind;
+    let id = entry.id.to_owned();
+    let checked = entry.selected && entry.selectable;
+    let tag = match kind {
+        ImportItemKind::CustomItem => "import-entry-item",
+        ImportItemKind::NativeRule => "import-entry-native",
+        ImportItemKind::Module => "import-entry-module",
+    };
+    div()
+        .id((tag, entry.index))
+        .w_full()
+        .px_2()
+        .py(px(6.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .gap_2()
+        .when(entry.selectable, |row| {
+            row.cursor_pointer()
+                .hover(move |style| style.bg(palette.hover))
+                .on_click(cx.listener(move |studio, _, _, cx| {
+                    toggle_import_selection(&mut studio.system, kind, &id);
+                    cx.notify();
+                }))
+        })
+        .when(!entry.selectable, |row| row.opacity(0.65))
+        .child(
+            div()
+                .size(px(14.))
+                .flex_shrink_0()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(if checked {
+                    palette.accent
+                } else {
+                    palette.border
+                })
+                .bg(if checked {
+                    palette.accent
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .when(checked, |checkbox| {
+                    checkbox.child(Icon::new(IconName::Check).size(px(10.)).text_color(white()))
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(1.))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.text)
+                        .truncate()
+                        .child(entry.label.to_owned()),
+                )
+                .child(
+                    div()
+                        .text_size(px(10.))
+                        .text_color(palette.subtle)
+                        .truncate()
+                        .child(entry.id.to_owned()),
+                ),
+        )
+        .when(!entry.selectable, |row| {
+            row.child(status_badge(
+                if entry.locale == UiLocale::ZhCn {
+                    "冲突"
+                } else {
+                    "Conflict"
+                },
+                StatusTone::Danger,
+                cx,
+            ))
+        })
+}
+
+fn import_conflict_row(
+    index: usize,
+    conflict: &ImportConflict,
+    locale: UiLocale,
+    cx: &Context<StudioView>,
+) -> Stateful<Div> {
+    let palette = StudioPalette::new(cx);
+    let zh = locale == UiLocale::ZhCn;
+    div()
+        .id(("import-conflict", index))
+        .w_full()
+        .p(px(8.))
+        .rounded(px(6.))
+        .bg(palette.warning.opacity(0.08))
+        .border_1()
+        .border_color(palette.warning.opacity(0.35))
+        .flex()
+        .flex_col()
+        .gap(px(3.))
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(status_badge(
+                    if zh {
+                        "冲突已跳过"
+                    } else {
+                        "Duplicate skipped"
+                    },
+                    StatusTone::Warning,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.text)
+                        .child(format!(
+                            "{} · {}",
+                            import_kind_label(conflict.kind, locale),
+                            conflict.id
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(10.))
+                .text_color(palette.muted)
+                .child(format!(
+                    "{}: {} · {}: {}",
+                    if zh { "本地" } else { "Local" },
+                    conflict.local_label,
+                    if zh { "导入" } else { "Incoming" },
+                    conflict.incoming_label,
+                )),
+        )
+        .child(note(
+            if zh {
+                "冲突已跳过，不覆盖本地条目"
+            } else {
+                "Duplicate ID skipped — local entry preserved"
+            },
+            cx,
+        ))
+}
+
+fn import_result_card(
+    summary: &str,
+    can_undo: bool,
+    locale: UiLocale,
+    cx: &Context<StudioView>,
+) -> Div {
+    let palette = StudioPalette::new(cx);
+    let zh = locale == UiLocale::ZhCn;
+    div()
+        .w_full()
+        .p(px(10.))
+        .rounded(px(8.))
+        .bg(palette.success.opacity(0.08))
+        .border_1()
+        .border_color(palette.success.opacity(0.3))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap_2()
+                .child(status_badge(
+                    if zh { "导入完成" } else { "Import applied" },
+                    StatusTone::Success,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(palette.text)
+                        .child(summary.to_owned()),
+                ),
+        )
+        .when(can_undo, |card| {
+            card.child(
+                Button::new("undo-last-import")
+                    .small()
+                    .secondary()
+                    .icon(IconName::Undo)
+                    .label(if zh {
+                        "一键撤销上次导入"
+                    } else {
+                        "Undo Last Import"
+                    })
+                    .on_click(cx.listener(|studio, _, _, cx| studio.undo_last_import(cx))),
+            )
+        })
+}
+
+fn import_kind_label(kind: ImportItemKind, locale: UiLocale) -> &'static str {
+    match (kind, locale) {
+        (ImportItemKind::CustomItem, UiLocale::ZhCn) => "自定义项目",
+        (ImportItemKind::CustomItem, UiLocale::EnUs) => "Custom item",
+        (ImportItemKind::NativeRule, UiLocale::ZhCn) => "原生规则",
+        (ImportItemKind::NativeRule, UiLocale::EnUs) => "Native rule",
+        (ImportItemKind::Module, UiLocale::ZhCn) => "模块",
+        (ImportItemKind::Module, UiLocale::EnUs) => "Module",
+    }
+}
+
+fn import_summary(
+    locale: UiLocale,
+    items: usize,
+    native_rules: usize,
+    modules: usize,
+    skipped: usize,
+) -> String {
+    if locale == UiLocale::ZhCn {
+        format!(
+            "已添加 {items} 个自定义项目、{native_rules} 条原生规则、{modules} 个模块；跳过 {skipped} 个冲突。"
+        )
+    } else {
+        format!(
+            "Added {items} custom items, {native_rules} native rules, {modules} modules; skipped {skipped} conflicts."
+        )
+    }
+}
+
+fn toggle_import_selection(panel: &mut SystemPanel, kind: ImportItemKind, id: &str) {
+    let selected = match kind {
+        ImportItemKind::CustomItem => &mut panel.selected_import_items,
+        ImportItemKind::NativeRule => &mut panel.selected_import_native,
+        ImportItemKind::Module => &mut panel.selected_import_modules,
+    };
+    if !selected.remove(id) {
+        selected.insert(id.to_owned());
     }
 }
 

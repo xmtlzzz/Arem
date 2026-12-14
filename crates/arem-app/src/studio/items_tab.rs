@@ -182,6 +182,7 @@ enum QuickTemplate {
     InstalledTools,
     CopyTools,
     Places,
+    SystemLocations,
     Create,
     OpenWith,
     Terminal,
@@ -194,7 +195,7 @@ enum QuickTemplate {
 }
 
 impl QuickTemplate {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 15] = [
         Self::OpenWith,
         Self::InstalledTools,
         Self::Terminal,
@@ -206,40 +207,50 @@ impl QuickTemplate {
         Self::FileTools,
         Self::CopyTools,
         Self::Places,
+        Self::SystemLocations,
         Self::FolderMenu,
         Self::Submenu,
         Self::Separator,
     ];
 
-    fn label_and_icon(self) -> (Text, IconName) {
+    fn label_and_icon(self, locale: UiLocale) -> (&'static str, IconName) {
         match self {
-            Self::OpenWith => (Text::OpenWithApp, IconName::FolderOpen),
-            Self::Terminal => (Text::TerminalHere, IconName::Terminal),
-            Self::Script => (Text::RunScript, IconName::Code),
-            Self::CopyPath => (Text::CopyPath, IconName::Copy),
-            Self::Jump => (Text::JumpToFolder, IconName::Folder),
-            Self::Search => (Text::WebSearch, IconName::Search),
-            Self::Create => (Text::QuickCreate, IconName::Plus),
-            Self::FileTools => (Text::FileTools, IconName::Folder),
-            Self::InstalledTools => (Text::InstalledTools, IconName::Search),
-            Self::CopyTools => (Text::CopyTools, IconName::Copy),
-            Self::Places => (Text::Places, IconName::FolderOpen),
-            Self::FolderMenu => (Text::FolderMenu, IconName::Folder),
-            Self::Submenu => (Text::Submenu, IconName::ListTree),
-            Self::Separator => (Text::Separator, IconName::Minus),
+            Self::OpenWith => (Text::OpenWithApp.get(locale), IconName::FolderOpen),
+            Self::Terminal => (Text::TerminalHere.get(locale), IconName::Terminal),
+            Self::Script => (Text::RunScript.get(locale), IconName::Code),
+            Self::CopyPath => (Text::CopyPath.get(locale), IconName::Copy),
+            Self::Jump => (Text::JumpToFolder.get(locale), IconName::Folder),
+            Self::Search => (Text::WebSearch.get(locale), IconName::Search),
+            Self::Create => (Text::QuickCreate.get(locale), IconName::Plus),
+            Self::FileTools => (Text::FileTools.get(locale), IconName::Folder),
+            Self::InstalledTools => (Text::InstalledTools.get(locale), IconName::Search),
+            Self::CopyTools => (Text::CopyTools.get(locale), IconName::Copy),
+            Self::Places => (Text::Places.get(locale), IconName::FolderOpen),
+            Self::SystemLocations => (
+                if locale == UiLocale::ZhCn {
+                    "系统常用位置"
+                } else {
+                    "System Locations"
+                },
+                IconName::FolderOpen,
+            ),
+            Self::FolderMenu => (Text::FolderMenu.get(locale), IconName::Folder),
+            Self::Submenu => (Text::Submenu.get(locale), IconName::ListTree),
+            Self::Separator => (Text::Separator.get(locale), IconName::Minus),
         }
     }
 
     fn rule(self, locale: UiLocale) -> MenuItemRule {
         use TargetKind::{Any, Directory, File};
 
-        let title = self.label_and_icon().0.get(locale);
+        let title = self.label_and_icon(locale).0;
         let (icon, targets, action) = match self {
             Self::Create => return create::preset(locale),
             Self::FileTools => return file_tools::preset(locale),
             Self::InstalledTools => return file_tools::installed(locale),
             Self::CopyTools => return locations::copy_tools(locale),
             Self::Places => return locations::places(locale),
+            Self::SystemLocations => return locations::system_locations(locale),
             Self::FolderMenu => ("folder", vec![Any], ActionKind::BrowseFolder.empty()),
             Self::OpenWith => ("auto", vec![File], launch("", &["@sel.path"])),
             Self::Terminal => ("auto", vec![Any], launch("wt.exe", &["-d", "@sel.dir"])),
@@ -518,12 +529,12 @@ impl StudioView {
                             .into_iter()
                             .enumerate()
                             .map(|(index, template)| {
-                                let (label, icon) = template.label_and_icon();
+                                let (label, icon) = template.label_and_icon(locale);
                                 Button::new(("quick-template", index))
                                     .small()
                                     .secondary()
                                     .icon(icon)
-                                    .label(label.get(locale))
+                                    .label(label)
                                     .disabled(
                                         matches!(
                                             template,

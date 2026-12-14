@@ -1,8 +1,9 @@
 use super::*;
 use crate::inspection::{self, Capture, Row};
 use arem_core::{
-    IpcRequest, IpcResponse, NativeItemRule, NativeOperation, PIPE_NAME,
-    menu::matching_native_rules,
+    IpcRequest, IpcResponse, NativeItemRule, NativeOperation, NativeRuleExplanation, PIPE_NAME,
+    ProbeReason, RuleLookupTrace, RuleMatchMode, RuleMatchOutcome, RuleMissReason,
+    WhereExplanation, menu::matching_native_rules,
 };
 use arem_win::PipeClient;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +13,6 @@ use std::time::{Duration, Instant};
 
 mod checks;
 
-#[derive(Default)]
 pub(super) struct Inspector {
     check: Option<checks::Check>,
     pub(super) capture: Option<Capture>,
@@ -22,6 +22,23 @@ pub(super) struct Inspector {
     selected: Option<usize>,
     filter: String,
     editing: Option<String>,
+    show_lookup_explanation: bool,
+}
+
+impl Default for Inspector {
+    fn default() -> Self {
+        Self {
+            check: None,
+            capture: None,
+            snapshot: None,
+            remote: None,
+            remote_dirty: false,
+            selected: None,
+            filter: String::new(),
+            editing: None,
+            show_lookup_explanation: true,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -249,6 +266,557 @@ fn match_hint(rule: Option<&NativeItemRule>, locale: UiLocale) -> &'static str {
         ),
     };
     if locale == UiLocale::ZhCn { zh } else { en }
+}
+
+fn format_parent_path(path: &[String]) -> String {
+    if path.is_empty() {
+        "顶层 / Root".to_owned()
+    } else {
+        path.join(" › ")
+    }
+}
+
+fn format_scope(parent_scoped: bool, locale: UiLocale) -> &'static str {
+    if locale == UiLocale::ZhCn {
+        if parent_scoped {
+            "分支作用域"
+        } else {
+            "全局"
+        }
+    } else if parent_scoped {
+        "branch-scoped"
+    } else {
+        "global"
+    }
+}
+
+fn format_match_mode(mode: &RuleMatchMode, locale: UiLocale) -> &'static str {
+    let (zh, en) = match mode {
+        RuleMatchMode::Verb => ("命令键 verb", "Command verb"),
+        RuleMatchMode::Title => ("标题 title", "Title"),
+        RuleMatchMode::FindGlob => ("通配 find", "Find glob"),
+        RuleMatchMode::FindAndVerb => ("find + 命令键", "find + verb"),
+        RuleMatchMode::FindAndTitle => ("find + 标题", "find + title"),
+    };
+    if locale == UiLocale::ZhCn { zh } else { en }
+}
+
+fn format_operation(operation: &NativeOperation, locale: UiLocale) -> &'static str {
+    let (zh, en) = match operation {
+        NativeOperation::Hide => ("隐藏", "Hide"),
+        NativeOperation::Rename { .. } => ("重命名", "Rename"),
+        NativeOperation::MoveToSubmenu { .. } => ("移动到子菜单", "Move to submenu"),
+        NativeOperation::PromoteToTop => ("置顶", "Promote to top"),
+        NativeOperation::PinToBottom => ("置底", "Pin to bottom"),
+        NativeOperation::PlaceBefore { .. } => ("置于其前", "Place before"),
+        NativeOperation::PlaceAfter { .. } => ("置于其后", "Place after"),
+        NativeOperation::AddSeparator { .. } => ("分隔线", "Separator"),
+    };
+    if locale == UiLocale::ZhCn { zh } else { en }
+}
+
+fn format_verb_lookup(explanation: &NativeRuleExplanation, locale: UiLocale) -> String {
+    let zh = locale == UiLocale::ZhCn;
+    let none = if zh { "无" } else { "none" };
+    let explicit = explanation.explicit_verb.as_deref().unwrap_or(none);
+    let inferred = explanation.inferred_verb.as_deref().unwrap_or(none);
+    let effective = explanation.effective_verb.as_deref().unwrap_or(none);
+    let source = if explanation.explicit_verb.is_some() {
+        if zh {
+            "显式命令键"
+        } else {
+            "explicit shell key"
+        }
+    } else if explanation.inferred_verb.is_some() {
+        if zh { "标题推断" } else { "title-inferred" }
+    } else if zh {
+        "无可用命令键"
+    } else {
+        "no command key"
+    };
+    if zh {
+        format!("显式 {explicit} · 推断 {inferred} · 生效 {effective}（{source}）")
+    } else {
+        format!("Explicit {explicit} · inferred {inferred} · effective {effective} ({source})")
+    }
+}
+
+fn format_miss_reason(reason: &RuleMissReason, locale: UiLocale) -> String {
+    let zh = locale == UiLocale::ZhCn;
+    match reason {
+        RuleMissReason::MenuDisabled => {
+            if zh {
+                "菜单总开关已关闭".to_owned()
+            } else {
+                "Menu is disabled".to_owned()
+            }
+        }
+        RuleMissReason::NativeItemsDisabled => {
+            if zh {
+                "行为设置已关闭原生项".to_owned()
+            } else {
+                "Native items are disabled by behavior".to_owned()
+            }
+        }
+        RuleMissReason::RuleDisabled => {
+            if zh {
+                "规则已停用".to_owned()
+            } else {
+                "Rule is disabled".to_owned()
+            }
+        }
+        RuleMissReason::InvalidFindPattern => {
+            if zh {
+                "通配 find 表达式无效".to_owned()
+            } else {
+                "Invalid find glob".to_owned()
+            }
+        }
+        RuleMissReason::EmptySelector => {
+            if zh {
+                "规则没有命令键、标题或 find 选择器".to_owned()
+            } else {
+                "Rule has no verb, title or find selector".to_owned()
+            }
+        }
+        RuleMissReason::ConditionNotMet => {
+            if zh {
+                "条件不匹配".to_owned()
+            } else {
+                "Condition not met".to_owned()
+            }
+        }
+        RuleMissReason::AncestorHidden {
+            depth,
+            title,
+            hidden_by_rule_index,
+        } => {
+            let by = match hidden_by_rule_index {
+                Some(index) => {
+                    if zh {
+                        format!("隐藏规则 #{}", *index + 1)
+                    } else {
+                        format!("Hide rule #{}", *index + 1)
+                    }
+                }
+                None => {
+                    if zh {
+                        "菜单过滤".to_owned()
+                    } else {
+                        "a menu filter".to_owned()
+                    }
+                }
+            };
+            if zh {
+                format!("上级「{title}」（第 {} 层）已被{by}隐藏", *depth + 1)
+            } else {
+                format!(
+                    "Ancestor \"{title}\" (depth {}) is hidden by {by}",
+                    *depth + 1
+                )
+            }
+        }
+        RuleMissReason::ParentPathMismatch { expected, actual } => {
+            let expected = format_parent_path(expected);
+            let actual = format_parent_path(actual);
+            if zh {
+                format!("分支不匹配：需要「{expected}」，实际「{actual}」")
+            } else {
+                format!("Parent path mismatch: expected \"{expected}\", actual \"{actual}\"")
+            }
+        }
+        RuleMissReason::FindMismatch => {
+            if zh {
+                "标题未匹配 find 通配".to_owned()
+            } else {
+                "Title did not match the find glob".to_owned()
+            }
+        }
+        RuleMissReason::VerbMismatch {
+            expected,
+            actual,
+            supplied_elsewhere,
+        } => {
+            let expected = if expected.trim().is_empty() {
+                if zh { "空" } else { "empty" }
+            } else {
+                expected.as_str()
+            };
+            let actual = actual.as_deref().unwrap_or(if zh {
+                "无显式命令键"
+            } else {
+                "no explicit verb"
+            });
+            let mut text = if zh {
+                format!("命令键不匹配：需要 {expected}，实际 {actual}")
+            } else {
+                format!("Verb mismatch: expected {expected}, actual {actual}")
+            };
+            if *supplied_elsewhere {
+                text.push_str(if zh {
+                    "（该命令键已由同级其他项提供）"
+                } else {
+                    " (the verb is supplied by another sibling)"
+                });
+            }
+            text
+        }
+        RuleMissReason::TitleMismatch { expected, actual } => {
+            if zh {
+                format!("标题不匹配：需要「{expected}」，实际「{actual}」")
+            } else {
+                format!("Title mismatch: expected \"{expected}\", actual \"{actual}\"")
+            }
+        }
+    }
+}
+
+fn format_probe_reason(reason: ProbeReason, locale: UiLocale) -> &'static str {
+    let (zh, en) = match reason {
+        ProbeReason::Ok => ("正常", "OK"),
+        ProbeReason::Disabled => ("文件条件探测已关闭", "File predicate probes are disabled"),
+        ProbeReason::EmptyPath => ("路径为空", "Empty path"),
+        ProbeReason::NetworkPath => (
+            "网络路径不执行磁盘探测，已安全回退",
+            "Network/UNC path skipped without blocking",
+        ),
+        ProbeReason::InvalidOrDevicePath => ("无效路径或设备路径", "Invalid or device path"),
+        ProbeReason::NonFixedDrive => ("非固定磁盘不探测", "Non-fixed drive is not probed"),
+        ProbeReason::ReparseAncestor => ("路径经过重解析点", "Reparse point in the path"),
+        ProbeReason::NotFound => ("文件或目录不存在", "File or directory not found"),
+        ProbeReason::PermissionDenied => ("无权读取该文件", "Permission denied"),
+        ProbeReason::Timeout => ("探测超时已跳过", "Probe timed out and was skipped"),
+        ProbeReason::Busy => ("探测通道繁忙，已跳过", "Probe was busy and was skipped"),
+        ProbeReason::IoError => ("读取文件信息失败", "Could not read file metadata"),
+    };
+    if locale == UiLocale::ZhCn { zh } else { en }
+}
+
+fn format_where_probe(
+    expr: &str,
+    explanation: &WhereExplanation,
+    locale: UiLocale,
+) -> Option<String> {
+    let zh = locale == UiLocale::ZhCn;
+    let mut reasons: Vec<ProbeReason> = Vec::new();
+    for probe in &explanation.probes {
+        if probe.reason != ProbeReason::Ok && !reasons.contains(&probe.reason) {
+            reasons.push(probe.reason);
+        }
+    }
+    if reasons.is_empty() && explanation.error.is_none() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if !reasons.is_empty() {
+        let list = reasons
+            .iter()
+            .map(|reason| {
+                format!(
+                    "{} ({})",
+                    format_probe_reason(*reason, locale),
+                    reason.code()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(if zh { "；" } else { "; " });
+        parts.push(if zh {
+            format!("探测回退：{list}")
+        } else {
+            format!("Probe fallback: {list}")
+        });
+    }
+    if let Some(error) = &explanation.error {
+        parts.push(if zh {
+            format!("表达式错误：{}", error.message)
+        } else {
+            format!("Expression error: {}", error.message)
+        });
+    }
+    Some(format!("where: {expr} · {}", parts.join(" · ")))
+}
+
+fn summarize_rule_explanation(trace: &RuleLookupTrace, locale: UiLocale) -> String {
+    let zh = locale == UiLocale::ZhCn;
+    let operation = format_operation(&trace.operation, locale);
+    match &trace.outcome {
+        RuleMatchOutcome::Matched {
+            mode,
+            parent_scoped,
+            hit_order,
+        } => {
+            let scope = format_scope(*parent_scoped, locale);
+            let mode = format_match_mode(mode, locale);
+            if zh {
+                format!("命中 #{hit_order} · {scope} · {mode} · {operation}")
+            } else {
+                format!("Hit #{hit_order} · {scope} · {mode} · {operation}")
+            }
+        }
+        RuleMatchOutcome::ShadowedByHide {
+            mode,
+            parent_scoped,
+            hide_rule_index,
+            hide_rule_id,
+        } => {
+            let scope = format_scope(*parent_scoped, locale);
+            let mode = format_match_mode(mode, locale);
+            let hide = *hide_rule_index + 1;
+            if zh {
+                format!(
+                    "已被前序隐藏规则 #{hide}（{hide_rule_id}）截断 · {scope} · {mode} · {operation}"
+                )
+            } else {
+                format!(
+                    "Shadowed by earlier Hide rule #{hide} ({hide_rule_id}) · {scope} · {mode} · {operation}"
+                )
+            }
+        }
+        RuleMatchOutcome::Unmatched { reason } => {
+            let reason = format_miss_reason(reason, locale);
+            if zh {
+                format!("未命中 · {operation} · {reason}")
+            } else {
+                format!("Unmatched · {operation} · {reason}")
+            }
+        }
+    }
+}
+
+fn explanation_subhead(title: &str, palette: StudioPalette) -> Div {
+    div()
+        .text_size(px(11.))
+        .font_medium()
+        .text_color(palette.subtle)
+        .child(title.to_owned())
+}
+
+fn explanation_field(label: &str, value: String, palette: StudioPalette) -> Div {
+    div()
+        .flex()
+        .items_start()
+        .gap_2()
+        .child(
+            div()
+                .w(px(108.))
+                .flex_shrink_0()
+                .text_xs()
+                .text_color(palette.subtle)
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(palette.text)
+                .child(value),
+        )
+}
+
+fn trace_header(trace: &RuleLookupTrace, locale: UiLocale) -> String {
+    format!(
+        "#{} · {} · {}",
+        trace.rule_index + 1,
+        trace.rule_id,
+        format_operation(&trace.operation, locale)
+    )
+}
+
+fn lookup_explanation_rows(
+    explanation: &NativeRuleExplanation,
+    config: &arem_core::AremConfig,
+    snapshot: &MenuContext,
+    locale: UiLocale,
+    palette: StudioPalette,
+    cx: &App,
+) -> Vec<AnyElement> {
+    let zh = locale == UiLocale::ZhCn;
+    let mut rows: Vec<AnyElement> = Vec::new();
+
+    let mut target = div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(explanation_subhead(
+            if zh {
+                "目标查找字段"
+            } else {
+                "Target lookup fields"
+            },
+            palette,
+        ))
+        .child(explanation_field(
+            if zh { "显示标题" } else { "Display title" },
+            explanation.display_title.clone(),
+            palette,
+        ))
+        .child(explanation_field(
+            if zh { "原始标题" } else { "Raw caption" },
+            explanation.raw_title.clone(),
+            palette,
+        ))
+        .child(explanation_field(
+            if zh { "父分支" } else { "Parent branch" },
+            format_parent_path(&explanation.parent_path),
+            palette,
+        ))
+        .child(explanation_field(
+            if zh { "命令键" } else { "Command key" },
+            format_verb_lookup(explanation, locale),
+            palette,
+        ));
+    if let Some((depth, title, hidden_by)) = &explanation.ancestor_hidden {
+        let by = hidden_by
+            .map(|index| format!("#{}", index + 1))
+            .unwrap_or_else(|| {
+                if zh {
+                    "菜单过滤".to_owned()
+                } else {
+                    "a menu filter".to_owned()
+                }
+            });
+        let warning = if zh {
+            format!(
+                "警告：上级「{title}」（第 {} 层）已被 {by} 隐藏，其下规则不会执行",
+                *depth + 1
+            )
+        } else {
+            format!(
+                "Warning: ancestor \"{title}\" (depth {}) is hidden by {by}; rules below it never run",
+                *depth + 1
+            )
+        };
+        target = target.child(div().text_xs().text_color(palette.warning).child(warning));
+    }
+    rows.push(setting_block(target).into_any_element());
+
+    let matched = explanation
+        .traces
+        .iter()
+        .filter(|trace| {
+            matches!(
+                &trace.outcome,
+                RuleMatchOutcome::Matched { .. } | RuleMatchOutcome::ShadowedByHide { .. }
+            )
+        })
+        .collect::<Vec<_>>();
+    if !matched.is_empty() {
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(explanation_subhead(
+                if zh {
+                    "命中规则（按生效顺序）"
+                } else {
+                    "Matched rules (hit order)"
+                },
+                palette,
+            ));
+        for trace in matched {
+            let shadowed = matches!(&trace.outcome, RuleMatchOutcome::ShadowedByHide { .. });
+            column = column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(if shadowed {
+                                palette.warning
+                            } else {
+                                palette.text
+                            })
+                            .child(trace_header(trace, locale)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.muted)
+                            .child(summarize_rule_explanation(trace, locale)),
+                    ),
+            );
+        }
+        rows.push(setting_block(column).into_any_element());
+    }
+
+    let unmatched = explanation
+        .traces
+        .iter()
+        .filter(|trace| matches!(&trace.outcome, RuleMatchOutcome::Unmatched { .. }))
+        .collect::<Vec<_>>();
+    if !unmatched.is_empty() {
+        let mut column = div()
+            .flex()
+            .flex_col()
+            .gap(px(5.))
+            .child(explanation_subhead(
+                if zh {
+                    "未匹配与不生效规则"
+                } else {
+                    "Unmatched and ineffective rules"
+                },
+                palette,
+            ));
+        for trace in unmatched {
+            let mut item = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_medium()
+                        .text_color(palette.text)
+                        .child(trace_header(trace, locale)),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.muted)
+                        .child(summarize_rule_explanation(trace, locale)),
+                );
+            if matches!(
+                &trace.outcome,
+                RuleMatchOutcome::Unmatched {
+                    reason: RuleMissReason::ConditionNotMet
+                }
+            ) && let Some(rule) = config.native_rules.get(trace.rule_index)
+                && let Some(expr) = rule
+                    .condition
+                    .where_expr
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|expr| !expr.is_empty())
+            {
+                let explained =
+                    arem_core::explain_where(expr, snapshot, config.behavior.file_predicates);
+                if let Some(detail) = format_where_probe(expr, &explained, locale) {
+                    item = item.child(div().text_xs().text_color(palette.warning).child(detail));
+                }
+            }
+            column = column.child(item);
+        }
+        rows.push(setting_block(column).into_any_element());
+    }
+
+    if rows.is_empty() {
+        rows.push(
+            setting_block(note(
+                if zh {
+                    "没有可解释的规则。"
+                } else {
+                    "No rules are available to explain."
+                },
+                cx,
+            ))
+            .into_any_element(),
+        );
+    }
+    rows
 }
 
 fn section(
@@ -850,6 +1418,74 @@ impl StudioView {
         }
 
         content = content.child(setting_group(path, None, detail_rows, cx));
+        let explanation_toggle = switch(
+            "lookup-explanation",
+            if locale == UiLocale::ZhCn {
+                "显示"
+            } else {
+                "Show"
+            },
+            self.inspector.show_lookup_explanation,
+            |view, value, _, cx| {
+                view.inspector.show_lookup_explanation = value;
+                cx.notify();
+            },
+            cx,
+        );
+        let explanation_title = if locale == UiLocale::ZhCn {
+            "查找条件与命中解释"
+        } else {
+            "Rule lookup explanation"
+        };
+        let explanation_rows = if self.inspector.show_lookup_explanation {
+            match arem_core::explain_native_rules(&expanded.core, snapshot, &row.path) {
+                Some(explanation) => lookup_explanation_rows(
+                    &explanation,
+                    &expanded.core,
+                    snapshot,
+                    locale,
+                    palette,
+                    cx,
+                ),
+                None => vec![
+                    setting_block(note(
+                        if locale == UiLocale::ZhCn {
+                            "该行无法解释：路径已失效或不是普通菜单项。"
+                        } else {
+                            "This row cannot be explained: the path is stale or not a normal menu item."
+                        },
+                        cx,
+                    ))
+                    .into_any_element(),
+                ],
+            }
+        } else {
+            vec![
+                setting_block(note(
+                    if locale == UiLocale::ZhCn {
+                        "查找解释已关闭。打开开关可查看每条规则的命中与未命中原因。"
+                    } else {
+                        "Lookup explanation is off. Turn it on to inspect every rule hit and miss."
+                    },
+                    cx,
+                ))
+                .into_any_element(),
+            ]
+        };
+        content = content.child(setting_group_with_header(
+            explanation_title,
+            Some(
+                (if locale == UiLocale::ZhCn {
+                    "命令键、分支作用域、命中顺序与磁盘探测回退"
+                } else {
+                    "Selectors, branch scope, hit order and disk-probe fallbacks"
+                })
+                .into(),
+            ),
+            explanation_toggle,
+            explanation_rows,
+            cx,
+        ));
         if let Some((index, rule)) = config
             .native_rules
             .iter()
@@ -878,8 +1514,309 @@ impl StudioView {
 
 #[cfg(test)]
 mod tests {
-    use super::{inspection, matching_native_rules, move_rule, rule_for};
-    use arem_core::{AremConfig, MenuContext, MenuEngine, NativeMenuItem, NativeOperation};
+    use super::{
+        format_where_probe, inspection, matching_native_rules, move_rule, rule_for,
+        summarize_rule_explanation,
+    };
+    use arem_core::{
+        AremConfig, MatchCondition, MenuContext, MenuEngine, NativeItemRule, NativeMenuItem,
+        NativeOperation, ProbeReason, RuleMatchOutcome, RuleMissReason, TargetKind, UiLocale,
+        explain_native_rules, explain_where,
+    };
+
+    fn branch(id: u32, title: &str, child_id: u32, child: &str) -> NativeMenuItem {
+        NativeMenuItem {
+            command_id: id,
+            title: title.into(),
+            raw_title: title.into(),
+            children: vec![NativeMenuItem {
+                command_id: child_id,
+                title: child.into(),
+                raw_title: child.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn title_rule(id: &str, title: &str, operation: NativeOperation) -> NativeItemRule {
+        NativeItemRule {
+            id: id.into(),
+            enabled: true,
+            verb: None,
+            title: Some(title.into()),
+            find: Vec::new(),
+            parent_path: None,
+            condition: MatchCondition::default(),
+            operation,
+        }
+    }
+
+    fn rename(title: &str) -> NativeOperation {
+        NativeOperation::Rename {
+            new_title: title.into(),
+            new_icon: None,
+        }
+    }
+
+    #[test]
+    fn parent_scoped_explanation_reports_hit_and_branch_mismatch_in_both_locales() {
+        let snapshot = MenuContext {
+            targets: vec![TargetKind::Directory, TargetKind::Multiple],
+            native_items: vec![
+                branch(10, "Branch A", 101, "压缩文件夹"),
+                branch(20, "Branch B", 201, "压缩文件夹"),
+            ],
+            ..Default::default()
+        };
+        let config = AremConfig {
+            native_rules: vec![NativeItemRule {
+                parent_path: Some(vec!["Branch A".into()]),
+                ..title_rule("rename-a", "压缩文件夹", rename("压缩文件夹 (A)"))
+            }],
+            ..Default::default()
+        };
+        let first = explain_native_rules(&config, &snapshot, &[0, 0]).unwrap();
+        assert_eq!(
+            first.traces[0].outcome,
+            RuleMatchOutcome::Matched {
+                mode: arem_core::RuleMatchMode::Title,
+                parent_scoped: true,
+                hit_order: 1,
+            }
+        );
+        let second = explain_native_rules(&config, &snapshot, &[1, 0]).unwrap();
+        assert_eq!(
+            second.traces[0].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::ParentPathMismatch {
+                    expected: vec!["Branch A".into()],
+                    actual: vec!["Branch B".into()],
+                },
+            }
+        );
+
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let line = summarize_rule_explanation(&first.traces[0], locale);
+            assert!(line.contains("#1"), "{locale:?}: {line}");
+            assert!(
+                line.contains(if locale == UiLocale::ZhCn {
+                    "分支作用域"
+                } else {
+                    "branch-scoped"
+                }),
+                "{locale:?}: {line}"
+            );
+            assert!(
+                line.contains(if locale == UiLocale::ZhCn {
+                    "标题 title"
+                } else {
+                    "Title"
+                }),
+                "{locale:?}: {line}"
+            );
+
+            let line = summarize_rule_explanation(&second.traces[0], locale);
+            assert!(line.contains("Branch A"), "{locale:?}: {line}");
+            assert!(line.contains("Branch B"), "{locale:?}: {line}");
+            assert!(
+                line.contains(if locale == UiLocale::ZhCn {
+                    "分支不匹配"
+                } else {
+                    "Parent path mismatch"
+                }),
+                "{locale:?}: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadowed_hide_is_flagged_with_the_blocking_rule_in_both_locales() {
+        let snapshot = MenuContext {
+            native_items: vec![NativeMenuItem {
+                command_id: 1,
+                title: "Rename".into(),
+                raw_title: "Rename".into(),
+                verb: Some("rename".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let config = AremConfig {
+            native_rules: vec![
+                title_rule("rename-first", "Rename", rename("Renamed")),
+                NativeItemRule {
+                    id: "hide".into(),
+                    verb: Some("rename".into()),
+                    title: None,
+                    ..title_rule("hide", "unused", NativeOperation::Hide)
+                },
+                title_rule("promote", "Rename", NativeOperation::PromoteToTop),
+            ],
+            ..Default::default()
+        };
+        let explanation = explain_native_rules(&config, &snapshot, &[0]).unwrap();
+        assert!(matches!(
+            &explanation.traces[2].outcome,
+            RuleMatchOutcome::ShadowedByHide { .. }
+        ));
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let line = summarize_rule_explanation(&explanation.traces[2], locale);
+            assert!(
+                line.contains(if locale == UiLocale::ZhCn {
+                    "已被前序隐藏规则 #2"
+                } else {
+                    "Shadowed by earlier Hide rule #2"
+                }),
+                "{locale:?}: {line}"
+            );
+            assert!(line.contains("hide"), "{locale:?}: {line}");
+        }
+    }
+
+    #[test]
+    fn disabled_rule_and_verb_mismatch_are_explained_in_both_locales() {
+        let snapshot = MenuContext {
+            native_items: vec![NativeMenuItem {
+                command_id: 1,
+                title: "Rename".into(),
+                raw_title: "Rename".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let disabled = AremConfig {
+            native_rules: vec![NativeItemRule {
+                enabled: false,
+                ..title_rule("disabled", "Rename", NativeOperation::Hide)
+            }],
+            ..Default::default()
+        };
+        let explanation = explain_native_rules(&disabled, &snapshot, &[0]).unwrap();
+        assert_eq!(
+            explanation.traces[0].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::RuleDisabled,
+            }
+        );
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let line = summarize_rule_explanation(&explanation.traces[0], locale);
+            assert!(
+                line.contains(if locale == UiLocale::ZhCn {
+                    "规则已停用"
+                } else {
+                    "Rule is disabled"
+                }),
+                "{locale:?}: {line}"
+            );
+        }
+
+        let snapshot = MenuContext {
+            native_items: vec![NativeMenuItem {
+                command_id: 1,
+                title: "Rename".into(),
+                raw_title: "Rename".into(),
+                verb: Some("copy".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let config = AremConfig {
+            native_rules: vec![NativeItemRule {
+                id: "wanted".into(),
+                enabled: true,
+                verb: Some("rename".into()),
+                title: None,
+                find: Vec::new(),
+                parent_path: None,
+                condition: MatchCondition::default(),
+                operation: NativeOperation::PromoteToTop,
+            }],
+            ..Default::default()
+        };
+        let explanation = explain_native_rules(&config, &snapshot, &[0]).unwrap();
+        assert_eq!(
+            explanation.traces[0].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::VerbMismatch {
+                    expected: "rename".into(),
+                    actual: Some("copy".into()),
+                    supplied_elsewhere: false,
+                },
+            }
+        );
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let line = summarize_rule_explanation(&explanation.traces[0], locale);
+            assert!(
+                line.contains(if locale == UiLocale::ZhCn {
+                    "命令键不匹配"
+                } else {
+                    "Verb mismatch"
+                }),
+                "{locale:?}: {line}"
+            );
+            assert!(line.contains("rename") && line.contains("copy"), "{line}");
+        }
+    }
+
+    #[test]
+    fn condition_miss_explains_unc_probe_fallback_in_both_locales() {
+        let snapshot = MenuContext {
+            paths: vec![r"\\server\share\doc.txt".into()],
+            targets: vec![TargetKind::File],
+            native_items: vec![branch(10, "Branch A", 101, "压缩文件夹")],
+            ..Default::default()
+        };
+        let expr = "file.exists(sel.item(0))";
+        let config = AremConfig {
+            native_rules: vec![NativeItemRule {
+                condition: MatchCondition {
+                    where_expr: Some(expr.into()),
+                    ..Default::default()
+                },
+                ..title_rule("rename-a", "压缩文件夹", rename("压缩文件夹 (A)"))
+            }],
+            ..Default::default()
+        };
+        let explanation = explain_native_rules(&config, &snapshot, &[0, 0]).unwrap();
+        assert_eq!(
+            explanation.traces[0].outcome,
+            RuleMatchOutcome::Unmatched {
+                reason: RuleMissReason::ConditionNotMet,
+            }
+        );
+        let explained = explain_where(expr, &snapshot, true);
+        assert!(
+            explained
+                .probes
+                .iter()
+                .any(|probe| probe.reason == ProbeReason::NetworkPath),
+            "{:?}",
+            explained.probes
+        );
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let line = summarize_rule_explanation(&explanation.traces[0], locale);
+            assert!(
+                line.contains(if locale == UiLocale::ZhCn {
+                    "条件不匹配"
+                } else {
+                    "Condition not met"
+                }),
+                "{locale:?}: {line}"
+            );
+            let note = format_where_probe(expr, &explained, locale).unwrap();
+            assert!(note.contains("network_path"), "{locale:?}: {note}");
+            assert!(
+                note.contains(if locale == UiLocale::ZhCn {
+                    "网络路径"
+                } else {
+                    "Network/UNC path"
+                }),
+                "{locale:?}: {note}"
+            );
+        }
+    }
+
     #[test]
     fn scoped_rule_survives_localization_and_duplicate_keys_use_titles() {
         let mut menu = MenuContext::sample_background();

@@ -1,8 +1,10 @@
 use super::{
-    AremConfig, Finding, ItemAction, MenuContext, NativeItemRule, NativeMenuItem, NativeOperation,
-    Reason, check_action, inspect, literal_program, missing_program,
+    AremConfig, Finding, ItemAction, MenuContext, MenuItemRule, NativeItemRule, NativeMenuItem,
+    NativeOperation, ProbeReason, Reason, Settings, UiLocale, check_action, inspect,
+    literal_program, missing_program,
 };
 use NativeOperation::*;
+use arem_core::{MatchCondition, RuleKind, TargetKind};
 
 fn rule(title: &str, operation: NativeOperation) -> NativeItemRule {
     NativeItemRule {
@@ -29,6 +31,112 @@ fn leaf(title: &str) -> NativeMenuItem {
         title: title.into(),
         command_id: 1,
         ..Default::default()
+    }
+}
+
+fn custom_rule(id: &str, title: &str, where_expr: &str) -> MenuItemRule {
+    MenuItemRule {
+        id: id.into(),
+        title: title.into(),
+        icon: None,
+        enabled: true,
+        kind: RuleKind::Item,
+        position: Default::default(),
+        condition: MatchCondition {
+            where_expr: Some(where_expr.into()),
+            ..Default::default()
+        },
+        action: None,
+        children: Vec::new(),
+    }
+}
+
+fn unc_snapshot() -> MenuContext {
+    MenuContext {
+        paths: vec![r"\\server\share\doc.txt".into()],
+        targets: vec![TargetKind::File],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn unc_file_predicate_reports_network_path_without_blocking() {
+    let config = AremConfig {
+        items: vec![custom_rule(
+            "unc-probe",
+            "UNC probe",
+            "file.exists(sel.item(0))",
+        )],
+        ..Default::default()
+    };
+    let findings = inspect(&config, Some(&unc_snapshot()));
+    assert!(
+        findings.iter().any(|finding| matches!(
+            finding,
+            Finding::ProbeIssue {
+                reason: ProbeReason::NetworkPath,
+                ..
+            }
+        )),
+        "{findings:?}"
+    );
+    for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let draft = Settings::preset(locale);
+        let text = findings
+            .iter()
+            .map(|finding| finding.describe(&draft, &[]).0)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("network_path"), "{locale:?}: {text}");
+        assert!(
+            text.contains(if locale == UiLocale::ZhCn {
+                "网络路径"
+            } else {
+                "Network/UNC path"
+            }),
+            "{locale:?}: {text}"
+        );
+    }
+}
+
+#[test]
+fn disabled_file_predicates_report_disabled_without_blocking() {
+    let mut config = AremConfig {
+        items: vec![custom_rule(
+            "disabled-probe",
+            "Disabled probe",
+            "file.exists(sel.item(0))",
+        )],
+        ..Default::default()
+    };
+    config.behavior.file_predicates = false;
+    let findings = inspect(&config, Some(&unc_snapshot()));
+    assert!(
+        findings.iter().any(|finding| matches!(
+            finding,
+            Finding::ProbeIssue {
+                reason: ProbeReason::Disabled,
+                ..
+            }
+        )),
+        "{findings:?}"
+    );
+    for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+        let draft = Settings::preset(locale);
+        let text = findings
+            .iter()
+            .map(|finding| finding.describe(&draft, &[]).0)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("disabled"), "{locale:?}: {text}");
+        assert!(
+            text.contains(if locale == UiLocale::ZhCn {
+                "文件条件探测已关闭"
+            } else {
+                "File predicate probes are disabled"
+            }),
+            "{locale:?}: {text}"
+        );
     }
 }
 

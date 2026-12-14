@@ -1,17 +1,24 @@
 use std::collections::{HashMap, VecDeque};
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use arem_core::{ItemAction, MenuIconData, ResolvedOrigin};
+use arem_core::{IconSourceKind, ItemAction, MenuIconData, MenuIconRef, ResolvedOrigin};
 use gpui_kit::{
     App, Asset, Global, Image, ImageFormat, Img, ObjectFit, Styled, StyledImage, Window, hash, img,
     px,
 };
 
 mod pack;
-pub(crate) use pack::IconPack;
+#[allow(unused_imports)]
+pub(crate) use pack::{
+    IconPack, PackAudit, PackIconIssue, PackIssueReason, audit_pack, audit_pack_in,
+};
 
 type PixelKey = (u32, u32, u64);
+
+const CUSTOM_ICON_MAX_BYTES: u64 = 4 * 1024 * 1024;
+const NATIVE_ICON_MAX_DIMENSION: u32 = 1024;
 
 #[derive(Default)]
 struct NativeIcons {
@@ -58,6 +65,137 @@ pub(crate) fn native_icon(data: &MenuIconData, cx: &mut App) -> Option<Arc<Image
 
 pub(crate) fn automatic_icon(icon: Option<&str>) -> bool {
     icon.is_none_or(|icon| icon.trim().is_empty() || icon.trim().eq_ignore_ascii_case("auto"))
+}
+
+/// Side-effect-free check for a local custom icon file before GPUI attempts a
+/// load. UNC and device paths are rejected without touching the network.
+pub fn custom_file_icon_valid(path: &str) -> bool {
+    let trimmed = path.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with(r"\\")
+        || trimmed.starts_with("//")
+        || trimmed.contains("://")
+    {
+        return false;
+    }
+    let path = Path::new(trimmed);
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
+    if !["png", "ico", "svg", "exe", "dll"]
+        .iter()
+        .any(|supported| extension.eq_ignore_ascii_case(supported))
+    {
+        return false;
+    }
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !metadata.file_type().is_file()
+        || metadata.len() == 0
+        || metadata.len() > CUSTOM_ICON_MAX_BYTES
+    {
+        return false;
+    }
+    fs::File::open(path).is_ok()
+}
+
+/// Renderer-neutral provenance of one menu icon after applying fallbacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IconResolutionSummary {
+    pub source: IconSourceKind,
+    pub fell_back_to_original: bool,
+    pub missing_target: Option<String>,
+}
+
+/// Classify an icon reference against the active pack without touching GPUI.
+pub fn resolve_icon_summary(icon: &MenuIconRef, pack_keys: &[String]) -> IconResolutionSummary {
+    let key = icon
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty());
+    let Some(key) = key else {
+        return IconResolutionSummary {
+            source: fallback_source(icon, false),
+            fell_back_to_original: false,
+            missing_target: None,
+        };
+    };
+    if MenuIconRef::is_file_path(key) {
+        if custom_file_icon_valid(key) {
+            return IconResolutionSummary {
+                source: IconSourceKind::CustomFile,
+                fell_back_to_original: false,
+                missing_target: None,
+            };
+        }
+        return IconResolutionSummary {
+            source: fallback_source(icon, true),
+            fell_back_to_original: true,
+            missing_target: Some(key.to_owned()),
+        };
+    }
+    let automatic = key.eq_ignore_ascii_case("auto");
+    let pack_active = !pack_keys.is_empty();
+    if pack_active && !automatic && pack_has_key(pack_keys, key) {
+        return IconResolutionSummary {
+            source: IconSourceKind::IconPack,
+            fell_back_to_original: false,
+            missing_target: None,
+        };
+    }
+    let fell_back = pack_active && !automatic;
+    IconResolutionSummary {
+        source: fallback_source(icon, false),
+        fell_back_to_original: fell_back,
+        missing_target: fell_back.then(|| key.to_owned()),
+    }
+}
+
+fn fallback_source(icon: &MenuIconRef, missing_file: bool) -> IconSourceKind {
+    if missing_file {
+        return if icon.native.is_some() {
+            IconSourceKind::Native
+        } else if icon
+            .launch_program
+            .as_deref()
+            .is_some_and(|program| !program.trim().is_empty())
+        {
+            IconSourceKind::AppInferred
+        } else {
+            IconSourceKind::BuiltIn
+        };
+    }
+    if icon
+        .launch_program
+        .as_deref()
+        .is_some_and(|program| !program.trim().is_empty())
+    {
+        return IconSourceKind::AppInferred;
+    }
+    if icon.native.is_some() {
+        return IconSourceKind::Native;
+    }
+    match icon
+        .key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+    {
+        Some(key) if !key.eq_ignore_ascii_case("auto") => IconSourceKind::BuiltIn,
+        _ => IconSourceKind::None,
+    }
+}
+
+fn pack_has_key(pack_keys: &[String], key: &str) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    pack_keys.iter().any(|pack| pack.eq_ignore_ascii_case(&key))
+        || arem_core::context::native_command(&key).is_some_and(|command| {
+            pack_keys
+                .iter()
+                .any(|pack| pack.eq_ignore_ascii_case(command.icon))
+        })
 }
 
 pub(crate) fn launch_icon(
@@ -139,6 +277,13 @@ impl Asset for ExecutableIcon {
 }
 
 fn image_from_rgba(data: &MenuIconData) -> Option<Arc<Image>> {
+    if data.width == 0
+        || data.height == 0
+        || data.width > NATIVE_ICON_MAX_DIMENSION
+        || data.height > NATIVE_ICON_MAX_DIMENSION
+    {
+        return None;
+    }
     Some(Arc::new(Image::from_bytes(
         ImageFormat::Bmp,
         encode_bmp(data)?,
@@ -153,6 +298,12 @@ fn encode_bmp(data: &MenuIconData) -> Option<Vec<u8>> {
     let width = i32::try_from(data.width).ok()?;
     let height = i32::try_from(data.height).ok()?;
     let pixels = data.decode_rgba()?;
+    let expected = (data.width as usize)
+        .checked_mul(data.height as usize)?
+        .checked_mul(4)?;
+    if expected == 0 || pixels.len() != expected {
+        return None;
+    }
     let pixel_bytes = u32::try_from(pixels.len()).ok()?;
     let file_size = PIXEL_OFFSET.checked_add(pixel_bytes)?;
 
@@ -218,5 +369,142 @@ mod tests {
             .to_image_data(gpui_kit::SvgRenderer::new(Arc::new(())))
             .unwrap();
         assert_eq!(decoded.as_bytes(0), Some(bgra.as_slice()));
+    }
+
+    #[test]
+    fn custom_file_validation_rejects_unc_unsupported_empty_and_oversized_paths() {
+        let root = std::env::temp_dir().join(format!(
+            "arem-custom-icons-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        fs::create_dir(&root).unwrap();
+        let valid = root.join("icon.png");
+        fs::write(&valid, b"\x01\x02\x03").unwrap();
+        assert!(custom_file_icon_valid(valid.to_str().unwrap()));
+
+        let empty = root.join("empty.png");
+        fs::write(&empty, b"").unwrap();
+        assert!(!custom_file_icon_valid(empty.to_str().unwrap()));
+
+        let unsupported = root.join("icon.txt");
+        fs::write(&unsupported, b"\x01\x02\x03").unwrap();
+        assert!(!custom_file_icon_valid(unsupported.to_str().unwrap()));
+
+        let oversized = root.join("oversized.png");
+        fs::write(&oversized, vec![0u8; CUSTOM_ICON_MAX_BYTES as usize + 1]).unwrap();
+        assert!(!custom_file_icon_valid(oversized.to_str().unwrap()));
+
+        let directory = root.join("folder.png");
+        fs::create_dir(&directory).unwrap();
+        assert!(!custom_file_icon_valid(directory.to_str().unwrap()));
+
+        assert!(!custom_file_icon_valid(r"\\server\share\icon.png"));
+        assert!(!custom_file_icon_valid("//server/share/icon.png"));
+        assert!(!custom_file_icon_valid(""));
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn missing_custom_file_falls_back_to_the_native_original() {
+        let target = r"C:\missing\custom.png";
+        let native = MenuIconData::from_rgba(1, 1, &[255, 255, 255, 255]).unwrap();
+        let icon = MenuIconRef {
+            key: Some(target.into()),
+            native: Some(native),
+            launch_program: None,
+        };
+        let summary = resolve_icon_summary(&icon, &[]);
+        assert_eq!(summary.source, IconSourceKind::Native);
+        assert!(summary.fell_back_to_original);
+        assert_eq!(summary.missing_target.as_deref(), Some(target));
+
+        let inferred = MenuIconRef {
+            key: Some(target.into()),
+            native: None,
+            launch_program: Some("app.exe".into()),
+        };
+        assert_eq!(
+            resolve_icon_summary(&inferred, &[]).source,
+            IconSourceKind::AppInferred
+        );
+        assert_eq!(
+            resolve_icon_summary(
+                &MenuIconRef {
+                    key: Some(target.into()),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .source,
+            IconSourceKind::BuiltIn
+        );
+    }
+
+    #[test]
+    fn summary_distinguishes_pack_builtin_app_and_native_sources() {
+        let pack = ["copy".to_owned()];
+        let semantic = MenuIconRef {
+            key: Some("copy".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_icon_summary(&semantic, &pack).source,
+            IconSourceKind::IconPack
+        );
+        assert_eq!(
+            resolve_icon_summary(&semantic, &[]).source,
+            IconSourceKind::BuiltIn
+        );
+        assert_eq!(
+            resolve_icon_summary(
+                &MenuIconRef {
+                    key: Some("CopyAsPath".into()),
+                    ..Default::default()
+                },
+                &pack,
+            )
+            .source,
+            IconSourceKind::IconPack
+        );
+        let missed = resolve_icon_summary(&semantic, &["folder".to_owned()]);
+        assert_eq!(missed.source, IconSourceKind::BuiltIn);
+        assert!(missed.fell_back_to_original);
+        assert_eq!(missed.missing_target.as_deref(), Some("copy"));
+
+        let launch = MenuIconRef {
+            key: Some("auto".into()),
+            launch_program: Some("app.exe".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_icon_summary(&launch, &[]).source,
+            IconSourceKind::AppInferred
+        );
+        let native = MenuIconRef {
+            native: MenuIconData::from_rgba(1, 1, &[1, 2, 3, 4]),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_icon_summary(&native, &[]).source,
+            IconSourceKind::Native
+        );
+        assert_eq!(
+            resolve_icon_summary(&MenuIconRef::default(), &[]).source,
+            IconSourceKind::None
+        );
+    }
+
+    #[test]
+    fn oversized_or_corrupt_native_bitmaps_never_become_images() {
+        let oversized =
+            MenuIconData::from_rgba(2048, 1, &[0; 2048 * 4]).expect("valid RGBA payload");
+        assert!(image_from_rgba(&oversized).is_none());
+        let corrupt = MenuIconData {
+            width: 1,
+            height: 1,
+            rgba_base64: "not-base64".into(),
+        };
+        assert!(image_from_rgba(&corrupt).is_none());
     }
 }

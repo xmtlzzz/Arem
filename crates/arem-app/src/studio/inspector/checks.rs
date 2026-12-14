@@ -5,7 +5,7 @@ use std::path::Path;
 
 use super::*;
 use arem_core::context::native_title_key;
-use arem_core::{AremConfig, MenuItemRule, QuickActionTarget, RuleKind};
+use arem_core::{AremConfig, MenuItemRule, ProbeReason, QuickActionTarget, RuleKind};
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW};
 use windows::core::PCWSTR;
 
@@ -25,6 +25,18 @@ enum Finding {
     Unmatched(usize),
     Missing(String, String),
     Suspect(String),
+    ProbeIssue {
+        rule_id: String,
+        rule_title: String,
+        path: String,
+        reason: ProbeReason,
+    },
+    ExpressionIssue {
+        rule_id: String,
+        rule_title: String,
+        path: String,
+        message: String,
+    },
 }
 
 #[derive(Debug, PartialEq, Eq, Hash, Copy, Clone)]
@@ -74,6 +86,109 @@ fn conflict(rules: &[NativeItemRule], i: usize, j: usize, sample: Option<&str>) 
         Some(sample?.to_owned())
     };
     Some(Finding::Pair(affected, other, reason, evidence))
+}
+
+fn explainable_probe(reason: ProbeReason) -> bool {
+    matches!(
+        reason,
+        ProbeReason::NetworkPath
+            | ProbeReason::PermissionDenied
+            | ProbeReason::Timeout
+            | ProbeReason::Busy
+            | ProbeReason::Disabled
+            | ProbeReason::NonFixedDrive
+            | ProbeReason::ReparseAncestor
+            | ProbeReason::InvalidOrDevicePath
+            | ProbeReason::IoError
+    )
+}
+
+fn check_where_expr(
+    rule_id: &str,
+    rule_title: &str,
+    expr: &str,
+    snapshot: &MenuContext,
+    file_predicates: bool,
+    out: &mut Vec<Finding>,
+) {
+    let explained = arem_core::explain_where(expr, snapshot, file_predicates);
+    let fallback_path = snapshot.paths.first().cloned().unwrap_or_default();
+    if let Some(error) = &explained.error {
+        out.push(Finding::ExpressionIssue {
+            rule_id: rule_id.to_owned(),
+            rule_title: rule_title.to_owned(),
+            path: fallback_path.clone(),
+            message: error.message.clone(),
+        });
+    }
+    let mut seen = HashSet::new();
+    for probe in &explained.probes {
+        if !explainable_probe(probe.reason) || !seen.insert((probe.reason, probe.path.clone())) {
+            continue;
+        }
+        out.push(Finding::ProbeIssue {
+            rule_id: rule_id.to_owned(),
+            rule_title: rule_title.to_owned(),
+            path: if probe.path.is_empty() {
+                fallback_path.clone()
+            } else {
+                probe.path.clone()
+            },
+            reason: probe.reason,
+        });
+    }
+}
+
+fn check_custom_conditions(
+    items: &[MenuItemRule],
+    snapshot: &MenuContext,
+    file_predicates: bool,
+    out: &mut Vec<Finding>,
+) {
+    for item in items.iter().filter(|item| item.enabled) {
+        if let Some(expr) = item
+            .condition
+            .where_expr
+            .as_deref()
+            .map(str::trim)
+            .filter(|expr| !expr.is_empty())
+        {
+            let title = if item.title.trim().is_empty() {
+                &item.id
+            } else {
+                &item.title
+            };
+            check_where_expr(&item.id, title, expr, snapshot, file_predicates, out);
+        }
+        check_custom_conditions(&item.children, snapshot, file_predicates, out);
+    }
+}
+
+fn check_native_conditions(config: &AremConfig, snapshot: &MenuContext, out: &mut Vec<Finding>) {
+    for rule in config.native_rules.iter().filter(|rule| rule.enabled) {
+        if let Some(expr) = rule
+            .condition
+            .where_expr
+            .as_deref()
+            .map(str::trim)
+            .filter(|expr| !expr.is_empty())
+        {
+            let title = rule
+                .title
+                .as_deref()
+                .filter(|title| !title.trim().is_empty())
+                .or_else(|| rule.verb.as_deref().filter(|verb| !verb.trim().is_empty()))
+                .unwrap_or(&rule.id);
+            check_where_expr(
+                &rule.id,
+                title,
+                expr,
+                snapshot,
+                config.behavior.file_predicates,
+                out,
+            );
+        }
+    }
 }
 
 fn inspect(config: &AremConfig, snapshot: Option<&MenuContext>) -> Vec<Finding> {
@@ -193,6 +308,15 @@ fn inspect(config: &AremConfig, snapshot: Option<&MenuContext>) -> Vec<Finding> 
                 }
             }
         }
+    }
+    if let Some(ctx) = snapshot {
+        check_custom_conditions(
+            &config.items,
+            ctx,
+            config.behavior.file_predicates,
+            &mut out,
+        );
+        check_native_conditions(config, ctx, &mut out);
     }
     check_items(&config.items, &mut out);
     for quick in config
@@ -322,6 +446,53 @@ impl Finding {
                     "Possible leftover entry without a valid command ID or submenu"
                 };
                 (format!("{status} · {row}"), None)
+            }
+            Self::ProbeIssue {
+                rule_id,
+                rule_title,
+                path,
+                reason,
+            } => {
+                let status = if zh {
+                    "文件条件探测已跳过"
+                } else {
+                    "File predicate probe skipped"
+                };
+                let location = if path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {path}")
+                };
+                let detail =
+                    format_probe_reason(*reason, if zh { UiLocale::ZhCn } else { UiLocale::EnUs });
+                (
+                    format!(
+                        "{status} · {rule_title} ({rule_id}){location} · {detail} ({})",
+                        reason.code()
+                    ),
+                    None,
+                )
+            }
+            Self::ExpressionIssue {
+                rule_id,
+                rule_title,
+                path,
+                message,
+            } => {
+                let status = if zh {
+                    "条件表达式无效，已跳过该条件"
+                } else {
+                    "Invalid condition expression; the condition was skipped"
+                };
+                let location = if path.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {path}")
+                };
+                (
+                    format!("{status} · {rule_title} ({rule_id}){location} · {message}"),
+                    None,
+                )
             }
         }
     }

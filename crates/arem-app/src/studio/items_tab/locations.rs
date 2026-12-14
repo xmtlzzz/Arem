@@ -156,6 +156,114 @@ pub(super) fn places(locale: UiLocale) -> MenuItemRule {
     group
 }
 
+pub(super) fn system_locations(locale: UiLocale) -> MenuItemRule {
+    let mut group = new_item(
+        RuleKind::SubMenu,
+        if locale == UiLocale::ZhCn {
+            "系统常用位置"
+        } else {
+            "System Locations"
+        },
+        Some("settings"),
+        None,
+    );
+    // Taskbar configuration retains only top-level rules explicitly targeting it.
+    // `Any` keeps the same explicitly-added template available on backgrounds and
+    // folders without touching any pre-existing rule.
+    group.condition.targets = vec![TargetKind::Any, TargetKind::Taskbar];
+    group.children = vec![
+        system_location(
+            locale,
+            "AppData",
+            "AppData",
+            "folder",
+            launch("explorer.exe", &["shell:AppData"]),
+        ),
+        system_location(
+            locale,
+            "LocalAppData",
+            "LocalAppData",
+            "folder",
+            launch("explorer.exe", &["shell:Local AppData"]),
+        ),
+        system_location(
+            locale,
+            "启动文件夹",
+            "Startup",
+            "folder",
+            launch("explorer.exe", &["shell:Startup"]),
+        ),
+        system_location(
+            locale,
+            "ProgramData",
+            "ProgramData",
+            "folder",
+            launch("explorer.exe", &["shell:Common AppData"]),
+        ),
+        system_location(
+            locale,
+            "控制面板",
+            "Control Panel",
+            "settings",
+            launch("explorer.exe", &["shell:ControlPanelFolder"]),
+        ),
+        system_location(
+            locale,
+            "网络连接",
+            "Network Connections",
+            "globe",
+            launch("explorer.exe", &["shell:ConnectionsFolder"]),
+        ),
+        new_item(RuleKind::Separator, "", None, None),
+        system_location(
+            locale,
+            "任务管理器",
+            "Task Manager",
+            "wrench",
+            launch("taskmgr.exe", &[]),
+        ),
+        system_location(
+            locale,
+            "设备管理器",
+            "Device Manager",
+            "wrench",
+            launch("mmc.exe", &["devmgmt.msc"]),
+        ),
+        system_location(
+            locale,
+            "服务",
+            "Services",
+            "settings",
+            launch("mmc.exe", &["services.msc"]),
+        ),
+        system_location(
+            locale,
+            "系统信息",
+            "System Settings",
+            "info",
+            ItemAction::OpenUrl {
+                url: "ms-settings:about".into(),
+            },
+        ),
+    ];
+    group
+}
+
+fn system_location(
+    locale: UiLocale,
+    zh: &str,
+    en: &str,
+    icon: &str,
+    action: ItemAction,
+) -> MenuItemRule {
+    new_item(
+        RuleKind::Item,
+        if locale == UiLocale::ZhCn { zh } else { en },
+        Some(icon),
+        Some(action),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{QuickTemplate, Settings};
@@ -303,5 +411,118 @@ mod tests {
                 assert!(targets.contains(&"ms-settings:display"));
             }
         }
+    }
+
+    #[test]
+    fn system_locations_resolve_in_background_and_taskbar_without_a_selection() {
+        for (locale, title) in [
+            (UiLocale::ZhCn, "系统常用位置"),
+            (UiLocale::EnUs, "System Locations"),
+        ] {
+            let settings = preset(QuickTemplate::SystemLocations, locale);
+            let scoped = arem_runtime::taskbar::for_taskbar(&settings);
+            for (config, ctx) in [
+                (&settings.core, MenuContext::sample_background()),
+                (&scoped.core, arem_runtime::taskbar::context()),
+            ] {
+                let menu = MenuEngine::resolve(config, &ctx, None);
+                let group = menu
+                    .entries
+                    .iter()
+                    .find_map(|entry| match entry {
+                        ResolvedEntry::SubMenu(group) if group.title == title => Some(group),
+                        _ => None,
+                    })
+                    .unwrap();
+                let mut launched = Vec::new();
+                let mut urls = Vec::new();
+                for entry in &group.children {
+                    let ResolvedEntry::Action(row) = entry else {
+                        continue;
+                    };
+                    let ResolvedOrigin::Custom { action, .. } = &row.origin else {
+                        panic!("{row:?}")
+                    };
+                    match action {
+                        ItemAction::Launch { program, args, .. } => {
+                            launched.push((program.as_str(), args.clone()));
+                        }
+                        ItemAction::OpenUrl { url } => urls.push(url.as_str()),
+                        _ => panic!("{action:?}"),
+                    }
+                }
+                for target in [
+                    "shell:AppData",
+                    "shell:Local AppData",
+                    "shell:Startup",
+                    "shell:Common AppData",
+                    "shell:ControlPanelFolder",
+                    "shell:ConnectionsFolder",
+                ] {
+                    assert!(
+                        launched.iter().any(|(program, args)| {
+                            *program == "explorer.exe"
+                                && args.iter().any(|arg| arg.as_str() == target)
+                        }),
+                        "{target}"
+                    );
+                }
+                assert!(
+                    launched
+                        .iter()
+                        .any(|(program, _)| *program == "taskmgr.exe")
+                );
+                assert!(launched.iter().any(|(program, args)| {
+                    *program == "mmc.exe" && args.iter().any(|arg| arg.as_str() == "devmgmt.msc")
+                }));
+                assert!(launched.iter().any(|(program, args)| {
+                    *program == "mmc.exe" && args.iter().any(|arg| arg.as_str() == "services.msc")
+                }));
+                assert_eq!(urls, ["ms-settings:about"]);
+            }
+        }
+    }
+
+    #[test]
+    fn system_locations_are_opt_in_and_never_overwrite_existing_rules() {
+        let defaults = Settings::default();
+        assert!(!defaults.core.items.iter().any(|rule| {
+            matches!(rule.title.as_str(), "System Locations" | "系统常用位置")
+        }));
+
+        let mut settings = Settings {
+            core: AremConfig::default(),
+            ..Settings::default()
+        };
+        settings.core.behavior.show_native_items = false;
+        let mut existing = new_item(
+            RuleKind::Item,
+            "Existing background action",
+            Some("folder"),
+            Some(launch("explorer.exe", &["shell:Desktop"])),
+        );
+        existing.condition.targets = vec![TargetKind::Background];
+        settings.core.items.push(existing.clone());
+        let before = settings.core.items.clone();
+
+        settings.core.items.push(system_locations(UiLocale::EnUs));
+
+        assert_eq!(&settings.core.items[..before.len()], before.as_slice());
+        assert!(
+            settings.core.items[before.len()..]
+                .iter()
+                .all(|rule| rule.title == "System Locations")
+        );
+
+        let parsed = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
+        assert_eq!(parsed.core.items, settings.core.items);
+        assert_eq!(parsed.core.items.first(), Some(&existing));
+        let menu = MenuEngine::resolve(&parsed.core, &MenuContext::sample_background(), None);
+        assert!(menu.entries.iter().any(|entry| {
+            matches!(entry, ResolvedEntry::Action(row) if row.title == "Existing background action")
+        }));
+        assert!(menu.entries.iter().any(|entry| {
+            matches!(entry, ResolvedEntry::SubMenu(group) if group.title == "System Locations")
+        }));
     }
 }

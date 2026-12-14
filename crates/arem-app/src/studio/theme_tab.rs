@@ -1,10 +1,15 @@
-use arem_core::{BackdropStyle, ThemeConfig, ThemePreset};
+use arem_core::{
+    BackdropStyle, IconSourceKind, MenuIconData, MenuIconRef, MenuItemRule, ThemeConfig,
+    ThemePreset,
+};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 use super::*;
-use crate::icon_cache::{IconPack, menu_icon};
+use crate::icon_cache::{
+    IconPack, PackAudit, PackIssueReason, audit_pack, menu_icon, resolve_icon_summary,
+};
 use crate::theme::{ParsedTheme, parse_hex};
-use arem_runtime::settings::{Appearance, IconVariant};
+use arem_runtime::settings::{Appearance, IconVariant, MAX_SUBMENU_DELAY_MS, MenuDensity};
 
 const PRESETS: [(ThemePreset, Text); 5] = [
     (ThemePreset::DarkFluent, Text::DarkFluent),
@@ -31,6 +36,232 @@ const ACCENTS: [(&str, Text); 6] = [
 #[derive(Default)]
 pub(super) struct ThemeControls {
     sliders: HashMap<&'static str, (Entity<SliderState>, Subscription)>,
+    audit: Option<(String, bool, PackAudit)>,
+}
+
+impl ThemeControls {
+    fn pack_audit(&mut self, appearance: &Appearance, dark: bool) -> PackAudit {
+        let name = appearance.icon_pack.trim().to_owned();
+        if name.is_empty() {
+            return PackAudit::default();
+        }
+        if let Some((cached_name, cached_dark, audit)) = &self.audit
+            && cached_name == &name
+            && *cached_dark == dark
+        {
+            return audit.clone();
+        }
+        let audit = audit_pack(appearance, dark);
+        self.audit = Some((name, dark, audit.clone()));
+        audit
+    }
+}
+
+fn native_sample(cx: &mut gpui_kit::App) -> Option<Arc<gpui_kit::Image>> {
+    const SIDE: u32 = 8;
+    let mut rgba = vec![0u8; usize::try_from(SIDE * SIDE * 4).ok()?];
+    for y in 1..SIDE - 1 {
+        for x in 1..SIDE - 1 {
+            let offset = usize::try_from((y * SIDE + x) * 4).ok()?;
+            rgba[offset..offset + 4].copy_from_slice(&[0x60, 0xc7, 0xff, 0xff]);
+        }
+    }
+    let data = MenuIconData::from_rgba(SIDE, SIDE, &rgba)?;
+    crate::icon_cache::native_icon(&data, cx)
+}
+
+fn source_tile(label: &'static str, sample: AnyElement, theme: ParsedTheme) -> Div {
+    div()
+        .flex_1()
+        .min_w(px(96.))
+        .flex()
+        .items_center()
+        .gap(px(7.))
+        .px_2()
+        .py(px(6.))
+        .rounded(px(6.))
+        .bg(theme.surface)
+        .border_1()
+        .border_color(theme.border)
+        .child(
+            div()
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(sample),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(11.))
+                .font_medium()
+                .text_color(theme.text)
+                .child(label),
+        )
+}
+
+fn issue_row(location: String, reason: impl Into<SharedString>, palette: StudioPalette) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .text_xs()
+        .child(
+            div()
+                .size(px(5.))
+                .rounded_full()
+                .bg(palette.warning)
+                .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_color(palette.text)
+                .child(location),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_color(palette.warning)
+                .child(reason.into()),
+        )
+}
+
+fn source_label(source: IconSourceKind, zh: bool) -> &'static str {
+    match source {
+        IconSourceKind::IconPack => {
+            if zh {
+                "图标包"
+            } else {
+                "Pack"
+            }
+        }
+        IconSourceKind::CustomFile => {
+            if zh {
+                "自定义文件"
+            } else {
+                "Custom file"
+            }
+        }
+        IconSourceKind::AppInferred => {
+            if zh {
+                "应用推断"
+            } else {
+                "App"
+            }
+        }
+        IconSourceKind::Native => {
+            if zh {
+                "原生"
+            } else {
+                "Native"
+            }
+        }
+        IconSourceKind::BuiltIn => {
+            if zh {
+                "内置"
+            } else {
+                "Built-in"
+            }
+        }
+        IconSourceKind::None => {
+            if zh {
+                "无"
+            } else {
+                "None"
+            }
+        }
+    }
+}
+
+fn pack_issue_reason(reason: &PackIssueReason, zh: bool) -> &'static str {
+    match reason {
+        PackIssueReason::PackMissing => {
+            if zh {
+                "图标包目录不存在"
+            } else {
+                "Pack folder missing"
+            }
+        }
+        PackIssueReason::InvalidPackName => {
+            if zh {
+                "图标包名称无效"
+            } else {
+                "Invalid pack name"
+            }
+        }
+        PackIssueReason::EmptyPack => {
+            if zh {
+                "图标包为空"
+            } else {
+                "Pack is empty"
+            }
+        }
+        PackIssueReason::CorruptOrUnsupportedFile => {
+            if zh {
+                "文件损坏或格式不受支持"
+            } else {
+                "Corrupt or unsupported file"
+            }
+        }
+        PackIssueReason::OversizedOrUnsafeFile => {
+            if zh {
+                "文件过大或不安全"
+            } else {
+                "Oversized or unsafe file"
+            }
+        }
+    }
+}
+
+fn missing_custom_icons(
+    items: &[MenuItemRule],
+    pack_keys: &[String],
+) -> Vec<(String, String, IconSourceKind)> {
+    fn visit(
+        items: &[MenuItemRule],
+        pack_keys: &[String],
+        found: &mut Vec<(String, String, IconSourceKind)>,
+    ) {
+        for item in items {
+            if let Some(file) = item
+                .icon
+                .as_deref()
+                .map(str::trim)
+                .filter(|key| MenuIconRef::is_file_path(key))
+            {
+                let summary = resolve_icon_summary(
+                    &MenuIconRef {
+                        key: Some(file.to_owned()),
+                        ..Default::default()
+                    },
+                    pack_keys,
+                );
+                let source = summary.source;
+                if summary.fell_back_to_original
+                    && let Some(target) = summary.missing_target
+                    && !found.iter().any(|(_, existing, _)| existing == &target)
+                {
+                    let label = if item.title.trim().is_empty() {
+                        item.id.clone()
+                    } else {
+                        item.title.clone()
+                    };
+                    found.push((label, target, source));
+                }
+            }
+            visit(&item.children, pack_keys, found);
+        }
+    }
+
+    let mut found = Vec::new();
+    visit(items, pack_keys, &mut found);
+    found
 }
 
 #[derive(Clone, Copy)]
@@ -74,7 +305,7 @@ impl Metric {
             Self::Row => (
                 "item-height",
                 Text::RowHeight,
-                26.0,
+                24.0,
                 56.0,
                 1.0,
                 theme.item_height,
@@ -106,7 +337,10 @@ impl Metric {
             Self::Max => {
                 appearance.menu_max_width = value.max(ParsedTheme::new(theme, appearance).min_width)
             }
-            Self::Row => appearance.item_height = value,
+            Self::Row => {
+                appearance.item_height =
+                    (value - appearance.density.row_height_delta()).clamp(20.0, 60.0);
+            }
             Self::Font => theme.font_size = value,
         }
         theme.preset = ThemePreset::Custom;
@@ -153,9 +387,26 @@ impl StudioView {
         let settings = self.state.read(cx).draft.clone();
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
+        let zh = locale == UiLocale::ZhCn;
+        let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
         let theme = &settings.core.theme;
         let parsed = ParsedTheme::new(theme, &settings.appearance);
         let palette = StudioPalette::new(cx);
+        let restore = Button::new("theme-restore-defaults")
+            .small()
+            .ghost()
+            .icon(IconName::RotateCcw)
+            .label(tr("恢复默认", "Restore defaults"))
+            .tooltip(tr(
+                "恢复默认主题与交互设置",
+                "Restore the default theme and interaction settings",
+            ))
+            .on_click(cx.listener(|studio, _, _, cx| {
+                studio.edit(cx, |settings| settings.reset_theme_and_interaction());
+                studio.clear_fields();
+                studio.theme_controls = ThemeControls::default();
+                cx.notify();
+            }));
 
         // 1. Visual Theme Preset Gallery
         let preset_cards =
@@ -344,9 +595,10 @@ impl StudioView {
                         }),
                 );
 
-        let presets = setting_group(
+        let presets = setting_group_with_header(
             t(Text::ThemePresets),
             Some(t(Text::ThemePresetsDesc).into()),
+            restore,
             vec![setting_block(preset_cards).into_any_element()],
             cx,
         );
@@ -510,10 +762,79 @@ impl StudioView {
         );
 
         // 4. Menu Behavior
+        let density = setting_row(
+            tr("显示密度", "Display density"),
+            Some(
+                tr(
+                    "调整菜单行高与默认行距",
+                    "Adjusts row height and the default row gap",
+                )
+                .into(),
+            ),
+            segmented_control(
+                "menu-density",
+                &[
+                    (MenuDensity::Compact, tr("紧凑", "Compact")),
+                    (MenuDensity::Standard, tr("标准", "Standard")),
+                    (MenuDensity::Comfortable, tr("宽松", "Comfortable")),
+                ],
+                settings.appearance.density,
+                |studio, density, _, cx| {
+                    studio.edit(cx, |settings| settings.appearance.density = density)
+                },
+                cx,
+            ),
+            cx,
+        );
+        let delay = self.theme_slider(
+            "submenu-delay",
+            tr("子菜单展开延时 (ms)", "Submenu hover delay (ms)").into(),
+            0.0,
+            MAX_SUBMENU_DELAY_MS as f32,
+            10.0,
+            parsed.submenu_delay_ms as f32,
+            format!("{} ms", parsed.submenu_delay_ms).into(),
+            window,
+            cx,
+            |settings, value| {
+                settings.appearance.submenu_delay_ms =
+                    value.round().clamp(0.0, MAX_SUBMENU_DELAY_MS as f32) as u32;
+            },
+        );
+        let delay = div().flex().flex_col().gap(px(4.)).child(delay).child(
+            div().text_size(px(11.)).text_color(palette.muted).child(tr(
+                "键盘方向键立即展开，仅影响鼠标悬停",
+                "Keyboard expands immediately; mouse hover only",
+            )),
+        );
+        let row_gap = self.theme_slider(
+            "row-gap",
+            tr("紧凑行距 (px)", "Row spacing (px)").into(),
+            0.0,
+            8.0,
+            1.0,
+            parsed.row_gap,
+            format!("{:.0} px", parsed.row_gap).into(),
+            window,
+            cx,
+            |settings, value| {
+                settings.appearance.row_spacing = Some(value.round().clamp(0.0, 8.0));
+            },
+        );
+        let timing = setting_block(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap_5()
+                .child(div().flex_1().min_w(px(180.)).child(delay))
+                .child(div().flex_1().min_w(px(180.)).child(row_gap)),
+        );
         let behavior = setting_group(
             t(Text::MenuBehavior),
             Some(t(Text::MenuBehaviorDesc).into()),
             vec![
+                density.into_any_element(),
+                timing.into_any_element(),
                 setting_row(
                     t(Text::ShowQuickActions),
                     Some(t(Text::ShowQuickActionsDesc).into()),
@@ -555,7 +876,7 @@ impl StudioView {
             .flex_col()
             .gap_5()
             .child(self.search_section(SearchTarget::ThemePresets, presets))
-            .child(self.icon_settings(&settings.appearance, parsed, window, cx))
+            .child(self.icon_settings(&settings, parsed, window, cx))
             .child(self.search_section(SearchTarget::ThemeMaterial, material))
             .child(self.search_section(SearchTarget::ThemeColors, colors))
             .child(self.search_section(SearchTarget::ThemeBehavior, behavior))
@@ -563,13 +884,15 @@ impl StudioView {
 
     fn icon_settings(
         &mut self,
-        appearance: &Appearance,
+        settings: &Settings,
         theme: ParsedTheme,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
         let zh = self.locale(cx) == UiLocale::ZhCn;
         let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+        let palette = StudioPalette::new(cx);
+        let appearance = &settings.appearance;
         let pack = IconPack::new(appearance, theme);
         let images = pack.as_ref().and_then(|pack| pack.images(window, cx));
         let status = match &images {
@@ -626,16 +949,19 @@ impl StudioView {
                     },
                 ))
                 .child(status);
+        let pack_available = pack.is_some();
         let reload = Button::new("reload-icon-pack")
             .small()
             .ghost()
             .icon(IconName::RefreshCw)
             .label(tr("重新加载", "Reload"))
-            .disabled(pack.is_none())
-            .on_click(cx.listener(move |_, _, _, cx| {
+            .disabled(!pack_available)
+            .on_click(cx.listener(move |studio, _, _, cx| {
                 if let Some(pack) = &pack {
                     pack.reload(cx);
                 }
+                studio.theme_controls.audit = None;
+                cx.notify();
             }));
         let variants = segmented_control(
             "icon-variant",
@@ -659,6 +985,53 @@ impl StudioView {
             },
             cx,
         );
+        let source_switch = Switch::new("theme-icon-source-preview")
+            .small()
+            .checked(appearance.icon_source_preview)
+            .color(palette.accent)
+            .accessibility_label(tr(
+                "多来源图标与缺失预览",
+                "Multi-source & missing-icon preview",
+            ))
+            .on_change(cx.listener(|studio, checked: &bool, _, cx| {
+                studio.edit(cx, |settings| {
+                    settings.appearance.icon_source_preview = *checked;
+                });
+                studio.theme_controls.audit = None;
+            }));
+        let pack_sample = images
+            .as_ref()
+            .and_then(|items| items.values().next().cloned());
+        let source_panel = if appearance.icon_source_preview {
+            Some(self.icon_source_preview(settings, theme, pack_sample, palette, cx))
+        } else {
+            None
+        };
+        let mut rows = vec![
+            setting_block(div().flex().flex_col().gap_2().child(name).child(preview))
+                .into_any_element(),
+            setting_row(tr("图标版本", "Icon variant"), None, variants, cx).into_any_element(),
+            setting_row(tr("图标大小 (px)", "Icon size (px)"), None, sizes, cx).into_any_element(),
+            setting_row(
+                tr(
+                    "多来源图标与缺失预览",
+                    "Multi-source & missing-icon preview",
+                ),
+                Some(
+                    tr(
+                        "显示来源徽标、图标包审计与自动回退提示",
+                        "Show source badges, pack audit, and fallback notices",
+                    )
+                    .into(),
+                ),
+                source_switch,
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if let Some(panel) = source_panel {
+            rows.push(setting_block(panel).into_any_element());
+        }
         setting_group_with_header(
             tr("菜单图标", "Menu icons"),
             Some(tr(
@@ -666,13 +1039,152 @@ impl StudioView {
                 r"Use trusted packs only. Place copy.svg, copy.light.png or copy.dark.ico in %APPDATA%\Arem\icons\Ocean.",
             ).into()),
             reload,
-            vec![
-                setting_block(div().flex().flex_col().gap_2().child(name).child(preview)).into_any_element(),
-                setting_row(tr("图标版本", "Icon variant"), None, variants, cx).into_any_element(),
-                setting_row(tr("图标大小 (px)", "Icon size (px)"), None, sizes, cx).into_any_element(),
-            ],
+            rows,
             cx,
         )
+    }
+
+    fn icon_source_preview(
+        &mut self,
+        settings: &Settings,
+        theme: ParsedTheme,
+        pack_sample: Option<Arc<gpui_kit::RenderImage>>,
+        palette: StudioPalette,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let zh = self.locale(cx) == UiLocale::ZhCn;
+        let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+        let appearance = &settings.appearance;
+        let audit = if appearance.icon_pack.trim().is_empty() {
+            None
+        } else {
+            Some(
+                self.theme_controls
+                    .pack_audit(appearance, theme.dark_icons(appearance.icon_variant)),
+            )
+        };
+        let pack_keys: &[String] = audit
+            .as_ref()
+            .map_or(&[], |audit| audit.loaded_keys.as_slice());
+        let missing = missing_custom_icons(&settings.core.items, pack_keys);
+
+        let native = native_sample(cx).map_or_else(
+            || {
+                Icon::new(IconName::AppWindow)
+                    .size(px(18.))
+                    .text_color(theme.text)
+                    .into_any_element()
+            },
+            |image| menu_icon(image).size(px(20.)).into_any_element(),
+        );
+        let built_in = Icon::new(IconName::FileText)
+            .size(px(18.))
+            .text_color(theme.text)
+            .into_any_element();
+        let pack = pack_sample.map_or_else(
+            || {
+                Icon::new(IconName::Folder)
+                    .size(px(18.))
+                    .text_color(theme.muted)
+                    .into_any_element()
+            },
+            |image| menu_icon(image).size(px(20.)).into_any_element(),
+        );
+        let app = Icon::new(IconName::AppWindow)
+            .size(px(18.))
+            .text_color(theme.text)
+            .into_any_element();
+        let samples = div()
+            .flex()
+            .flex_wrap()
+            .gap_2()
+            .child(source_tile(tr("原生", "Native"), native, theme))
+            .child(source_tile(tr("内置", "Built-in"), built_in, theme))
+            .child(source_tile(tr("图标包", "Pack"), pack, theme))
+            .child(source_tile(tr("应用推断", "App"), app, theme));
+
+        let mut checks = div().flex().flex_col().gap_1();
+        let mut problems = 0usize;
+        if let Some(audit) = &audit {
+            if !audit.loaded_keys.is_empty() {
+                checks = checks.child(div().text_xs().text_color(palette.success).child(format!(
+                    "{} {}",
+                    audit.loaded_keys.len(),
+                    tr("个图标可用", "icons available")
+                )));
+            }
+            for issue in audit.issues.iter().take(6) {
+                problems += 1;
+                let location = issue.key.as_deref().map_or_else(
+                    || issue.file.clone(),
+                    |key| format!("{} · {key}", issue.file),
+                );
+                checks = checks.child(issue_row(
+                    location,
+                    pack_issue_reason(&issue.reason, zh),
+                    palette,
+                ));
+            }
+        }
+        for (label, target, source) in missing.iter().take(6) {
+            problems += 1;
+            checks = checks.child(issue_row(
+                format!("{label} · {target}"),
+                format!(
+                    "{} → {}",
+                    tr("文件失效", "Missing or invalid"),
+                    source_label(*source, zh),
+                ),
+                palette,
+            ));
+        }
+        let hidden = audit
+            .as_ref()
+            .map_or(0, |audit| audit.issues.len().saturating_sub(6))
+            + missing.len().saturating_sub(6);
+        if hidden > 0 {
+            checks = checks.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(palette.muted)
+                    .child(format!("+{hidden} {}", tr("更多问题", "more issues"))),
+            );
+        }
+        checks = checks.child(if problems > 0 {
+            div().text_xs().text_color(palette.warning).child(tr(
+                "文件失效，已自动回退原图",
+                "Missing or invalid — fell back to original",
+            ))
+        } else {
+            div()
+                .text_xs()
+                .text_color(palette.success)
+                .child(tr("所有图标源均可用", "All icon sources available"))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p(px(10.))
+            .rounded(px(8.))
+            .bg(palette.surface_subtle)
+            .border_1()
+            .border_color(palette.border)
+            .child(
+                div()
+                    .text_xs()
+                    .font_semibold()
+                    .text_color(palette.text)
+                    .child(tr("图标来源预览", "Icon source preview")),
+            )
+            .child(samples)
+            .child(div().text_size(px(11.)).text_color(palette.muted).child(tr(
+                "深色表面上透明像素保持透明，不会绘制黑块。",
+                "Transparent pixels stay transparent on dark surfaces — no black boxes.",
+            )))
+            .child(div().w_full().h(px(1.)).bg(palette.divider))
+            .child(checks)
     }
 
     fn theme_metric(
@@ -682,9 +1194,41 @@ impl StudioView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
-        let palette = StudioPalette::new(cx);
         let (key, label, min, max, step, value) = metric.properties(parsed);
-        let label = label.get(self.locale(cx));
+        let label = SharedString::from(label.get(self.locale(cx)));
+        let text = match metric {
+            Metric::Opacity => format!("{:.0}%", value * 100.),
+            _ => format!("{value:.0} px"),
+        };
+        self.theme_slider(
+            key,
+            label,
+            min,
+            max,
+            step,
+            value,
+            text.into(),
+            window,
+            cx,
+            move |settings, value| metric.write(settings, value),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn theme_slider(
+        &mut self,
+        key: &'static str,
+        label: SharedString,
+        min: f32,
+        max: f32,
+        step: f32,
+        value: f32,
+        text: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        write: impl Fn(&mut Settings, f32) + 'static,
+    ) -> Div {
+        let palette = StudioPalette::new(cx);
         let (slider, _) = self.theme_controls.sliders.entry(key).or_insert_with(|| {
             let slider = cx.new(|_| {
                 SliderState::new()
@@ -697,7 +1241,7 @@ impl StudioView {
                 cx.subscribe_in(&slider, window, move |studio, slider, event, _, cx| {
                     if let SliderEvent::Change(SliderValue::Single(value)) = event {
                         studio.continuous_edit(slider.entity_id(), cx, |studio, cx| {
-                            studio.edit(cx, |settings| metric.write(settings, *value));
+                            studio.edit(cx, |settings| write(settings, *value));
                         });
                     }
                 });
@@ -706,10 +1250,6 @@ impl StudioView {
         if slider.read(cx).value() != SliderValue::Single(value) {
             slider.update(cx, |slider, cx| slider.set_value(value, window, cx));
         }
-        let text = match metric {
-            Metric::Opacity => format!("{:.0}%", value * 100.),
-            _ => format!("{value:.0} px"),
-        };
         div()
             .flex()
             .flex_col()

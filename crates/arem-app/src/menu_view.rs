@@ -21,7 +21,7 @@ use crate::icon_cache::{self, menu_icon};
 use crate::menu_layout::{COLUMN_GAP, MenuLayout, Navigation, edge_step, entry_enabled};
 use crate::theme::{ParsedTheme, semantic_icon};
 use arem_runtime::native_bridge::ShellResolution;
-use arem_runtime::settings::Settings;
+use arem_runtime::settings::{MAX_SUBMENU_DELAY_MS, Settings};
 use arem_runtime::ticket::MenuActivation;
 
 pub(crate) struct SubmenuRequest {
@@ -61,7 +61,6 @@ const QUICK_BAR_PADDING: f32 = 4.0;
 const QUICK_BAR_MARGIN: f32 = 3.0;
 const BREADCRUMB_HEIGHT: f32 = 20.0;
 const BREADCRUMB_MARGIN: f32 = 2.0;
-const SUBMENU_OPEN_DELAY: Duration = Duration::from_millis(150);
 const SUBMENU_COLLAPSE_DELAY: Duration = Duration::from_millis(110);
 const SEARCH_FETCH_DELAY: Duration = Duration::from_millis(120);
 const SEARCH_REFRESH_INTERVAL: Duration = Duration::from_millis(48);
@@ -250,7 +249,7 @@ impl MenuModel {
             self.preferred_width(),
             2.0 * panel_inset(work.is_none()) + self.quick_bar_height(),
             minimum,
-            self.theme.item_height,
+            self.theme.item_height + self.theme.row_gap,
             self.theme.font_size,
             work,
         )
@@ -294,10 +293,26 @@ enum HoverTarget {
     QuickBar,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExpandTrigger {
+    Hover,
+    Keyboard,
+}
+
 impl HoverTarget {
-    fn delay(self, current: Option<usize>) -> Option<Duration> {
+    fn delay(
+        self,
+        current: Option<usize>,
+        configured_ms: u32,
+        trigger: ExpandTrigger,
+    ) -> Option<Duration> {
+        if trigger == ExpandTrigger::Keyboard {
+            return Some(Duration::ZERO);
+        }
         match self {
-            Self::Open(i) => (current != Some(i)).then_some(SUBMENU_OPEN_DELAY),
+            Self::Open(i) => (current != Some(i)).then_some(Duration::from_millis(u64::from(
+                configured_ms.min(MAX_SUBMENU_DELAY_MS),
+            ))),
             Self::Row(_) | Self::QuickBar => current.map(|_| SUBMENU_COLLAPSE_DELAY),
         }
     }
@@ -305,6 +320,10 @@ impl HoverTarget {
     fn cancels_fetch(self, waiting: Option<(usize, bool)>) -> bool {
         matches!(self, Self::Open(index) if waiting == Some((index, false)))
     }
+}
+
+fn cancels_pending(target: HoverTarget, pending: Option<HoverTarget>) -> bool {
+    pending == Some(target)
 }
 
 pub(crate) struct ContextMenuSurface {
@@ -643,7 +662,7 @@ impl ContextMenuSurface {
                 .clamp(theme.min_width, theme.max_width),
             2.0 * panel_inset(self.mode.is_preview()) + BREADCRUMB_HEIGHT + BREADCRUMB_MARGIN,
             0.,
-            theme.item_height,
+            theme.item_height + theme.row_gap,
             theme.font_size,
             work,
         )
@@ -984,17 +1003,20 @@ impl ContextMenuSurface {
                 self.branch.clear();
                 cx.notify();
             }
-            if self
-                .pending_hover
-                .as_ref()
-                .is_some_and(|(pending, _)| *pending == target)
-            {
+            if cancels_pending(
+                target,
+                self.pending_hover.as_ref().map(|(pending, _)| *pending),
+            ) {
                 self.pending_hover = None;
             }
             return;
         }
         self.pending_hover = None;
-        let Some(delay) = target.delay(self.branch.first().copied()) else {
+        let Some(delay) = target.delay(
+            self.branch.first().copied(),
+            self.model.theme.submenu_delay_ms,
+            ExpandTrigger::Hover,
+        ) else {
             return;
         };
         let timer = cx.background_executor().timer(delay);
@@ -1039,6 +1061,20 @@ impl ContextMenuSurface {
         self.pending_hover = Some((target, task));
     }
 
+    fn expand_immediately(&mut self, cursor: Cursor, select_child: bool, cx: &mut Context<Self>) {
+        self.cancel_pointer_navigation();
+        // Keyboard activation bypasses the pointer hover timer entirely.
+        debug_assert_eq!(
+            HoverTarget::Open(cursor.index).delay(
+                self.branch.first().copied(),
+                self.model.theme.submenu_delay_ms,
+                ExpandTrigger::Keyboard,
+            ),
+            Some(Duration::ZERO)
+        );
+        self.enter_submenu(cursor, select_child, cx);
+    }
+
     fn back(&mut self, cx: &mut Context<Self>) {
         self.cancel_pointer_navigation();
         let mut branch = self.branch.clone();
@@ -1071,7 +1107,7 @@ impl ContextMenuSurface {
                     cx,
                 );
             }
-            Some(ResolvedEntry::SubMenu(_)) => self.enter_submenu(cursor, true, cx),
+            Some(ResolvedEntry::SubMenu(_)) => self.expand_immediately(cursor, true, cx),
             _ => {}
         }
     }
@@ -1127,7 +1163,7 @@ impl ContextMenuSurface {
                         Some(ResolvedEntry::SubMenu(_))
                     )
                 {
-                    self.enter_submenu(cursor, true, cx);
+                    self.expand_immediately(cursor, true, cx);
                 } else {
                     self.move_cursor(Navigation::Column(true), cx);
                 }
@@ -1438,7 +1474,7 @@ impl ContextMenuSurface {
         &self,
         entry: &ResolvedEntry,
         cursor: Cursor,
-        row_height: f32,
+        row_stride: f32,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1446,7 +1482,8 @@ impl ContextMenuSurface {
         let (title, icon, image, enabled, checked, submenu, custom, subtitle) = match entry {
             ResolvedEntry::Separator => {
                 return div()
-                    .h(px(row_height))
+                    .h(px(row_stride))
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .px_2()
@@ -1532,7 +1569,7 @@ impl ContextMenuSurface {
             .items_center()
             .gap(px(7.))
             .px_2()
-            .h(px(row_height))
+            .h(px((row_stride - theme.row_gap).max(1.0)))
             .rounded(px((theme.corner_radius - 3.0).max(0.0)))
             .text_size(px(theme.font_size))
             .text_color(if enabled {
@@ -1623,7 +1660,11 @@ impl ContextMenuSurface {
                     cx.notify();
                 }));
         }
-        row.into_any_element()
+        div()
+            .h(px(row_stride))
+            .flex_shrink_0()
+            .child(row)
+            .into_any_element()
     }
 }
 
@@ -1636,6 +1677,11 @@ impl Render for ContextMenuSurface {
             .gap(px(6.))
             .track_focus(&self.focus)
             .tab_stop(true)
+            .on_hover(cx.listener(|this, hovered: &bool, _, _| {
+                if !hovered {
+                    this.cancel_pointer_navigation();
+                }
+            }))
             .capture_key_down(cx.listener(Self::key_down))
             .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
                 this.move_cursor(Navigation::Step(false), cx);
@@ -1677,8 +1723,8 @@ impl Render for ContextMenuSurface {
 #[cfg(test)]
 mod tests {
     use super::{
-        Cursor, Duration, HoverTarget, Pane, SUBMENU_COLLAPSE_DELAY, SUBMENU_OPEN_DELAY,
-        ScrollHandle, SearchOrigin, point, px,
+        Cursor, Duration, ExpandTrigger, HoverTarget, MAX_SUBMENU_DELAY_MS, Pane,
+        SUBMENU_COLLAPSE_DELAY, ScrollHandle, SearchOrigin, cancels_pending, point, px,
     };
 
     #[test]
@@ -1748,13 +1794,74 @@ mod tests {
     #[test]
     fn hover_only_schedules_changes_and_keeps_existing_branch_during_switch() {
         use HoverTarget::*;
-        assert_eq!(Open(4).delay(None), Some(Duration::from_millis(150)));
-        assert_eq!(Open(4).delay(Some(4)), None);
-        assert_eq!(Open(5).delay(Some(4)), Some(SUBMENU_OPEN_DELAY));
+        assert_eq!(
+            Open(4).delay(None, 150, ExpandTrigger::Hover),
+            Some(Duration::from_millis(150))
+        );
+        assert_eq!(Open(4).delay(Some(4), 150, ExpandTrigger::Hover), None);
+        assert_eq!(
+            Open(5).delay(Some(4), 150, ExpandTrigger::Hover),
+            Some(Duration::from_millis(150))
+        );
         for target in [Row(3), QuickBar] {
-            assert_eq!(target.delay(None), None);
-            assert_eq!(target.delay(Some(4)), Some(SUBMENU_COLLAPSE_DELAY));
+            assert_eq!(target.delay(None, 150, ExpandTrigger::Hover), None);
+            assert_eq!(
+                target.delay(Some(4), 150, ExpandTrigger::Hover),
+                Some(SUBMENU_COLLAPSE_DELAY)
+            );
         }
+    }
+
+    #[test]
+    fn hover_delay_uses_the_configured_submenu_delay_and_clamps_it() {
+        use HoverTarget::*;
+        assert_eq!(
+            Open(4).delay(None, 250, ExpandTrigger::Hover),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(
+            Open(4).delay(None, 0, ExpandTrigger::Hover),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            Open(4).delay(None, u32::MAX, ExpandTrigger::Hover),
+            Some(Duration::from_millis(u64::from(MAX_SUBMENU_DELAY_MS)))
+        );
+    }
+
+    #[test]
+    fn leaving_a_row_cancels_only_its_own_pending_hover() {
+        use HoverTarget::*;
+        assert!(cancels_pending(Open(3), Some(Open(3))));
+        assert!(!cancels_pending(Open(4), Some(Open(3))));
+        assert!(!cancels_pending(Row(3), None));
+    }
+
+    #[test]
+    fn keyboard_submenu_expansion_never_waits_on_the_hover_delay() {
+        use HoverTarget::*;
+        for configured in [0, 150, MAX_SUBMENU_DELAY_MS] {
+            assert_eq!(
+                Open(2).delay(Some(2), configured, ExpandTrigger::Keyboard),
+                Some(Duration::ZERO)
+            );
+        }
+    }
+
+    #[test]
+    fn configured_row_gap_increases_layout_stride_and_popup_height() {
+        use super::{MenuContext, MenuModel, Settings, UiLocale};
+        use arem_runtime::settings::MenuDensity;
+
+        let mut settings = Settings::preset(UiLocale::ZhCn);
+        settings.appearance.density = MenuDensity::Compact;
+        settings.appearance.row_spacing = Some(0.0);
+        let context = MenuContext::sample_file_for(UiLocale::ZhCn);
+        let compact = MenuModel::new(&settings, &context).root_layout(Some((1250.0, 900.0)));
+        settings.appearance.row_spacing = Some(6.0);
+        let spaced = MenuModel::new(&settings, &context).root_layout(Some((1250.0, 900.0)));
+        assert_eq!(spaced.row, compact.row + 6.0);
+        assert!(spaced.size.1 > compact.size.1);
     }
 
     #[test]

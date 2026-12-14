@@ -3,7 +3,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Rgba, rgb, white};
 
-use arem_runtime::settings::{Appearance, IconVariant};
+use arem_runtime::settings::{Appearance, IconVariant, MenuDensity};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ParsedTheme {
@@ -16,6 +16,9 @@ pub(crate) struct ParsedTheme {
     pub opacity: f32,
     pub corner_radius: f32,
     pub item_height: f32,
+    pub row_gap: f32,
+    pub density: MenuDensity,
+    pub submenu_delay_ms: u32,
     pub font_size: f32,
     pub icon_size: f32,
     pub min_width: f32,
@@ -59,7 +62,10 @@ impl ParsedTheme {
                 0.0,
                 24.0,
             ),
-            item_height: metric(appearance.item_height, 32.0, 26.0, 56.0),
+            item_height: metric(appearance.effective_item_height(), 32.0, 24.0, 56.0),
+            row_gap: metric(appearance.effective_row_gap(), 2.0, 0.0, 8.0),
+            density: appearance.density,
+            submenu_delay_ms: appearance.effective_submenu_delay_ms(),
             font_size: metric(theme.font_size, preset.font_size, 10.0, 24.0),
             icon_size: appearance.icon_size.clamp(12, 20) as f32,
             min_width,
@@ -101,6 +107,17 @@ impl ParsedTheme {
             IconVariant::Dark => true,
             IconVariant::Light => false,
         }
+    }
+
+    /// Keep the menu readable in Windows high-contrast mode even when the
+    /// selected density compacts rows.
+    #[allow(dead_code)]
+    pub fn ensure_high_contrast_metrics(mut self, high_contrast: bool) -> Self {
+        if high_contrast {
+            self.item_height = self.item_height.max(28.0);
+            self.row_gap = self.row_gap.max(2.0);
+        }
+        self
     }
 
     pub fn dwm_border_rgb(self) -> u32 {
@@ -273,6 +290,97 @@ mod tests {
         assert!(parsed.is_dark());
         parsed.surface.l = 0.55;
         assert!(!parsed.is_dark());
+    }
+
+    #[test]
+    fn density_adjusts_item_height_and_row_gap_monotonically() {
+        let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        let parsed: Vec<_> = [
+            MenuDensity::Compact,
+            MenuDensity::Standard,
+            MenuDensity::Comfortable,
+        ]
+        .into_iter()
+        .map(|density| {
+            ParsedTheme::new(
+                &theme,
+                &Appearance {
+                    density,
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+        assert!(parsed[0].item_height < parsed[1].item_height);
+        assert!(parsed[1].item_height < parsed[2].item_height);
+        assert!(parsed[0].row_gap < parsed[1].row_gap);
+        assert!(parsed[1].row_gap < parsed[2].row_gap);
+        assert_eq!(parsed[1].density, MenuDensity::Standard);
+        assert_eq!(parsed[1].item_height, 32.0);
+        assert_eq!(parsed[1].row_gap, 2.0);
+    }
+
+    #[test]
+    fn submenu_delay_is_clamped_and_high_contrast_keeps_rows_readable() {
+        use arem_runtime::settings::MAX_SUBMENU_DELAY_MS;
+
+        let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        let zero = Appearance {
+            submenu_delay_ms: 0,
+            ..Default::default()
+        };
+        assert_eq!(ParsedTheme::new(&theme, &zero).submenu_delay_ms, 0);
+        let excessive = Appearance {
+            submenu_delay_ms: 9_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            ParsedTheme::new(&theme, &excessive).submenu_delay_ms,
+            MAX_SUBMENU_DELAY_MS
+        );
+        let compact = ParsedTheme::new(
+            &theme,
+            &Appearance {
+                density: MenuDensity::Compact,
+                item_height: 26.0,
+                row_spacing: Some(0.0),
+                ..Default::default()
+            },
+        );
+        assert!(compact.item_height < 28.0);
+        assert_eq!(compact.row_gap, 0.0);
+        let high_contrast = compact.ensure_high_contrast_metrics(true);
+        assert_eq!(high_contrast.item_height, 28.0);
+        assert_eq!(high_contrast.row_gap, 2.0);
+        assert_eq!(compact.ensure_high_contrast_metrics(false), compact);
+    }
+
+    #[test]
+    fn reset_theme_and_interaction_restores_exact_defaults() {
+        use arem_core::UiLocale;
+        use arem_runtime::settings::Settings;
+
+        let mut settings = Settings::preset(UiLocale::ZhCn);
+        settings.appearance = Appearance {
+            item_height: 48.0,
+            density: MenuDensity::Comfortable,
+            submenu_delay_ms: 500,
+            row_spacing: Some(7.0),
+            icon_source_preview: true,
+            ..Default::default()
+        };
+        settings.core.theme.preset = ThemePreset::Custom;
+        settings.reset_theme_and_interaction();
+        assert_eq!(settings.appearance, Appearance::default());
+        assert_eq!(
+            settings.core.theme,
+            ThemeConfig::from_preset(ThemePreset::NilesoftDark)
+        );
+        let parsed = ParsedTheme::new(&settings.core.theme, &settings.appearance);
+        assert_eq!(parsed.density, MenuDensity::Standard);
+        assert_eq!(parsed.item_height, 32.0);
+        assert_eq!(parsed.row_gap, 2.0);
+        assert_eq!(parsed.submenu_delay_ms, 150);
     }
 
     #[test]
