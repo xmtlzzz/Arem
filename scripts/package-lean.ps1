@@ -2,7 +2,7 @@
 # Optional Windows packaging experiment. Only edit disposable copies of two
 # pinned dependency manifests. Never edit the working tree or Cargo's cache.
 [CmdletBinding()]
-param([switch]$Offline, [switch]$Test)
+param([switch]$Offline, [switch]$Test, [string]$OutputDir)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $oldTarget = $env:CARGO_TARGET_DIR
@@ -49,7 +49,8 @@ try {
         throw 'GPUI remains in the arem-runtime dependency tree'
     }
     if ($Test) { & ./scripts/test-background.ps1 -Offline }
-    & ./scripts/package-windows.ps1 -Offline -OutputDir (Join-Path $meta.target_directory 'dist-lean')
+    $leanOut = if ($OutputDir) { $OutputDir } else { Join-Path $meta.target_directory 'dist-lean' }
+    & ./scripts/package-windows.ps1 -Offline -OutputDir $leanOut
 } finally {
     Pop-Location
     $env:CARGO_TARGET_DIR = $oldTarget

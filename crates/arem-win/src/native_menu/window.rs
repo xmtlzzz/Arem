@@ -808,7 +808,7 @@ impl NativePopupWindow {
         Ok(())
     }
 
-    fn stop_timers(&mut self, hwnd: HWND) {
+    fn stop_hover_and_edge_timers(&mut self, hwnd: HWND) {
         if self.edge_timer_active {
             let _ = unsafe { KillTimer(Some(hwnd), EDGE_SCROLL_TIMER_ID) };
             self.edge_timer_active = false;
@@ -817,11 +817,43 @@ impl NativePopupWindow {
             let _ = unsafe { KillTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID) };
             self.hover_timer_active = false;
         }
+        self.hover_target = None;
+    }
+
+    fn stop_timers(&mut self, hwnd: HWND) {
+        self.stop_hover_and_edge_timers(hwnd);
         if self.watch_timer_active {
             let _ = unsafe { KillTimer(Some(hwnd), WATCH_TIMER_ID) };
             self.watch_timer_active = false;
         }
-        self.hover_target = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_mouse_leave_preserves_watch_timer() -> (bool, bool, bool) {
+        let view = MenuView::default();
+        let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        let mut popup = Self::new(
+            view,
+            &theme,
+            (0, 0),
+            NativePopupOptions {
+                restorer: Box::new(NoopFocusRestorer),
+                offscreen: true,
+                ..NativePopupOptions::default()
+            },
+            NativeMenuRenderer::new(),
+            0,
+        );
+        popup.tracking_mouse = true;
+        popup.edge_timer_active = true;
+        popup.hover_timer_active = true;
+        popup.watch_timer_active = true;
+        let _ = popup.handle_message(HWND::default(), WM_MOUSELEAVE, WPARAM(0), LPARAM(0));
+        (
+            popup.edge_timer_active,
+            popup.hover_timer_active,
+            popup.watch_timer_active,
+        )
     }
 
     fn finish(&mut self, hwnd: HWND, outcome: StateOutcome) {
@@ -1001,7 +1033,9 @@ impl NativePopupWindow {
             }
             WM_MOUSELEAVE => {
                 self.tracking_mouse = false;
-                self.stop_timers(hwnd);
+                // Keep `WATCH_TIMER_ID` running: outside clicks and unfocused Escape
+                // dismissal are specifically needed once the pointer leaves the popup.
+                self.stop_hover_and_edge_timers(hwnd);
                 let leave = self.state.on_mouse_leave_with_hover();
                 if leave.cancelled_expand {
                     self.last_dispatched_gen = self.state.expand_generation();

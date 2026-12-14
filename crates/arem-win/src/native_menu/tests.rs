@@ -2328,3 +2328,15 @@ fn renderer_local_icon_caches_stay_isolated() {
         "renderer-local caches must not share state"
     );
 }
+
+#[test]
+fn mouse_leave_stops_hover_and_edge_timers_without_killing_watch_timer() {
+    let (edge_active, hover_active, watch_active) =
+        NativePopupWindow::simulate_mouse_leave_preserves_watch_timer();
+    assert!(!edge_active, "WM_MOUSELEAVE must stop edge scroll timer");
+    assert!(!hover_active, "WM_MOUSELEAVE must stop hover expand timer");
+    assert!(
+        watch_active,
+        "WM_MOUSELEAVE must keep WATCH_TIMER_ID running for outside clicks and unfocused Escape"
+    );
+}
