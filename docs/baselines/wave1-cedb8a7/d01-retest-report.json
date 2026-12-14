@@ -1,0 +1,967 @@
+﻿{
+    "run_id":  "d01-retest-20261214-085723",
+    "git_commit":  "8bf761c",
+    "captured_utc":  "2026-12-14T09:03:47.1841722Z",
+    "architecture_decision":  "Option A (3-binary split accepted by user: arem-runtime.exe + arem-app.exe + arem_hook.dll)",
+    "blocked_third_party_com_clsids":  {
+                                           "{5B69A6B4-393B-459C-8EBB-214237A9E7AC}":  "Bandizip (AABdzCtx)",
+                                           "{AF1D7D2F-6AE8-4BAA-ABFA-738201F4871C}":  "WPS (kwpsshellext)",
+                                           "{67F4D210-BFC2-4ADD-9A2A-C9B9E1F42C4F}":  "Qing (qingshellext)",
+                                           "{AA147FFB-0B1F-4BB1-9B1E-8D062B35C146}":  "Qing (QingNseContextMenu)",
+                                           "{CB3D0F55-BC2C-4C1A-85ED-23ED75B5106B}":  "OneDrive (FileSyncEx)",
+                                           "{5C6A637C-9780-4D0F-A379-4732EDCCE7C3}":  "CloudMusic (cloudmusic)",
+                                           "{18A3E590-F219-4105-9079-93DAFA51B9D6}":  "Huorong (HRShell)",
+                                           "{9F012318-CAA5-402C-9BF6-28EB36F61496}":  "Huorong (HRShredShell)",
+                                           "{6D85624F-305A-491d-8848-C1927AA0D790}":  "BaiduNetdisk (YunShellExt)",
+                                           "{58B6AAE3-C0BC-49E8-BEB1-751726BBD0D2}":  "QuarkCloudDrive"
+                                       },
+    "module_audits":  {
+                          "standard:arem_runtime":  {
+                                                        "hook_modules":  [
+                                                                             {
+                                                                                 "name":  "arem_hook.dll",
+                                                                                 "path":  "D:\\cargo-target\\Arem-wave1\\candidate-dist-unpacked\\arem_hook.dll",
+                                                                                 "sha256":  "3423138a5caac3e3eba0f03f937fe75bc4d846ec3d7c00f2e4a5e42bf236aa4a"
+                                                                             }
+                                                                         ],
+                                                        "third_party_loaded":  [
+                                                                                   "bdzshl.x64.dll",
+                                                                                   "FileSyncShell64.dll",
+                                                                                   "HRShell.dll",
+                                                                                   "HrShredShell.dll",
+                                                                                   "kwpsshellext64.dll",
+                                                                                   "qingnse64.dll",
+                                                                                   "qingshellext64.dll",
+                                                                                   "YunShellCommand64.dll",
+                                                                                   "YunShellExtV164.dll"
+                                                                               ]
+                                                    },
+                          "standard:windows_native":  {
+                                                          "hook_modules":  [
+
+                                                                           ],
+                                                          "third_party_loaded":  [
+                                                                                     "bdzshl.x64.dll",
+                                                                                     "FileSyncShell64.dll",
+                                                                                     "HRShell.dll",
+                                                                                     "HrShredShell.dll",
+                                                                                     "kwpsshellext64.dll",
+                                                                                     "qingnse64.dll",
+                                                                                     "qingshellext64.dll",
+                                                                                     "YunShellCommand64.dll",
+                                                                                     "YunShellExtV164.dll"
+                                                                                 ]
+                                                      },
+                          "standard:nilesoft":  {
+                                                    "hook_modules":  [
+                                                                         {
+                                                                             "name":  "shell.dll",
+                                                                             "path":  "C:\\Program Files\\Nilesoft Shell\\shell.dll",
+                                                                             "sha256":  "6df6d0b9ee39f941ef064ab4054ab7e5bb2c279bff79c7486322f8e682b06f4d"
+                                                                         }
+                                                                     ],
+                                                    "third_party_loaded":  [
+                                                                               "bdzshl.x64.dll",
+                                                                               "FileSyncShell64.dll",
+                                                                               "HRShell.dll",
+                                                                               "HrShredShell.dll",
+                                                                               "kwpsshellext64.dll",
+                                                                               "qingnse64.dll",
+                                                                               "qingshellext64.dll",
+                                                                               "YunShellCommand64.dll",
+                                                                               "YunShellExtV164.dll"
+                                                                           ]
+                                                },
+                          "no_third_party_com:arem_runtime":  {
+                                                                  "hook_modules":  [
+                                                                                       {
+                                                                                           "name":  "arem_hook.dll",
+                                                                                           "path":  "D:\\cargo-target\\Arem-wave1\\candidate-dist-unpacked\\arem_hook.dll",
+                                                                                           "sha256":  "3423138a5caac3e3eba0f03f937fe75bc4d846ec3d7c00f2e4a5e42bf236aa4a"
+                                                                                       }
+                                                                                   ],
+                                                                  "third_party_loaded":  [
+                                                                                             "FileSyncShell64.dll",
+                                                                                             "qingnse64.dll",
+                                                                                             "YunShellCommand64.dll",
+                                                                                             "YunShellExtV164.dll"
+                                                                                         ]
+                                                              },
+                          "no_third_party_com:windows_native":  {
+                                                                    "hook_modules":  [
+
+                                                                                     ],
+                                                                    "third_party_loaded":  [
+                                                                                               "FileSyncShell64.dll",
+                                                                                               "qingnse64.dll",
+                                                                                               "YunShellCommand64.dll",
+                                                                                               "YunShellExtV164.dll"
+                                                                                           ]
+                                                                },
+                          "no_third_party_com:nilesoft":  {
+                                                              "hook_modules":  [
+                                                                                   {
+                                                                                       "name":  "shell.dll",
+                                                                                       "path":  "C:\\Program Files\\Nilesoft Shell\\shell.dll",
+                                                                                       "sha256":  "6df6d0b9ee39f941ef064ab4054ab7e5bb2c279bff79c7486322f8e682b06f4d"
+                                                                                   }
+                                                                               ],
+                                                              "third_party_loaded":  [
+                                                                                         "FileSyncShell64.dll",
+                                                                                         "qingnse64.dll",
+                                                                                         "YunShellCommand64.dll",
+                                                                                         "YunShellExtV164.dll"
+                                                                                     ]
+                                                          }
+                      },
+    "memory_audit":  {
+                         "cold_tray_samples_kib":  [
+                                                       2028,
+                                                       2004,
+                                                       2036,
+                                                       2008,
+                                                       2052
+                                                   ],
+                         "cold_tray_p50_kib":  2028,
+                         "cold_tray_p50_mib":  1.98,
+                         "cold_tray_gfx_modules":  [
+
+                                                   ],
+                         "after_1st_open":  {
+                                                "pid":  36468,
+                                                "private_kib":  4680,
+                                                "private_mib":  4.57,
+                                                "working_set_kib":  17904,
+                                                "handles":  193,
+                                                "total_modules":  32,
+                                                "graphics_modules":  [
+
+                                                                     ]
+                                            },
+                         "after_warm_30":  {
+                                               "pid":  36468,
+                                               "private_kib":  5148,
+                                               "private_mib":  5.027,
+                                               "working_set_kib":  18372,
+                                               "handles":  195,
+                                               "total_modules":  32,
+                                               "graphics_modules":  [
+
+                                                                    ]
+                                           }
+                     },
+    "packages":  {
+                     "standard":  {
+                                      "path":  "D:\\cargo-target\\Arem-wave1\\candidate-dist-unpacked\\Arem-0.2.2-windows-x64.zip",
+                                      "sha256":  "94F1367AD00094B69541DF041B17D5FAFBF2EAD737B2DEB53367A2BA9667435F",
+                                      "zip_bytes":  8517755,
+                                      "zip_mib":  8.123,
+                                      "common_raw_mib":  3.396,
+                                      "common_compressed_mib":  1.38,
+                                      "app_raw_mib":  18.155,
+                                      "app_compressed_mib":  6.732
+                                  },
+                     "lean":  {
+                                  "path":  "D:\\cargo-target\\Arem-wave1\\candidate-lean\\Arem-0.2.2-windows-x64.zip",
+                                  "sha256":  "B354D50FA717576FF5821E089707DDA6ED2153612771F445AC0E16BA29BEC188",
+                                  "zip_bytes":  8269697,
+                                  "zip_mib":  7.887,
+                                  "common_raw_mib":  3.396,
+                                  "common_compressed_mib":  1.38,
+                                  "app_raw_mib":  17.393,
+                                  "app_compressed_mib":  6.495
+                              }
+                 },
+    "summary":  {
+                    "standard|cold_explorer_cold_tray|arem_runtime":  {
+                                                                          "group":  "standard",
+                                                                          "state":  "cold_explorer_cold_tray",
+                                                                          "product":  "arem_runtime",
+                                                                          "total":  15,
+                                                                          "valid":  15,
+                                                                          "failed":  0,
+                                                                          "invalid_reasons":  {
+
+                                                                                              },
+                                                                          "window_hit_ms":  {
+                                                                                                "n":  15,
+                                                                                                "p50":  529.6,
+                                                                                                "p95":  562.06,
+                                                                                                "min":  483.73,
+                                                                                                "max":  562.06
+                                                                                            },
+                                                                          "pixel_change_ms":  {
+                                                                                                  "n":  15,
+                                                                                                  "p50":  536.39,
+                                                                                                  "p95":  581.72,
+                                                                                                  "min":  502.37,
+                                                                                                  "max":  581.72
+                                                                                              },
+                                                                          "capture_ms":  {
+                                                                                             "n":  15,
+                                                                                             "p50":  10.36,
+                                                                                             "p95":  11.46,
+                                                                                             "min":  9.16,
+                                                                                             "max":  11.46
+                                                                                         },
+                                                                          "queue_ms":  {
+                                                                                           "n":  15,
+                                                                                           "p50":  0.68,
+                                                                                           "p95":  0.82,
+                                                                                           "min":  0.52,
+                                                                                           "max":  0.82
+                                                                                       },
+                                                                          "model_ms":  {
+                                                                                           "n":  15,
+                                                                                           "p50":  0,
+                                                                                           "p95":  0,
+                                                                                           "min":  0,
+                                                                                           "max":  0
+                                                                                       },
+                                                                          "display_ms":  {
+                                                                                             "n":  15,
+                                                                                             "p50":  20.29,
+                                                                                             "p95":  27.17,
+                                                                                             "min":  17.9,
+                                                                                             "max":  27.17
+                                                                                         },
+                                                                          "internal_total_ms":  {
+                                                                                                    "n":  15,
+                                                                                                    "p50":  31.93,
+                                                                                                    "p95":  39.08,
+                                                                                                    "min":  29.27,
+                                                                                                    "max":  39.08
+                                                                                                }
+                                                                      },
+                    "standard|cold_explorer_cold_tray|windows_native":  {
+                                                                            "group":  "standard",
+                                                                            "state":  "cold_explorer_cold_tray",
+                                                                            "product":  "windows_native",
+                                                                            "total":  15,
+                                                                            "valid":  15,
+                                                                            "failed":  0,
+                                                                            "invalid_reasons":  {
+
+                                                                                                },
+                                                                            "window_hit_ms":  {
+                                                                                                  "n":  15,
+                                                                                                  "p50":  512.77,
+                                                                                                  "p95":  547.31,
+                                                                                                  "min":  482.89,
+                                                                                                  "max":  547.31
+                                                                                              },
+                                                                            "pixel_change_ms":  {
+                                                                                                    "n":  15,
+                                                                                                    "p50":  518.32,
+                                                                                                    "p95":  551.49,
+                                                                                                    "min":  500.73,
+                                                                                                    "max":  551.49
+                                                                                                },
+                                                                            "capture_ms":  {
+                                                                                               "n":  0,
+                                                                                               "p50":  null,
+                                                                                               "p95":  null,
+                                                                                               "min":  null,
+                                                                                               "max":  null
+                                                                                           },
+                                                                            "queue_ms":  {
+                                                                                             "n":  0,
+                                                                                             "p50":  null,
+                                                                                             "p95":  null,
+                                                                                             "min":  null,
+                                                                                             "max":  null
+                                                                                         },
+                                                                            "model_ms":  {
+                                                                                             "n":  0,
+                                                                                             "p50":  null,
+                                                                                             "p95":  null,
+                                                                                             "min":  null,
+                                                                                             "max":  null
+                                                                                         },
+                                                                            "display_ms":  {
+                                                                                               "n":  0,
+                                                                                               "p50":  null,
+                                                                                               "p95":  null,
+                                                                                               "min":  null,
+                                                                                               "max":  null
+                                                                                           },
+                                                                            "internal_total_ms":  {
+                                                                                                      "n":  0,
+                                                                                                      "p50":  null,
+                                                                                                      "p95":  null,
+                                                                                                      "min":  null,
+                                                                                                      "max":  null
+                                                                                                  }
+                                                                        },
+                    "standard|cold_explorer_cold_tray|nilesoft":  {
+                                                                      "group":  "standard",
+                                                                      "state":  "cold_explorer_cold_tray",
+                                                                      "product":  "nilesoft",
+                                                                      "total":  15,
+                                                                      "valid":  15,
+                                                                      "failed":  0,
+                                                                      "invalid_reasons":  {
+
+                                                                                          },
+                                                                      "window_hit_ms":  {
+                                                                                            "n":  15,
+                                                                                            "p50":  716.22,
+                                                                                            "p95":  765.28,
+                                                                                            "min":  688.65,
+                                                                                            "max":  765.28
+                                                                                        },
+                                                                      "pixel_change_ms":  {
+                                                                                              "n":  15,
+                                                                                              "p50":  725.64,
+                                                                                              "p95":  770.92,
+                                                                                              "min":  693.99,
+                                                                                              "max":  770.92
+                                                                                          },
+                                                                      "capture_ms":  {
+                                                                                         "n":  0,
+                                                                                         "p50":  null,
+                                                                                         "p95":  null,
+                                                                                         "min":  null,
+                                                                                         "max":  null
+                                                                                     },
+                                                                      "queue_ms":  {
+                                                                                       "n":  0,
+                                                                                       "p50":  null,
+                                                                                       "p95":  null,
+                                                                                       "min":  null,
+                                                                                       "max":  null
+                                                                                   },
+                                                                      "model_ms":  {
+                                                                                       "n":  0,
+                                                                                       "p50":  null,
+                                                                                       "p95":  null,
+                                                                                       "min":  null,
+                                                                                       "max":  null
+                                                                                   },
+                                                                      "display_ms":  {
+                                                                                         "n":  0,
+                                                                                         "p50":  null,
+                                                                                         "p95":  null,
+                                                                                         "min":  null,
+                                                                                         "max":  null
+                                                                                     },
+                                                                      "internal_total_ms":  {
+                                                                                                "n":  0,
+                                                                                                "p50":  null,
+                                                                                                "p95":  null,
+                                                                                                "min":  null,
+                                                                                                "max":  null
+                                                                                            }
+                                                                  },
+                    "standard|warm_explorer_recycled_tray|arem_runtime":  {
+                                                                              "group":  "standard",
+                                                                              "state":  "warm_explorer_recycled_tray",
+                                                                              "product":  "arem_runtime",
+                                                                              "total":  15,
+                                                                              "valid":  15,
+                                                                              "failed":  0,
+                                                                              "invalid_reasons":  {
+
+                                                                                                  },
+                                                                              "window_hit_ms":  {
+                                                                                                    "n":  15,
+                                                                                                    "p50":  168.95,
+                                                                                                    "p95":  183.55,
+                                                                                                    "min":  153.03,
+                                                                                                    "max":  183.55
+                                                                                                },
+                                                                              "pixel_change_ms":  {
+                                                                                                      "n":  15,
+                                                                                                      "p50":  177.11,
+                                                                                                      "p95":  205.05,
+                                                                                                      "min":  160.83,
+                                                                                                      "max":  205.05
+                                                                                                  },
+                                                                              "capture_ms":  {
+                                                                                                 "n":  15,
+                                                                                                 "p50":  11.31,
+                                                                                                 "p95":  14.25,
+                                                                                                 "min":  9.13,
+                                                                                                 "max":  14.25
+                                                                                             },
+                                                                              "queue_ms":  {
+                                                                                               "n":  15,
+                                                                                               "p50":  0.69,
+                                                                                               "p95":  0.89,
+                                                                                               "min":  0.52,
+                                                                                               "max":  0.89
+                                                                                           },
+                                                                              "model_ms":  {
+                                                                                               "n":  15,
+                                                                                               "p50":  0,
+                                                                                               "p95":  0,
+                                                                                               "min":  0,
+                                                                                               "max":  0
+                                                                                           },
+                                                                              "display_ms":  {
+                                                                                                 "n":  15,
+                                                                                                 "p50":  19.67,
+                                                                                                 "p95":  23.22,
+                                                                                                 "min":  16.38,
+                                                                                                 "max":  23.22
+                                                                                             },
+                                                                              "internal_total_ms":  {
+                                                                                                        "n":  15,
+                                                                                                        "p50":  32.28,
+                                                                                                        "p95":  37.32,
+                                                                                                        "min":  27.34,
+                                                                                                        "max":  37.32
+                                                                                                    }
+                                                                          },
+                    "standard|warm_reuse|arem_runtime":  {
+                                                             "group":  "standard",
+                                                             "state":  "warm_reuse",
+                                                             "product":  "arem_runtime",
+                                                             "total":  30,
+                                                             "valid":  30,
+                                                             "failed":  0,
+                                                             "invalid_reasons":  {
+
+                                                                                 },
+                                                             "window_hit_ms":  {
+                                                                                   "n":  30,
+                                                                                   "p50":  155.85,
+                                                                                   "p95":  170.13,
+                                                                                   "min":  140.43,
+                                                                                   "max":  174.28
+                                                                               },
+                                                             "pixel_change_ms":  {
+                                                                                     "n":  30,
+                                                                                     "p50":  162.47,
+                                                                                     "p95":  178.03,
+                                                                                     "min":  148,
+                                                                                     "max":  191.54
+                                                                                 },
+                                                             "capture_ms":  {
+                                                                                "n":  30,
+                                                                                "p50":  12.28,
+                                                                                "p95":  13.75,
+                                                                                "min":  10.75,
+                                                                                "max":  14.76
+                                                                            },
+                                                             "queue_ms":  {
+                                                                              "n":  30,
+                                                                              "p50":  0.35,
+                                                                              "p95":  0.48,
+                                                                              "min":  0.26,
+                                                                              "max":  0.57
+                                                                          },
+                                                             "model_ms":  {
+                                                                              "n":  30,
+                                                                              "p50":  0,
+                                                                              "p95":  0,
+                                                                              "min":  0,
+                                                                              "max":  0
+                                                                          },
+                                                             "display_ms":  {
+                                                                                "n":  30,
+                                                                                "p50":  4.16,
+                                                                                "p95":  5.71,
+                                                                                "min":  3.24,
+                                                                                "max":  6.1
+                                                                            },
+                                                             "internal_total_ms":  {
+                                                                                       "n":  30,
+                                                                                       "p50":  17.42,
+                                                                                       "p95":  19.27,
+                                                                                       "min":  14.96,
+                                                                                       "max":  19.35
+                                                                                   }
+                                                         },
+                    "standard|warm_reuse|windows_native":  {
+                                                               "group":  "standard",
+                                                               "state":  "warm_reuse",
+                                                               "product":  "windows_native",
+                                                               "total":  30,
+                                                               "valid":  30,
+                                                               "failed":  0,
+                                                               "invalid_reasons":  {
+
+                                                                                   },
+                                                               "window_hit_ms":  {
+                                                                                     "n":  30,
+                                                                                     "p50":  156.3,
+                                                                                     "p95":  172.99,
+                                                                                     "min":  153.2,
+                                                                                     "max":  186.07
+                                                                                 },
+                                                               "pixel_change_ms":  {
+                                                                                       "n":  30,
+                                                                                       "p50":  163.29,
+                                                                                       "p95":  179.44,
+                                                                                       "min":  158.76,
+                                                                                       "max":  192.21
+                                                                                   },
+                                                               "capture_ms":  {
+                                                                                  "n":  0,
+                                                                                  "p50":  null,
+                                                                                  "p95":  null,
+                                                                                  "min":  null,
+                                                                                  "max":  null
+                                                                              },
+                                                               "queue_ms":  {
+                                                                                "n":  0,
+                                                                                "p50":  null,
+                                                                                "p95":  null,
+                                                                                "min":  null,
+                                                                                "max":  null
+                                                                            },
+                                                               "model_ms":  {
+                                                                                "n":  0,
+                                                                                "p50":  null,
+                                                                                "p95":  null,
+                                                                                "min":  null,
+                                                                                "max":  null
+                                                                            },
+                                                               "display_ms":  {
+                                                                                  "n":  0,
+                                                                                  "p50":  null,
+                                                                                  "p95":  null,
+                                                                                  "min":  null,
+                                                                                  "max":  null
+                                                                              },
+                                                               "internal_total_ms":  {
+                                                                                         "n":  0,
+                                                                                         "p50":  null,
+                                                                                         "p95":  null,
+                                                                                         "min":  null,
+                                                                                         "max":  null
+                                                                                     }
+                                                           },
+                    "standard|warm_reuse|nilesoft":  {
+                                                         "group":  "standard",
+                                                         "state":  "warm_reuse",
+                                                         "product":  "nilesoft",
+                                                         "total":  30,
+                                                         "valid":  30,
+                                                         "failed":  0,
+                                                         "invalid_reasons":  {
+
+                                                                             },
+                                                         "window_hit_ms":  {
+                                                                               "n":  30,
+                                                                               "p50":  202.3,
+                                                                               "p95":  219.41,
+                                                                               "min":  185.41,
+                                                                               "max":  262.49
+                                                                           },
+                                                         "pixel_change_ms":  {
+                                                                                 "n":  30,
+                                                                                 "p50":  210.67,
+                                                                                 "p95":  225.94,
+                                                                                 "min":  191.56,
+                                                                                 "max":  272.73
+                                                                             },
+                                                         "capture_ms":  {
+                                                                            "n":  0,
+                                                                            "p50":  null,
+                                                                            "p95":  null,
+                                                                            "min":  null,
+                                                                            "max":  null
+                                                                        },
+                                                         "queue_ms":  {
+                                                                          "n":  0,
+                                                                          "p50":  null,
+                                                                          "p95":  null,
+                                                                          "min":  null,
+                                                                          "max":  null
+                                                                      },
+                                                         "model_ms":  {
+                                                                          "n":  0,
+                                                                          "p50":  null,
+                                                                          "p95":  null,
+                                                                          "min":  null,
+                                                                          "max":  null
+                                                                      },
+                                                         "display_ms":  {
+                                                                            "n":  0,
+                                                                            "p50":  null,
+                                                                            "p95":  null,
+                                                                            "min":  null,
+                                                                            "max":  null
+                                                                        },
+                                                         "internal_total_ms":  {
+                                                                                   "n":  0,
+                                                                                   "p50":  null,
+                                                                                   "p95":  null,
+                                                                                   "min":  null,
+                                                                                   "max":  null
+                                                                               }
+                                                     },
+                    "no_third_party_com|cold_explorer_cold_tray|arem_runtime":  {
+                                                                                    "group":  "no_third_party_com",
+                                                                                    "state":  "cold_explorer_cold_tray",
+                                                                                    "product":  "arem_runtime",
+                                                                                    "total":  15,
+                                                                                    "valid":  14,
+                                                                                    "failed":  1,
+                                                                                    "invalid_reasons":  {
+                                                                                                            "occluded":  1
+                                                                                                        },
+                                                                                    "window_hit_ms":  {
+                                                                                                          "n":  14,
+                                                                                                          "p50":  393.13,
+                                                                                                          "p95":  469.3,
+                                                                                                          "min":  388.18,
+                                                                                                          "max":  469.3
+                                                                                                      },
+                                                                                    "pixel_change_ms":  {
+                                                                                                            "n":  14,
+                                                                                                            "p50":  412.71,
+                                                                                                            "p95":  491.69,
+                                                                                                            "min":  406.24,
+                                                                                                            "max":  491.69
+                                                                                                        },
+                                                                                    "capture_ms":  {
+                                                                                                       "n":  14,
+                                                                                                       "p50":  7.93,
+                                                                                                       "p95":  9.11,
+                                                                                                       "min":  7.16,
+                                                                                                       "max":  9.11
+                                                                                                   },
+                                                                                    "queue_ms":  {
+                                                                                                     "n":  14,
+                                                                                                     "p50":  0.68,
+                                                                                                     "p95":  0.96,
+                                                                                                     "min":  0.5,
+                                                                                                     "max":  0.96
+                                                                                                 },
+                                                                                    "model_ms":  {
+                                                                                                     "n":  14,
+                                                                                                     "p50":  0,
+                                                                                                     "p95":  0,
+                                                                                                     "min":  0,
+                                                                                                     "max":  0
+                                                                                                 },
+                                                                                    "display_ms":  {
+                                                                                                       "n":  14,
+                                                                                                       "p50":  20.2,
+                                                                                                       "p95":  24.16,
+                                                                                                       "min":  17.86,
+                                                                                                       "max":  24.16
+                                                                                                   },
+                                                                                    "internal_total_ms":  {
+                                                                                                              "n":  14,
+                                                                                                              "p50":  29.1,
+                                                                                                              "p95":  33.05,
+                                                                                                              "min":  27,
+                                                                                                              "max":  33.05
+                                                                                                          }
+                                                                                },
+                    "no_third_party_com|cold_explorer_cold_tray|windows_native":  {
+                                                                                      "group":  "no_third_party_com",
+                                                                                      "state":  "cold_explorer_cold_tray",
+                                                                                      "product":  "windows_native",
+                                                                                      "total":  15,
+                                                                                      "valid":  15,
+                                                                                      "failed":  0,
+                                                                                      "invalid_reasons":  {
+
+                                                                                                          },
+                                                                                      "window_hit_ms":  {
+                                                                                                            "n":  15,
+                                                                                                            "p50":  393.74,
+                                                                                                            "p95":  438.31,
+                                                                                                            "min":  374.48,
+                                                                                                            "max":  438.31
+                                                                                                        },
+                                                                                      "pixel_change_ms":  {
+                                                                                                              "n":  15,
+                                                                                                              "p50":  410.36,
+                                                                                                              "p95":  443.08,
+                                                                                                              "min":  379.46,
+                                                                                                              "max":  443.08
+                                                                                                          },
+                                                                                      "capture_ms":  {
+                                                                                                         "n":  0,
+                                                                                                         "p50":  null,
+                                                                                                         "p95":  null,
+                                                                                                         "min":  null,
+                                                                                                         "max":  null
+                                                                                                     },
+                                                                                      "queue_ms":  {
+                                                                                                       "n":  0,
+                                                                                                       "p50":  null,
+                                                                                                       "p95":  null,
+                                                                                                       "min":  null,
+                                                                                                       "max":  null
+                                                                                                   },
+                                                                                      "model_ms":  {
+                                                                                                       "n":  0,
+                                                                                                       "p50":  null,
+                                                                                                       "p95":  null,
+                                                                                                       "min":  null,
+                                                                                                       "max":  null
+                                                                                                   },
+                                                                                      "display_ms":  {
+                                                                                                         "n":  0,
+                                                                                                         "p50":  null,
+                                                                                                         "p95":  null,
+                                                                                                         "min":  null,
+                                                                                                         "max":  null
+                                                                                                     },
+                                                                                      "internal_total_ms":  {
+                                                                                                                "n":  0,
+                                                                                                                "p50":  null,
+                                                                                                                "p95":  null,
+                                                                                                                "min":  null,
+                                                                                                                "max":  null
+                                                                                                            }
+                                                                                  },
+                    "no_third_party_com|cold_explorer_cold_tray|nilesoft":  {
+                                                                                "group":  "no_third_party_com",
+                                                                                "state":  "cold_explorer_cold_tray",
+                                                                                "product":  "nilesoft",
+                                                                                "total":  15,
+                                                                                "valid":  15,
+                                                                                "failed":  0,
+                                                                                "invalid_reasons":  {
+
+                                                                                                    },
+                                                                                "window_hit_ms":  {
+                                                                                                      "n":  15,
+                                                                                                      "p50":  588.61,
+                                                                                                      "p95":  625.62,
+                                                                                                      "min":  560.57,
+                                                                                                      "max":  625.62
+                                                                                                  },
+                                                                                "pixel_change_ms":  {
+                                                                                                        "n":  15,
+                                                                                                        "p50":  593.19,
+                                                                                                        "p95":  632.73,
+                                                                                                        "min":  567.66,
+                                                                                                        "max":  632.73
+                                                                                                    },
+                                                                                "capture_ms":  {
+                                                                                                   "n":  0,
+                                                                                                   "p50":  null,
+                                                                                                   "p95":  null,
+                                                                                                   "min":  null,
+                                                                                                   "max":  null
+                                                                                               },
+                                                                                "queue_ms":  {
+                                                                                                 "n":  0,
+                                                                                                 "p50":  null,
+                                                                                                 "p95":  null,
+                                                                                                 "min":  null,
+                                                                                                 "max":  null
+                                                                                             },
+                                                                                "model_ms":  {
+                                                                                                 "n":  0,
+                                                                                                 "p50":  null,
+                                                                                                 "p95":  null,
+                                                                                                 "min":  null,
+                                                                                                 "max":  null
+                                                                                             },
+                                                                                "display_ms":  {
+                                                                                                   "n":  0,
+                                                                                                   "p50":  null,
+                                                                                                   "p95":  null,
+                                                                                                   "min":  null,
+                                                                                                   "max":  null
+                                                                                               },
+                                                                                "internal_total_ms":  {
+                                                                                                          "n":  0,
+                                                                                                          "p50":  null,
+                                                                                                          "p95":  null,
+                                                                                                          "min":  null,
+                                                                                                          "max":  null
+                                                                                                      }
+                                                                            },
+                    "no_third_party_com|warm_reuse|arem_runtime":  {
+                                                                       "group":  "no_third_party_com",
+                                                                       "state":  "warm_reuse",
+                                                                       "product":  "arem_runtime",
+                                                                       "total":  15,
+                                                                       "valid":  15,
+                                                                       "failed":  0,
+                                                                       "invalid_reasons":  {
+
+                                                                                           },
+                                                                       "window_hit_ms":  {
+                                                                                             "n":  15,
+                                                                                             "p50":  123.73,
+                                                                                             "p95":  138.91,
+                                                                                             "min":  113.88,
+                                                                                             "max":  138.91
+                                                                                         },
+                                                                       "pixel_change_ms":  {
+                                                                                               "n":  15,
+                                                                                               "p50":  129.88,
+                                                                                               "p95":  143.54,
+                                                                                               "min":  126.02,
+                                                                                               "max":  143.54
+                                                                                           },
+                                                                       "capture_ms":  {
+                                                                                          "n":  15,
+                                                                                          "p50":  7.5,
+                                                                                          "p95":  8.79,
+                                                                                          "min":  6.92,
+                                                                                          "max":  8.79
+                                                                                      },
+                                                                       "queue_ms":  {
+                                                                                        "n":  15,
+                                                                                        "p50":  0.33,
+                                                                                        "p95":  0.41,
+                                                                                        "min":  0.29,
+                                                                                        "max":  0.41
+                                                                                    },
+                                                                       "model_ms":  {
+                                                                                        "n":  15,
+                                                                                        "p50":  0,
+                                                                                        "p95":  0,
+                                                                                        "min":  0,
+                                                                                        "max":  0
+                                                                                    },
+                                                                       "display_ms":  {
+                                                                                          "n":  15,
+                                                                                          "p50":  3.96,
+                                                                                          "p95":  4.48,
+                                                                                          "min":  3.25,
+                                                                                          "max":  4.48
+                                                                                      },
+                                                                       "internal_total_ms":  {
+                                                                                                 "n":  15,
+                                                                                                 "p50":  12.25,
+                                                                                                 "p95":  13.76,
+                                                                                                 "min":  11.16,
+                                                                                                 "max":  13.76
+                                                                                             }
+                                                                   },
+                    "no_third_party_com|warm_reuse|windows_native":  {
+                                                                         "group":  "no_third_party_com",
+                                                                         "state":  "warm_reuse",
+                                                                         "product":  "windows_native",
+                                                                         "total":  15,
+                                                                         "valid":  15,
+                                                                         "failed":  0,
+                                                                         "invalid_reasons":  {
+
+                                                                                             },
+                                                                         "window_hit_ms":  {
+                                                                                               "n":  15,
+                                                                                               "p50":  122.86,
+                                                                                               "p95":  140.32,
+                                                                                               "min":  108.65,
+                                                                                               "max":  140.32
+                                                                                           },
+                                                                         "pixel_change_ms":  {
+                                                                                                 "n":  15,
+                                                                                                 "p50":  128.86,
+                                                                                                 "p95":  145.89,
+                                                                                                 "min":  116.49,
+                                                                                                 "max":  145.89
+                                                                                             },
+                                                                         "capture_ms":  {
+                                                                                            "n":  0,
+                                                                                            "p50":  null,
+                                                                                            "p95":  null,
+                                                                                            "min":  null,
+                                                                                            "max":  null
+                                                                                        },
+                                                                         "queue_ms":  {
+                                                                                          "n":  0,
+                                                                                          "p50":  null,
+                                                                                          "p95":  null,
+                                                                                          "min":  null,
+                                                                                          "max":  null
+                                                                                      },
+                                                                         "model_ms":  {
+                                                                                          "n":  0,
+                                                                                          "p50":  null,
+                                                                                          "p95":  null,
+                                                                                          "min":  null,
+                                                                                          "max":  null
+                                                                                      },
+                                                                         "display_ms":  {
+                                                                                            "n":  0,
+                                                                                            "p50":  null,
+                                                                                            "p95":  null,
+                                                                                            "min":  null,
+                                                                                            "max":  null
+                                                                                        },
+                                                                         "internal_total_ms":  {
+                                                                                                   "n":  0,
+                                                                                                   "p50":  null,
+                                                                                                   "p95":  null,
+                                                                                                   "min":  null,
+                                                                                                   "max":  null
+                                                                                               }
+                                                                     },
+                    "no_third_party_com|warm_reuse|nilesoft":  {
+                                                                   "group":  "no_third_party_com",
+                                                                   "state":  "warm_reuse",
+                                                                   "product":  "nilesoft",
+                                                                   "total":  15,
+                                                                   "valid":  15,
+                                                                   "failed":  0,
+                                                                   "invalid_reasons":  {
+
+                                                                                       },
+                                                                   "window_hit_ms":  {
+                                                                                         "n":  15,
+                                                                                         "p50":  170.69,
+                                                                                         "p95":  187.49,
+                                                                                         "min":  155.58,
+                                                                                         "max":  187.49
+                                                                                     },
+                                                                   "pixel_change_ms":  {
+                                                                                           "n":  15,
+                                                                                           "p50":  176.03,
+                                                                                           "p95":  194.67,
+                                                                                           "min":  161.08,
+                                                                                           "max":  194.67
+                                                                                       },
+                                                                   "capture_ms":  {
+                                                                                      "n":  0,
+                                                                                      "p50":  null,
+                                                                                      "p95":  null,
+                                                                                      "min":  null,
+                                                                                      "max":  null
+                                                                                  },
+                                                                   "queue_ms":  {
+                                                                                    "n":  0,
+                                                                                    "p50":  null,
+                                                                                    "p95":  null,
+                                                                                    "min":  null,
+                                                                                    "max":  null
+                                                                                },
+                                                                   "model_ms":  {
+                                                                                    "n":  0,
+                                                                                    "p50":  null,
+                                                                                    "p95":  null,
+                                                                                    "min":  null,
+                                                                                    "max":  null
+                                                                                },
+                                                                   "display_ms":  {
+                                                                                      "n":  0,
+                                                                                      "p50":  null,
+                                                                                      "p95":  null,
+                                                                                      "min":  null,
+                                                                                      "max":  null
+                                                                                  },
+                                                                   "internal_total_ms":  {
+                                                                                             "n":  0,
+                                                                                             "p50":  null,
+                                                                                             "p95":  null,
+                                                                                             "min":  null,
+                                                                                             "max":  null
+                                                                                         }
+                                                               }
+                },
+    "gates":  {
+                  "layer1_cold_explorer_pass":  true,
+                  "layer1_recycled_tray_pass":  true,
+                  "layer1_warm_reuse_pass":  true,
+                  "layer2_standard_cold_under_150ms":  false,
+                  "layer2_control_cold_under_150ms":  false,
+                  "tray_memory_le_5mib":  false,
+                  "zero_graphics_dlls":  true,
+                  "can_claim_external_150ms_cold":  false
+              }
+}
