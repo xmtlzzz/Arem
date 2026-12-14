@@ -1,0 +1,151 @@
+﻿{
+    "run_id":  "d02-compat-20261214-105115",
+    "git_commit":  "a89ada4",
+    "captured_utc":  "2026-12-14T10:53:45.6661597Z",
+    "total":  20,
+    "passed":  20,
+    "failed":  0,
+    "all_passed":  true,
+    "checks":  [
+                   {
+                       "category":  "context",
+                       "id":  "file_txt_win32",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "class=AremNativePopupWindow elapsed=539.1ms"
+                   },
+                   {
+                       "category":  "context",
+                       "id":  "file_log_compat",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "class=Zed::Window title=Arem Menu rt_gfx=0"
+                   },
+                   {
+                       "category":  "context",
+                       "id":  "folder_win32",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "class=AremNativePopupWindow elapsed=138.3ms"
+                   },
+                   {
+                       "category":  "context",
+                       "id":  "folder_background",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "class=Zed::Window title=Arem Menu"
+                   },
+                   {
+                       "category":  "context",
+                       "id":  "multi_select_same_ext",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "class=Zed::Window elapsed=169.9ms"
+                   },
+                   {
+                       "category":  "context",
+                       "id":  "multi_select_mixed",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "class=Zed::Window elapsed=107.5ms"
+                   },
+                   {
+                       "category":  "context",
+                       "id":  "desktop_folder_background",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "class=AremNativePopupWindow title=Arem Menu"
+                   },
+                   {
+                       "category":  "context",
+                       "id":  "virtual_this_pc",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "class=#32768 title="
+                   },
+                   {
+                       "category":  "context",
+                       "id":  "taskbar_runtime_attach",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "reload_ok=True alive=True rt_gfx=0"
+                   },
+                   {
+                       "category":  "context",
+                       "id":  "unc_network_nonblocking",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "appear=85.9ms total=236ms class=Zed::Window response=dismissed (zero SMB timeout hang)"
+                   },
+                   {
+                       "category":  "parity",
+                       "id":  "rename_inline_cancel_and_confirm",
+                       "passed":  true,
+                       "count":  "2/2",
+                       "detail":  "cancel_preserved=True confirm_renamed=True (p1=True/AremNativePopupWindow c1=True dpi=144 btn=(648,533) p2=True/AremNativePopupWindow c2=True fgMatch=True files=[sample-dir,alpha.txt,beta.txt,other.log,rename-confirmed.txt])"
+                   },
+                   {
+                       "category":  "parity",
+                       "id":  "notepad_plus_plus_state_captured",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "pop=True/AremNativePopupWindow/153ms observed=1 title=\u0027以 Notepad++ 编辑\u0027 raw_enabled=False cmd_id=31110"
+                   },
+                   {
+                       "category":  "parity",
+                       "id":  "dual_terminal_actions_preserved",
+                       "passed":  true,
+                       "count":  "3",
+                       "detail":  "check_config_exit=0 (OK: 10 top-level items, 6 native rules) terminal_entries=3"
+                   },
+                   {
+                       "category":  "layout",
+                       "id":  "screen_edge_clamp_and_keyboard_nav",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "pt=(3132,1722) bounds=(3132,624,3502,2088) work=(0,0,3840,2088) class=AremNativePopupWindow closed=True d3d_gfx=[]"
+                   },
+                   {
+                       "category":  "fallback",
+                       "id":  "drill_bypass_key_alt",
+                       "passed":  true,
+                       "count":  "3/3",
+                       "detail":  "Alt+RightClick bypassed to Windows native #32768"
+                   },
+                   {
+                       "category":  "fallback",
+                       "id":  "drill_pause_takeover",
+                       "passed":  true,
+                       "count":  "3/3",
+                       "detail":  "enabled=false fell back to Windows native #32768"
+                   },
+                   {
+                       "category":  "fallback",
+                       "id":  "drill_app_hide_restore",
+                       "passed":  true,
+                       "count":  "1/1",
+                       "detail":  "hide_ok=True restore_ok=True reg_untouched=True h=True/AremNativePopupWindow r=True/AremNativePopupWindow"
+                   },
+                   {
+                       "category":  "fallback",
+                       "id":  "drill_corrupt_config",
+                       "passed":  true,
+                       "count":  "2/2",
+                       "detail":  "reload_ok=False preserved_win32=AremNativePopupWindow cold_start_pong=pong"
+                   },
+                   {
+                       "category":  "fallback",
+                       "id":  "drill_old_dll_protocol",
+                       "passed":  true,
+                       "count":  "3/3",
+                       "detail":  "legacy 0.1.0 Ping accepted with icon_skip=null"
+                   },
+                   {
+                       "category":  "fallback",
+                       "id":  "drill_runtime_exit_fallback",
+                       "passed":  true,
+                       "count":  "3/3",
+                       "detail":  "stopped runtime -\u003e Explorer fell back to Windows native #32768"
+                   }
+               ]
+}

@@ -24,14 +24,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
-    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow, KillTimer, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE,
-    SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MSG,
+    PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_PAINT, WM_QUIT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, w};
@@ -659,12 +659,6 @@ impl NativePopupWindow {
                         }
                     }
                 }
-                // Drain any `WM_QUIT` posted by early finish paths so the worker's next modal
-                // loop (or a subsequent test cycle on the same thread) never exits prematurely.
-                let mut quit = MSG::default();
-                while unsafe { PeekMessageW(&mut quit, None, WM_QUIT, WM_QUIT, PM_REMOVE) }
-                    .as_bool()
-                {}
             }
         }
 
@@ -792,6 +786,17 @@ impl NativePopupWindow {
             self.was_foreground = unsafe { GetForegroundWindow() } == hwnd;
             let _ = unsafe { SetTimer(Some(hwnd), WATCH_TIMER_ID, WATCH_INTERVAL_MS, None) };
             self.watch_timer_active = true;
+            let mut wr = RECT::default();
+            let _ = unsafe { GetWindowRect(hwnd, &mut wr) };
+            tracing::debug!(
+                hwnd = hwnd.0 as usize,
+                visible = unsafe { IsWindowVisible(hwnd) }.as_bool(),
+                was_foreground = self.was_foreground,
+                origin_hwnd = self.origin_hwnd,
+                rect = ?(wr.left, wr.top, wr.right, wr.bottom),
+                watch_buttons = ?self.watch_buttons,
+                "native popup shown"
+            );
         }
 
         let mut msg = MSG::default();
@@ -807,6 +812,12 @@ impl NativePopupWindow {
             }
         }
         if !self.guard.is_completed() {
+            tracing::debug!(
+                hwnd = hwnd.0 as usize,
+                is_window = unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+                elapsed_ms = self.shown_at.map(|t| t.elapsed().as_millis()),
+                "native popup loop exited before completion"
+            );
             self.finish(hwnd, StateOutcome::Dismissed);
         }
         self.stop_timers(hwnd);
@@ -926,7 +937,16 @@ impl NativePopupWindow {
             outcome,
             |_| {
                 notify_hwnd.store(0, Ordering::Release);
-                unsafe { PostQuitMessage(0) };
+                // Wake `GetMessageW` without calling `PostQuitMessage(0)`. Calling
+                // `PostQuitMessage` sets the thread-global `QS_QUIT` flag, which cannot be
+                // reliably drained by `PeekMessageW(..., WM_QUIT, WM_QUIT, PM_REMOVE)` when
+                // messages are still in flight on the long-lived `WarmPopupHost` thread and
+                // causes subsequent warm opens to exit their modal loop at `elapsed = 0 ms`.
+                // Posting `WM_NULL` wakes any synchronous cross-thread `SendMessageW` dispatch
+                // immediately while keeping `self.guard.is_completed()` as the single exit flag.
+                if popup_hwnd != 0 {
+                    let _ = unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) };
+                }
             },
         );
     }
@@ -1113,16 +1133,32 @@ impl NativePopupWindow {
                 let foreground = unsafe { GetForegroundWindow() };
                 let active = foreground == hwnd;
                 self.was_foreground |= active;
+                let prev = self.watch_buttons;
                 let next = popup_buttons();
-                let [left, right, middle, escape] = popup_button_presses(self.watch_buttons, next);
+                let [left, right, middle, escape] = popup_button_presses(prev, next);
                 self.watch_buttons = next;
-                let clicked_outside = (left || right || middle) && !cursor_inside_window(hwnd);
+                let inside = cursor_inside_window(hwnd);
+                let clicked_outside = (left || right || middle) && !inside;
                 let lost_foreground = self.focus_loss_dismissal_ready()
                     && !active
                     && !foreground.is_invalid()
                     && (self.was_foreground
                         || (self.origin_hwnd != 0 && foreground.0 as isize != self.origin_hwnd));
                 if should_dismiss_popup_watch(clicked_outside, lost_foreground, escape, active) {
+                    tracing::debug!(
+                        hwnd = hwnd.0 as usize,
+                        elapsed_ms = self.shown_at.map(|t| t.elapsed().as_millis()),
+                        clicked_outside,
+                        lost_foreground,
+                        escape,
+                        active,
+                        inside,
+                        prev = ?prev,
+                        next = ?next,
+                        fg = foreground.0 as isize,
+                        origin = self.origin_hwnd,
+                        "native popup watch dismiss"
+                    );
                     self.finish(hwnd, StateOutcome::Dismissed);
                 }
                 Some(LRESULT(0))
@@ -1155,6 +1191,10 @@ impl NativePopupWindow {
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP => {
+                tracing::debug!(
+                    elapsed_ms = self.shown_at.map(|t| t.elapsed().as_millis()),
+                    "native popup WM_RBUTTONUP dismiss"
+                );
                 self.finish(hwnd, StateOutcome::Dismissed);
                 Some(LRESULT(0))
             }
@@ -1263,6 +1303,10 @@ impl NativePopupWindow {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
+                tracing::debug!(
+                    elapsed_ms = self.shown_at.map(|t| t.elapsed().as_millis()),
+                    "native popup WM_CLOSE dismiss"
+                );
                 // Hide-only teardown: `DefWindowProcW` is deliberately not called, so a warm
                 // host window survives `WM_CLOSE` and can be reused for the next popup.
                 self.finish(hwnd, StateOutcome::Dismissed);
@@ -1270,12 +1314,20 @@ impl NativePopupWindow {
             }
             WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
                 if self.focus_loss_dismissal_ready() {
+                    tracing::debug!(
+                        elapsed_ms = self.shown_at.map(|t| t.elapsed().as_millis()),
+                        "native popup WM_ACTIVATE(WA_INACTIVE) dismiss"
+                    );
                     self.finish(hwnd, StateOutcome::Dismissed);
                 }
                 Some(LRESULT(0))
             }
             WM_KILLFOCUS => {
                 if self.focus_loss_dismissal_ready() {
+                    tracing::debug!(
+                        elapsed_ms = self.shown_at.map(|t| t.elapsed().as_millis()),
+                        "native popup WM_KILLFOCUS dismiss"
+                    );
                     self.finish(hwnd, StateOutcome::Dismissed);
                 }
                 Some(LRESULT(0))

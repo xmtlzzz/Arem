@@ -893,6 +893,7 @@ fn offscreen_rendering_leaks_zero_gdi_objects_across_200_cycles() {
         }
     }
 
+    let _handle_guard = HANDLE_STRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let process = unsafe { GetCurrentProcess() };
     let before = unsafe { GetGuiResources(process, GR_GDIOBJECTS) };
 
@@ -1141,6 +1142,79 @@ fn warm_popup_host_reuses_hwnd_and_skips_redundant_appearance() {
         !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
         "dropping the warm host must destroy its hidden HWND"
     );
+}
+
+#[test]
+fn warm_popup_host_does_not_poison_message_loop_across_reopens() {
+    let _handle_guard = HANDLE_STRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let view = synthetic_rows_view(6, Some(3));
+    let dark = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    enable_per_monitor_dpi_v2();
+
+    let mut host = WarmPopupHost::new();
+    // Mix early `on_shown -> false` exits and live modal loops dismissed via `WM_CLOSE`
+    // after 45ms. Previously, `PostQuitMessage(0)` left the worker thread's `QS_QUIT`
+    // flag sticky so subsequent warm opens exited `GetMessageW` immediately (~0-2ms).
+    for cycle in 0..4 {
+        let early_outcome = host
+            .open(WarmOpenRequest {
+                view: view.clone(),
+                theme: dark.clone(),
+                cursor: (-32_000, -32_000),
+                options: NativePopupOptions {
+                    restorer: Box::new(NoopFocusRestorer),
+                    on_shown: Some(Box::new(|| false)),
+                    offscreen: true,
+                    ..NativePopupOptions::default()
+                },
+                origin_hwnd: 0,
+            })
+            .expect("early warm open");
+        assert_eq!(early_outcome, NativePopupOutcome::Dismissed);
+
+        let cancel = NativePopupCancelHandle::new();
+        let cancel_worker = cancel.clone();
+        let shown_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let shown_worker = std::sync::Arc::clone(&shown_flag);
+        let cancel_thread = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            while !shown_worker.load(std::sync::atomic::Ordering::Acquire)
+                && start.elapsed() < std::time::Duration::from_secs(2)
+            {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(45));
+            cancel_worker.cancel();
+        });
+
+        let modal_start = std::time::Instant::now();
+        let modal_outcome = host
+            .open(WarmOpenRequest {
+                view: view.clone(),
+                theme: dark.clone(),
+                cursor: (-32_000, -32_000),
+                options: NativePopupOptions {
+                    restorer: Box::new(NoopFocusRestorer),
+                    cancel_handle: Some(cancel),
+                    on_shown: Some(Box::new(move || {
+                        shown_flag.store(true, std::sync::atomic::Ordering::Release);
+                        true
+                    })),
+                    offscreen: true,
+                    ..NativePopupOptions::default()
+                },
+                origin_hwnd: 0,
+            })
+            .expect("modal warm open");
+        let elapsed = modal_start.elapsed();
+        cancel_thread.join().expect("cancel thread");
+
+        assert_eq!(modal_outcome, NativePopupOutcome::Dismissed);
+        assert!(
+            elapsed >= std::time::Duration::from_millis(30),
+            "cycle {cycle}: warm popup exited prematurely in {elapsed:?} (stale thread quit flag)"
+        );
+    }
 }
 
 fn synthetic_deferred_view(branch_count: usize) -> MenuView {

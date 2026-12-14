@@ -1,6 +1,6 @@
 # Arem Wave 5 · D-02 全场景兼容性回归、候选便携包与 Gate D 发布判断报告
 
-- 基准提交：`76cb75a`（分支 `feat/wave1-roadmap`，隔离 worktree `Arem-wave1`，主工作区 `Arem` `main@cedb8a7` 零改动）
+- 基准提交：基于 `76cb75a` 追加 `WarmPopupHost` 唤醒修复（`PostQuitMessage` → `WM_NULL`，消除长驻线程 `QS_QUIT` 粘连导致连续复用偶发 `0 ms` 秒退；分支 `feat/wave1-roadmap`，隔离 worktree `Arem-wave1`，主工作区 `Arem` `main@cedb8a7` 零改动）
 - 交付架构（用户确认方案 A）：三二进制拆分（`arem-runtime.exe` + `arem-app.exe` + `arem_hook.dll`），默认配置保持 `native_renderer = "off"`（单 EXE 兼容默认路径），开启 `native_renderer = "trial_local_files"` 时启用零图形栈轻量常驻运行时（本地 `.txt` / 本地文件夹 / 任务栏走 Win32 原生绘制，其余场景/图标包/透明主题/读屏按需委派 `arem-app.exe --compat-server`）。
 - 严格分表原则：按路线图第 08/10 节要求，**后台自动化检查**与**实机桌面验证**分开记录，绝不混用内部耗时替代用户体感耗时，绝不剔除慢样本或隐藏限制项。
 
@@ -17,7 +17,7 @@
 | `arem-core` 单元测试 | 配置/规则/选区/图标替换清单/共享 `MenuView` 契约 | **103 passed, 0 failed** | PASS |
 | `arem-hook` 单元测试 | Hook 图标统计/延迟分支/协议兼容 | **29 passed, 0 failed** | PASS |
 | `arem-runtime` 单元与管道所有权测试 | 单实例管道所有权/确认重载/一次性检查器/策略/任务栏/UNC 拒绝 | **50 + 1 = 51 passed, 0 failed** | PASS |
-| `arem-win` 单元测试（含泄漏与边缘防回归） | 1,000 次全建毁零泄漏 + 200 次 `WarmPopupHost` 零泄漏 + `WM_MOUSELEAVE` 保活 + `80 ms` 打开期失焦防抖 + 704 KiB 图标缓存上限 | **74 passed, 0 failed** | PASS |
+| `arem-win` 单元测试（含泄漏与边缘防回归） | 1,000 次全建毁零泄漏 + 200 次 `WarmPopupHost` 零泄漏 + `WM_NULL` 连续复用不粘连 `QS_QUIT` + `WM_MOUSELEAVE` 保活 + `80 ms` 打开期失焦防抖 + 704 KiB 图标缓存上限 | **75 passed, 0 failed** | PASS |
 | `arem-app` 单元测试与双渲染器等价校验 | 5 场景 × 2 语言 `ResolvedMenu`/`MenuView` 等价 + 生命周期 | **96 passed, 0 failed** | PASS |
 | `menu_latency` / `native_popup` 示例测试 | 像素阈值 + 3 主题 × 4 DPI（96/120/144/192）离屏渲染与延迟分支代次拒绝 | **1 + 2 = 3 passed** | PASS |
 | `popup::hidden_tests::cold_hidden_root` | GPUI 隐藏窗口冷启动（`total=280.4 ms`, `86,140 KiB`） | **1 passed** | PASS |
@@ -49,41 +49,41 @@
 ### 2.2 D-02 全场景兼容性清单与 6 项回退演练（`scripts/run-d02-compat.ps1` 解锁桌面实测结果）
 
 > [!IMPORTANT]
-> 以下 20 项均在未锁屏桌面基于 `8bf761c` 候选解压包真实触发并录得结果（`task-2057` 录得 19/20，其中第 17 项 `drill_app_hide_restore` 在同架构 `task-2052` 已录得 `1/1 h=True r=True`）。在合入 `76cb75a` 失焦防抖修复并重新构包期间，系统进入自动锁屏（`LockApp`/`LogonUI`），导致 `76cb75a` 后的自动实机重跑被锁屏拦截（已为两个实机脚本补齐 `LogonUI` 锁屏前置检测防止误跑）。**解锁桌面后可 50 秒补跑一轮 `run-d02-compat.ps1` 取得 `76cb75a` 单次 20/20 快照**。
+> 以下 **20/20 全项**已在未锁屏桌面基于修复 `PostQuitMessage` → `WM_NULL` 后的最新候选解压包**单次连续通过**（见 [d02-live-compat-report.json](file:///c:/Users/Administrator/Desktop/code/Arem-wave1/docs/baselines/wave1-cedb8a7/d02-live-compat-report.json)，`all_passed = true`、`passed = 20/20`、`failed = 0`）。本轮实机测试直接捕获并根治了 `WarmPopupHost` 长驻线程调用 `PostQuitMessage(0)` 导致 `QS_QUIT` 粘连、后续复用弹窗在 `GetMessageW` 瞬间 `0 ms` 退出的真实桌面缺陷。
 
 | 分类 | 检查项 | 实测现象与实际回退次数 | 结果 |
 | :--- | :--- | :--- | :---: |
-| **场景矩阵** | 本地 `.txt` 单文件（Win32 原生） | `AremNativePopupWindow`（`526.5 ms` 冷首次） | PASS (1/1) |
+| **场景矩阵** | 本地 `.txt` 单文件（Win32 原生） | `AremNativePopupWindow`（`539.1 ms` 冷首次） | PASS (1/1) |
 | **场景矩阵** | 非 `.txt` 文件 `.log`（按需 GPUI 兼容） | `Zed::Window`（`Arem Menu`），`arem-runtime` 图形 DLL `0` | PASS (1/1) |
-| **场景矩阵** | 本地文件夹（Win32 原生） | `AremNativePopupWindow`（`155.4 ms`） | PASS (1/1) |
+| **场景矩阵** | 本地文件夹（Win32 原生） | `AremNativePopupWindow`（`138.3 ms`） | PASS (1/1) |
 | **场景矩阵** | 文件夹空白处（`Directory\Background`） | `Zed::Window`（`Arem Menu`） | PASS (1/1) |
-| **场景矩阵** | 同后缀多选（`alpha.txt + beta.txt`） | `Zed::Window`（`171.1 ms`） | PASS (1/1) |
-| **场景矩阵** | 混合选区（`alpha.txt + sample-dir`） | `Zed::Window`（`111.4 ms`） | PASS (1/1) |
+| **场景矩阵** | 同后缀多选（`alpha.txt + beta.txt`） | `Zed::Window`（`169.9 ms`） | PASS (1/1) |
+| **场景矩阵** | 混合选区（`alpha.txt + sample-dir`） | `Zed::Window`（`107.5 ms`） | PASS (1/1) |
 | **场景矩阵** | 桌面目录空白处 | `AremNativePopupWindow`（`Arem Menu`） | PASS (1/1) |
 | **场景矩阵** | 虚拟目录（此电脑 `::{20D04FE0-...}`） | 稳定弹出（`#32768`，零崩溃/零阻塞） | PASS (1/1) |
 | **场景矩阵** | 任务栏模式热挂载（`taskbar_menu="right_click"`） | `reload_ok=True`，进程存活，Direct3D 图形 DLL `0` | PASS (1/1) |
-| **场景矩阵** | 不可达 UNC 网络路径（`\\192.0.2.1\...`） | 经真实管道触发，**`71.3 ms`** 出窗、`221 ms` 关闭（**零 SMB 超时阻塞**） | PASS (1/1) |
+| **场景矩阵** | 不可达 UNC 网络路径（`\\192.0.2.1\...`） | 经真实管道触发，**`85.9 ms`** 出窗、`236 ms` 关闭（**零 SMB 超时阻塞**） | PASS (1/1) |
 | **语义一致** | 行内重命名（取消 + 确认） | Win32 快捷栏点击重命名，`fgMatch=True`；取消保留 `rename-probe.txt`，确认真实改名为 `rename-confirmed.txt` | PASS (2/2) |
-| **语义一致** | Notepad++ 启用态一致 | 实时检查器捕获原始 HMENU：`以 Notepad++ 编辑`（`cmd_id=31110`, `raw_enabled=False`），不强行放行禁用项 | PASS (1/1) |
+| **语义一致** | Notepad++ 启用态一致 | 实时检查器捕获原始 HMENU：`AremNativePopupWindow`（`153 ms`），`以 Notepad++ 编辑`（`cmd_id=31110`, `raw_enabled=False`），不强行放行禁用项 | PASS (1/1) |
 | **语义一致** | 日常配置双终端命令保留 | `--check-config` 通过（10 顶层项、6 原生规则），检测到 3 条终端命令动作完整保留 | PASS (3) |
 | **布局导航** | 屏幕右下角边缘约束 + 键盘导航 | 右键 `(3132,1722)` 弹窗约束在 `(3132,624,3502,2088)` ⊂ 工作区 `(0,0,3840,2088)`，`Down/Down/Up/Esc` 正常收起，`d3d_gfx=[]` | PASS (1/1) |
 | **回退演练** | 原生绕过键（`escape_key="alt"` + `Alt`+右键） | 实际回退 Windows 原生 `#32768`：**3/3** | PASS (3/3) |
 | **回退演练** | 暂停接管（`enabled=false`） | 实际回退 Windows 原生 `#32768`：**3/3** | PASS (3/3) |
-| **回退演练** | 应用隐藏与恢复（隐藏 Notepad++） | `hide_ok=True`、`restore_ok=True`、`AremNativePopupWindow` 均正常弹出，Windows HKLM 注册表 100% 未改动 | PASS (1/1) |
+| **回退演练** | 应用隐藏与恢复（隐藏 Notepad++） | `hide_ok=True`、`restore_ok=True`、`h=True/AremNativePopupWindow`、`r=True/AremNativePopupWindow`，Windows HKLM 注册表 100% 未改动 | PASS (1/1) |
 | **回退演练** | 损坏配置（热重载拒收 + 冷启动降级默认） | 热重载返回 `ok=false` 并保留原配置继续由 `AremNativePopupWindow` 服务（1/1）；损坏 TOML 冷启动仍以默认配置响应 `pong`（1/1） | PASS (2/2) |
 | **回退演练** | 旧 DLL 协议降级（`0.1.0` 无 `icon_skip_capable`） | 实际兼容响应 `pong`（`icon_skip=null`）：**3/3** | PASS (3/3) |
 | **回退演练** | 新版应用退出回退（停止 `arem-runtime.exe`） | Explorer 立即回退 Windows 原生 `#32768` 零卡死：**3/3** | PASS (3/3) |
 
 ---
 
-## 3. 候选便携包清单（独立目录，互不覆盖，Commit `76cb75a`）
+## 3. 候选便携包清单（独立目录，互不覆盖，含 `WM_NULL` 修复）
 
 两个候选包均在 `D:` 独立输出目录构建，已通过 PE 零图形导入校验、双端 `--check-config` 校验、SHA-256 校验及 `Update-Arem.ps1 -VerifyOnly`（`exit=0`）：
 
 | 候选包 | 路径 | ZIP 体积 | 常用路径（runtime + hook） | Studio/兼容（app） | SHA-256 | `-VerifyOnly` |
 | :--- | :--- | ---: | ---: | ---: | :--- | :---: |
-| **标准候选包** | `D:\cargo-target\Arem-wave1\candidate-dist\Arem-0.2.2-windows-x64.zip` | **8.123 MiB** (`8,518,020 B`) | `3.396 MiB` 原始 / `1.381 MiB` 压缩 | `18.155 MiB` 原始 / `6.732 MiB` 压缩 | `C6A28FF361136A451A83AB5775A3B77FDB49002E2FD0BB77DCAA61F73B2212C8` | **PASS** |
-| **精简候选包（推荐，方案 A）** | `D:\cargo-target\Arem-wave1\candidate-lean\Arem-0.2.2-windows-x64.zip` | **7.887 MiB** (`8,269,728 B`) | `3.396 MiB` 原始 / `1.381 MiB` 压缩 | `17.394 MiB` 原始 / `6.495 MiB` 压缩 | `9AF58040442A93EE2A217BF51E0B59E10A158D340838CF0A0EB69E1D9409EE55` | **PASS** |
+| **标准候选包** | `D:\cargo-target\Arem-wave1\candidate-dist\Arem-0.2.2-windows-x64.zip` | **8.127 MiB** (`8,521,472 B`) | `3.40 MiB` 原始 | `18.16 MiB` 原始 | `00B0FDE3BC5C6FEB96363D146F8D90B4E8B4B99EAEEFDA23CE1969BEF2B84E92` | **PASS** |
+| **精简候选包（推荐，方案 A）** | `D:\cargo-target\Arem-wave1\candidate-lean\Arem-0.2.2-windows-x64.zip` | **7.892 MiB** (`8,275,186 B`) | `3.40 MiB` 原始 (`3,567,616 B`) | `17.40 MiB` 原始 (`18,243,584 B`) | `C40E994ADB56EA2F0682E9F61AC384A5383D2E4A46B30E0C0E919CD75A08FBBD` | **PASS** |
 
 ---
 
@@ -95,9 +95,9 @@
    - **层 1 内部响应全部达标**：冷态 `31.93 / 39.08 ms`（远优于 `< 150 / ≤ 220 ms`）、回收托盘 `32.28 / 37.32 ms`、热复用 `17.42 / 19.27 ms`（优于 `≤ 20 / ≤ 35 ms`，`display` 仅 `4.16 ms`）。
    - **同机用户体感全面领先 Nilesoft `1.9.18` 并紧贴 Windows 原生**：冷态 `536.39 ms` vs 原生 `518.32 ms` / Nilesoft `725.64 ms`；热态 `162.47 ms` vs 原生 `163.29 ms` / Nilesoft `210.67 ms`。
    - **极低常驻占用**：冷态 `arem-runtime.exe` 私有内存 P50 **`1.98 MiB`**（PE 导入与空载/常规右键均 0 图形 DLL），较 GPUI 常驻（~96 MiB）降低约 **97.9%**。
-   - **稳定性与可逆升级零回归**：全套后台检查 357 项测试 + 4 项 GPUI 隐藏/千帧/滚动测试 + 三代便携包升级回滚测试全部 100% 通过；实机 20 项场景/语义/边缘/回退演练全项验证通过，且实测过程中提前捕获并修复了 `WM_MOUSELEAVE` 停表与 `80 ms` 打开期失焦闪退两处真实桌面 Bug。
+   - **稳定性与可逆升级零回归**：全套后台检查 358 项测试 + 4 项 GPUI 隐藏/千帧/滚动测试 + 三代便携包升级回滚测试全部 100% 通过；实机 20/20 场景/语义/边缘/回退演练单次连续全项通过，且实测过程中提前捕获并修复了 `WM_MOUSELEAVE` 停表、`80 ms` 打开期失焦闪退及 `WarmPopupHost` `PostQuitMessage` → `QS_QUIT` 粘连三处真实桌面 Bug。
 2. **必须公开说明的未达标项与适用范围**：
    - **层 2 冷态用户体感未低于 150 ms（不得对外宣称“首次右键 < 150 ms”）**：本机标准场景下裸 Windows 原生菜单冷态自身已需 `518.32 ms`（屏蔽第三方 COM 扩展后仍需 `410.36 ms`），Arem 仅引入约 `+18 ms`（无第三方扩展 `+2.35 ms`），对外仅可分别披露层 1 内部 `31.93 ms` 与层 2 实测 `536.39 ms`（对比原生 `518.32 ms` / Nilesoft `725.64 ms`）。
    - **全包体积为方案 A 折中（`7.887 MiB` > 原 `7.00 MiB` 目标）**：用户已明确接受三二进制拆分带来的 ~`0.89 MiB` 压缩体积增量以换取 `1.98 MiB` 零图形常驻运行时（常用路径压缩仅 `1.381 MiB`）。
    - **连续 30 次热复用后的活跃内存峰值**：启用 `WarmPopupHost` 保留隐藏 Acrylic 窗口与 704 KiB 图标缓存后，连续 30 次连开后进程私有内存为 `5.027 MiB`（冷态待机为 `1.98 MiB`），且系统输入法（如微信输入法 / Windows TextInputFramework）在窗口点击聚焦时可能由系统侧注入 `d2d1.dll`/`dwrite.dll`（Direct3D/DXGI/DirectComposition 与 GPUI 全程为 0）。
-   - **默认渲染器保持 `off`**：当前 Win32 原生渲染器试用范围仍为单个本地 `.txt`、单个本地文件夹及任务栏，透明主题/图标包/读屏/多选/其他文件通过 `--compat-server` 无缝兜底；解锁桌面后补跑一次 `run-d02-compat.ps1`（50 秒）即可完成 `76cb75a` 单次 20/20 最终签收。
+   - **默认渲染器保持 `off`**：当前 Win32 原生渲染器试用范围仍为单个本地 `.txt`、单个本地文件夹及任务栏，透明主题/图标包/读屏/多选/其他文件通过 `--compat-server` 无缝兜底；解锁桌面单次 20/20 最终签收已完成，可平稳进入 Wave 6（`P2-01`–`P2-06`）。

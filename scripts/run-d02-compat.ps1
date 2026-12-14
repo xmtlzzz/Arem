@@ -383,7 +383,14 @@ function Write-TestConfig(
 function Start-FreshRuntime([bool] $WriteCleanConfig = $true) {
     Stop-AllArem
     if ($WriteCleanConfig) { Write-TestConfig }
-    $proc = Start-Process -FilePath $runtimeExe -ArgumentList '--runtime' -PassThru
+    if ($env:AREM_D02_TRACE_LOG) {
+        $script:rtLogSeq = [int]$script:rtLogSeq + 1
+        $outLog = "$($env:AREM_D02_TRACE_LOG).$($script:rtLogSeq).log"
+        $errLog = "$($env:AREM_D02_TRACE_LOG).$($script:rtLogSeq).err.log"
+        $proc = Start-Process -FilePath $runtimeExe -ArgumentList '--runtime' -RedirectStandardOutput $outLog -RedirectStandardError $errLog -PassThru
+    } else {
+        $proc = Start-Process -FilePath $runtimeExe -ArgumentList '--runtime' -PassThru
+    }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 5000) {
         $cli = Invoke-RuntimeCli '--menu-timings'
@@ -671,6 +678,8 @@ try {
     [A02Native]::SetForegroundWindow($exp.Hwnd) | Out-Null
     Start-Sleep -Milliseconds 180
     $ptRen = Locate-Item $exp.Hwnd @('rename-probe.txt', 'rename-probe')
+    [D02Native]::SendLeftClick($ptRen.X + 260, $ptRen.Y + 260)
+    Start-Sleep -Milliseconds 100
     [D02Native]::SendLeftClick($ptRen.X, $ptRen.Y)
     Start-Sleep -Milliseconds 200
     # Cancel flow
@@ -688,7 +697,7 @@ try {
         [D02Native]::SetCursorPos($btnX, $btnY) | Out-Null
         Start-Sleep -Milliseconds 40
         [D02Native]::SendLeftClick($btnX, $btnY)
-        Start-Sleep -Milliseconds 550
+        Start-Sleep -Milliseconds 650
         $closed1 = -not ([D02Native]::WaitForPopup($exp.Hwnd, $exp.Pid, 80)).Found
         [D02Native]::SendUnicodeText('cancelled-name')
         Start-Sleep -Milliseconds 180
@@ -697,11 +706,15 @@ try {
         $renCancelOk = $closed1 -and (Test-Path -LiteralPath (Join-Path $benchDir 'rename-probe.txt')) -and (-not (Test-Path -LiteralPath (Join-Path $benchDir 'cancelled-name.txt')))
         $renDiag += " c1=$closed1 dpi=$popDpi btn=($btnX,$btnY)"
     }
-    # Confirm flow (right-clicking directly selects the item without triggering Explorer slow-click rename)
+    # Confirm flow (clear selection on blank area first so selecting never triggers slow-click rename)
     [D02Native]::BringToFront($exp.Hwnd)
     [A02Native]::SetForegroundWindow($exp.Hwnd) | Out-Null
     Start-Sleep -Milliseconds 200
     $ptRen2 = Locate-Item $exp.Hwnd @('rename-probe.txt', 'rename-probe')
+    [D02Native]::SendLeftClick($ptRen2.X + 260, $ptRen2.Y + 260)
+    Start-Sleep -Milliseconds 100
+    [D02Native]::SendLeftClick($ptRen2.X, $ptRen2.Y)
+    Start-Sleep -Milliseconds 180
     [D02Native]::SendRightClickHoldModifier($ptRen2.X, $ptRen2.Y, 0)
     $pop2 = [D02Native]::WaitForPopup($exp.Hwnd, $exp.Pid, 3000)
     $renConfirmOk = $false
@@ -715,7 +728,7 @@ try {
         [D02Native]::SetCursorPos($btnX, $btnY) | Out-Null
         Start-Sleep -Milliseconds 40
         [D02Native]::SendLeftClick($btnX, $btnY)
-        Start-Sleep -Milliseconds 550
+        Start-Sleep -Milliseconds 650
         $closed2 = -not ([D02Native]::WaitForPopup($exp.Hwnd, $exp.Pid, 80)).Found
         $fgAfterClick = [D02Native]::GetForegroundWindow()
         [D02Native]::SendUnicodeText('rename-confirmed')
@@ -729,10 +742,13 @@ try {
     Add-Check 'parity' 'rename_inline_cancel_and_confirm' ($renCancelOk -and $renConfirmOk) "cancel_preserved=$renCancelOk confirm_renamed=$renConfirmOk ($renDiag)" '2/2'
 
     # 12. Notepad++ live Inspector enabled-state parity
+    [D02Native]::BringToFront($exp.Hwnd)
     [A02Native]::SetForegroundWindow($exp.Hwnd) | Out-Null
     Start-Sleep -Milliseconds 150
     $null = Send-PipeJson '\\.\pipe\arem-menu-v1' '{"type":"arm_inspector"}'
     $ptAlpha = Locate-Item $exp.Hwnd @('alpha.txt', 'alpha')
+    [D02Native]::SendLeftClick($ptAlpha.X + 260, $ptAlpha.Y + 260)
+    Start-Sleep -Milliseconds 100
     [D02Native]::SendLeftClick($ptAlpha.X, $ptAlpha.Y)
     Start-Sleep -Milliseconds 160
     [D02Native]::SendRightClickHoldModifier($ptAlpha.X, $ptAlpha.Y, 0)
@@ -744,10 +760,16 @@ try {
     if ($snapResp.context -and $snapResp.context.native_items) {
         $nppItems = @($snapResp.context.native_items | Where-Object { $_.title -match 'Notepad\+\+' })
     }
+    $inspDiag = "pop=$($popInsp.Found)/$($popInsp.ClassName)/$([math]::Round($popInsp.ElapsedMs,0))ms"
+    if (-not $popInsp.Found) {
+        $mt = Invoke-RuntimeCli '--menu-timings'
+        $tail = ($mt.Lines | Select-Object -Last 6) -join ' | '
+        $inspDiag += " timings=[$tail]"
+    }
     $nppDetail = if ($nppItems.Count -gt 0) {
-        "observed=$($nppItems.Count) title='$($nppItems[0].title)' raw_enabled=$($nppItems[0].enabled) cmd_id=$($nppItems[0].command_id)"
+        "$inspDiag observed=$($nppItems.Count) title='$($nppItems[0].title)' raw_enabled=$($nppItems[0].enabled) cmd_id=$($nppItems[0].command_id)"
     } else {
-        "no Notepad++ entry observed in raw HMENU (items=$($snapResp.context.native_items.Count))"
+        "$inspDiag no Notepad++ entry observed in raw HMENU (items=$($snapResp.context.native_items.Count))"
     }
     Add-Check 'parity' 'notepad_plus_plus_state_captured' ($popInsp.Found -and $nppItems.Count -gt 0) $nppDetail '1/1'
 
@@ -808,8 +830,6 @@ try {
     $null = Send-PipeJson '\\.\pipe\arem-menu-v1' '{"type":"reload_config"}'
     $bypassHits = 0
     for ($i = 1; $i -le 3; $i++) {
-        [D02Native]::SendLeftClick($ptAlpha.X, $ptAlpha.Y)
-        Start-Sleep -Milliseconds 120
         try {
             [D02Native]::SendRightClickHoldModifier($ptAlpha.X, $ptAlpha.Y, [D02Native]::VK_MENU)
             $p = [D02Native]::WaitForPopup($exp.Hwnd, $exp.Pid, 3000)
@@ -818,7 +838,7 @@ try {
         }
         if ($p.Found -and $p.ClassName -eq '#32768') { $bypassHits++ }
         [D02Native]::DismissPopup($exp.Hwnd, $exp.Pid)
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 120
     }
     Add-Check 'fallback' 'drill_bypass_key_alt' ($bypassHits -eq 3) "Alt+RightClick bypassed to Windows native #32768" "$bypassHits/3"
 
@@ -827,13 +847,11 @@ try {
     $null = Send-PipeJson '\\.\pipe\arem-menu-v1' '{"type":"reload_config"}'
     $pauseHits = 0
     for ($i = 1; $i -le 3; $i++) {
-        [D02Native]::SendLeftClick($ptAlpha.X, $ptAlpha.Y)
-        Start-Sleep -Milliseconds 100
         [D02Native]::SendRightClick($ptAlpha.X, $ptAlpha.Y, 0)
         $p = [D02Native]::WaitForPopup($exp.Hwnd, $exp.Pid, 3000)
         if ($p.Found -and $p.ClassName -eq '#32768') { $pauseHits++ }
         [D02Native]::DismissPopup($exp.Hwnd, $exp.Pid)
-        Start-Sleep -Milliseconds 90
+        Start-Sleep -Milliseconds 110
     }
     Add-Check 'fallback' 'drill_pause_takeover' ($pauseHits -eq 3) "enabled=false fell back to Windows native #32768" "$pauseHits/3"
 
@@ -850,8 +868,10 @@ type = "hide"
 '@
     Write-TestConfig -Enabled $true -EscapeKey 'win' -ExtraToml $hideRule
     $hideReload = Send-PipeJson '\\.\pipe\arem-menu-v1' '{"type":"reload_config"}'
+    [D02Native]::SendLeftClick($ptAlpha.X + 260, $ptAlpha.Y + 260)
+    Start-Sleep -Milliseconds 90
     [D02Native]::SendLeftClick($ptAlpha.X, $ptAlpha.Y)
-    Start-Sleep -Milliseconds 100
+    Start-Sleep -Milliseconds 130
     [D02Native]::SendRightClick($ptAlpha.X, $ptAlpha.Y, 0)
     $popHidden = [D02Native]::WaitForPopup($exp.Hwnd, $exp.Pid, 3000)
     [D02Native]::DismissPopup($exp.Hwnd, $exp.Pid)
@@ -859,12 +879,20 @@ type = "hide"
     $regDuring = Test-Path -LiteralPath 'HKLM:\SOFTWARE\Classes\*\shell\ANotepad++64'
     Write-TestConfig -Enabled $true -EscapeKey 'win'
     $restoreReload = Send-PipeJson '\\.\pipe\arem-menu-v1' '{"type":"reload_config"}'
+    [D02Native]::SendLeftClick($ptAlpha.X + 260, $ptAlpha.Y + 260)
+    Start-Sleep -Milliseconds 90
     [D02Native]::SendLeftClick($ptAlpha.X, $ptAlpha.Y)
-    Start-Sleep -Milliseconds 140
+    Start-Sleep -Milliseconds 130
     [D02Native]::SendRightClick($ptAlpha.X, $ptAlpha.Y, 0)
     $popRestored = [D02Native]::WaitForPopup($exp.Hwnd, $exp.Pid, 3500)
     [D02Native]::DismissPopup($exp.Hwnd, $exp.Pid)
-    Add-Check 'fallback' 'drill_app_hide_restore' ($hideReload.ok -and $restoreReload.ok -and $popHidden.Found -and $popRestored.Found -and ($regBefore -eq $regDuring)) "hide_ok=$($hideReload.ok) restore_ok=$($restoreReload.ok) reg_untouched=$($regBefore -eq $regDuring) h=$($popHidden.Found)/$($popHidden.ClassName) r=$($popRestored.Found)/$($popRestored.ClassName)" '1/1'
+    $hrDiag = "hide_ok=$($hideReload.ok) restore_ok=$($restoreReload.ok) reg_untouched=$($regBefore -eq $regDuring) h=$($popHidden.Found)/$($popHidden.ClassName) r=$($popRestored.Found)/$($popRestored.ClassName)"
+    if (-not $popRestored.Found) {
+        $mt = Invoke-RuntimeCli '--menu-timings'
+        $tail = ($mt.Lines | Select-Object -Last 6) -join ' | '
+        $hrDiag += " timings=[$tail]"
+    }
+    Add-Check 'fallback' 'drill_app_hide_restore' ($hideReload.ok -and $restoreReload.ok -and $popHidden.Found -and $popRestored.Found -and ($regBefore -eq $regDuring)) $hrDiag '1/1'
 
     # 18. Corrupt config (live reload rejection + cold start fallback defaults)
     Start-Sleep -Milliseconds 200
@@ -872,8 +900,10 @@ type = "hide"
     $badReload = Send-PipeJson '\\.\pipe\arem-menu-v1' '{"type":"reload_config"}'
     [D02Native]::BringToFront($exp.Hwnd)
     [A02Native]::SetForegroundWindow($exp.Hwnd) | Out-Null
+    [D02Native]::SendLeftClick($ptAlpha.X + 260, $ptAlpha.Y + 260)
+    Start-Sleep -Milliseconds 90
     [D02Native]::SendLeftClick($ptAlpha.X, $ptAlpha.Y)
-    Start-Sleep -Milliseconds 160
+    Start-Sleep -Milliseconds 130
     [D02Native]::SendRightClick($ptAlpha.X, $ptAlpha.Y, 0)
     $popStillWorks = [D02Native]::WaitForPopup($exp.Hwnd, $exp.Pid, 3500)
     [D02Native]::DismissPopup($exp.Hwnd, $exp.Pid)
