@@ -1,0 +1,420 @@
+//! Theme resolution and system high-contrast palettes for the Win32 native menu.
+
+use arem_core::{BackdropStyle, ThemeConfig, ThemePreset};
+use windows::Win32::Foundation::COLORREF;
+use windows::Win32::Graphics::Gdi::{
+    COLOR_GRAYTEXT, COLOR_HIGHLIGHT, COLOR_HIGHLIGHTTEXT, COLOR_HOTLIGHT, COLOR_MENU,
+    COLOR_MENUTEXT, COLOR_WINDOW, COLOR_WINDOWFRAME, COLOR_WINDOWTEXT, GetSysColor,
+};
+use windows::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW, HIGHCONTRASTW_FLAGS};
+use windows::Win32::UI::WindowsAndMessaging::{
+    SPI_GETHIGHCONTRAST, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
+};
+
+use crate::PopupWindowAppearance;
+
+/// Straight RGBA8 color used across the Win32 native menu renderer.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b, a: 255 }
+    }
+
+    pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self { r, g, b, a }
+    }
+
+    /// Parses `#RRGGBB` or `#RRGGBBAA` (trimmed), matching `arem-app`'s theme parser.
+    pub fn from_hex(value: &str) -> Option<Self> {
+        let digits = value.trim().strip_prefix('#')?;
+        if !matches!(digits.len(), 6 | 8) || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let bits = u32::from_str_radix(digits, 16).ok()?;
+        let (r, g, b, a) = if digits.len() == 6 {
+            (
+                ((bits >> 16) & 0xFF) as u8,
+                ((bits >> 8) & 0xFF) as u8,
+                (bits & 0xFF) as u8,
+                255,
+            )
+        } else {
+            (
+                ((bits >> 24) & 0xFF) as u8,
+                ((bits >> 16) & 0xFF) as u8,
+                ((bits >> 8) & 0xFF) as u8,
+                (bits & 0xFF) as u8,
+            )
+        };
+        Some(Self { r, g, b, a })
+    }
+
+    /// Converts a Win32 `COLORREF` (`0x00BBGGRR`) returned by `GetSysColor`.
+    pub const fn from_colorref(colorref: u32) -> Self {
+        Self::rgb(
+            (colorref & 0xFF) as u8,
+            ((colorref >> 8) & 0xFF) as u8,
+            ((colorref >> 16) & 0xFF) as u8,
+        )
+    }
+
+    /// Converts to Win32 `COLORREF` (`0x00BBGGRR`) for GDI APIs.
+    pub const fn to_colorref(self) -> COLORREF {
+        COLORREF((self.r as u32) | ((self.g as u32) << 8) | ((self.b as u32) << 16))
+    }
+
+    /// Converts to packed `0x00RRGGBB` for `PopupWindowAppearance::border_rgb`.
+    pub const fn to_rgb_u32(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
+    /// Converts to top-down 32-bit DIBSection `[B, G, R, A]` byte order.
+    pub const fn to_bgra(self) -> [u8; 4] {
+        [self.b, self.g, self.r, self.a]
+    }
+
+    /// HSL lightness in `[0.0, 1.0]`, matching `arem-app/src/theme.rs::ParsedTheme::is_dark`.
+    pub fn lightness(self) -> f32 {
+        let max = self.r.max(self.g).max(self.b) as f32;
+        let min = self.r.min(self.g).min(self.b) as f32;
+        (max + min) / (2.0 * 255.0)
+    }
+
+    pub fn is_dark(self) -> bool {
+        self.lightness() < 0.55
+    }
+
+    /// Composites `self` (straight alpha) over an opaque destination color `dst`.
+    pub const fn blend_over(self, dst: Self) -> Self {
+        if self.a == 255 {
+            return Self::rgb(self.r, self.g, self.b);
+        }
+        if self.a == 0 {
+            return Self::rgb(dst.r, dst.g, dst.b);
+        }
+        let a = self.a as u16;
+        let inv = 255 - a;
+        Self::rgb(
+            ((self.r as u16 * a + dst.r as u16 * inv + 127) / 255) as u8,
+            ((self.g as u16 * a + dst.g as u16 * inv + 127) / 255) as u8,
+            ((self.b as u16 * a + dst.b as u16 * inv + 127) / 255) as u8,
+        )
+    }
+
+    /// Linearly interpolates toward `other` (`t = 0.0` keeps `self`, `t = 1.0` returns `other`).
+    pub fn lerp(self, other: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        let mix = |a: u8, b: u8| -> u8 {
+            (a as f32 + (b as f32 - a as f32) * t)
+                .round()
+                .clamp(0.0, 255.0) as u8
+        };
+        Self::rgb(
+            mix(self.r, other.r),
+            mix(self.g, other.g),
+            mix(self.b, other.b),
+        )
+    }
+
+    pub const fn opaque(self) -> Self {
+        Self::rgb(self.r, self.g, self.b)
+    }
+}
+
+/// Resolved color & typography palette for Win32 native menu rendering.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NativeMenuPalette {
+    pub background: Color,
+    pub surface_elevated: Color,
+    pub foreground: Color,
+    pub muted: Color,
+    pub disabled: Color,
+    pub hover: Color,
+    pub hover_foreground: Color,
+    pub selection: Color,
+    pub selection_foreground: Color,
+    pub border: Color,
+    pub separator: Color,
+    pub accent: Color,
+    pub quick_hover: Color,
+    pub quick_border: Color,
+    pub is_dark: bool,
+    pub high_contrast: bool,
+    pub rounded_corners: bool,
+    pub backdrop: BackdropStyle,
+    pub font_size: f32,
+    pub min_width: f32,
+    pub max_width: f32,
+    pub item_height: f32,
+    pub icon_size: f32,
+}
+
+impl NativeMenuPalette {
+    /// Builds a palette directly from `arem_core::ThemeConfig`, supporting all presets and overrides.
+    pub fn from_theme(theme: &ThemeConfig) -> Self {
+        let preset = ThemeConfig::from_preset(theme.preset);
+        let fallback_bg =
+            Color::from_hex(&preset.background).unwrap_or(Color::rgb(0x20, 0x20, 0x20));
+        let parse = |raw: &str, fallback: &str, default: Color| {
+            Color::from_hex(raw)
+                .or_else(|| Color::from_hex(fallback))
+                .unwrap_or(default)
+        };
+
+        let raw_bg = parse(&theme.background, &preset.background, fallback_bg);
+        // Opaque DIBSection surface: flatten alpha against an appropriate base if a custom color has alpha.
+        let base_flatten = if raw_bg.is_dark() {
+            Color::rgb(0x18, 0x18, 0x18)
+        } else {
+            Color::rgb(0xF5, 0xF5, 0xF5)
+        };
+        let background = raw_bg.blend_over(base_flatten);
+        let is_dark = match theme.preset {
+            ThemePreset::LightFluent => background.is_dark(),
+            ThemePreset::DarkFluent
+            | ThemePreset::NilesoftDark
+            | ThemePreset::MidnightGlass
+            | ThemePreset::Custom => background.is_dark(),
+        };
+
+        let foreground = parse(
+            &theme.foreground,
+            &preset.foreground,
+            if is_dark {
+                Color::rgb(0xF5, 0xF5, 0xF5)
+            } else {
+                Color::rgb(0x20, 0x20, 0x20)
+            },
+        )
+        .blend_over(background);
+        let muted = parse(
+            &theme.muted,
+            &preset.muted,
+            if is_dark {
+                Color::rgb(0xAA, 0xAA, 0xAA)
+            } else {
+                Color::rgb(0x59, 0x59, 0x59)
+            },
+        )
+        .blend_over(background);
+        let accent = parse(
+            &theme.accent,
+            &preset.accent,
+            if is_dark {
+                Color::rgb(0x60, 0xCD, 0xFF)
+            } else {
+                Color::rgb(0x00, 0x67, 0xC0)
+            },
+        )
+        .blend_over(background);
+        let hover = parse(
+            &theme.hover,
+            &preset.hover,
+            if is_dark {
+                Color::rgb(0x38, 0x38, 0x38)
+            } else {
+                Color::rgb(0xEC, 0xEC, 0xEC)
+            },
+        )
+        .blend_over(background);
+        let border = parse(
+            &theme.border,
+            &preset.border,
+            if is_dark {
+                Color::rgb(0x45, 0x45, 0x45)
+            } else {
+                Color::rgb(0xDA, 0xDA, 0xDA)
+            },
+        )
+        .blend_over(background);
+
+        let disabled = muted.lerp(background, 0.48);
+        let surface_elevated = if is_dark {
+            background.lerp(Color::rgb(0xFF, 0xFF, 0xFF), 0.07)
+        } else {
+            Color::rgb(0xFF, 0xFF, 0xFF)
+        };
+        let separator = border.lerp(background, 0.25);
+        let quick_hover = hover.lerp(accent, 0.14);
+        let quick_border = border;
+
+        let min_width = sanitize_metric(theme.min_width, preset.min_width, 208.0, 600.0);
+        let max_width = sanitize_metric(432.0_f32.max(min_width), 432.0, min_width, 700.0);
+        let font_size = sanitize_metric(theme.font_size, preset.font_size, 10.0, 24.0);
+
+        Self {
+            background,
+            surface_elevated,
+            foreground,
+            muted,
+            disabled,
+            hover,
+            hover_foreground: foreground,
+            selection: hover,
+            selection_foreground: foreground,
+            border,
+            separator,
+            accent,
+            quick_hover,
+            quick_border,
+            is_dark,
+            high_contrast: false,
+            rounded_corners: theme.rounded_corners,
+            backdrop: theme.backdrop,
+            font_size,
+            min_width,
+            max_width,
+            item_height: 32.0,
+            icon_size: 16.0,
+        }
+    }
+
+    /// Deterministic high-contrast palette (Windows High Contrast Black style) for explicit mode & tests.
+    pub fn high_contrast() -> Self {
+        Self::high_contrast_with_metrics(&ThemeConfig::default())
+    }
+
+    pub fn high_contrast_with_metrics(theme: &ThemeConfig) -> Self {
+        let preset = ThemeConfig::from_preset(theme.preset);
+        let min_width = sanitize_metric(theme.min_width, preset.min_width, 208.0, 600.0);
+        let max_width = sanitize_metric(432.0_f32.max(min_width), 432.0, min_width, 700.0);
+        let font_size = sanitize_metric(theme.font_size, preset.font_size, 10.0, 24.0);
+        Self {
+            background: Color::rgb(0x00, 0x00, 0x00),
+            surface_elevated: Color::rgb(0x00, 0x00, 0x00),
+            foreground: Color::rgb(0xFF, 0xFF, 0xFF),
+            muted: Color::rgb(0xFF, 0xFF, 0x00),
+            disabled: Color::rgb(0x3F, 0xF2, 0x3F),
+            hover: Color::rgb(0x1A, 0xEB, 0xFF),
+            hover_foreground: Color::rgb(0x00, 0x00, 0x00),
+            selection: Color::rgb(0x1A, 0xEB, 0xFF),
+            selection_foreground: Color::rgb(0x00, 0x00, 0x00),
+            border: Color::rgb(0xFF, 0xFF, 0xFF),
+            separator: Color::rgb(0xFF, 0xFF, 0xFF),
+            accent: Color::rgb(0xFF, 0xFF, 0x00),
+            quick_hover: Color::rgb(0x1A, 0xEB, 0xFF),
+            quick_border: Color::rgb(0xFF, 0xFF, 0xFF),
+            is_dark: true,
+            high_contrast: true,
+            rounded_corners: false,
+            backdrop: BackdropStyle::Solid,
+            font_size,
+            min_width,
+            max_width,
+            item_height: 32.0,
+            icon_size: 16.0,
+        }
+    }
+
+    /// Queries Windows system high-contrast colors via `GetSysColor`.
+    pub fn from_system_high_contrast(theme: &ThemeConfig) -> Self {
+        let preset = ThemeConfig::from_preset(theme.preset);
+        let min_width = sanitize_metric(theme.min_width, preset.min_width, 208.0, 600.0);
+        let max_width = sanitize_metric(432.0_f32.max(min_width), 432.0, min_width, 700.0);
+        let font_size = sanitize_metric(theme.font_size, preset.font_size, 10.0, 24.0);
+
+        let sys = |index| Color::from_colorref(unsafe { GetSysColor(index) });
+        let background = sys(COLOR_MENU);
+        let surface_elevated = sys(COLOR_WINDOW);
+        let foreground = sys(COLOR_MENUTEXT);
+        let window_text = sys(COLOR_WINDOWTEXT);
+        let selection = sys(COLOR_HIGHLIGHT);
+        let selection_foreground = sys(COLOR_HIGHLIGHTTEXT);
+        let disabled = sys(COLOR_GRAYTEXT);
+        let accent = sys(COLOR_HOTLIGHT);
+        let raw_border = sys(COLOR_WINDOWFRAME);
+        let border = if raw_border == background {
+            foreground
+        } else {
+            raw_border
+        };
+
+        Self {
+            background,
+            surface_elevated,
+            foreground,
+            muted: if window_text == background {
+                foreground
+            } else {
+                window_text
+            },
+            disabled,
+            hover: selection,
+            hover_foreground: selection_foreground,
+            selection,
+            selection_foreground,
+            border,
+            separator: border,
+            accent: if accent == background {
+                selection
+            } else {
+                accent
+            },
+            quick_hover: selection,
+            quick_border: border,
+            is_dark: background.is_dark(),
+            high_contrast: true,
+            rounded_corners: false,
+            backdrop: BackdropStyle::Solid,
+            font_size,
+            min_width,
+            max_width,
+            item_height: 32.0,
+            icon_size: 16.0,
+        }
+    }
+
+    /// Resolves the active palette, honoring an explicit high-contrast override or OS high-contrast state.
+    pub fn resolve(theme: &ThemeConfig, force_high_contrast: Option<bool>) -> Self {
+        match force_high_contrast {
+            Some(true) => Self::high_contrast_with_metrics(theme),
+            Some(false) => Self::from_theme(theme),
+            None if is_system_high_contrast() => Self::from_system_high_contrast(theme),
+            None => Self::from_theme(theme),
+        }
+    }
+
+    /// Maps the palette into DWM popup window appearance settings.
+    ///
+    /// GDI `DrawTextW` clears alpha bytes on touched DIBSection pixels, so the native Win32 popup
+    /// keeps `BackdropStyle::Solid` while preserving Windows 11 rounded corners, dark-mode chrome,
+    /// and a palette-matched native DWM border.
+    pub fn popup_appearance(&self) -> PopupWindowAppearance {
+        PopupWindowAppearance {
+            backdrop: BackdropStyle::Solid,
+            rounded: self.rounded_corners && !self.high_contrast,
+            dark_mode: self.is_dark,
+            border_rgb: Some(self.border.to_rgb_u32()),
+        }
+    }
+}
+
+/// Queries Windows `SPI_GETHIGHCONTRAST` to determine if OS High Contrast mode is active.
+pub fn is_system_high_contrast() -> bool {
+    let mut hc = HIGHCONTRASTW {
+        cbSize: size_of::<HIGHCONTRASTW>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETHIGHCONTRAST,
+            hc.cbSize,
+            Some((&raw mut hc).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    ok && (hc.dwFlags & HCF_HIGHCONTRASTON) != HIGHCONTRASTW_FLAGS(0)
+}
+
+fn sanitize_metric(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
+    let finite = if value.is_finite() { value } else { fallback };
+    finite.clamp(min, max)
+}

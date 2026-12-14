@@ -13,26 +13,28 @@ GPUI（`crates/arem-app/src/menu_view.rs`）与 Win32 原生渲染路径（`crat
 
 ## 2. 动作标识对照表
 
-| 菜单元素类型 | `MenuView` 表示 | Win32 `HMENU` 映射 | GPUI `MenuActivation` 映射 | 执行与安全约束 |
+| 菜单元素类型 | `MenuView` 表示 | Win32 原生渲染映射（`native_menu`） | GPUI `MenuActivation` 映射 | 执行与安全约束 |
 | :--- | :--- | :--- | :--- | :--- |
-| 取消 / 点击外部 | `MenuView::binding(0) == None` | `TrackPopupMenu` 返回 `0` | `MenuActivation::Dismissed` | 零执行 |
-| 启用原生叶子项 | `MenuCommandRef::Native { command_id, verb }` | `wID = binding_index + 1`（密集 1-based，不与原生 ID 冲突） | `MenuActivation::Native { command_id, title }` | 仅回传原 `command_id` 给 Hook，由 `CaptureBudget::valid_command` 校验后单次执行 |
-| 启用自定义叶子项 | `MenuCommandRef::Custom { rule_id }` | `wID = binding_index + 1` | `MenuActivation::Custom { rule_id, title, action }` | Win32 行数据不持有可执行命令串；激活后按 `rule_id` 交给现有 `dispatch_action` 单次执行 |
-| 快捷栏按钮 | `MenuQuickButton { binding_index: Some(i), .. }`（`from_quick_bar = true`） | 预留工具栏控件 ID（B-02 接入） | 按 `origin` 派发 `Native` / `Custom` | 不可用原生动词对应按钮保持禁用，不可触发 |
-| 禁用项 / 禁用父级子项 | `binding_index = None` | 标记 `MFS_DISABLED`，无激活绑定 | 跳过键盘焦点，点击无效 | 绝不进入 `MenuView.actions`，不可执行 |
-| 分隔线 | `MenuViewItem::Separator` | `MF_SEPARATOR` | 分隔线元素 | 不可选中、不可执行 |
-| 延迟子菜单 | `MenuSubMenuRow { deferred_index: Some(idx), .. }` | `is_expandable() == true`（B-03 接入按需拉取与代次取消） | `Branches` 异步请求 `IpcResponse::Expand` | 迟到响应按请求代次丢弃；关闭菜单后不再请求 |
+| 取消 / 点击外部 | `MenuView::binding(0) == None` | `StateOutcome::Dismissed` → `None` | `MenuActivation::Dismissed` | 零执行 |
+| 启用原生叶子项 | `MenuCommandRef::Native { command_id, verb }` | `binding_index`（`MenuView::actions[i]`，兼容 1-based `binding(i + 1)`） | `MenuActivation::Native { command_id, title }` | 仅回传原 `command_id` 给 Hook，由 `CaptureBudget::valid_command` 校验后单次执行 |
+| 启用自定义叶子项 | `MenuCommandRef::Custom { rule_id }` | `binding_index`（`MenuView::actions[i]`） | `MenuActivation::Custom { rule_id, title, action }` | Win32 行数据不持有可执行命令串；激活后按 `rule_id` 交给现有 `dispatch_action` 单次执行 |
+| 快捷栏按钮 | `MenuQuickButton { binding_index: Some(i), .. }`（`from_quick_bar = true`） | 顶部快捷栏 `HitTarget::QuickAction(idx)` → `MenuView::actions[i]` | 按 `origin` 派发 `Native` / `Custom` | 不可用原生动词对应按钮保持禁用，跳过焦点、不可触发 |
+| 禁用项 / 禁用父级子项 | `binding_index = None` | 灰显绘制，键盘跳过、点击恒返回 `None` | 跳过键盘焦点，点击无效 | 绝不进入 `MenuView.actions`，不可执行 |
+| 分隔线 | `MenuViewItem::Separator` | 1px 分隔线，不可选中、不可执行 | 分隔线元素 | 不可选中、不可执行 |
+| 延迟子菜单 | `MenuSubMenuRow { deferred_index: Some(idx), .. }` | `is_expandable() == true`，触发 `DeferredExpandRequest { deferred_index, generation, .. }`（B-03 接入管道） | `Branches` 异步请求 `IpcResponse::Expand` | 迟到响应按请求代次丢弃；关闭菜单后不再请求 |
 
-## 3. Win32 原型与 GPUI 未支持能力差异清单（B-02 / B-03 输入）
+## 3. Win32 原生渲染器与 GPUI 能力对齐状态（B-02 更新）
 
-| 能力域 | GPUI 当前状态 | Win32 `native_popup`（B-01 基线） | 目标阶段 |
+> 架构决策详见 [`docs/native-menu-architecture.md`](./native-menu-architecture.md)（已从 B-01 的 `HMENU` 原型正式切至 `arem_win::native_menu` 轻量级自定义 Win32 弹出窗口）。
+
+| 能力域 | GPUI 当前状态 | Win32 `native_menu` 当前状态 | 目标阶段 |
 | :--- | :--- | :--- | :--- |
-| 共享规则解析与动作 ID 映射 | 已接入 `MenuEngine` | 已切换至 `MenuView::from_resolved`，与 GPUI 单测对齐 | **B-01 已完成** |
-| 主题与明暗/高对比度配色 | 完整支持（含 Acrylic/Mica/圆角） | 仅浅色固定底色（`0xfcfcfc` / `0xfaeddd`） | **B-02** |
-| 图标绘制（透明 RGBA / 内置 / 图标包 / 软件图标） | 完整支持 | 尚未绘制图标（仅文字与 `✓` 勾选） | **B-02** |
-| 多屏与 Per-Monitor DPI 缩放（100%–200%） | 完整支持 | 仅系统 DPI（`GetDpiForSystem`）+ 固定行宽 | **B-02** |
-| 快捷操作栏（剪切/复制/粘贴/重命名/删除/属性） | 完整支持 | 原型样例中临时关闭快捷栏，尚未绘制快捷栏 | **B-02** |
-| 中英文键入搜索、超长菜单自动分栏与边缘滚动 | 完整支持 | 未接入（依赖系统默认单列 `HMENU`） | **B-02** |
-| 延迟子菜单按需展开、请求代次与关闭取消 | 完整支持（`Branches`） | 契约已保留 `deferred_index` 与 `is_expandable()`，未接入管道展开 | **B-03** |
-| 真实右键管道回传与单次执行 / 故障回退 GPUI | 完整支持 | 未接入 `arem-app` 实时路径（仅离线样例 `--smoke` / `--show`） | **B-03 / B-04** |
-| 无障碍（UIA / 屏幕阅读器）与 IME 组合输入 | GPUI + AccessKit | 需在 B-02/B-03 对比系统 `HMENU` 与轻量自绘窗口后决定 | **B-02 / B-03** |
+| 共享规则解析与动作 ID 映射 | 已接入 `MenuEngine` | 直接消费 `MenuView::from_resolved`，与 GPUI 契约完全一致 | **B-01 已完成** |
+| 主题与明暗/高对比度配色 | 完整支持（含 Acrylic/Mica/圆角） | 已支持 `DarkFluent`/`LightFluent`/`NilesoftDark`/`MidnightGlass`/`Custom` 及系统高对比度（`SPI_GETHIGHCONTRAST` + `GetSysColor`）与 DWM 圆角/边框 | **B-02 已完成** |
+| 图标绘制（透明 RGBA / 内置 / 软件图标） | 完整支持（含图标包） | 已支持 32-bit 预乘 Alpha RGBA 合成（零黑框/光晕）、DPI 缩放语义矢量图标与 `launch_program` 会话缓存（图标包按需由 B-03/B-04 注入） | **B-02 已完成** |
+| 多屏与 Per-Monitor DPI 缩放（100%–200%） | 完整支持 | 已支持 Per-Monitor-V2 DPI（96/120/144/192）、`WM_DPICHANGED` 动态重绘与累计设备像素边界取整（零漂移/零裁切） | **B-02 已完成** |
+| 快捷操作栏（剪切/复制/粘贴/重命名/删除/属性） | 完整支持 | 已接入顶部快捷栏布局、绘制、悬浮/Tab 焦点、禁用跳过与 `MenuView::actions` 激活 | **B-02 已完成** |
+| 中英文键入搜索、超长菜单自动分栏与边缘滚动 | 完整支持 | 已接入中英文多词过滤+面包屑、IME 组合预览下划线、`Esc` 恢复原焦点、分隔线感知多列平衡与隐藏滚动条滚轮/14px 边缘滚动 | **B-02 已完成** |
+| 延迟子菜单按需展开、请求代次与关闭取消 | 完整支持（`Branches`） | 已在 `NativeMenuState` 预留 `DeferredExpandRequest`、`expand_generation` 取消与 `apply_deferred_branch` 钩子，待 B-03 接入真实管道 | **B-03** |
+| 真实右键管道回传与单次执行 / 故障回退 GPUI | 完整支持 | 已完成离屏渲染、GDI 零泄漏校验与 `native_popup` 升级，待 B-03 / B-04 接入 `arem-app` 实时路径 | **B-03 / B-04** |
+| 无障碍（UIA / 屏幕阅读器）与 IME 组合输入 | GPUI + AccessKit | 已完成 IME 组合输入（`WM_IME_COMPOSITION`）及显示前屏幕阅读器检测 `native_renderer_support`（读屏激活时由 B-04 自动回退 GPUI） | **B-02 已完成（B-04 接入回退调度）** |

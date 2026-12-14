@@ -1,0 +1,717 @@
+//! Premultiplied alpha RGBA icon compositing, DPI-scaled procedural glyphs, and session caching.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use arem_core::{MenuIconData, MenuIconRef};
+
+use super::theme::Color;
+
+/// Straight RGBA8 image buffer decoded or rasterized for Win32 menu blitting.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DecodedRgba {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl DecodedRgba {
+    pub fn from_menu_icon(data: &MenuIconData) -> Option<Self> {
+        let rgba = data.decode_rgba()?;
+        Some(Self {
+            width: data.width,
+            height: data.height,
+            rgba,
+        })
+    }
+}
+
+/// Composites a straight RGBA8 source icon onto a top-down 32-bit BGRA surface using
+/// premultiplied bilinear scaling and Porter-Duff `source-over` blending.
+///
+/// Premultiplying before bilinear interpolation guarantees zero dark halo or black box
+/// artifacts around semi-transparent edges on dark, light, and high-contrast surfaces.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_rgba_icon(
+    dst_bgra: &mut [u8],
+    dst_width: usize,
+    dst_height: usize,
+    dst_x: i32,
+    dst_y: i32,
+    dst_size: u32,
+    src_rgba: &[u8],
+    src_width: u32,
+    src_height: u32,
+    opacity: f32,
+) {
+    composite_rgba_icon_clipped(
+        dst_bgra,
+        dst_width,
+        dst_height,
+        dst_x,
+        dst_y,
+        dst_size,
+        src_rgba,
+        src_width,
+        src_height,
+        opacity,
+        (0, 0, dst_width as i32, dst_height as i32),
+    );
+}
+
+/// Same as [`composite_rgba_icon`], restricted to device-pixel clip bounds `(left, top, right, bottom)`.
+#[allow(clippy::too_many_arguments)]
+pub fn composite_rgba_icon_clipped(
+    dst_bgra: &mut [u8],
+    dst_width: usize,
+    dst_height: usize,
+    dst_x: i32,
+    dst_y: i32,
+    dst_size: u32,
+    src_rgba: &[u8],
+    src_width: u32,
+    src_height: u32,
+    opacity: f32,
+    clip: (i32, i32, i32, i32),
+) {
+    if dst_size == 0 || src_width == 0 || src_height == 0 || opacity <= 0.0 {
+        return;
+    }
+    let expected_src = (src_width as usize)
+        .saturating_mul(src_height as usize)
+        .saturating_mul(4);
+    if src_rgba.len() != expected_src || dst_bgra.len() < dst_width * dst_height * 4 {
+        return;
+    }
+
+    let opacity = opacity.clamp(0.0, 1.0);
+    let clip_left = clip.0.max(0);
+    let clip_top = clip.1.max(0);
+    let clip_right = clip.2.min(dst_width as i32);
+    let clip_bottom = clip.3.min(dst_height as i32);
+    if clip_left >= clip_right || clip_top >= clip_bottom {
+        return;
+    }
+
+    let size_i32 = dst_size as i32;
+    let start_x = dst_x.max(clip_left);
+    let start_y = dst_y.max(clip_top);
+    let end_x = (dst_x + size_i32).min(clip_right);
+    let end_y = (dst_y + size_i32).min(clip_bottom);
+    if start_x >= end_x || start_y >= end_y {
+        return;
+    }
+
+    let fast_1to1 = src_width == dst_size && src_height == dst_size;
+    let scale_x = src_width as f32 / dst_size as f32;
+    let scale_y = src_height as f32 / dst_size as f32;
+
+    for py in start_y..end_y {
+        let local_y = (py - dst_y) as u32;
+        for px in start_x..end_x {
+            let local_x = (px - dst_x) as u32;
+            let (pr, pg, pb, pa) = if fast_1to1 {
+                let idx = ((local_y * src_width + local_x) * 4) as usize;
+                premultiply_rgba(
+                    src_rgba[idx],
+                    src_rgba[idx + 1],
+                    src_rgba[idx + 2],
+                    src_rgba[idx + 3],
+                    opacity,
+                )
+            } else {
+                sample_premultiplied_bilinear(
+                    src_rgba,
+                    src_width,
+                    src_height,
+                    (local_x as f32 + 0.5) * scale_x - 0.5,
+                    (local_y as f32 + 0.5) * scale_y - 0.5,
+                    opacity,
+                )
+            };
+
+            if pa == 0 {
+                continue;
+            }
+            let dst_idx = ((py as usize) * dst_width + (px as usize)) * 4;
+            if pa == 255 {
+                dst_bgra[dst_idx] = pb;
+                dst_bgra[dst_idx + 1] = pg;
+                dst_bgra[dst_idx + 2] = pr;
+                dst_bgra[dst_idx + 3] = 255;
+            } else {
+                let inv_a = 255 - u16::from(pa);
+                let db = u16::from(dst_bgra[dst_idx]);
+                let dg = u16::from(dst_bgra[dst_idx + 1]);
+                let dr = u16::from(dst_bgra[dst_idx + 2]);
+                dst_bgra[dst_idx] = (u16::from(pb) + (db * inv_a + 127) / 255).min(255) as u8;
+                dst_bgra[dst_idx + 1] = (u16::from(pg) + (dg * inv_a + 127) / 255).min(255) as u8;
+                dst_bgra[dst_idx + 2] = (u16::from(pr) + (dr * inv_a + 127) / 255).min(255) as u8;
+                dst_bgra[dst_idx + 3] = 255;
+            }
+        }
+    }
+}
+
+fn premultiply_rgba(r: u8, g: u8, b: u8, a: u8, opacity: f32) -> (u8, u8, u8, u8) {
+    let eff_a = if opacity >= 0.999 {
+        u16::from(a)
+    } else {
+        (f32::from(a) * opacity).round().clamp(0.0, 255.0) as u16
+    };
+    if eff_a == 0 {
+        return (0, 0, 0, 0);
+    }
+    let pr = ((u16::from(r) * eff_a + 127) / 255) as u8;
+    let pg = ((u16::from(g) * eff_a + 127) / 255) as u8;
+    let pb = ((u16::from(b) * eff_a + 127) / 255) as u8;
+    (pr, pg, pb, eff_a as u8)
+}
+
+fn sample_premultiplied_bilinear(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    fx: f32,
+    fy: f32,
+    opacity: f32,
+) -> (u8, u8, u8, u8) {
+    let max_x = (src_w - 1) as i32;
+    let max_y = (src_h - 1) as i32;
+    let x0 = (fx.floor() as i32).clamp(0, max_x);
+    let y0 = (fy.floor() as i32).clamp(0, max_y);
+    let x1 = (x0 + 1).clamp(0, max_x);
+    let y1 = (y0 + 1).clamp(0, max_y);
+    let tx = (fx - x0 as f32).clamp(0.0, 1.0);
+    let ty = (fy - y0 as f32).clamp(0.0, 1.0);
+
+    let fetch = |x: i32, y: i32| -> [f32; 4] {
+        let idx = ((y as u32 * src_w + x as u32) * 4) as usize;
+        let a = f32::from(src_rgba[idx + 3]) / 255.0;
+        [
+            f32::from(src_rgba[idx]) * a,
+            f32::from(src_rgba[idx + 1]) * a,
+            f32::from(src_rgba[idx + 2]) * a,
+            f32::from(src_rgba[idx + 3]),
+        ]
+    };
+
+    let c00 = fetch(x0, y0);
+    let c10 = fetch(x1, y0);
+    let c01 = fetch(x0, y1);
+    let c11 = fetch(x1, y1);
+
+    let w00 = (1.0 - tx) * (1.0 - ty);
+    let w10 = tx * (1.0 - ty);
+    let w01 = (1.0 - tx) * ty;
+    let w11 = tx * ty;
+
+    let pr = (c00[0] * w00 + c10[0] * w10 + c01[0] * w01 + c11[0] * w11) * opacity;
+    let pg = (c00[1] * w00 + c10[1] * w10 + c01[1] * w01 + c11[1] * w11) * opacity;
+    let pb = (c00[2] * w00 + c10[2] * w10 + c01[2] * w01 + c11[2] * w11) * opacity;
+    let pa = (c00[3] * w00 + c10[3] * w10 + c01[3] * w01 + c11[3] * w11) * opacity;
+
+    let a_u8 = pa.round().clamp(0.0, 255.0) as u8;
+    (
+        pr.round().clamp(0.0, f32::from(a_u8)) as u8,
+        pg.round().clamp(0.0, f32::from(a_u8)) as u8,
+        pb.round().clamp(0.0, f32::from(a_u8)) as u8,
+        a_u8,
+    )
+}
+
+/// Procedural resolution-independent semantic glyphs for quick-bar, chrome, and built-in items.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SemanticGlyph {
+    Cut,
+    Copy,
+    Paste,
+    Rename,
+    Delete,
+    Properties,
+    Folder,
+    FolderOpen,
+    FolderPlus,
+    Terminal,
+    Code,
+    Search,
+    File,
+    Refresh,
+    Undo,
+    Redo,
+    Settings,
+    Link,
+    Shield,
+    Star,
+    Pin,
+    Plus,
+    Archive,
+    Eye,
+    Globe,
+    Git,
+    Play,
+    Window,
+    Desktop,
+    Drive,
+    Download,
+    ChevronRight,
+    ChevronLeft,
+    Check,
+    Close,
+}
+
+impl SemanticGlyph {
+    /// Resolves any icon key or Explorer native verb to a semantic glyph.
+    pub fn from_key(key: Option<&str>) -> Option<Self> {
+        let raw = key?.trim();
+        if raw.is_empty() || raw.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        let lowered = raw.to_ascii_lowercase();
+        let canonical =
+            arem_core::context::native_command(&lowered).map_or(lowered.as_str(), |cmd| cmd.icon);
+        let glyph = match canonical {
+            "cut" | "scissors" => Self::Cut,
+            "copy" => Self::Copy,
+            "paste" | "clipboard" => Self::Paste,
+            "rename" | "edit" | "pencil" => Self::Rename,
+            "delete" | "trash" => Self::Delete,
+            "properties" | "info" => Self::Properties,
+            "folder" => Self::Folder,
+            "folder-open" => Self::FolderOpen,
+            "folder-plus" => Self::FolderPlus,
+            "terminal" => Self::Terminal,
+            "code" | "braces" => Self::Code,
+            "search" => Self::Search,
+            "file" | "file-text" | "printer" => Self::File,
+            "refresh" | "reload" | "rotate-cw" => Self::Refresh,
+            "undo" | "rotate-ccw" => Self::Undo,
+            "redo" => Self::Redo,
+            "settings" | "wrench" | "palette" | "sort" | "group" | "ellipsis" | "power" => {
+                Self::Settings
+            }
+            "link" | "share" | "external-link" => Self::Link,
+            "shield" => Self::Shield,
+            "star" | "star-off" => Self::Star,
+            "pin" | "pin-off" => Self::Pin,
+            "plus" => Self::Plus,
+            "archive" | "archive-restore" => Self::Archive,
+            "eye" => Self::Eye,
+            "globe" | "network" | "cloud" => Self::Globe,
+            "git" => Self::Git,
+            "play" | "eject" => Self::Play,
+            "windows" | "rows" | "columns" | "minimize" => Self::Window,
+            "desktop" | "user" | "users" => Self::Desktop,
+            "drive" => Self::Drive,
+            "download" => Self::Download,
+            "chevron" | "chevron-right" => Self::ChevronRight,
+            "chevron-left" => Self::ChevronLeft,
+            "check" => Self::Check,
+            "close" => Self::Close,
+            _ => Self::File,
+        };
+        Some(glyph)
+    }
+}
+
+/// Rasterizes a crisp anti-aliased semantic glyph in `[0..16]` logical space at any pixel size.
+pub fn rasterize_glyph(glyph: SemanticGlyph, size: u32, color: Color) -> DecodedRgba {
+    let size = size.max(8);
+    let mut rgba = vec![0u8; (size * size * 4) as usize];
+    let inv = 16.0 / size as f32;
+    let aa = inv * 0.85;
+
+    for y in 0..size {
+        let gy = (y as f32 + 0.5) * inv;
+        for x in 0..size {
+            let gx = (x as f32 + 0.5) * inv;
+            let dist = glyph_sdf(glyph, gx, gy);
+            let coverage = ((0.5 * aa - dist) / aa).clamp(0.0, 1.0);
+            let alpha = (coverage * f32::from(color.a)).round().clamp(0.0, 255.0) as u8;
+            if alpha > 0 {
+                let idx = ((y * size + x) * 4) as usize;
+                rgba[idx] = color.r;
+                rgba[idx + 1] = color.g;
+                rgba[idx + 2] = color.b;
+                rgba[idx + 3] = alpha;
+            }
+        }
+    }
+    DecodedRgba {
+        width: size,
+        height: size,
+        rgba,
+    }
+}
+
+fn glyph_sdf(glyph: SemanticGlyph, x: f32, y: f32) -> f32 {
+    const STROKE: f32 = 0.72;
+    match glyph {
+        SemanticGlyph::Cut => {
+            let r1 = (sd_circle(x, y, 4.6, 11.4, 2.2)).abs() - 0.68;
+            let r2 = (sd_circle(x, y, 11.4, 11.4, 2.2)).abs() - 0.68;
+            let b1 = sd_segment(x, y, 5.6, 9.6, 12.2, 2.6) - 0.68;
+            let b2 = sd_segment(x, y, 10.4, 9.6, 3.8, 2.6) - 0.68;
+            r1.min(r2).min(b1).min(b2)
+        }
+        SemanticGlyph::Copy => {
+            let back = sd_rect_outline(x, y, 2.6, 2.6, 10.0, 10.6, 1.0, 0.65);
+            let front = sd_rect_outline(x, y, 5.6, 5.2, 13.4, 13.4, 1.0, 0.68);
+            // Mask back interior overlapping front to keep clean layering.
+            let front_fill = sd_rounded_box(x, y, 9.5, 9.3, 3.7, 3.9, 1.0);
+            let clean_back = back.max(-front_fill);
+            clean_back.min(front)
+        }
+        SemanticGlyph::Paste => {
+            let board = sd_rect_outline(x, y, 3.2, 3.4, 12.8, 14.0, 1.2, 0.68);
+            let clip = sd_rect_outline(x, y, 5.6, 1.8, 10.4, 4.4, 0.7, 0.62);
+            let line1 = sd_segment(x, y, 5.6, 7.6, 10.4, 7.6) - 0.58;
+            let line2 = sd_segment(x, y, 5.6, 10.4, 9.4, 10.4) - 0.58;
+            board.min(clip).min(line1).min(line2)
+        }
+        SemanticGlyph::Rename => {
+            let body = sd_segment(x, y, 4.2, 11.8, 11.6, 4.4) - 1.55;
+            let inner = sd_segment(x, y, 4.8, 11.2, 11.0, 5.0) - 0.45;
+            let outline = body.max(-inner);
+            let tip = sd_segment(x, y, 2.4, 13.6, 4.5, 11.5) - 0.68;
+            let cap = sd_segment(x, y, 10.4, 3.2, 12.8, 5.6) - 0.58;
+            let under = sd_segment(x, y, 8.2, 13.6, 13.6, 13.6) - 0.58;
+            outline.min(tip).min(cap).min(under)
+        }
+        SemanticGlyph::Delete => {
+            let top = sd_segment(x, y, 2.6, 4.2, 13.4, 4.2) - 0.68;
+            let handle = sd_rect_outline(x, y, 6.0, 2.0, 10.0, 4.2, 0.5, 0.60);
+            let bin = sd_rect_outline(x, y, 3.8, 4.4, 12.2, 13.8, 1.0, 0.68);
+            let s1 = sd_segment(x, y, 6.6, 6.8, 6.6, 11.6) - 0.55;
+            let s2 = sd_segment(x, y, 9.4, 6.8, 9.4, 11.6) - 0.55;
+            top.min(handle).min(bin).min(s1).min(s2)
+        }
+        SemanticGlyph::Properties => {
+            let ring = (sd_circle(x, y, 8.0, 8.0, 5.8)).abs() - 0.70;
+            let dot = sd_circle(x, y, 8.0, 5.1, 0.85);
+            let stem = sd_segment(x, y, 8.0, 7.4, 8.0, 11.3) - 0.72;
+            ring.min(dot).min(stem)
+        }
+        SemanticGlyph::Folder => {
+            let tab = sd_rounded_box(x, y, 5.0, 4.4, 2.6, 1.4, 0.6);
+            let body = sd_rounded_box(x, y, 8.0, 9.2, 5.8, 4.0, 1.1);
+            let union = tab.min(body);
+            union.abs() - 0.66
+        }
+        SemanticGlyph::FolderOpen => {
+            let back = sd_rect_outline(x, y, 2.2, 3.4, 13.2, 12.6, 1.0, 0.65);
+            let flap = sd_segment(x, y, 2.4, 12.6, 4.4, 7.4)
+                .min(sd_segment(x, y, 4.4, 7.4, 14.0, 7.4))
+                .min(sd_segment(x, y, 14.0, 7.4, 12.2, 12.6))
+                - 0.65;
+            back.min(flap)
+        }
+        SemanticGlyph::FolderPlus => {
+            let folder = glyph_sdf(SemanticGlyph::Folder, x, y);
+            let h = sd_segment(x, y, 6.2, 9.4, 9.8, 9.4) - 0.58;
+            let v = sd_segment(x, y, 8.0, 7.6, 8.0, 11.2) - 0.58;
+            folder.min(h).min(v)
+        }
+        SemanticGlyph::Terminal => {
+            let frame = sd_rect_outline(x, y, 2.0, 2.8, 14.0, 13.2, 1.4, 0.68);
+            let a = sd_segment(x, y, 4.6, 6.2, 7.2, 8.2) - 0.65;
+            let b = sd_segment(x, y, 4.6, 10.2, 7.2, 8.2) - 0.65;
+            let u = sd_segment(x, y, 8.4, 10.2, 11.6, 10.2) - 0.65;
+            frame.min(a).min(b).min(u)
+        }
+        SemanticGlyph::Code => {
+            let l1 = sd_segment(x, y, 5.6, 4.8, 2.4, 8.0) - STROKE;
+            let l2 = sd_segment(x, y, 2.4, 8.0, 5.6, 11.2) - STROKE;
+            let r1 = sd_segment(x, y, 10.4, 4.8, 13.6, 8.0) - STROKE;
+            let r2 = sd_segment(x, y, 13.6, 8.0, 10.4, 11.2) - STROKE;
+            let slash = sd_segment(x, y, 9.2, 3.6, 6.8, 12.4) - 0.62;
+            l1.min(l2).min(r1).min(r2).min(slash)
+        }
+        SemanticGlyph::Search => {
+            let lens = (sd_circle(x, y, 7.0, 7.0, 4.2)).abs() - 0.72;
+            let handle = sd_segment(x, y, 10.2, 10.2, 13.8, 13.8) - 0.85;
+            lens.min(handle)
+        }
+        SemanticGlyph::File => {
+            let doc = sd_rect_outline(x, y, 3.4, 2.0, 12.6, 14.0, 0.9, 0.66);
+            let l1 = sd_segment(x, y, 5.6, 6.0, 10.4, 6.0) - 0.56;
+            let l2 = sd_segment(x, y, 5.6, 8.6, 10.4, 8.6) - 0.56;
+            let l3 = sd_segment(x, y, 5.6, 11.2, 8.8, 11.2) - 0.56;
+            doc.min(l1).min(l2).min(l3)
+        }
+        SemanticGlyph::Refresh => {
+            let ring = (sd_circle(x, y, 8.0, 8.0, 5.0)).abs() - 0.70;
+            let gap = sd_rounded_box(x, y, 12.6, 4.4, 2.4, 2.4, 0.2);
+            let arc = ring.max(-gap);
+            let h1 = sd_segment(x, y, 10.4, 2.4, 13.0, 5.0) - 0.68;
+            let h2 = sd_segment(x, y, 13.0, 5.0, 10.0, 5.8) - 0.65;
+            arc.min(h1).min(h2)
+        }
+        SemanticGlyph::Undo => {
+            let a1 = sd_segment(x, y, 3.4, 6.4, 6.2, 3.6) - STROKE;
+            let a2 = sd_segment(x, y, 3.4, 6.4, 6.2, 9.2) - STROKE;
+            let bar = sd_segment(x, y, 3.8, 6.4, 10.4, 6.4) - STROKE;
+            let curve = sd_segment(x, y, 10.4, 6.4, 12.6, 8.8)
+                .min(sd_segment(x, y, 12.6, 8.8, 10.4, 11.8))
+                .min(sd_segment(x, y, 10.4, 11.8, 5.4, 11.8))
+                - STROKE;
+            a1.min(a2).min(bar).min(curve)
+        }
+        SemanticGlyph::Redo => glyph_sdf(SemanticGlyph::Undo, 16.0 - x, y),
+        SemanticGlyph::Settings => {
+            let outer = (sd_circle(x, y, 8.0, 8.0, 4.8)).abs() - 0.75;
+            let inner = (sd_circle(x, y, 8.0, 8.0, 2.0)).abs() - 0.62;
+            let t1 = sd_segment(x, y, 8.0, 1.8, 8.0, 3.2) - 0.78;
+            let t2 = sd_segment(x, y, 8.0, 12.8, 8.0, 14.2) - 0.78;
+            let t3 = sd_segment(x, y, 1.8, 8.0, 3.2, 8.0) - 0.78;
+            let t4 = sd_segment(x, y, 12.8, 8.0, 14.2, 8.0) - 0.78;
+            outer.min(inner).min(t1).min(t2).min(t3).min(t4)
+        }
+        SemanticGlyph::Link => {
+            let a = sd_rect_outline(x, y, 2.2, 5.4, 8.8, 10.6, 2.2, 0.68);
+            let b = sd_rect_outline(x, y, 7.2, 5.4, 13.8, 10.6, 2.2, 0.68);
+            a.min(b)
+        }
+        SemanticGlyph::Shield => {
+            let s1 = sd_segment(x, y, 8.0, 2.0, 13.0, 4.2) - 0.68;
+            let s2 = sd_segment(x, y, 13.0, 4.2, 12.4, 9.4) - 0.68;
+            let s3 = sd_segment(x, y, 12.4, 9.4, 8.0, 14.0) - 0.68;
+            let s4 = sd_segment(x, y, 8.0, 14.0, 3.6, 9.4) - 0.68;
+            let s5 = sd_segment(x, y, 3.6, 9.4, 3.0, 4.2) - 0.68;
+            let s6 = sd_segment(x, y, 3.0, 4.2, 8.0, 2.0) - 0.68;
+            s1.min(s2).min(s3).min(s4).min(s5).min(s6)
+        }
+        SemanticGlyph::Star => {
+            let pts = [
+                (8.0, 2.0),
+                (9.8, 6.0),
+                (14.0, 6.4),
+                (10.8, 9.2),
+                (11.8, 13.6),
+                (8.0, 11.2),
+                (4.2, 13.6),
+                (5.2, 9.2),
+                (2.0, 6.4),
+                (6.2, 6.0),
+            ];
+            let mut d = f32::INFINITY;
+            for i in 0..pts.len() {
+                let (x1, y1) = pts[i];
+                let (x2, y2) = pts[(i + 1) % pts.len()];
+                d = d.min(sd_segment(x, y, x1, y1, x2, y2) - 0.62);
+            }
+            d
+        }
+        SemanticGlyph::Pin => {
+            let head = sd_segment(x, y, 5.2, 3.2, 10.8, 3.2) - 0.72;
+            let body = sd_segment(x, y, 6.0, 3.4, 5.2, 8.2)
+                .min(sd_segment(x, y, 10.0, 3.4, 10.8, 8.2))
+                .min(sd_segment(x, y, 4.0, 8.6, 12.0, 8.6))
+                - 0.66;
+            let needle = sd_segment(x, y, 8.0, 8.8, 8.0, 14.0) - 0.68;
+            head.min(body).min(needle)
+        }
+        SemanticGlyph::Plus => {
+            let h = sd_segment(x, y, 3.2, 8.0, 12.8, 8.0) - 0.80;
+            let v = sd_segment(x, y, 8.0, 3.2, 8.0, 12.8) - 0.80;
+            h.min(v)
+        }
+        SemanticGlyph::Archive => {
+            let lid = sd_rect_outline(x, y, 2.0, 2.6, 14.0, 5.6, 0.7, 0.66);
+            let box_body = sd_rect_outline(x, y, 3.0, 5.6, 13.0, 13.6, 0.8, 0.66);
+            let slot = sd_segment(x, y, 6.2, 8.8, 9.8, 8.8) - 0.62;
+            lid.min(box_body).min(slot)
+        }
+        SemanticGlyph::Eye => {
+            let top = sd_segment(x, y, 2.0, 8.0, 8.0, 4.0)
+                .min(sd_segment(x, y, 8.0, 4.0, 14.0, 8.0))
+                - 0.68;
+            let bot = sd_segment(x, y, 2.0, 8.0, 8.0, 12.0)
+                .min(sd_segment(x, y, 8.0, 12.0, 14.0, 8.0))
+                - 0.68;
+            let pupil = sd_circle(x, y, 8.0, 8.0, 1.8);
+            top.min(bot).min(pupil)
+        }
+        SemanticGlyph::Globe => {
+            let ring = (sd_circle(x, y, 8.0, 8.0, 5.8)).abs() - 0.68;
+            let eq = sd_segment(x, y, 2.4, 8.0, 13.6, 8.0) - 0.56;
+            let mer = sd_segment(x, y, 8.0, 2.4, 8.0, 13.6) - 0.56;
+            ring.min(eq).min(mer)
+        }
+        SemanticGlyph::Git => {
+            let n1 = (sd_circle(x, y, 4.6, 4.0, 1.7)).abs() - 0.65;
+            let n2 = (sd_circle(x, y, 4.6, 12.0, 1.7)).abs() - 0.65;
+            let n3 = (sd_circle(x, y, 11.4, 5.6, 1.7)).abs() - 0.65;
+            let s1 = sd_segment(x, y, 4.6, 5.8, 4.6, 10.2) - 0.65;
+            let s2 = sd_segment(x, y, 11.4, 7.4, 5.6, 11.2) - 0.65;
+            n1.min(n2).min(n3).min(s1).min(s2)
+        }
+        SemanticGlyph::Play => {
+            let s1 = sd_segment(x, y, 4.8, 3.0, 12.8, 8.0) - 0.72;
+            let s2 = sd_segment(x, y, 12.8, 8.0, 4.8, 13.0) - 0.72;
+            let s3 = sd_segment(x, y, 4.8, 13.0, 4.8, 3.0) - 0.72;
+            s1.min(s2).min(s3)
+        }
+        SemanticGlyph::Window => {
+            let frame = sd_rect_outline(x, y, 2.2, 2.8, 13.8, 13.2, 1.0, 0.68);
+            let bar = sd_segment(x, y, 2.4, 5.8, 13.6, 5.8) - 0.60;
+            frame.min(bar)
+        }
+        SemanticGlyph::Desktop => {
+            let screen = sd_rect_outline(x, y, 2.0, 2.6, 14.0, 11.0, 1.0, 0.68);
+            let stand = sd_segment(x, y, 8.0, 11.0, 8.0, 13.4) - 0.68;
+            let base = sd_segment(x, y, 5.2, 13.6, 10.8, 13.6) - 0.68;
+            screen.min(stand).min(base)
+        }
+        SemanticGlyph::Drive => {
+            let body = sd_rect_outline(x, y, 2.2, 5.0, 13.8, 11.6, 1.1, 0.68);
+            let led = sd_circle(x, y, 11.0, 8.3, 0.9);
+            body.min(led)
+        }
+        SemanticGlyph::Download => {
+            let shaft = sd_segment(x, y, 8.0, 2.6, 8.0, 10.4) - 0.72;
+            let l = sd_segment(x, y, 5.0, 7.6, 8.0, 10.6) - 0.72;
+            let r = sd_segment(x, y, 11.0, 7.6, 8.0, 10.6) - 0.72;
+            let tray = sd_segment(x, y, 3.0, 13.2, 13.0, 13.2) - 0.72;
+            shaft.min(l).min(r).min(tray)
+        }
+        SemanticGlyph::ChevronRight => {
+            let a = sd_segment(x, y, 5.8, 3.6, 10.4, 8.0) - 0.78;
+            let b = sd_segment(x, y, 10.4, 8.0, 5.8, 12.4) - 0.78;
+            a.min(b)
+        }
+        SemanticGlyph::ChevronLeft => {
+            let a = sd_segment(x, y, 10.2, 3.6, 5.6, 8.0) - 0.78;
+            let b = sd_segment(x, y, 5.6, 8.0, 10.2, 12.4) - 0.78;
+            a.min(b)
+        }
+        SemanticGlyph::Check => {
+            let a = sd_segment(x, y, 3.2, 8.4, 6.6, 11.8) - 0.85;
+            let b = sd_segment(x, y, 6.6, 11.8, 13.0, 4.4) - 0.85;
+            a.min(b)
+        }
+        SemanticGlyph::Close => {
+            let a = sd_segment(x, y, 4.2, 4.2, 11.8, 11.8) - 0.78;
+            let b = sd_segment(x, y, 11.8, 4.2, 4.2, 11.8) - 0.78;
+            a.min(b)
+        }
+    }
+}
+
+fn sd_circle(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    ((px - cx).hypot(py - cy)) - r
+}
+
+fn sd_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let pax = px - ax;
+    let pay = py - ay;
+    let bax = bx - ax;
+    let bay = by - ay;
+    let denom = bax * bax + bay * bay;
+    let h = if denom > 0.0 {
+        ((pax * bax + pay * bay) / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (pax - bax * h).hypot(pay - bay * h)
+}
+
+fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
+    let qx = (px - cx).abs() - (hx - r).max(0.0);
+    let qy = (py - cy).abs() - (hy - r).max(0.0);
+    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sd_rect_outline(
+    px: f32,
+    py: f32,
+    left: f32,
+    top: f32,
+    right: f32,
+    bottom: f32,
+    radius: f32,
+    half_stroke: f32,
+) -> f32 {
+    let cx = (left + right) * 0.5;
+    let cy = (top + bottom) * 0.5;
+    let hx = (right - left) * 0.5;
+    let hy = (bottom - top) * 0.5;
+    sd_rounded_box(px, py, cx, cy, hx, hy, radius).abs() - half_stroke
+}
+
+/// Session-scoped icon cache resolving `MenuIconRef` in contract priority order.
+#[derive(Default)]
+pub struct NativeIconCache {
+    native_decoded: HashMap<(u32, u32, Arc<str>), Option<Arc<DecodedRgba>>>,
+    program_extracted: HashMap<(String, u32), Option<Arc<DecodedRgba>>>,
+    glyphs: HashMap<(SemanticGlyph, u32, Color), Arc<DecodedRgba>>,
+}
+
+impl NativeIconCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.native_decoded.clear();
+        self.program_extracted.clear();
+        self.glyphs.clear();
+    }
+
+    /// Resolves a `MenuIconRef` with the shared contract precedence:
+    /// `native` RGBA -> `launch_program` executable icon -> semantic procedural glyph -> fallback.
+    pub fn resolve(
+        &mut self,
+        icon: &MenuIconRef,
+        fallback: Option<SemanticGlyph>,
+        size: u32,
+        tint: Color,
+    ) -> Option<Arc<DecodedRgba>> {
+        if let Some(native) = &icon.native
+            && let Some(decoded) = self.decode_native(native)
+        {
+            return Some(decoded);
+        }
+        if let Some(program) = icon
+            .launch_program
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Some(decoded) = self.extract_program(program, size)
+        {
+            return Some(decoded);
+        }
+        let glyph = SemanticGlyph::from_key(icon.key.as_deref()).or(fallback)?;
+        Some(self.glyph(glyph, size, tint))
+    }
+
+    pub fn glyph(&mut self, glyph: SemanticGlyph, size: u32, color: Color) -> Arc<DecodedRgba> {
+        let size = size.max(8);
+        self.glyphs
+            .entry((glyph, size, color))
+            .or_insert_with(|| Arc::new(rasterize_glyph(glyph, size, color)))
+            .clone()
+    }
+
+    fn decode_native(&mut self, data: &MenuIconData) -> Option<Arc<DecodedRgba>> {
+        let key = (data.width, data.height, data.rgba_base64.clone());
+        self.native_decoded
+            .entry(key)
+            .or_insert_with(|| DecodedRgba::from_menu_icon(data).map(Arc::new))
+            .clone()
+    }
+
+    fn extract_program(&mut self, program: &str, size: u32) -> Option<Arc<DecodedRgba>> {
+        let bucket = if size <= 16 { 16 } else { 32 };
+        let key = (program.to_ascii_lowercase(), bucket);
+        self.program_extracted
+            .entry(key)
+            .or_insert_with(|| {
+                crate::icon::extract_path_icon_rgba(program, bucket)
+                    .and_then(|data| DecodedRgba::from_menu_icon(&data))
+                    .map(Arc::new)
+            })
+            .clone()
+    }
+}

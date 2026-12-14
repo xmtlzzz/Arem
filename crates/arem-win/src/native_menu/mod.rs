@@ -1,0 +1,35 @@
+//! Reusable Win32 native menu engine consuming `arem_core::MenuView` and `arem_core::ThemeConfig`.
+//!
+//! Architecture & design rationale: see `docs/native-menu-architecture.md`.
+
+pub mod icons;
+pub mod layout;
+pub mod render;
+pub mod state;
+pub mod theme;
+pub mod window;
+
+#[cfg(test)]
+mod tests;
+
+pub use icons::{
+    DecodedRgba, NativeIconCache, SemanticGlyph, composite_rgba_icon, composite_rgba_icon_clipped,
+    rasterize_glyph,
+};
+pub use layout::{
+    BREADCRUMB_HEIGHT, COLUMN_GAP, EDGE_SCROLL_STEP, EDGE_SCROLL_ZONE, LayoutSpec,
+    NativeMenuLayout, Navigation, PANEL_PADDING, QUICK_ACTION_GAP, QUICK_ACTION_HEIGHT,
+    QUICK_ACTION_MAX_PER_ROW, RectF, SEARCH_BAR_HEIGHT, SEPARATOR_HEIGHT, dpi_scale, edge_step,
+    item_enabled, scale_px,
+};
+pub use render::{NativeMenuRenderer, OffscreenSurface};
+pub use state::{
+    ActiveSelection, DeferredExpandRequest, FilteredRow, HitTarget, MenuKey, NativeMenuState,
+    StateOutcome, SubmenuLevel,
+};
+pub use theme::{Color, NativeMenuPalette, is_system_high_contrast};
+pub use window::{
+    NativePopupWindow, NativeRendererFallbackReason, NativeRendererSupport, OffscreenSmokeReport,
+    enable_per_monitor_dpi_v2, is_screen_reader_active, native_renderer_support,
+    native_renderer_support_with, run_offscreen_smoke,
+};
