@@ -179,8 +179,7 @@ pub fn record_native_fallback(reason: &'static str) {
         .record_native_fallback(reason);
 }
 
-#[cfg(test)]
-pub(crate) fn last_native_fallback_code() -> Option<&'static str> {
+pub fn last_native_fallback_code() -> Option<&'static str> {
     HISTORY
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -709,7 +708,7 @@ mod tests {
 
         // The existing summary line shapes remain untouched and byte-compatible.
         assert_eq!(
-            crate::diagnostics::native_fallback_label("empty_menu"),
+            native_fallback_label("empty_menu"),
             ("菜单为空", "Empty resolved menu")
         );
     }

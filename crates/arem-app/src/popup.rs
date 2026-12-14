@@ -1,11 +1,11 @@
 use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::{Rc, Weak};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use arem_core::{BackdropStyle, IpcResponse, MenuContext, UiLocale};
-use arem_win::pipe::PopupCancellation;
+use arem_runtime::ticket::{MenuActivation, PopupReply, REQUEST_LIFETIME};
 use arem_win::{
     PopupPlacement, PopupWindowAppearance, apply_popup_window_appearance, clamp_popup_rect,
     hide_window, move_and_show_popup,
@@ -28,221 +28,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::i18n::{Message, Text};
-use crate::menu_view::{
-    ContextMenuSurface, MenuActivation, MenuModel, SubmenuEvent, SubmenuRequest, SurfaceMode,
-};
-use crate::settings::Settings;
+use crate::menu_view::{ContextMenuSurface, MenuModel, SubmenuEvent, SubmenuRequest, SurfaceMode};
 use crate::theme::ParsedTheme;
 use crate::{AppState, dispatch_action};
+use arem_runtime::settings::Settings;
 
-// Leave time for the reply to reach the Explorer hook before its two-minute deadline.
-pub(crate) const REQUEST_LIFETIME: Duration = Duration::from_secs(110);
-// Cold windows have a separate budget. Leave time for transport before the
-// Explorer watchdog fires, even when the GPUI executor never polls the event.
-const FIRST_SHOW: Duration = Duration::from_millis(1_200);
 const SUBMENU_GAP: i32 = 4;
-
-#[derive(Clone, Copy)]
-enum Presentation {
-    Visible(Instant),
-    Expired,
-    Cancelled,
-}
-
-pub(crate) struct PopupTicket {
-    request_id: u64,
-    cancel: Option<PopupCancellation>,
-    first_deadline: Instant,
-    deadline: Instant,
-    // The UI and the pipe worker must agree which side won the first-show race.
-    presentation: OnceLock<Presentation>,
-    pub(crate) build_time: OnceLock<crate::diagnostics::BuildTime>,
-    branches: OnceLock<Mutex<mpsc::Receiver<crate::branches::Fetch>>>,
-}
-
-impl PopupTicket {
-    pub(crate) fn cancelled(&self) -> bool {
-        self.cancel
-            .as_ref()
-            .is_some_and(PopupCancellation::is_cancelled)
-    }
-
-    pub(crate) fn acknowledge(&self) -> bool {
-        matches!(
-            self.presentation.get_or_init(|| {
-                if Instant::now() >= self.first_deadline {
-                    Presentation::Expired
-                } else if self
-                    .cancel
-                    .as_ref()
-                    .is_some_and(|owner| !owner.mark_shown())
-                {
-                    Presentation::Cancelled
-                } else {
-                    Presentation::Visible(Instant::now())
-                }
-            }),
-            Presentation::Visible(_)
-        )
-    }
-
-    pub fn shown_at(&self) -> Option<Instant> {
-        match self.presentation.get() {
-            Some(Presentation::Visible(at)) => Some(*at),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn pending(&self) -> bool {
-        if self.presentation.get().is_none()
-            && (Instant::now() >= self.first_deadline || self.cancelled())
-        {
-            self.expire();
-        }
-        self.presentation.get().is_none()
-    }
-
-    pub(crate) fn expire(&self) {
-        let _ = self.presentation.get_or_init(|| {
-            if self.cancelled() {
-                Presentation::Cancelled
-            } else {
-                Presentation::Expired
-            }
-        });
-    }
-
-    pub(crate) fn closed(&self) -> IpcResponse {
-        let request_id = self.request_id;
-        if matches!(self.presentation.get(), Some(Presentation::Expired)) && !self.cancelled() {
-            IpcResponse::FallbackNative {
-                request_id,
-                reason: "Arem menu did not appear in time".into(),
-            }
-        } else {
-            IpcResponse::Dismissed { request_id }
-        }
-    }
-
-    pub(crate) fn first_deadline(&self) -> Instant {
-        self.first_deadline
-    }
-
-    pub(crate) fn deadline(&self) -> Instant {
-        self.deadline
-    }
-
-    #[cfg(test)]
-    fn wait(&self, receiver: &mpsc::Receiver<IpcResponse>, stopping: &AtomicBool) -> IpcResponse {
-        self.wait_with_submenus(receiver, stopping, &mut |_| vec![])
-    }
-
-    pub fn wait_with_submenus(
-        &self,
-        receiver: &mpsc::Receiver<IpcResponse>,
-        stopping: &AtomicBool,
-        load: &mut arem_win::pipe::BranchLoader<'_>,
-    ) -> IpcResponse {
-        loop {
-            if stopping.load(Ordering::Acquire) || Instant::now() >= self.deadline {
-                self.expire();
-                return self.closed();
-            }
-            let deadline = if self.pending() {
-                self.first_deadline
-            } else if self.shown_at().is_some() {
-                self.deadline
-            } else {
-                return self.closed();
-            };
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if self.shown_at().is_some()
-                && !self.cancelled()
-                && let Some(requests) = self.branches.get()
-                && let Ok(fetch) = requests
-                    .lock()
-                    .unwrap_or_else(|err| err.into_inner())
-                    .try_recv()
-            {
-                if let Ok(response) = receiver.try_recv() {
-                    return response;
-                }
-                let _ = fetch.reply.try_send(load(fetch.index));
-                continue;
-            }
-            let interval = if self.branches.get().is_some() {
-                16
-            } else {
-                50
-            };
-            match receiver.recv_timeout(remaining.min(Duration::from_millis(interval))) {
-                Ok(response) => return response,
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return self.closed(),
-            }
-        }
-    }
-}
-
-pub(crate) struct PopupReply {
-    pub ticket: Arc<PopupTicket>,
-    sender: Option<mpsc::SyncSender<IpcResponse>>,
-}
-
-impl PopupReply {
-    pub fn new(request_id: u64) -> (Self, mpsc::Receiver<IpcResponse>) {
-        Self::with_timeout(request_id, FIRST_SHOW)
-    }
-
-    fn with_timeout(request_id: u64, first_show: Duration) -> (Self, mpsc::Receiver<IpcResponse>) {
-        let now = Instant::now();
-        let (sender, receiver) = mpsc::sync_channel(1);
-        (
-            Self {
-                ticket: Arc::new(PopupTicket {
-                    request_id,
-                    cancel: PopupCancellation::open(request_id),
-                    first_deadline: now + first_show,
-                    deadline: now + REQUEST_LIFETIME,
-                    presentation: OnceLock::new(),
-                    build_time: OnceLock::new(),
-                    branches: OnceLock::new(),
-                }),
-                sender: Some(sender),
-            },
-            receiver,
-        )
-    }
-
-    pub fn deadline(&self) -> Instant {
-        self.ticket.deadline
-    }
-
-    pub fn pending(&self) -> bool {
-        self.ticket.pending()
-    }
-
-    pub fn fallback(self, reason: impl Into<String>) {
-        self.finish(|request_id| IpcResponse::FallbackNative {
-            request_id,
-            reason: reason.into(),
-        });
-    }
-
-    fn finish(mut self, response: impl FnOnce(u64) -> IpcResponse) {
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send(response(self.ticket.request_id));
-        }
-    }
-}
-
-impl Drop for PopupReply {
-    fn drop(&mut self) {
-        if let Some(sender) = self.sender.take() {
-            let _ = sender.send(self.ticket.closed());
-        }
-    }
-}
 
 type ActivationCallback = Box<dyn FnOnce(MenuActivation, Option<PopupReply>, &mut App)>;
 
@@ -825,16 +616,19 @@ pub(crate) fn open_live(
     let weak = state.downgrade();
     let start = Instant::now();
     let mut model = MenuModel::from_shell(&settings, &context);
-    let _ = reply.ticket.build_time.set(crate::diagnostics::BuildTime {
-        start,
-        end: Instant::now(),
-        cold: state
-            .read(cx)
-            .popup
-            .warm
-            .as_ref()
-            .is_none_or(|pair| pair.session.borrow().is_none()),
-    });
+    let _ = reply
+        .ticket
+        .build_time
+        .set(arem_runtime::diagnostics::BuildTime {
+            start,
+            end: Instant::now(),
+            cold: state
+                .read(cx)
+                .popup
+                .warm
+                .as_ref()
+                .is_none_or(|pair| pair.session.borrow().is_none()),
+        });
     let recording = state
         .read(cx)
         .inspection
@@ -844,7 +638,7 @@ pub(crate) fn open_live(
     let native_items = std::mem::take(&mut context.native_items);
     if native_items.iter().any(|item| item.deferred) {
         let (send, receive) = mpsc::channel();
-        let _ = reply.ticket.branches.set(Mutex::new(receive));
+        reply.ticket.set_branch_requests(receive);
         model.branches = Some(Rc::new(crate::branches::Branches::new(
             settings,
             MenuContext {

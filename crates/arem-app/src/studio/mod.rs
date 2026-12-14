@@ -29,8 +29,10 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::i18n::{self, Message, Text, option_labels};
-use crate::menu_view::{ContextMenuSurface, MenuActivation, MenuModel, SurfaceMode};
-use crate::{AppState, Settings, dispatch_action, popup};
+use crate::menu_view::{ContextMenuSurface, MenuModel, SurfaceMode};
+use crate::{AppState, dispatch_action, popup};
+use arem_runtime::settings::Settings;
+use arem_runtime::ticket::MenuActivation;
 use search::SearchTarget;
 use system_tab::SystemPanel;
 use theme_tab::ThemeControls;
@@ -135,7 +137,7 @@ pub(crate) fn sample_context(kind: PreviewContext, locale: UiLocale) -> MenuCont
             ctx
         }
         PreviewContext::ShiftFile => MenuContext::sample_shift_file_for(locale),
-        PreviewContext::Taskbar => return crate::taskbar::context(),
+        PreviewContext::Taskbar => return arem_runtime::taskbar::context(),
         PreviewContext::Virtual => return MenuContext::sample_virtual_for(locale),
     };
     if kind != PreviewContext::Background {
@@ -407,8 +409,9 @@ impl StudioView {
         cx: &mut Context<Self>,
         change: impl FnOnce(&mut Self, &mut Context<Self>),
     ) {
-        self.state
-            .update(cx, |state, _| state.history.control = Some(control));
+        self.state.update(cx, |state, _| {
+            state.history.control = Some(control.as_u64())
+        });
         change(self, cx);
         self.state
             .update(cx, |state, _| state.history.control = None);

@@ -1,5 +1,5 @@
 use super::*;
-use crate::menu_view::MenuModel;
+use crate::native_bridge::resolve_shell;
 use arem_core::{MenuContext, NativeMenuItem, ResolvedEntry};
 use std::{
     path::PathBuf,
@@ -28,7 +28,7 @@ impl Fixture {
     fn write(&self, name: &str, data: &str) {
         fs::write(self.0.join("imports").join(name), data).unwrap();
     }
-    fn parse(&self, text: &str) -> Result<Settings, crate::i18n::Message> {
+    fn parse(&self, text: &str) -> Result<Settings, crate::message::RuntimeMessage> {
         Settings::from_toml_in(text, &self.0)
     }
 }
@@ -103,7 +103,7 @@ fn example_runs_through_preview_and_saves_only_references() {
     assert!(MenuModule::create_example(&f.0).is_err());
     let settings = f.parse(CONFIG).unwrap();
     assert!(settings.core.items.is_empty());
-    let preview = |ctx: &MenuContext| MenuModel::new(&settings, ctx).menu.filter_flat("批量复制");
+    let preview = |ctx: &MenuContext| resolve_shell(&settings, ctx).menu.filter_flat("批量复制");
     assert!(preview(&MenuContext::sample_file()).is_empty());
     let ctx = MenuContext::sample_multi_select();
     let matches = preview(&ctx);
@@ -199,9 +199,9 @@ fn native_rules_follow_module_order_and_taskbar_items_keep_their_scope() {
         ..Default::default()
     };
     assert_eq!(settings.rule_source("second"), Some("b.toml"));
-    let menu = MenuModel::new(&settings, &ctx).menu;
+    let menu = resolve_shell(&settings, &ctx).menu;
     assert!(matches!(&menu.entries[..],[ResolvedEntry::Action(action)] if action.title=="Second"));
-    let taskbar = MenuModel::new(&settings, &crate::taskbar::context()).menu;
+    let taskbar = resolve_shell(&settings, &crate::taskbar::context()).menu;
     assert_eq!(taskbar.filter_flat("Only on taskbar").len(), 1);
 }
 

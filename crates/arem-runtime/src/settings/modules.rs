@@ -18,7 +18,7 @@ const MAX_FILE: u64 = 256 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct MenuModule {
+pub struct MenuModule {
     pub file: String,
     #[serde(default = "enabled")]
     pub enabled: bool,

@@ -27,12 +27,12 @@ impl Drop for Fixture {
 fn continuous_edits_merge_until_control_or_save_changes() {
     let mut draft = Settings::default();
     let mut history = History {
-        control: Some(1.into()),
+        control: Some(1),
         ..History::default()
     };
     history.edit(&mut draft, |s| s.appearance.opacity = Some(0.7));
     history.edit(&mut draft, |s| s.appearance.opacity = Some(0.8));
-    history.control = Some(2.into());
+    history.control = Some(2);
     history.edit(&mut draft, |s| s.appearance.shadow = false);
     history.checkpoint();
     history.edit(&mut draft, |s| s.appearance.shadow = true);

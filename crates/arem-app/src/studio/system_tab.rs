@@ -5,7 +5,7 @@ use arem_core::{BuiltinCommand, EscapeKey, PIPE_NAME, TaskbarMode, default_confi
 use arem_win::{ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSID};
 
 use super::*;
-use crate::settings::MenuModule;
+use arem_runtime::settings::MenuModule;
 
 pub(super) struct SystemPanel {
     pub snapshot: Option<SystemSnapshot>,
@@ -1087,7 +1087,7 @@ impl StudioView {
                         state.set_status(Text::TomlDraftLoaded, Text::ReviewAndSave, false, cx);
                     });
                 }
-                Err(err) => self.system.import_error = Some(err),
+                Err(err) => self.system.import_error = Some(err.into()),
             }
         }
         cx.notify();

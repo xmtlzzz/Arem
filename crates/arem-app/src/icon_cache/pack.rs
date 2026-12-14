@@ -12,8 +12,8 @@ use gpui_kit::{
 };
 
 use super::menu_icon;
-use crate::settings::Appearance;
 use crate::theme::ParsedTheme;
+use arem_runtime::settings::Appearance;
 
 const MAX_FILE: usize = 256 * 1024;
 const MAX_PACK: usize = 8 * 1024 * 1024;
@@ -264,8 +264,8 @@ fn check_ico(data: &[u8]) -> Option<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::IconVariant;
     use arem_core::{ThemeConfig, ThemePreset};
+    use arem_runtime::settings::IconVariant;
 
     fn pack(dark: bool) -> IconPack {
         IconPack {

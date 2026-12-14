@@ -22,10 +22,27 @@ use arem_win::native_menu::{
 use arem_win::pipe::BranchLoader;
 
 use crate::diagnostics::BuildTime;
-use crate::inspection::Ticket;
-use crate::menu_view::MenuActivation;
-use crate::popup::PopupReply;
 use crate::settings::Settings;
+use crate::ticket::{MenuActivation, PopupReply};
+
+/// Thread-safe receiver for one-shot inspection snapshots.
+///
+/// Studio's local recorder and the runtime's [`crate::inspector::RuntimeInspectorSlot`]
+/// are both adapted through this hook, so the bridge never owns `Rc` or
+/// `RefCell` state and can run on the Win32 pipe thread.
+pub type InspectorHook = Arc<dyn Fn(&MenuContext) + Send + Sync>;
+
+impl crate::inspector::RuntimeInspectorSlot {
+    /// Adapts the slot to the bridge hook. Recording the first menu clears the
+    /// public arm flag; later refreshes only merge deferred branches.
+    pub fn hook(&self) -> InspectorHook {
+        let slot = self.clone();
+        Arc::new(move |context: &MenuContext| {
+            slot.record_if_armed(context);
+            slot.refresh_if_active(context);
+        })
+    }
+}
 
 struct BridgeState {
     context: MenuContext,
@@ -35,14 +52,14 @@ struct BridgeState {
 
 /// Custom action ready to execute via `arem_win::execute_action_windows` or `dispatch_action`.
 #[derive(Clone, Debug)]
-pub(crate) struct PendingCustomAction {
+pub struct PendingCustomAction {
     pub rule_id: String,
     pub action: ItemAction,
     pub context: MenuContext,
 }
 
 /// Single-shot completion result produced by [`NativeMenuBridge::finish_to_ipc`].
-pub(crate) struct NativeBridgeResult {
+pub struct NativeBridgeResult {
     pub response: IpcResponse,
     pub activation: MenuActivation,
     pub custom_execution: Option<PendingCustomAction>,
@@ -50,7 +67,7 @@ pub(crate) struct NativeBridgeResult {
 
 /// Stable, path-free reason codes for leaving the Win32 trial before display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NativeTrialFallbackReason {
+pub enum NativeTrialFallbackReason {
     InspectorArmed,
     ScreenReader,
     IconPack,
@@ -61,7 +78,7 @@ pub(crate) enum NativeTrialFallbackReason {
 }
 
 impl NativeTrialFallbackReason {
-    pub(crate) const fn code(self) -> &'static str {
+    pub const fn code(self) -> &'static str {
         match self {
             Self::InspectorArmed => "inspector_armed",
             Self::ScreenReader => "screen_reader",
@@ -77,7 +94,7 @@ impl NativeTrialFallbackReason {
 /// Win32 popup runner, injectable so integration tests never create a real
 /// interactive window.
 #[allow(clippy::type_complexity)]
-pub(crate) type NativePopupExecutor = Box<
+pub type NativePopupExecutor = Box<
     dyn FnOnce(
             MenuView,
             ThemeConfig,
@@ -87,7 +104,7 @@ pub(crate) type NativePopupExecutor = Box<
         + Send,
 >;
 
-pub(crate) fn default_native_popup_executor() -> NativePopupExecutor {
+pub fn default_native_popup_executor() -> NativePopupExecutor {
     Box::new(|view, theme, cursor, options| {
         NativePopupWindow::show_with_options(view, &theme, cursor, options)
     })
@@ -95,7 +112,7 @@ pub(crate) fn default_native_popup_executor() -> NativePopupExecutor {
 
 /// Result of one native trial attempt. A displayed menu can never become a GPUI
 /// fallback, even when the window later reports an error on shutdown.
-pub(crate) enum NativeTrialRun {
+pub enum NativeTrialRun {
     Completed {
         outcome: NativePopupOutcome,
         shown_at: Option<Instant>,
@@ -115,7 +132,7 @@ pub(crate) enum NativeTrialRun {
 static NATIVE_TRIAL_DISPLAYED: AtomicBool = AtomicBool::new(false);
 
 /// Deterministic eligibility gate for unit tests.
-pub(crate) fn evaluate_native_trial_eligibility(
+pub fn evaluate_native_trial_eligibility(
     settings: &Settings,
     context: &MenuContext,
     inspector_armed: bool,
@@ -180,7 +197,7 @@ pub(crate) fn evaluate_native_trial_eligibility(
 }
 
 /// Live wrapper querying screen-reader and high-contrast system settings.
-pub(crate) fn check_native_trial_eligibility(
+pub fn check_native_trial_eligibility(
     settings: &Settings,
     context: &MenuContext,
     inspector_armed: bool,
@@ -195,7 +212,7 @@ pub(crate) fn check_native_trial_eligibility(
 }
 
 /// Configuration-only gate used by `Ping` to avoid prestarting GPUI at all.
-pub(crate) fn native_trial_config_eligible(settings: &Settings, inspector_armed: bool) -> bool {
+pub fn native_trial_config_eligible(settings: &Settings, inspector_armed: bool) -> bool {
     native_trial_config_eligible_with(
         settings,
         inspector_armed,
@@ -205,7 +222,7 @@ pub(crate) fn native_trial_config_eligible(settings: &Settings, inspector_armed:
 }
 
 /// Deterministic variant of [`native_trial_config_eligible`] for unit tests.
-pub(crate) fn native_trial_config_eligible_with(
+pub fn native_trial_config_eligible_with(
     settings: &Settings,
     inspector_armed: bool,
     screen_reader_active: bool,
@@ -243,24 +260,24 @@ fn has_txt_extension(path: &str) -> bool {
 }
 
 /// Coordinates a Win32 native menu popup with `arem-app`'s `Settings`, `MenuEngine`,
-/// `NativeBranchSession`, one-shot `inspection::Ticket`, and single-shot command dispatch.
-pub(crate) struct NativeMenuBridge {
+/// `NativeBranchSession`, a one-shot `InspectorHook`, and single-shot command dispatch.
+pub struct NativeMenuBridge {
     request_id: u64,
     state: Arc<Mutex<BridgeState>>,
     session: NativeBranchSession,
     dispatch_guard: NativeDispatchGuard,
-    ticket: Option<Ticket>,
+    inspector: Option<InspectorHook>,
     initial_view: MenuView,
 }
 
 impl NativeMenuBridge {
     /// Builds a bridge from a live Explorer `MenuContext` and current `Settings` using the exact
     /// same shell resolution pipeline as GPUI's `MenuModel::from_shell`.
-    pub(crate) fn new(
+    pub fn new(
         request_id: u64,
         settings: Settings,
         context: MenuContext,
-        ticket: Option<Ticket>,
+        inspector: Option<InspectorHook>,
     ) -> Self {
         let initial_resolved = resolve_shell_menu(&settings, &context);
         let initial_view = MenuView::from_resolved(&initial_resolved);
@@ -297,23 +314,23 @@ impl NativeMenuBridge {
             state,
             session,
             dispatch_guard: NativeDispatchGuard::new(),
-            ticket,
+            inspector,
             initial_view,
         }
     }
 
     /// Initial renderer-agnostic [`MenuView`] passed into `NativePopupWindow::show_with_session`.
-    pub(crate) fn initial_view(&self) -> &MenuView {
+    pub fn initial_view(&self) -> &MenuView {
         &self.initial_view
     }
 
     /// Cloned async submenu session handle passed to both `NativePopupWindow` and the pipe pump.
-    pub(crate) fn session(&self) -> NativeBranchSession {
+    pub fn session(&self) -> NativeBranchSession {
         self.session.clone()
     }
 
     /// Whether the initially resolved menu has no visible rows or enabled quick actions.
-    pub(crate) fn is_empty(&self) -> bool {
+    pub fn is_empty(&self) -> bool {
         let guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
         guard.resolved.entries.is_empty()
             && !guard
@@ -324,7 +341,7 @@ impl NativeMenuBridge {
     }
 
     /// Snapshot of the latest active [`ResolvedMenu`], including all merged deferred branches.
-    pub(crate) fn resolved_menu(&self) -> ResolvedMenu {
+    pub fn resolved_menu(&self) -> ResolvedMenu {
         self.state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -333,7 +350,7 @@ impl NativeMenuBridge {
     }
 
     /// Snapshot of the latest [`MenuContext`] with all merged deferred branch items.
-    pub(crate) fn context_snapshot(&self) -> MenuContext {
+    pub fn context_snapshot(&self) -> MenuContext {
         self.state
             .lock()
             .unwrap_or_else(|err| err.into_inner())
@@ -343,16 +360,16 @@ impl NativeMenuBridge {
 
     /// Number of accepted command executions (strictly `0` or `1`).
     #[cfg(test)]
-    pub(crate) fn execution_count(&self) -> usize {
+    pub fn execution_count(&self) -> usize {
         self.dispatch_guard.execution_count()
     }
 
-    /// Refreshes an active one-shot Studio inspection capture with newly loaded branches.
+    /// Refreshes an active one-shot inspection capture with newly loaded branches.
     ///
-    /// Must be called on the UI thread that owns `Ticket` (safe to call repeatedly; no-op when
-    /// no new branch has loaded or after the inspection recording finishes).
-    pub(crate) fn sync_inspection(&self) {
-        let Some(ticket) = &self.ticket else {
+    /// Safe to call repeatedly; no-op when no new branch has loaded or after the
+    /// inspection recording finishes.
+    pub fn sync_inspection(&self) {
+        let Some(hook) = &self.inspector else {
             return;
         };
         let snapshot = {
@@ -363,7 +380,7 @@ impl NativeMenuBridge {
             guard.inspection_dirty = false;
             guard.context.clone()
         };
-        ticket.refresh(&snapshot);
+        (hook.as_ref())(&snapshot);
     }
 
     /// Resolves a [`NativePopupOutcome`] into a validated single-shot [`MenuActivation`].
@@ -373,7 +390,7 @@ impl NativeMenuBridge {
     /// - Validates every binding against the active [`ResolvedMenu`]; disabled, missing, or
     ///   disabled-parent items ALWAYS resolve to [`MenuActivation::Dismissed`] (zero execution).
     /// - Enforces strictly at-most-once activation across repeated calls.
-    pub(crate) fn resolve_outcome(&self, outcome: NativePopupOutcome) -> MenuActivation {
+    pub fn resolve_outcome(&self, outcome: NativePopupOutcome) -> MenuActivation {
         self.session.cancel();
         self.sync_inspection();
         match outcome {
@@ -403,7 +420,7 @@ impl NativeMenuBridge {
 
     /// Converts a [`NativePopupOutcome`] into the exact single-shot [`IpcResponse`] and optional
     /// [`PendingCustomAction`] to execute on the existing app runner.
-    pub(crate) fn finish_to_ipc(&self, outcome: NativePopupOutcome) -> NativeBridgeResult {
+    pub fn finish_to_ipc(&self, outcome: NativePopupOutcome) -> NativeBridgeResult {
         let activation = self.resolve_outcome(outcome);
         match &activation {
             MenuActivation::Dismissed => NativeBridgeResult {
@@ -444,7 +461,7 @@ impl NativeMenuBridge {
     }
 
     /// Executes a resolved custom action directly via `arem_win::execute_action_windows`.
-    pub(crate) fn execute_custom_windows(
+    pub fn execute_custom_windows(
         pending: &PendingCustomAction,
     ) -> Result<ExecutionOutcome, WinError> {
         arem_win::execute_action_windows(&pending.action, &pending.context)
@@ -464,7 +481,7 @@ impl Drop for NativeMenuBridge {
 /// The executor is injectable so integration tests can exercise timeout,
 /// initialization failure, and post-show terminal paths without real windows.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_native_trial_popup(
+pub fn run_native_trial_popup(
     bridge: &NativeMenuBridge,
     context: &MenuContext,
     settings: &Settings,
@@ -585,10 +602,20 @@ pub(crate) fn run_native_trial_popup(
     }
 }
 
-/// Resolves `Settings` + `MenuContext` through the exact same pipeline as `MenuModel::from_shell`
-/// (`Settings::expanded`, taskbar scoping, on-demand `@clipboard`, `MenuEngine::resolve_with`,
-/// `folders::populate`, and `notepad::resolve_editor`).
-pub(crate) fn resolve_shell_menu(settings: &Settings, context: &MenuContext) -> ResolvedMenu {
+/// Renderer-neutral shell resolution shared by the GPUI model and this bridge.
+pub struct ShellResolution {
+    pub menu: ResolvedMenu,
+    pub custom_submenus: BTreeSet<String>,
+    /// On-demand clipboard text, resolved once for both the menu and any
+    /// `@clipboard` subtitle expansion.
+    pub clipboard: Option<String>,
+}
+
+/// Resolves `Settings` + `MenuContext` through the exact same pipeline as
+/// `MenuModel::from_shell` (`Settings::expanded`, taskbar scoping, on-demand
+/// `@clipboard`, `MenuEngine::resolve_with`, and `folders::populate`) but
+/// without the local Notepad++ fallback, which callers opt into explicitly.
+pub fn resolve_shell(settings: &Settings, context: &MenuContext) -> ShellResolution {
     let expanded = settings.expanded();
     let settings = expanded.as_ref();
     let scoped;
@@ -662,13 +689,24 @@ pub(crate) fn resolve_shell_menu(settings: &Settings, context: &MenuContext) -> 
     let mut custom_submenus = BTreeSet::new();
     collect_submenus(&settings.core.items, &mut custom_submenus);
     crate::folders::populate(&mut menu.entries, settings, &mut custom_submenus);
-    crate::notepad::resolve_editor(context, &mut menu);
-    menu
+    ShellResolution {
+        menu,
+        custom_submenus,
+        clipboard,
+    }
+}
+
+/// Full shell resolution including the local Notepad++ fallback used by live
+/// Explorer menus and previews.
+pub fn resolve_shell_menu(settings: &Settings, context: &MenuContext) -> ResolvedMenu {
+    let mut resolution = resolve_shell(settings, context);
+    crate::notepad::resolve_editor(context, &mut resolution.menu);
+    resolution.menu
 }
 
 /// Locates the resolved children of the deferred root submenu `deferred_index` anywhere in
 /// `entries` (including when wrapped inside a synthetic `MoveToSubmenu` group).
-pub(crate) fn find_deferred_children(
+pub fn find_deferred_children(
     entries: &[ResolvedEntry],
     deferred_index: usize,
 ) -> Option<Vec<ResolvedEntry>> {
@@ -694,10 +732,7 @@ pub(crate) fn find_deferred_children(
 ///
 /// Any unknown, disabled, zero-ID, or disabled-ancestor binding returns
 /// [`MenuActivation::Dismissed`].
-pub(crate) fn resolve_binding_in_menu(
-    menu: &ResolvedMenu,
-    binding: &MenuActionBinding,
-) -> MenuActivation {
+pub fn resolve_binding_in_menu(menu: &ResolvedMenu, binding: &MenuActionBinding) -> MenuActivation {
     match &binding.command {
         MenuCommandRef::Native { command_id, .. } => {
             if *command_id == 0 {
@@ -872,7 +907,7 @@ mod tests {
     use arem_core::{
         BackdropStyle, BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuActionBinding,
         MenuCommandRef, MenuContext, MenuViewItem, NativeItemRule, NativeMenuItem, NativeOperation,
-        ResolvedEntry, TargetKind, ThemeConfig, UiLocale, VirtualContext, VirtualFolder,
+        TargetKind, ThemeConfig, UiLocale, VirtualContext, VirtualFolder,
         default_nilesoft_config_for,
     };
     use arem_win::native_menu::{
@@ -882,10 +917,6 @@ mod tests {
     use arem_win::pipe::{PipeClient, PipeServer, PopupCancellation};
 
     use super::*;
-    use crate::branches::{Branches, collect};
-    use crate::inspection::Recorder;
-    use crate::menu_view::MenuModel;
-    use crate::popup::PopupReply;
 
     fn sample_settings() -> Settings {
         Settings {
@@ -1264,151 +1295,6 @@ mod tests {
             assert!(res.custom_execution.is_none());
             assert_eq!(b.execution_count(), 0);
         }
-    }
-
-    #[test]
-    fn lazy_branch_rules_and_inspection_capture_match_gpui_branches_parity() {
-        let mut settings = Settings::default();
-        settings.core.native_rules = vec![
-            NativeItemRule {
-                find: Vec::new(),
-                id: "group".into(),
-                enabled: true,
-                title: Some("Tools".into()),
-                verb: None,
-                parent_path: Some(vec![]),
-                condition: Default::default(),
-                operation: NativeOperation::MoveToSubmenu {
-                    submenu_title: "Extras".into(),
-                    submenu_icon: None,
-                },
-            },
-            NativeItemRule {
-                find: Vec::new(),
-                id: "rename-child".into(),
-                enabled: true,
-                title: Some("Test entry".into()),
-                verb: None,
-                parent_path: Some(vec!["Tools".into()]),
-                condition: Default::default(),
-                operation: NativeOperation::Rename {
-                    new_title: "Renamed child".into(),
-                    new_icon: None,
-                },
-            },
-        ];
-        let mut ctx = MenuContext::sample_file();
-        ctx.native_items = vec![NativeMenuItem {
-            title: "Tools".into(),
-            deferred: true,
-            ..Default::default()
-        }];
-        let raw_reply = vec![NativeMenuItem {
-            title: "Test entry".into(),
-            command_id: 42,
-            ..Default::default()
-        }];
-
-        // Reference GPUI `Branches` resolution.
-        let (send, receive) = mpsc::channel();
-        let gpui_root = MenuModel::from_shell(&settings, &ctx);
-        let gpui_branches = Branches::new(settings.clone(), ctx.clone(), send, None);
-        let mut indices = Vec::new();
-        for entry in &gpui_root.menu.entries {
-            if let ResolvedEntry::SubMenu(sub) = entry {
-                collect(sub, &mut indices);
-            }
-        }
-        assert_eq!(indices, [0]);
-        assert!(gpui_branches.plan(indices));
-        let (_, pending) = gpui_branches.next().unwrap();
-        receive
-            .recv()
-            .unwrap()
-            .reply
-            .try_send(raw_reply.clone())
-            .unwrap();
-        assert!(gpui_branches.merge(0, pending.try_recv().unwrap()));
-        let gpui_merged = gpui_branches.resolve_changes().unwrap();
-
-        // Native bridge resolution + one-shot inspection capture.
-        let recorder = Recorder::default();
-        let (reply, _rx) = PopupReply::new(922);
-        let request = Arc::downgrade(&reply.ticket);
-        let capture = recorder.arm();
-        let capture_ticket = recorder.begin(request.clone(), &ctx);
-
-        let bridge = NativeMenuBridge::new(922, settings, ctx, capture_ticket);
-        let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
-        let mut state = NativeMenuState::new(
-            bridge.initial_view().clone(),
-            palette,
-            Some((1280.0, 720.0)),
-        );
-
-        // Navigate Extras -> Tools (deferred_index == Some(0)).
-        let extras_idx = state
-            .visible_items()
-            .iter()
-            .position(|item| matches!(item, MenuViewItem::SubMenu(s) if s.title == "Extras"))
-            .expect("Extras group");
-        state.set_selection(Some(ActiveSelection::Item(extras_idx)));
-        assert_eq!(state.on_key(MenuKey::Right), StateOutcome::Changed);
-
-        let tools_idx = state
-            .visible_items()
-            .iter()
-            .position(
-                |item| matches!(item, MenuViewItem::SubMenu(s) if s.deferred_index == Some(0)),
-            )
-            .expect("Tools deferred submenu inside Extras");
-        state.set_selection(Some(ActiveSelection::Item(tools_idx)));
-        let StateOutcome::RequestExpand(req) = state.on_key(MenuKey::Right) else {
-            panic!("expected RequestExpand for Tools");
-        };
-
-        let session = bridge.session();
-        assert!(matches!(
-            session.submit_request(&req),
-            ExpandDispatch::Pending(_)
-        ));
-        let fetch = session.take_next_fetch().unwrap();
-        assert_eq!(
-            session.deliver_reply(fetch.generation, fetch.deferred_index, raw_reply),
-            DeliverOutcome::Applied
-        );
-        bridge.sync_inspection();
-        let updates = session.take_ready_updates();
-        assert!(state.apply_deferred_branch(
-            updates[0].generation,
-            updates[0].deferred_index,
-            &updates[0].entries
-        ));
-
-        // ResolvedMenu matches GPUI `Branches` identically!
-        assert_eq!(bridge.resolved_menu(), gpui_merged.menu);
-
-        // Searching "renamed child" inside NativeMenuState finds the renamed child with breadcrumb ["Extras", "Tools"]!
-        assert!(state.push_str("renamed child"));
-        assert_eq!(state.visible_items().len(), 1);
-        assert_eq!(
-            state.filtered_breadcrumb(0),
-            Some(&["Extras".to_owned(), "Tools".to_owned()][..])
-        );
-        let binding = state.on_key(MenuKey::Enter).into_binding().unwrap();
-        let res = bridge.finish_to_ipc(NativePopupOutcome::Activated(binding));
-        assert_eq!(
-            res.response,
-            IpcResponse::InvokeNative {
-                request_id: 922,
-                command_id: 42,
-            }
-        );
-
-        // One-shot inspection capture captured the expanded branch cleanly!
-        assert!(recorder.finish(&request));
-        let recorded = capture.take().expect("inspection snapshot");
-        assert_eq!(recorded.native_items[0].children[0].title, "Test entry");
     }
 
     #[test]

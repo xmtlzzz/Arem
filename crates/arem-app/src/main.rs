@@ -2,7 +2,6 @@
 
 mod assets;
 mod branches;
-mod diagnostics;
 mod folders;
 mod i18n;
 mod icon_cache;
@@ -10,14 +9,12 @@ mod inspection;
 mod lifecycle;
 mod menu_layout;
 mod menu_view;
-mod native_bridge;
-mod notepad;
 mod popup;
 #[cfg(test)]
 mod popup_stress;
-mod settings;
+#[cfg(test)]
+mod runtime_parity;
 mod studio;
-mod taskbar;
 mod theme;
 
 use std::future::poll_fn;
@@ -27,17 +24,18 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use arem_core::{
-    BehaviorConfig, BuiltinCommand, EscapeKey, IpcRequest, IpcResponse, ItemAction, MenuContext,
-    NativeRendererMode, PIPE_NAME,
+    BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuContext, NativeRendererMode, PIPE_NAME,
 };
+use arem_runtime::policy::MenuPolicy;
+use arem_runtime::settings::Settings;
+use arem_runtime::ticket::{MenuActivation, PopupReply, PopupTicket};
+use arem_runtime::{diagnostics, native_bridge};
 use arem_win::{PipeServer, TrayEvent, TrayHandle};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
 use i18n::{Message, Text, sync_component_locale};
-use menu_view::MenuActivation;
-use popup::{PopupReply, PopupWindows};
-use settings::Settings;
+use popup::PopupWindows;
 use studio::{StudioView, describe_activation, sample_context};
 
 struct Status {
@@ -46,70 +44,13 @@ struct Status {
     error: bool,
 }
 
-struct MenuPolicy {
-    enabled: bool,
-    settings: Arc<Settings>,
-    behavior: BehaviorConfig,
-    lazy_submenus: bool,
-    icon_skip: Option<arem_core::IconSkipManifest>,
-}
-
-impl MenuPolicy {
-    fn new(settings: &Settings, generation: u64) -> Self {
-        let icon_pack_active = !settings.appearance.icon_pack.trim().is_empty();
-        Self {
-            enabled: settings.core.enabled,
-            settings: Arc::new(settings.clone()),
-            behavior: settings.core.behavior.clone(),
-            // A non-standard quick action may depend on a nested command before
-            // any branch has been opened. In that case send the complete tree.
-            lazy_submenus: !settings.core.behavior.show_quick_actions
-                || settings
-                    .core
-                    .quick_actions
-                    .iter()
-                    .filter(|quick| quick.enabled)
-                    .all(|quick| match &quick.target {
-                        arem_core::QuickActionTarget::NativeVerb(verb) => matches!(
-                            verb.to_ascii_lowercase().as_str(),
-                            "cut" | "copy" | "paste" | "rename" | "delete" | "properties"
-                        ),
-                        _ => true,
-                    }),
-            icon_skip: arem_core::IconSkipManifest::build(
-                &settings.core,
-                generation,
-                icon_pack_active,
-                false,
-            ),
-        }
-    }
-
-    fn fallback(&self, context: &MenuContext) -> Option<&'static str> {
-        if !self.enabled {
-            return Some("Arem is disabled");
-        }
-        if self.behavior.excludes(context) {
-            return Some("The source process or window is excluded");
-        }
-        let pressed = match self.behavior.escape_key {
-            EscapeKey::Win => context.win_down,
-            EscapeKey::CtrlShift => context.ctrl_down && context.shift_down,
-            EscapeKey::Shift => context.shift_down,
-            EscapeKey::Alt => context.alt_down,
-            EscapeKey::None => false,
-        };
-        pressed.then_some("The native menu bypass key is pressed")
-    }
-}
-
 struct AppState {
     actions: Arc<()>,
     notify_resident: bool,
     folder_refresh: Option<Task<()>>,
     folder_due: Option<Instant>,
     config_load_failed: bool,
-    history: settings::History,
+    history: arem_runtime::settings::History,
     draft: Settings,
     applied: Settings,
     runtime_enabled: bool,
@@ -139,7 +80,7 @@ impl AppState {
             folder_refresh: None,
             folder_due: None,
             config_load_failed: false,
-            history: settings::History::default(),
+            history: arem_runtime::settings::History::default(),
             runtime_enabled: settings.core.enabled,
             applied: settings.clone(),
             draft: settings,
@@ -348,7 +289,7 @@ enum UiEvent {
     OpenStudio,
     Reload(mpsc::SyncSender<IpcResponse>),
     Show(MenuContext, PopupReply),
-    MenuClosed(std::sync::Weak<popup::PopupTicket>),
+    MenuClosed(std::sync::Weak<PopupTicket>),
     Taskbar(MenuContext, Instant),
     Tray(TrayEvent),
 }
@@ -1149,9 +1090,9 @@ fn main() {
         .with(tracing_subscriber::fmt::layer().with_target(false))
         .try_init();
 
-    let (settings, mut load_error) = match Settings::load() {
+    let (settings, mut load_error): (Settings, Option<Message>) = match Settings::load() {
         Ok(settings) => (settings, None),
-        Err(err) => (Settings::default(), Some(err)),
+        Err(err) => (Settings::default(), Some(err.into())),
     };
     let mut service = AppState::new(settings);
     service.notify_resident = editor;
@@ -1239,44 +1180,6 @@ mod tests {
     use arem_win::{PipeClient, PipeServer, WinError};
     use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
     use std::time::Duration;
-
-    #[test]
-    fn bypass_checks_enablement_and_the_configured_combination() {
-        let mut settings = Settings::default();
-        let mut context = MenuContext::sample_shift_file();
-        settings.core.behavior.escape_key = EscapeKey::CtrlShift;
-        assert_eq!(MenuPolicy::new(&settings, 1).fallback(&context), None);
-        context.ctrl_down = true;
-        assert!(MenuPolicy::new(&settings, 1).fallback(&context).is_some());
-        settings.core.behavior.escape_key = EscapeKey::None;
-        assert_eq!(MenuPolicy::new(&settings, 1).fallback(&context), None);
-        settings.core.enabled = false;
-        assert!(MenuPolicy::new(&settings, 1).fallback(&context).is_some());
-    }
-
-    #[test]
-    fn exclusions_are_applied_before_dispatch_and_survive_studio_round_trip() {
-        let mut settings = Settings::default();
-        settings
-            .core
-            .behavior
-            .excluded_window_classes
-            .push("WorkerW".into());
-        settings
-            .core
-            .behavior
-            .excluded_processes
-            .push("skip.exe".into());
-        let settings = Settings::from_toml(&settings.to_toml().unwrap()).unwrap();
-        let policy = MenuPolicy::new(&settings, 1);
-        let mut context = MenuContext::sample_file();
-        assert_eq!(policy.fallback(&context), None);
-        context.window_class = "WorkerW".into();
-        assert!(policy.fallback(&context).is_some());
-        context.window_class.clear();
-        context.source_process = "skip.exe".into();
-        assert!(policy.fallback(&context).is_some());
-    }
 
     #[test]
     fn unpolled_menu_times_out_even_when_studio_control_requests_are_serviced() {
@@ -1575,7 +1478,7 @@ mod tests {
         context
     }
 
-    fn noop_native_executor() -> crate::native_bridge::NativePopupExecutor {
+    fn noop_native_executor() -> arem_runtime::native_bridge::NativePopupExecutor {
         Box::new(|_, _, _, _| Ok(NativePopupOutcome::Dismissed))
     }
 
@@ -1626,7 +1529,7 @@ mod tests {
             "eligible trial pings must not prestart GPUI"
         );
 
-        let txt_executor: crate::native_bridge::NativePopupExecutor =
+        let txt_executor: arem_runtime::native_bridge::NativePopupExecutor =
             Box::new(|view, _theme, _cursor, mut options| {
                 assert!((options.can_show.take().expect("can_show"))());
                 assert!((options.on_shown.take().expect("on_shown"))());
@@ -1660,7 +1563,7 @@ mod tests {
         ));
         assert!(events.try_recv().is_err());
 
-        let folder_executor: crate::native_bridge::NativePopupExecutor =
+        let folder_executor: arem_runtime::native_bridge::NativePopupExecutor =
             Box::new(|view, _theme, _cursor, mut options| {
                 assert!((options.can_show.take().expect("can_show"))());
                 assert!((options.on_shown.take().expect("on_shown"))());
@@ -1740,7 +1643,7 @@ mod tests {
             );
         });
         assert_eq!(
-            crate::diagnostics::last_native_fallback_code(),
+            arem_runtime::diagnostics::last_native_fallback_code(),
             Some("unsupported_scene")
         );
     }
@@ -1798,7 +1701,7 @@ mod tests {
             );
         });
         assert_eq!(
-            crate::diagnostics::last_native_fallback_code(),
+            arem_runtime::diagnostics::last_native_fallback_code(),
             Some("window_init_failed")
         );
     }

@@ -1,8 +1,7 @@
 //! Bounded Studio edits, recovery snapshots and relocatable local exports.
 use super::{Settings, atomic_write, modules, validate_rules};
-use crate::i18n::{Message, Text};
+use crate::message::{RuntimeMessage, RuntimeText as Text};
 use arem_core::{UiLocale, default_config_path};
-use gpui_kit::EntityId;
 use std::{
     collections::VecDeque,
     fs, io,
@@ -15,11 +14,13 @@ const PREVIOUS: &str = "config.previous.toml";
 const LAST_GOOD: &str = "config.last-good.toml";
 
 #[derive(Default)]
-pub(crate) struct History {
+pub struct History {
     undo: VecDeque<Settings>,
     redo: VecDeque<Settings>,
-    pub control: Option<EntityId>,
-    last: Option<(EntityId, Instant)>,
+    /// Opaque caller-owned gesture id. `arem-app` converts GPUI `EntityId`
+    /// values with `as_u64()` so this crate stays renderer-neutral.
+    pub control: Option<u64>,
+    last: Option<(u64, Instant)>,
     recovery: Option<Settings>,
 }
 
@@ -185,11 +186,11 @@ impl Settings {
         Ok(rescue.err())
     }
 
-    pub fn recover() -> Result<Self, Message> {
+    pub fn recover() -> Result<Self, RuntimeMessage> {
         Self::recover_at(&default_config_path())
     }
 
-    fn recover_at(path: &Path) -> Result<Self, Message> {
+    pub(crate) fn recover_at(path: &Path) -> Result<Self, RuntimeMessage> {
         let root = path.parent().unwrap();
         if let Ok(current) = Self::read_file(path, false) {
             // On the first save there is no previous file. Keep the reviewed

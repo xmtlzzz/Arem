@@ -9,14 +9,14 @@ use arem_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::i18n::{Message, Text};
+use crate::message::{RuntimeMessage, RuntimeText as Text};
 mod history;
 mod modules;
-pub(crate) use history::History;
-pub(crate) use modules::MenuModule;
+pub use history::History;
+pub use modules::MenuModule;
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Settings {
+pub struct Settings {
     pub folders: std::sync::Arc<crate::folders::Index>,
     pub imports: Vec<MenuModule>,
     pub core: AremConfig,
@@ -26,7 +26,7 @@ pub(crate) struct Settings {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub(crate) struct Appearance {
+pub struct Appearance {
     #[serde(skip_serializing_if = "String::is_empty")]
     pub icon_pack: String,
     pub icon_variant: IconVariant,
@@ -40,7 +40,7 @@ pub(crate) struct Appearance {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum IconVariant {
+pub enum IconVariant {
     #[default]
     Auto,
     Light,
@@ -78,7 +78,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    pub(crate) fn preset(locale: UiLocale) -> Self {
+    pub fn preset(locale: UiLocale) -> Self {
         fn set_app_icons(rules: &mut [MenuItemRule]) {
             for rule in rules {
                 if matches!(rule.action, Some(ItemAction::Launch { .. })) {
@@ -98,11 +98,11 @@ impl Settings {
         }
     }
 
-    pub fn load() -> Result<Self, Message> {
+    pub fn load() -> Result<Self, RuntimeMessage> {
         Self::read_file(&default_config_path(), true)
     }
 
-    pub fn read_file(path: &std::path::Path, allow_missing: bool) -> Result<Self, Message> {
+    pub fn read_file(path: &std::path::Path, allow_missing: bool) -> Result<Self, RuntimeMessage> {
         match fs::read_to_string(path) {
             Ok(text) => {
                 Self::from_toml_in(&text, path.parent().unwrap_or(std::path::Path::new(".")))
@@ -113,15 +113,15 @@ impl Settings {
             Err(err) => Err(err.to_string().into()),
         }
         .map_err(|err| {
-            Message::bilingual(|locale| format!("{}\n{}", path.display(), err.get(locale)))
+            RuntimeMessage::bilingual(|locale| format!("{}\n{}", path.display(), err.get(locale)))
         })
     }
 
-    pub fn from_toml(text: &str) -> Result<Self, Message> {
+    pub fn from_toml(text: &str) -> Result<Self, RuntimeMessage> {
         Self::from_toml_in(text, default_config_path().parent().unwrap())
     }
 
-    fn from_toml_in(text: &str, root: &std::path::Path) -> Result<Self, Message> {
+    pub(crate) fn from_toml_in(text: &str, root: &std::path::Path) -> Result<Self, RuntimeMessage> {
         let core = AremConfig::from_toml_str(text).map_err(|err| err.to_string())?;
         validate_rules(&core)?;
         let fields: AppFields = toml::from_str(text).map_err(|err| err.to_string())?;

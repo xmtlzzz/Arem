@@ -3,8 +3,8 @@ use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue}
 
 use super::*;
 use crate::icon_cache::{IconPack, menu_icon};
-use crate::settings::{Appearance, IconVariant};
 use crate::theme::{ParsedTheme, parse_hex};
+use arem_runtime::settings::{Appearance, IconVariant};
 
 const PRESETS: [(ThemePreset, Text); 5] = [
     (ThemePreset::DarkFluent, Text::DarkFluent),

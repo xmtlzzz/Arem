@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 arem-core.workspace = true
 arem-win.workspace = true
+arem-runtime.workspace = true
 gpui-kit.workspace = true
 raw-window-handle = "0.6.2"
 serde.workspace = true

@@ -1,13 +1,13 @@
 //! Taskbar menus have no selection. Only explicitly scoped top-level items
 //! belong here. A submenu's children inherit its scope and can use predicates.
-use crate::Settings;
-use crate::i18n::builtin_label;
+use crate::message::builtin_label;
+use crate::settings::Settings;
 use arem_core::{
     BuiltinCommand, ItemAction, MatchCondition, MenuContext, MenuItemRule, MenuPosition, RuleKind,
     TargetKind, UiLocale,
 };
 
-pub(crate) fn context() -> MenuContext {
+pub fn context() -> MenuContext {
     MenuContext {
         targets: vec![TargetKind::Taskbar],
         source_process: "explorer.exe".into(),
@@ -16,7 +16,7 @@ pub(crate) fn context() -> MenuContext {
     }
 }
 
-pub(crate) fn for_taskbar(settings: &Settings) -> Settings {
+pub fn for_taskbar(settings: &Settings) -> Settings {
     let mut scoped = settings.clone();
     let core = &mut scoped.core;
     core.quick_actions.clear();

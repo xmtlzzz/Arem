@@ -165,7 +165,7 @@ pub fn watch_idle(state: &Entity<AppState>, cx: &mut App) {
                 } else {
                     HANDOFF
                 };
-                if !eligible(data) || crate::diagnostics::cooling_down() {
+                if !eligible(data) || arem_runtime::diagnostics::cooling_down() {
                     since = None;
                     return false;
                 }

@@ -4,14 +4,11 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::mpsc;
 
-use crate::{inspection::Ticket, menu_view::MenuModel, settings::Settings};
+use crate::{inspection::Ticket, menu_view::MenuModel};
 use arem_core::{MenuContext, NativeMenuItem, ResolvedEntry, ResolvedSubMenu};
-use gpui_kit::base::async_util::{Receiver, Sender, unbounded};
-
-pub struct Fetch {
-    pub index: usize,
-    pub reply: Sender<Vec<NativeMenuItem>>,
-}
+use arem_runtime::settings::Settings;
+use arem_runtime::ticket::BranchFetch;
+use gpui_kit::base::async_util::{Receiver, unbounded};
 
 pub struct Branches {
     context: RefCell<MenuContext>,
@@ -21,7 +18,7 @@ pub struct Branches {
     remaining: RefCell<BTreeSet<usize>>,
     closed: Cell<bool>,
     dirty: Cell<bool>,
-    send: mpsc::Sender<Fetch>,
+    send: mpsc::Sender<BranchFetch>,
     ticket: Option<Ticket>,
 }
 
@@ -51,7 +48,7 @@ impl Branches {
     pub fn new(
         settings: Settings,
         context: MenuContext,
-        send: mpsc::Sender<Fetch>,
+        send: mpsc::Sender<BranchFetch>,
         ticket: Option<Ticket>,
     ) -> Self {
         Self {
@@ -111,7 +108,10 @@ impl Branches {
         }
         let index = self.queue.borrow().front().copied()?;
         let (reply, receive) = unbounded();
-        if self.send.send(Fetch { index, reply }).is_err() {
+        let fetch = BranchFetch::new(index, move |items| {
+            let _ = reply.try_send(items);
+        });
+        if self.send.send(fetch).is_err() {
             self.close();
             return None;
         }
@@ -187,7 +187,7 @@ mod tests {
         assert!(branches.plan(vec![2]));
         assert!(branches.next().is_none());
         assert!(requests.try_recv().is_err());
-        slow.reply.try_send(vec![]).unwrap();
+        slow.deliver(vec![]);
         assert!(branches.merge(index, first.try_recv().unwrap()));
         assert!(branches.resolve_changes().is_none());
         assert_eq!(branches.next().unwrap().0, 2);
@@ -339,7 +339,7 @@ mod tests {
         }];
         let (send, receive) = mpsc::channel();
         let recorder = crate::inspection::Recorder::default();
-        let (reply, _result) = crate::popup::PopupReply::new(921);
+        let (reply, _result) = arem_runtime::ticket::PopupReply::new(921);
         let request = std::sync::Arc::downgrade(&reply.ticket);
         let capture = recorder.arm();
         let capture_ticket = recorder.begin(request.clone(), &ctx);
@@ -356,16 +356,11 @@ mod tests {
         let (_, pending) = branches.next().unwrap();
         assert!(branches.next().is_none());
         assert!(branches.pending());
-        receive
-            .recv()
-            .unwrap()
-            .reply
-            .try_send(vec![NativeMenuItem {
-                title: "Test entry".into(),
-                command_id: 42,
-                ..Default::default()
-            }])
-            .unwrap();
+        receive.recv().unwrap().deliver(vec![NativeMenuItem {
+            title: "Test entry".into(),
+            command_id: 42,
+            ..Default::default()
+        }]);
         assert!(branches.merge(0, pending.try_recv().unwrap()));
         let merged = branches.resolve_changes().unwrap();
         assert!(!branches.pending());

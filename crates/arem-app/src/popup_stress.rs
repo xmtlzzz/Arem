@@ -1,7 +1,7 @@
 //! Opt-in Windows regression exercise. No system clicks, services or user files.
 use crate::menu_view::{ContextMenuSurface, MenuModel, SurfaceMode};
-use crate::settings::Settings;
 use arem_core::{IpcRequest, MenuContext, MenuIconData, read_frame, write_frame};
+use arem_runtime::settings::Settings;
 use gpui_kit::{AppContext, WindowOptions, px, size};
 use std::cell::Cell;
 use std::rc::Rc;

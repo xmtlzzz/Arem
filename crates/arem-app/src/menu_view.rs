@@ -3,9 +3,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use arem_core::{
-    ItemAction, MenuContext, MenuEngine, MenuItemRule, NativeMenuItem, NativeOperation,
-    ResolvedAction, ResolvedEntry, ResolvedMenu, ResolvedOrigin, ResolvedSubMenu, UiLocale,
-    eval::Evaluation,
+    MenuContext, NativeMenuItem, ResolvedAction, ResolvedEntry, ResolvedMenu, ResolvedOrigin,
+    ResolvedSubMenu, UiLocale, eval::Evaluation,
 };
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
@@ -20,38 +19,10 @@ use gpui_kit::*;
 use crate::i18n::Text;
 use crate::icon_cache::{self, menu_icon};
 use crate::menu_layout::{COLUMN_GAP, MenuLayout, Navigation, edge_step, entry_enabled};
-use crate::settings::Settings;
 use crate::theme::{ParsedTheme, semantic_icon};
-
-#[derive(Debug)]
-pub(crate) enum MenuActivation {
-    Custom {
-        rule_id: String,
-        title: String,
-        action: ItemAction,
-    },
-    Native {
-        command_id: u32,
-        title: String,
-    },
-    Dismissed,
-}
-
-impl MenuActivation {
-    fn from_origin(origin: &ResolvedOrigin, title: &str) -> Self {
-        match origin {
-            ResolvedOrigin::Custom { rule_id, action } => Self::Custom {
-                rule_id: rule_id.clone(),
-                title: title.to_owned(),
-                action: action.clone(),
-            },
-            ResolvedOrigin::Native { command_id, .. } => Self::Native {
-                command_id: *command_id,
-                title: title.to_owned(),
-            },
-        }
-    }
-}
+use arem_runtime::native_bridge::ShellResolution;
+use arem_runtime::settings::Settings;
+use arem_runtime::ticket::MenuActivation;
 
 pub(crate) struct SubmenuRequest {
     pub model: Rc<MenuModel>,
@@ -149,20 +120,11 @@ impl MenuModel {
     /// Keep the original Shell snapshot intact for inspection and rule matching.
     pub fn from_shell(settings: &Settings, context: &MenuContext) -> Self {
         let mut model = Self::new(settings, context);
-        crate::notepad::resolve_editor(context, &mut model.menu);
+        arem_runtime::notepad::resolve_editor(context, &mut model.menu);
         model
     }
 
     pub fn new(settings: &Settings, context: &MenuContext) -> Self {
-        let expanded = settings.expanded();
-        let settings = expanded.as_ref();
-        let scoped;
-        let settings = if context.targets == [arem_core::TargetKind::Taskbar] {
-            scoped = crate::taskbar::for_taskbar(settings);
-            &scoped
-        } else {
-            settings
-        };
         fn collect_shortcuts(items: &[NativeMenuItem], out: &mut BTreeMap<u32, String>) {
             for item in items {
                 if let Some((_, shortcut)) = item.raw_title.split_once('\t') {
@@ -172,72 +134,14 @@ impl MenuModel {
             }
         }
 
-        fn collect_submenus(rules: &[MenuItemRule], out: &mut BTreeSet<String>) {
-            for rule in rules {
-                if rule.kind == arem_core::RuleKind::SubMenu {
-                    out.insert(rule.id.clone());
-                }
-                collect_submenus(&rule.children, out);
-            }
-        }
-
-        fn clipboard_in_rules(rules: &[MenuItemRule]) -> bool {
-            rules.iter().any(|rule| {
-                rule.title.contains("@clipboard")
-                    || rule
-                        .icon
-                        .as_deref()
-                        .is_some_and(|icon| icon.contains("@clipboard"))
-                    || clipboard_in_rules(&rule.children)
-            })
-        }
-
-        let uses_clipboard = clipboard_in_rules(&settings.core.items)
-            || settings
-                .subtitles
-                .values()
-                .any(|subtitle| subtitle.contains("@clipboard"))
-            || settings.core.quick_actions.iter().any(|quick| {
-                quick.title.contains("@clipboard")
-                    || quick
-                        .icon
-                        .as_deref()
-                        .is_some_and(|icon| icon.contains("@clipboard"))
-            })
-            || settings
-                .core
-                .native_rules
-                .iter()
-                .any(|rule| match &rule.operation {
-                    NativeOperation::Rename {
-                        new_title,
-                        new_icon,
-                    } => {
-                        new_title.contains("@clipboard")
-                            || new_icon
-                                .as_deref()
-                                .is_some_and(|icon| icon.contains("@clipboard"))
-                    }
-                    NativeOperation::MoveToSubmenu {
-                        submenu_title,
-                        submenu_icon,
-                    } => {
-                        submenu_title.contains("@clipboard")
-                            || submenu_icon
-                                .as_deref()
-                                .is_some_and(|icon| icon.contains("@clipboard"))
-                    }
-                    _ => false,
-                });
-        let clipboard = uses_clipboard.then(arem_win::get_clipboard_text).flatten();
-        let clipboard = clipboard.as_deref();
         let mut shortcuts = BTreeMap::new();
         collect_shortcuts(&context.native_items, &mut shortcuts);
-        let mut custom_submenus = BTreeSet::new();
-        collect_submenus(&settings.core.items, &mut custom_submenus);
+        let ShellResolution {
+            menu,
+            custom_submenus,
+            clipboard,
+        } = arem_runtime::native_bridge::resolve_shell(settings, context);
         let evaluation = Evaluation::new(context);
-        let mut menu = MenuEngine::resolve_with(&settings.core, &evaluation, clipboard);
-        crate::folders::populate(&mut menu.entries, settings, &mut custom_submenus);
         let theme = ParsedTheme::new(&settings.core.theme, &settings.appearance);
         Self {
             menu,
@@ -249,7 +153,12 @@ impl MenuModel {
             subtitles: settings
                 .subtitles
                 .iter()
-                .map(|(id, text)| (id.clone(), evaluation.expand_template(text, clipboard)))
+                .map(|(id, text)| {
+                    (
+                        id.clone(),
+                        evaluation.expand_template(text, clipboard.as_deref()),
+                    )
+                })
                 .collect(),
             shortcuts,
             custom_submenus,

@@ -3,7 +3,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::{App, Hsla, Rgba, rgb, white};
 
-use crate::settings::{Appearance, IconVariant};
+use arem_runtime::settings::{Appearance, IconVariant};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ParsedTheme {

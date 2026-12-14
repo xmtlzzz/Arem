@@ -249,18 +249,18 @@ mod tests {
         assert_eq!(templates(&ctx), ["@sel.dir"]);
         ctx.directory = None;
         assert!(templates(&ctx).is_empty());
-        assert!(templates(&crate::taskbar::context()).is_empty());
+        assert!(templates(&arem_runtime::taskbar::context()).is_empty());
     }
 
     #[test]
     fn places_use_known_folders_and_settings_without_requiring_a_selection() {
         for (locale, title) in [(UiLocale::EnUs, "Go to"), (UiLocale::ZhCn, "常用位置")] {
             let settings = preset(QuickTemplate::Places, locale);
-            let scoped = crate::taskbar::for_taskbar(&settings);
+            let scoped = arem_runtime::taskbar::for_taskbar(&settings);
             for (config, ctx) in [
                 (&settings.core, MenuContext::sample_file()),
                 (&settings.core, MenuContext::sample_background()),
-                (&scoped.core, crate::taskbar::context()),
+                (&scoped.core, arem_runtime::taskbar::context()),
             ] {
                 let menu = MenuEngine::resolve(config, &ctx, None);
                 let group = menu

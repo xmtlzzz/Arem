@@ -83,7 +83,7 @@ impl StudioView {
             .bg(palette.surface_subtle)
             .border_1()
             .border_color(palette.border);
-        for row in crate::diagnostics::summary(locale) {
+        for row in arem_runtime::diagnostics::summary(locale) {
             timing_rows = timing_rows.child(note(row, cx));
         }
 
@@ -92,7 +92,7 @@ impl StudioView {
         } else {
             "After three display failures Explorer uses its native menu for 30 seconds. Timings end at window visibility. Subtotals overlap."
         }, cx));
-        if crate::diagnostics::cooling_down() {
+        if arem_runtime::diagnostics::cooling_down() {
             timing_rows = timing_rows.child(
                 div().child(
                     Button::new("retry-menu")
@@ -104,7 +104,7 @@ impl StudioView {
                             "Retry now"
                         })
                         .on_click(cx.listener(|_, _, _, cx| {
-                            crate::diagnostics::retry_now();
+                            arem_runtime::diagnostics::retry_now();
                             cx.notify();
                         })),
                 ),
