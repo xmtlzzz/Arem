@@ -1,0 +1,265 @@
+{
+    "run_id":  "b04-gate-b-20261214-060602",
+    "git_commit":  "4258b15",
+    "captured_utc":  "2026-12-14T06:08:59.9687561Z",
+    "cold_internal_p50_drop_pct":  86.51,
+    "recycled_internal_p50_drop_pct":  86.54,
+    "cold_pixel_p50_drop_pct":  25.68,
+    "recycled_pixel_p50_drop_pct":  51.66,
+    "warm_win32_ok":  true,
+    "folder_trial_ok":  true,
+    "fallback_non_txt_ok":  true,
+    "zero_gpui_startup_on_win32":  true,
+    "gate_b_pass":  true,
+    "memory_audit":  {
+                         "gpui":  {
+                                      "headless_start":  {
+                                                             "pid":  36332,
+                                                             "private_kib":  2956,
+                                                             "working_set_kib":  15880,
+                                                             "handles":  186,
+                                                             "gpu_modules":  [
+                                                                                 "d3d11.dll",
+                                                                                 "dcomp.dll",
+                                                                                 "dwrite.dll",
+                                                                                 "dxgi.dll"
+                                                                             ]
+                                                         },
+                                      "after_first_open":  {
+                                                               "pid":  36332,
+                                                               "private_kib":  96108,
+                                                               "working_set_kib":  68116,
+                                                               "handles":  600,
+                                                               "gpu_modules":  [
+                                                                                   "d3d11.dll",
+                                                                                   "dcomp.dll",
+                                                                                   "dwrite.dll",
+                                                                                   "dxgi.dll"
+                                                                               ]
+                                                           },
+                                      "after_burst_30":  {
+                                                             "pid":  36332,
+                                                             "private_kib":  76104,
+                                                             "working_set_kib":  65588,
+                                                             "handles":  604,
+                                                             "gpu_modules":  [
+                                                                                 "d3d11.dll",
+                                                                                 "dcomp.dll",
+                                                                                 "dwrite.dll",
+                                                                                 "dxgi.dll"
+                                                                             ]
+                                                         }
+                                  },
+                         "win32":  {
+                                       "headless_start":  {
+                                                              "pid":  9992,
+                                                              "private_kib":  2952,
+                                                              "working_set_kib":  15884,
+                                                              "handles":  186,
+                                                              "gpu_modules":  [
+                                                                                  "d3d11.dll",
+                                                                                  "dcomp.dll",
+                                                                                  "dwrite.dll",
+                                                                                  "dxgi.dll"
+                                                                              ]
+                                                          },
+                                       "after_first_open":  {
+                                                                "pid":  9992,
+                                                                "private_kib":  3620,
+                                                                "working_set_kib":  20212,
+                                                                "handles":  206,
+                                                                "gpu_modules":  [
+                                                                                    "d3d11.dll",
+                                                                                    "dcomp.dll",
+                                                                                    "dwrite.dll",
+                                                                                    "dxgi.dll"
+                                                                                ]
+                                                            },
+                                       "after_burst_30":  {
+                                                              "pid":  9992,
+                                                              "private_kib":  3836,
+                                                              "working_set_kib":  20560,
+                                                              "handles":  208,
+                                                              "gpu_modules":  [
+                                                                                  "d3d11.dll",
+                                                                                  "dcomp.dll",
+                                                                                  "dwrite.dll",
+                                                                                  "dxgi.dll"
+                                                                              ]
+                                                          }
+                                   }
+                     },
+    "summary":  {
+                    "cold_explorer_cold_tray:gpui":  {
+                                                         "valid":  15,
+                                                         "total":  15,
+                                                         "popup_classes":  [
+                                                                               "Zed::Window"
+                                                                           ],
+                                                         "internal_p50":  207.74,
+                                                         "internal_p95":  223.32,
+                                                         "capture_p50":  13.54,
+                                                         "model_p50":  0.43,
+                                                         "display_p50":  36.21,
+                                                         "window_p50":  683.24,
+                                                         "pixel_p50":  690.52,
+                                                         "pixel_p95":  776.69,
+                                                         "tray_private_kib_p50":  96196,
+                                                         "gpu_modules_seen":  [
+                                                                                  "d3d11.dll;dcomp.dll;dwrite.dll;dxgi.dll"
+                                                                              ]
+                                                     },
+                    "cold_explorer_cold_tray:win32":  {
+                                                          "valid":  13,
+                                                          "total":  15,
+                                                          "popup_classes":  [
+                                                                                "AremNativePopupWindow"
+                                                                            ],
+                                                          "internal_p50":  28.02,
+                                                          "internal_p95":  34.38,
+                                                          "capture_p50":  10.42,
+                                                          "model_p50":  0.51,
+                                                          "display_p50":  16.55,
+                                                          "window_p50":  496.64,
+                                                          "pixel_p50":  513.17,
+                                                          "pixel_p95":  587,
+                                                          "tray_private_kib_p50":  3580,
+                                                          "gpu_modules_seen":  [
+                                                                                   "d3d11.dll;dcomp.dll;dwrite.dll;dxgi.dll"
+                                                                               ]
+                                                      },
+                    "warm_explorer_recycled_tray:gpui":  {
+                                                             "valid":  15,
+                                                             "total":  15,
+                                                             "popup_classes":  [
+                                                                                   "Zed::Window"
+                                                                               ],
+                                                             "internal_p50":  214.59,
+                                                             "internal_p95":  247.03,
+                                                             "capture_p50":  15.18,
+                                                             "model_p50":  0.43,
+                                                             "display_p50":  37.13,
+                                                             "window_p50":  342.08,
+                                                             "pixel_p50":  362.78,
+                                                             "pixel_p95":  661.29,
+                                                             "tray_private_kib_p50":  96064,
+                                                             "gpu_modules_seen":  [
+                                                                                      "d3d11.dll;dcomp.dll;dwrite.dll;dxgi.dll"
+                                                                                  ]
+                                                         },
+                    "warm_explorer_recycled_tray:win32":  {
+                                                              "valid":  15,
+                                                              "total":  15,
+                                                              "popup_classes":  [
+                                                                                    "AremNativePopupWindow"
+                                                                                ],
+                                                              "internal_p50":  28.88,
+                                                              "internal_p95":  32.14,
+                                                              "capture_p50":  11.38,
+                                                              "model_p50":  0.51,
+                                                              "display_p50":  16.07,
+                                                              "window_p50":  156.4,
+                                                              "pixel_p50":  175.38,
+                                                              "pixel_p95":  187.86,
+                                                              "tray_private_kib_p50":  3640,
+                                                              "gpu_modules_seen":  [
+                                                                                       "d3d11.dll;dcomp.dll;dwrite.dll;dxgi.dll"
+                                                                                   ]
+                                                          },
+                    "warm_reuse:gpui":  {
+                                            "valid":  30,
+                                            "total":  30,
+                                            "popup_classes":  [
+                                                                  "Zed::Window"
+                                                              ],
+                                            "internal_p50":  14.78,
+                                            "internal_p95":  17.02,
+                                            "capture_p50":  12.14,
+                                            "model_p50":  0.29,
+                                            "display_p50":  1.63,
+                                            "window_p50":  154.81,
+                                            "pixel_p50":  159.77,
+                                            "pixel_p95":  163.72,
+                                            "tray_private_kib_p50":  76956,
+                                            "gpu_modules_seen":  [
+                                                                     "d3d11.dll;dcomp.dll;dwrite.dll;dxgi.dll"
+                                                                 ]
+                                        },
+                    "warm_reuse:win32":  {
+                                             "valid":  30,
+                                             "total":  30,
+                                             "popup_classes":  [
+                                                                   "AremNativePopupWindow"
+                                                               ],
+                                             "internal_p50":  23.12,
+                                             "internal_p95":  25.04,
+                                             "capture_p50":  12.35,
+                                             "model_p50":  0.29,
+                                             "display_p50":  9.78,
+                                             "window_p50":  155.12,
+                                             "pixel_p50":  163.12,
+                                             "pixel_p95":  176.22,
+                                             "tray_private_kib_p50":  3716,
+                                             "gpu_modules_seen":  [
+                                                                      "d3d11.dll;dcomp.dll;dwrite.dll;dxgi.dll"
+                                                                  ]
+                                         },
+                    "folder_trial:win32":  {
+                                               "valid":  5,
+                                               "total":  5,
+                                               "popup_classes":  [
+                                                                     "AremNativePopupWindow"
+                                                                 ],
+                                               "internal_p50":  24,
+                                               "internal_p95":  31.88,
+                                               "capture_p50":  13.6,
+                                               "model_p50":  0.09,
+                                               "display_p50":  9.44,
+                                               "window_p50":  94.33,
+                                               "pixel_p50":  101.03,
+                                               "pixel_p95":  143.7,
+                                               "tray_private_kib_p50":  3704,
+                                               "gpu_modules_seen":  [
+                                                                        "d3d11.dll;dcomp.dll;dwrite.dll;dxgi.dll"
+                                                                    ]
+                                           },
+                    "fallback_non_txt:win32_fallback_gpui":  {
+                                                                 "valid":  3,
+                                                                 "total":  3,
+                                                                 "popup_classes":  [
+                                                                                       "Zed::Window"
+                                                                                   ],
+                                                                 "internal_p50":  15.21,
+                                                                 "internal_p95":  221.09,
+                                                                 "capture_p50":  12.43,
+                                                                 "model_p50":  0.3,
+                                                                 "display_p50":  1.8,
+                                                                 "window_p50":  153.68,
+                                                                 "pixel_p50":  160.47,
+                                                                 "pixel_p95":  345.15,
+                                                                 "tray_private_kib_p50":  95432,
+                                                                 "gpu_modules_seen":  [
+                                                                                          "d3d11.dll;dcomp.dll;dwrite.dll;dxgi.dll"
+                                                                                      ]
+                                                             },
+                    "daily_recycled_tray:win32":  {
+                                                      "valid":  3,
+                                                      "total":  3,
+                                                      "popup_classes":  [
+                                                                            "AremNativePopupWindow"
+                                                                        ],
+                                                      "internal_p50":  29.44,
+                                                      "internal_p95":  30.44,
+                                                      "capture_p50":  11.48,
+                                                      "model_p50":  0.65,
+                                                      "display_p50":  16.59,
+                                                      "window_p50":  154.9,
+                                                      "pixel_p50":  176.53,
+                                                      "pixel_p95":  177.52,
+                                                      "tray_private_kib_p50":  4400,
+                                                      "gpu_modules_seen":  [
+                                                                               "d3d11.dll;dcomp.dll;dwrite.dll;dxgi.dll"
+                                                                           ]
+                                                  }
+                }
+}
