@@ -15,9 +15,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $legacyFiles = @('arem-app.exe', 'arem_hook.dll', 'LICENSE', 'PORTABLE.md')
-$payload = $legacyFiles + @('Update-Arem.ps1', 'AREM-VERSION.txt')
+$singleExeFiles = $legacyFiles + @('Update-Arem.ps1', 'AREM-VERSION.txt')
+$splitRuntimeFiles = $singleExeFiles + @('arem-runtime.exe')
 $manifest = 'SHA256SUMS.txt'
-$allFiles = $payload + $manifest
+$allFiles = $splitRuntimeFiles + $manifest
+$generations = @(
+    [pscustomobject]@{ Name = 'legacy'; Files = $legacyFiles }
+    [pscustomobject]@{ Name = 'single'; Files = $singleExeFiles }
+    [pscustomobject]@{ Name = 'split'; Files = $splitRuntimeFiles }
+)
 
 function Assert-RegularFile([string] $Path) {
     $item = Get-Item -LiteralPath $Path -Force
@@ -45,12 +51,14 @@ function Read-PortableDirectory([string] $Folder) {
     $list = Join-Path $Folder $manifest
     Assert-RegularFile $list
     $lines = [IO.File]::ReadAllLines($list)
-    $files = $payload
-    $version = 'legacy'
-    if ($lines.Length -eq $legacyFiles.Count) {
-        $files = $legacyFiles
-        foreach ($extra in @('Update-Arem.ps1', 'AREM-VERSION.txt')) {
-            if (Test-Path -LiteralPath (Join-Path $Folder $extra)) { throw "Unmanaged file: $extra" }
+    $generation = @($generations | Where-Object { $_.Files.Count -eq $lines.Length })
+    if ($generation.Count -ne 1) { throw "Invalid manifest entry count in $list" }
+    $files = @($generation[0].Files)
+    # The installation directory may keep user files, but never a managed file
+    # from another generation (for example an orphaned arem-runtime.exe).
+    foreach ($managed in $splitRuntimeFiles) {
+        if ($managed -cnotin $files -and (Test-Path -LiteralPath (Join-Path $Folder $managed))) {
+            throw "Unmanaged file: $managed"
         }
     }
     $seen = @{}
@@ -67,13 +75,20 @@ function Read-PortableDirectory([string] $Folder) {
         }
     }
     if ($seen.Count -ne $files.Count) { throw "Incomplete manifest: $list" }
-    if ('AREM-VERSION.txt' -in $files) {
+    $version = 'legacy'
+    if ('AREM-VERSION.txt' -cin $files) {
         $version = [IO.File]::ReadAllText((Join-Path $Folder 'AREM-VERSION.txt')).Trim()
         if ($version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid version in $Folder" }
     }
     Assert-Binary (Join-Path $Folder 'arem-app.exe') $false
     Assert-Binary (Join-Path $Folder 'arem_hook.dll') $true
-    [pscustomobject]@{ Files = $files + $manifest; Version = $version; Hash = (Get-FileHash -LiteralPath $list).Hash }
+    if ('arem-runtime.exe' -cin $files) { Assert-Binary (Join-Path $Folder 'arem-runtime.exe') $false }
+    [pscustomobject]@{
+        Files = $files + $manifest
+        Version = $version
+        Generation = $generation[0].Name
+        Hash = (Get-FileHash -LiteralPath $list).Hash
+    }
 }
 
 function Expand-PortablePackage([string] $Archive, [string] $Folder) {
@@ -89,19 +104,55 @@ function Expand-PortablePackage([string] $Archive, [string] $Folder) {
         $stream.Position = 0
         $reader = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
         try {
-            if ($reader.Entries.Count -ne $allFiles.Count) { throw 'Unexpected ZIP file count' }
-            foreach ($entry in $reader.Entries) {
-                if ($entry.FullName -cnotin $allFiles -or $entry.Length -gt 128MB) {
+            $entries = @($reader.Entries)
+            $expected = $null
+            foreach ($generation in $generations) {
+                if ($entries.Count -eq $generation.Files.Count + 1) {
+                    $expected = @($generation.Files) + $manifest
+                    break
+                }
+            }
+            if ($null -eq $expected) { throw 'Unexpected ZIP file count' }
+            $names = @($entries | ForEach-Object { $_.FullName })
+            foreach ($expectedName in $expected) {
+                if ($expectedName -cnotin $names) { throw 'Unexpected ZIP file count' }
+            }
+            $seen = @{}
+            foreach ($entry in $entries) {
+                if ([string]::IsNullOrEmpty($entry.Name) -or $entry.FullName -cnotin $expected) {
                     throw "Unexpected ZIP entry: $($entry.FullName)"
                 }
+                if ($entry.Length -gt 128MB) { throw "ZIP entry is too large: $($entry.FullName)" }
+                if ($seen.ContainsKey($entry.FullName)) { throw "Duplicate ZIP entry: $($entry.FullName)" }
+                $seen[$entry.FullName] = $true
                 $dest = Join-Path $Folder $entry.FullName
                 [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $false)
             }
+            if ($seen.Count -ne $expected.Count) { throw 'Incomplete ZIP package' }
         } finally { $reader.Dispose() }
     } finally { $stream.Dispose() }
     $info = Read-PortableDirectory $Folder
-    if ($zip.Name -cne "Arem-$($info.Version)-windows-x64.zip") { throw 'Package version mismatch' }
+    if ($info.Version -ne 'legacy' -and $zip.Name -cne "Arem-$($info.Version)-windows-x64.zip") {
+        throw 'Package version mismatch'
+    }
     $info
+}
+
+function Get-MoveOutOrder([string[]] $Files) {
+    # An EXE leaves first so a half-moved directory cannot launch a mixed pair.
+    $order = @('arem-app.exe')
+    if ('arem-runtime.exe' -cin $Files) { $order += 'arem-runtime.exe' }
+    foreach ($name in $Files) { if ($name -cnotin $order) { $order += $name } }
+    $order | Where-Object { $_ -cin $Files }
+}
+
+function Get-InstallOrder([string[]] $Files) {
+    # Non-EXEs land first, then the runtime, and arem-app.exe lands last.
+    $order = @()
+    foreach ($name in $Files) { if ($name -cnotmatch '\.exe$') { $order += $name } }
+    if ('arem-runtime.exe' -cin $Files) { $order += 'arem-runtime.exe' }
+    $order += 'arem-app.exe'
+    $order | Where-Object { $_ -cin $Files }
 }
 
 function Get-StartupCommand([string] $Folder) {
@@ -241,14 +292,13 @@ try {
         $installed = @()
         $complete = $false
         try {
-            # Move the EXE out first and put it back last to avoid launching a mixed pair.
-            foreach ($name in $current.Files) {
+            # Move the EXEs out first and put them back last to avoid launching a mixed pair.
+            foreach ($name in (Get-MoveOutOrder $current.Files)) {
                 [IO.File]::Move((Join-Path $dir $name), (Join-Path $backup $name))
                 $saved += $name
             }
             if ((Read-PortableDirectory $backup).Hash -ne $current.Hash) { throw 'Backup mismatch' }
-            [array]::Reverse($next.Files)
-            foreach ($name in $next.Files) {
+            foreach ($name in (Get-InstallOrder $next.Files)) {
                 [IO.File]::Move((Join-Path $stage $name), (Join-Path $dir $name))
                 $installed += $name
             }

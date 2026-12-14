@@ -44,8 +44,12 @@ try {
     }
     $deps = cargo tree --locked --offline -p arem-app --prefix none -e normal
     if ($LASTEXITCODE -or ($deps -match '^(exr|tiff) v')) { throw 'Unused decoders still enabled' }
+    $runtimeDeps = cargo tree --locked --offline -p arem-runtime --prefix none -e normal
+    if ($LASTEXITCODE -or ($runtimeDeps -match '(?m)^gpui([-\s]|$)')) {
+        throw 'GPUI remains in the arem-runtime dependency tree'
+    }
     if ($Test) { & ./scripts/test-background.ps1 -Offline }
-    & ./scripts/package-windows.ps1 -Offline
+    & ./scripts/package-windows.ps1 -Offline -OutputDir (Join-Path $meta.target_directory 'dist-lean')
 } finally {
     Pop-Location
     $env:CARGO_TARGET_DIR = $oldTarget

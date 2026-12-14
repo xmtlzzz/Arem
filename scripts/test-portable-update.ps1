@@ -157,8 +157,130 @@ try {
     $restore = & $updater -InstallDir $installPath -RollbackFrom $update.Backup
     Assert-Installation $old
     if (Test-Path -LiteralPath (Join-Path $installPath 'AREM-VERSION.txt')) { throw 'Legacy restore was incomplete' }
-    $null = & $updater -InstallDir $installPath -RollbackFrom $restore.Backup
+    $restoreBack = & $updater -InstallDir $installPath -RollbackFrom $restore.Backup
     Assert-Installation $new
+    $legacyBackup = $restoreBack.Backup
+
+    # Build the split-runtime package (7 managed files plus SHA256SUMS.txt).
+    $splitFiles = $payload + @('arem-runtime.exe')
+    $runtime = Join-Path $source 'arem-runtime.exe'
+    $runtimeBytes = [IO.File]::ReadAllBytes((Join-Path $source 'arem-app.exe'))
+    $runtimeBytes[127] = 3
+    [IO.File]::WriteAllBytes($runtime, $runtimeBytes)
+    $archive = Join-Path $root 'Arem-3.0.0-windows-x64.zip'
+    Set-Content -LiteralPath $version -Value '3.0.0' -Encoding ascii
+    Write-TestManifest $source $splitFiles
+    Write-TestPackage
+    $splitManifest = (Get-FileHash -LiteralPath (Join-Path $source 'SHA256SUMS.txt')).Hash
+
+    # A runtime byte change without a matching manifest entry is rejected.
+    $runtimeBytes[127] = 9
+    [IO.File]::WriteAllBytes($runtime, $runtimeBytes)
+    Write-TestPackage
+    Assert-Rejected 'SHA256 mismatch'
+    $runtimeBytes[127] = 3
+    [IO.File]::WriteAllBytes($runtime, $runtimeBytes)
+    Write-TestManifest $source $splitFiles
+    Write-TestPackage
+
+    # A DLL must never masquerade as the runtime executable.
+    [IO.File]::Copy((Join-Path $source 'arem_hook.dll'), $runtime, $true)
+    Write-TestManifest $source $splitFiles
+    Write-TestPackage
+    Assert-Rejected 'Wrong EXE/DLL type'
+    [IO.File]::WriteAllBytes($runtime, $runtimeBytes)
+    Write-TestManifest $source $splitFiles
+    Write-TestPackage
+
+    # The same entry count with a renamed member is still not a valid package.
+    $license = Join-Path $source 'LICENSE'
+    $unknown = Join-Path $source 'UNKNOWN.bin'
+    [IO.File]::Move($license, $unknown)
+    Write-TestPackage
+    Assert-Rejected 'Unexpected ZIP file count'
+    [IO.File]::Move($unknown, $license)
+    Write-TestPackage
+
+    $splitUpdate = & $updater -InstallDir $installPath -Package $archive
+    Assert-Installation $splitManifest
+    if ($splitUpdate.From -ne '2.0.0' -or $splitUpdate.To -ne '3.0.0') { throw 'Unexpected split versions' }
+    if (!(Test-Path -LiteralPath (Join-Path $installPath 'arem-runtime.exe'))) { throw 'Runtime was not installed' }
+    $runtimeHandle = [IO.File]::OpenRead((Join-Path $installPath 'arem-runtime.exe'))
+    try { Assert-Rejected 'Open' } finally { $runtimeHandle.Dispose() }
+    Assert-Installation $splitManifest
+    $toSingle = & $updater -InstallDir $installPath -RollbackFrom $splitUpdate.Backup
+    Assert-Installation $new
+    if (Test-Path -LiteralPath (Join-Path $installPath 'arem-runtime.exe')) {
+        throw 'Runtime survived a split-to-single rollback'
+    }
+    if ($toSingle.From -ne '3.0.0' -or $toSingle.To -ne '2.0.0') { throw 'Unexpected single rollback versions' }
+    # A stale runtime next to a six-file manifest is unmanaged, not silently kept.
+    $orphan = Join-Path $installPath 'arem-runtime.exe'
+    [IO.File]::WriteAllBytes($orphan, $runtimeBytes)
+    Assert-Rejected 'Unmanaged file'
+    [IO.File]::Delete($orphan)
+    Assert-Installation $new
+    $toLegacy = & $updater -InstallDir $installPath -RollbackFrom $legacyBackup
+    Assert-Installation $old
+    foreach ($name in @('arem-runtime.exe', 'AREM-VERSION.txt', 'Update-Arem.ps1')) {
+        if (Test-Path -LiteralPath (Join-Path $installPath $name)) { throw "Legacy rollback left $name" }
+    }
+    $null = & $updater -InstallDir $installPath -RollbackFrom $toSingle.Backup
+    Assert-Installation $splitManifest
+    if (!(Test-Path -LiteralPath (Join-Path $installPath 'arem-runtime.exe'))) { throw 'Runtime was not restored' }
+
+    # Inject a failure only while the newly installed runtime is verified.
+    $runtimeBytes[127] = 4
+    [IO.File]::WriteAllBytes($runtime, $runtimeBytes)
+    $archive = Join-Path $root 'Arem-4.0.0-windows-x64.zip'
+    Set-Content -LiteralPath $version -Value '4.0.0' -Encoding ascii
+    Write-TestManifest $source $splitFiles
+    Write-TestPackage
+    & {
+        function Get-FileHash {
+            param($LiteralPath, $InputStream, $Algorithm)
+            if (!$InputStream -and $LiteralPath -eq (Join-Path $installPath 'arem-runtime.exe')) {
+                $bytes = [IO.File]::ReadAllBytes($LiteralPath)
+                if ($bytes[127] -eq 4) { throw 'Injected runtime post-install failure' }
+            }
+            Microsoft.PowerShell.Utility\Get-FileHash @PSBoundParameters
+        }
+        Assert-Rejected 'Injected runtime post-install failure'
+    }
+    Assert-Installation $splitManifest
+    if ([IO.File]::ReadAllBytes((Join-Path $installPath 'arem-runtime.exe'))[127] -ne 3) {
+        throw 'Atomic rollback left the wrong runtime'
+    }
+
+    # Rebuild the 3.0.0 split package for the fresh-process and uninstall checks.
+    $runtimeBytes[127] = 3
+    [IO.File]::WriteAllBytes($runtime, $runtimeBytes)
+    $archive = Join-Path $root 'Arem-3.0.0-windows-x64.zip'
+    Set-Content -LiteralPath $version -Value '3.0.0' -Encoding ascii
+    Write-TestManifest $source $splitFiles
+    Write-TestPackage
+    $splitArchive = $archive
+    $winPS = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
+    & $winPS -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $updater -InstallDir $installPath -Package $splitArchive -VerifyOnly | Out-Null
+    if ($LASTEXITCODE) { throw 'Fresh Windows PowerShell split verification failed' }
+
+    $freshSplit = Join-Path $root 'New split installation'
+    $null = & $updater -InstallDir $freshSplit -Package $splitArchive -Install -VerifyOnly
+    if (Test-Path -LiteralPath $freshSplit) { throw 'Verify-only created the split installation' }
+    $null = & $updater -InstallDir $freshSplit -Package $splitArchive -Install
+    $splitStartup = & $updater -InstallDir $freshSplit -Startup Enable -VerifyOnly
+    if ($splitStartup.Enabled -or $splitStartup.Command -ne ('"' + $freshSplit + '\arem-app.exe" --runtime')) {
+        throw 'Wrong split startup command'
+    }
+    [IO.File]::WriteAllText((Join-Path $freshSplit 'user note.txt'), 'keep me')
+    $removedSplit = & $updater -InstallDir $freshSplit -Uninstall
+    if (!(Test-Path -LiteralPath (Join-Path $removedSplit.Backup 'arem-runtime.exe')) -or
+        (Test-Path -LiteralPath (Join-Path $freshSplit 'arem-runtime.exe')) -or
+        (Test-Path -LiteralPath (Join-Path $freshSplit 'arem-app.exe')) -or
+        [IO.File]::ReadAllText((Join-Path $freshSplit 'user note.txt')) -ne 'keep me') {
+        throw 'Unsafe split uninstall'
+    }
+
     Add-Content -LiteralPath (Join-Path $installPath 'arem_hook.dll') -Value 'changed' -Encoding ascii
     Assert-Rejected 'SHA256 mismatch'
     if (Get-ChildItem -LiteralPath $root | Where-Object Name -Match '\.staging-|\.update\.lock$') {
