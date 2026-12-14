@@ -1,6 +1,9 @@
 //! Lightweight custom Win32 popup window, IME/DPI/input event loop, accessibility fallback
 //! eligibility check, and strictly offscreen smoke verification.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicIsize, Ordering};
+
 use arem_core::{MenuActionBinding, MenuView, ThemeConfig, ThemePreset};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -18,10 +21,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
-    KillTimer, LoadCursorW, MSG, PostQuitMessage, RegisterClassExW, SPI_GETSCREENREADER, SW_SHOW,
-    SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow,
-    SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    UnregisterClassW, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_DPICHANGED, WM_ERASEBKGND,
+    KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SPI_GETSCREENREADER, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UnregisterClassW,
+    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
     WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
     WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
@@ -33,11 +37,20 @@ use crate::window::{apply_popup_window_appearance, clamp_popup_rect, monitor_wor
 
 use super::layout::{dpi_scale, scale_px};
 use super::render::NativeMenuRenderer;
+use super::session::{
+    ExpandDispatch, FocusRestorer, NativeBranchSession, NativeDispatchGuard, NativePopupOutcome,
+    Win32FocusRestorer, finalize_popup_outcome,
+};
 use super::state::{MenuKey, NativeMenuState, StateOutcome};
 use super::theme::{NativeMenuPalette, is_system_high_contrast};
 
+/// Custom Win32 message posted to the popup `HWND` when an async deferred submenu resolves.
+pub const WM_APP_BRANCH_READY: u32 = WM_APP + 1;
+
 const EDGE_SCROLL_TIMER_ID: usize = 1;
 const EDGE_SCROLL_INTERVAL_MS: u32 = 30;
+const HOVER_EXPAND_TIMER_ID: usize = 2;
+const HOVER_EXPAND_DELAY_MS: u32 = 150;
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const GCS_COMPSTR: u32 = 0x0008;
 const GCS_RESULTSTR: u32 = 0x0800;
@@ -116,9 +129,24 @@ pub struct NativePopupWindow {
     anchor: POINT,
     tracking_mouse: bool,
     edge_timer_active: bool,
+    hover_timer_active: bool,
+    hover_target: Option<(usize, usize)>,
     high_surrogate: Option<u16>,
-    result: Option<MenuActionBinding>,
-    finished: bool,
+    session: Option<NativeBranchSession>,
+    last_dispatched_gen: u64,
+    notify_hwnd: Arc<AtomicIsize>,
+    origin_hwnd: isize,
+    restorer: Box<dyn FocusRestorer>,
+    guard: NativeDispatchGuard,
+}
+
+impl Drop for NativePopupWindow {
+    fn drop(&mut self) {
+        self.notify_hwnd.store(0, Ordering::Release);
+        if let Some(session) = &self.session {
+            session.cancel();
+        }
+    }
 }
 
 impl NativePopupWindow {
@@ -131,7 +159,39 @@ impl NativePopupWindow {
         theme: &ThemeConfig,
         cursor: (i32, i32),
     ) -> Result<Option<MenuActionBinding>, WinError> {
+        Ok(Self::show_with_session(view, theme, cursor, None)?.into_binding())
+    }
+
+    /// Displays the interactive popup window at `cursor` wired to an asynchronous
+    /// [`NativeBranchSession`] for non-blocking lazy submenu expansion, single-shot dispatch,
+    /// and origin foreground restoration (preserving Explorer inline Rename edit mode).
+    ///
+    /// Note: Never call this from automated tests or `--smoke` checks.
+    pub fn show_with_session(
+        view: MenuView,
+        theme: &ThemeConfig,
+        cursor: (i32, i32),
+        session: Option<NativeBranchSession>,
+    ) -> Result<NativePopupOutcome, WinError> {
+        Self::show_with_session_and_restorer(
+            view,
+            theme,
+            cursor,
+            session,
+            Box::new(Win32FocusRestorer::new()),
+        )
+    }
+
+    /// Variant of [`Self::show_with_session`] accepting a custom [`FocusRestorer`].
+    pub fn show_with_session_and_restorer(
+        view: MenuView,
+        theme: &ThemeConfig,
+        cursor: (i32, i32),
+        session: Option<NativeBranchSession>,
+        restorer: Box<dyn FocusRestorer>,
+    ) -> Result<NativePopupOutcome, WinError> {
         enable_per_monitor_dpi_v2();
+        let origin_hwnd = restorer.capture_origin();
         let anchor = POINT {
             x: cursor.0,
             y: cursor.1,
@@ -154,21 +214,35 @@ impl NativePopupWindow {
             anchor,
             tracking_mouse: false,
             edge_timer_active: false,
+            hover_timer_active: false,
+            hover_target: None,
             high_surrogate: None,
-            result: None,
-            finished: false,
+            session,
+            last_dispatched_gen: 0,
+            notify_hwnd: Arc::new(AtomicIsize::new(0)),
+            origin_hwnd,
+            restorer,
+            guard: NativeDispatchGuard::new(),
         };
         popup.run_modal()?;
-        Ok(popup.result)
+        Ok(popup.guard.outcome())
     }
 
     fn run_modal(&mut self) -> Result<(), WinError> {
         struct WindowGuard {
             hwnd: HWND,
+            notify_hwnd: Arc<AtomicIsize>,
+            session: Option<NativeBranchSession>,
         }
         impl Drop for WindowGuard {
             fn drop(&mut self) {
+                self.notify_hwnd.store(0, Ordering::Release);
+                if let Some(session) = &self.session {
+                    session.cancel();
+                }
                 unsafe {
+                    let _ = KillTimer(Some(self.hwnd), EDGE_SCROLL_TIMER_ID);
+                    let _ = KillTimer(Some(self.hwnd), HOVER_EXPAND_TIMER_ID);
                     SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(self.hwnd);
                 }
@@ -211,7 +285,28 @@ impl NativePopupWindow {
         };
 
         let run_result = hwnd_result.map_err(WinError::from).and_then(|hwnd| {
-            let _guard = WindowGuard { hwnd };
+            let _guard = WindowGuard {
+                hwnd,
+                notify_hwnd: Arc::clone(&self.notify_hwnd),
+                session: self.session.clone(),
+            };
+            if let Some(session) = &self.session {
+                self.notify_hwnd.store(hwnd.0 as isize, Ordering::Release);
+                let notify_hwnd = Arc::clone(&self.notify_hwnd);
+                session.set_notifier(Some(Arc::new(move || {
+                    let raw = notify_hwnd.load(Ordering::Acquire);
+                    if raw != 0 {
+                        let _ = unsafe {
+                            PostMessageW(
+                                Some(HWND(raw as _)),
+                                WM_APP_BRANCH_READY,
+                                WPARAM(0),
+                                LPARAM(0),
+                            )
+                        };
+                    }
+                })));
+            }
             unsafe {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, (self as *mut Self) as isize);
             }
@@ -232,16 +327,18 @@ impl NativePopupWindow {
             }
 
             let mut msg = MSG::default();
-            while !self.finished && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
+            while !self.guard.is_completed()
+                && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool()
+            {
                 unsafe {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
             }
-            if self.edge_timer_active {
-                let _ = unsafe { KillTimer(Some(hwnd), EDGE_SCROLL_TIMER_ID) };
-                self.edge_timer_active = false;
+            if !self.guard.is_completed() {
+                self.finish(hwnd, StateOutcome::Dismissed);
             }
+            self.stop_timers(hwnd);
             Ok(())
         });
 
@@ -249,20 +346,48 @@ impl NativePopupWindow {
         run_result
     }
 
-    fn finish(&mut self, hwnd: HWND, binding: Option<MenuActionBinding>) {
-        if self.finished {
-            return;
-        }
-        self.finished = true;
-        self.result = binding;
+    fn stop_timers(&mut self, hwnd: HWND) {
         if self.edge_timer_active {
             let _ = unsafe { KillTimer(Some(hwnd), EDGE_SCROLL_TIMER_ID) };
             self.edge_timer_active = false;
         }
-        unsafe { PostQuitMessage(0) };
+        if self.hover_timer_active {
+            let _ = unsafe { KillTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID) };
+            self.hover_timer_active = false;
+        }
+        self.hover_target = None;
+    }
+
+    fn finish(&mut self, hwnd: HWND, outcome: StateOutcome) {
+        self.stop_timers(hwnd);
+        self.state.cancel_pending_expand();
+        let notify_hwnd = Arc::clone(&self.notify_hwnd);
+        let _ = finalize_popup_outcome(
+            &self.guard,
+            self.session.as_ref(),
+            self.restorer.as_ref(),
+            hwnd.0 as isize,
+            self.origin_hwnd,
+            outcome,
+            |_| {
+                notify_hwnd.store(0, Ordering::Release);
+                unsafe { PostQuitMessage(0) };
+            },
+        );
+    }
+
+    fn sync_session_cancellation(&mut self) {
+        let current_gen = self.state.expand_generation();
+        if self.state.pending_expand().is_none() && current_gen != self.last_dispatched_gen {
+            self.last_dispatched_gen = current_gen;
+            if let Some(session) = &self.session {
+                session.cancel_active_expand();
+            }
+        }
     }
 
     fn sync_window_and_repaint(&mut self, hwnd: HWND) {
+        self.sync_session_cancellation();
         let (lw, lh) = self.state.layout().size;
         let placement = clamp_popup_rect(self.anchor.x, self.anchor.y, lw, lh);
         let _ = unsafe {
@@ -283,11 +408,45 @@ impl NativePopupWindow {
     fn apply_outcome(&mut self, hwnd: HWND, outcome: StateOutcome) {
         match outcome {
             StateOutcome::None => {}
-            StateOutcome::Changed | StateOutcome::RequestExpand(_) => {
+            StateOutcome::Changed => {
                 self.sync_window_and_repaint(hwnd);
             }
-            StateOutcome::Activated(binding) => self.finish(hwnd, Some(binding)),
-            StateOutcome::Dismissed => self.finish(hwnd, None),
+            StateOutcome::RequestExpand(req) => {
+                self.last_dispatched_gen = req.generation;
+                if let Some(session) = &self.session
+                    && let ExpandDispatch::Cached(update) = session.submit_request(&req)
+                {
+                    let _ = self.state.apply_deferred_branch(
+                        update.generation,
+                        update.deferred_index,
+                        &update.entries,
+                    );
+                }
+                self.sync_window_and_repaint(hwnd);
+            }
+            StateOutcome::Activated(binding) => {
+                self.finish(hwnd, StateOutcome::Activated(binding));
+            }
+            StateOutcome::Dismissed => self.finish(hwnd, StateOutcome::Dismissed),
+        }
+    }
+
+    fn drain_branch_updates(&mut self, hwnd: HWND) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let mut applied_any = false;
+        for update in session.take_ready_updates() {
+            if self.state.apply_deferred_branch(
+                update.generation,
+                update.deferred_index,
+                &update.entries,
+            ) {
+                applied_any = true;
+            }
+        }
+        if applied_any {
+            self.sync_window_and_repaint(hwnd);
         }
     }
 
@@ -321,7 +480,32 @@ impl NativePopupWindow {
                     }
                 }
                 let (lx, ly) = unpack_logical_pos(lp, self.dpi);
-                if self.state.on_mouse_move(lx, ly) {
+                let hover = self.state.on_mouse_move_with_hover(lx, ly);
+                if hover.cancelled_expand {
+                    self.last_dispatched_gen = self.state.expand_generation();
+                    if let Some(session) = &self.session {
+                        session.cancel_active_expand();
+                    }
+                }
+                if hover.hovered_deferred != self.hover_target {
+                    if self.hover_timer_active {
+                        let _ = unsafe { KillTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID) };
+                        self.hover_timer_active = false;
+                    }
+                    self.hover_target = hover.hovered_deferred;
+                    if self.hover_target.is_some() && self.session.is_some() {
+                        let _ = unsafe {
+                            SetTimer(
+                                Some(hwnd),
+                                HOVER_EXPAND_TIMER_ID,
+                                HOVER_EXPAND_DELAY_MS,
+                                None,
+                            )
+                        };
+                        self.hover_timer_active = true;
+                    }
+                }
+                if hover.repainted {
                     let _ = self.renderer.render(&self.state, self.dpi);
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
@@ -345,14 +529,31 @@ impl NativePopupWindow {
             }
             WM_MOUSELEAVE => {
                 self.tracking_mouse = false;
-                if self.edge_timer_active {
-                    let _ = unsafe { KillTimer(Some(hwnd), EDGE_SCROLL_TIMER_ID) };
-                    self.edge_timer_active = false;
+                self.stop_timers(hwnd);
+                let leave = self.state.on_mouse_leave_with_hover();
+                if leave.cancelled_expand {
+                    self.last_dispatched_gen = self.state.expand_generation();
+                    if let Some(session) = &self.session {
+                        session.cancel_active_expand();
+                    }
                 }
-                if self.state.on_mouse_leave() {
+                if leave.repainted {
                     let _ = self.renderer.render(&self.state, self.dpi);
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
+                Some(LRESULT(0))
+            }
+            WM_TIMER if wp.0 == HOVER_EXPAND_TIMER_ID => {
+                let _ = unsafe { KillTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID) };
+                self.hover_timer_active = false;
+                if let Some((item_idx, _)) = self.hover_target {
+                    let outcome = self.state.request_hover_expand(item_idx);
+                    self.apply_outcome(hwnd, outcome);
+                }
+                Some(LRESULT(0))
+            }
+            WM_APP_BRANCH_READY => {
+                self.drain_branch_updates(hwnd);
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == EDGE_SCROLL_TIMER_ID => {
@@ -379,7 +580,7 @@ impl NativePopupWindow {
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP => {
-                self.finish(hwnd, None);
+                self.finish(hwnd, StateOutcome::Dismissed);
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL => {
@@ -486,12 +687,16 @@ impl NativePopupWindow {
                 }
                 Some(LRESULT(0))
             }
+            WM_CLOSE => {
+                self.finish(hwnd, StateOutcome::Dismissed);
+                Some(LRESULT(0))
+            }
             WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-                self.finish(hwnd, None);
+                self.finish(hwnd, StateOutcome::Dismissed);
                 Some(LRESULT(0))
             }
             WM_KILLFOCUS => {
-                self.finish(hwnd, None);
+                self.finish(hwnd, StateOutcome::Dismissed);
                 Some(LRESULT(0))
             }
             _ => None,

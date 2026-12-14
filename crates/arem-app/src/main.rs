@@ -10,6 +10,7 @@ mod inspection;
 mod lifecycle;
 mod menu_layout;
 mod menu_view;
+mod native_bridge;
 mod notepad;
 mod popup;
 #[cfg(test)]

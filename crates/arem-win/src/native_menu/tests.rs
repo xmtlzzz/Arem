@@ -879,3 +879,882 @@ fn offscreen_rendering_leaks_zero_gdi_objects_across_200_cycles() {
         "GDI handle leak detected across 200 cycles: before={before}, after={after}"
     );
 }
+
+fn synthetic_deferred_view(branch_count: usize) -> MenuView {
+    let items = (0..branch_count)
+        .map(|i| {
+            MenuViewItem::SubMenu(MenuSubMenuRow {
+                id: format!("lazy-branch-{i}"),
+                title: format!("Deferred Branch {i}"),
+                icon: MenuIconRef {
+                    key: Some("folder".into()),
+                    ..Default::default()
+                },
+                enabled: true,
+                deferred_index: Some(i),
+                children: Vec::new(),
+            })
+        })
+        .collect();
+    MenuView {
+        quick_actions: Vec::new(),
+        items,
+        search_enabled: true,
+        actions: Vec::new(),
+    }
+}
+
+fn simple_native_resolver(raw: Vec<NativeMenuItem>) -> Vec<ResolvedEntry> {
+    raw.into_iter()
+        .map(|item| {
+            ResolvedEntry::Action(ResolvedAction {
+                id: format!("native:{}", item.command_id),
+                title: item.title,
+                icon: None,
+                native_icon: item.icon_rgba,
+                enabled: item.enabled,
+                checked: item.checked,
+                origin: ResolvedOrigin::Native {
+                    command_id: item.command_id,
+                    verb: item.verb,
+                },
+                breadcrumb: Vec::new(),
+            })
+        })
+        .collect()
+}
+
+#[test]
+fn rapid_submenu_switching_across_24_branches_rejects_stale_and_supports_hover_cancel() {
+    use std::sync::{Arc, Mutex};
+
+    const BRANCHES: usize = 24;
+    let view = synthetic_deferred_view(BRANCHES);
+    let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
+    let mut state = NativeMenuState::new(view, palette, Some((1280.0, 900.0)));
+
+    let resolved_log = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let log_ref = Arc::clone(&resolved_log);
+    let session = NativeBranchSession::new(move |idx, raw| {
+        log_ref.lock().unwrap().push(idx);
+        simple_native_resolver(raw)
+    });
+
+    // Rapidly switch across all 24 deferred branches (0 -> 1 -> ... -> 23) without awaiting replies.
+    let mut requests = Vec::with_capacity(BRANCHES);
+    for idx in 0..BRANCHES {
+        if !state.submenu_stack().is_empty() {
+            assert_eq!(state.on_key(MenuKey::Left), StateOutcome::Changed);
+            session.cancel_active_expand();
+        }
+        state.set_selection(Some(ActiveSelection::Item(idx)));
+        let StateOutcome::RequestExpand(req) = state.on_key(MenuKey::Right) else {
+            panic!("expected RequestExpand for branch {idx}");
+        };
+        assert_eq!(req.deferred_index, idx);
+        let ExpandDispatch::Pending(fetch) = session.submit_request(&req) else {
+            panic!("expected Pending dispatch for branch {idx}");
+        };
+        // Simulate pipe worker pulling some requests into flight while others are overwritten in-slot.
+        if idx % 2 == 0 || idx == BRANCHES - 1 {
+            let _ = session.take_next_fetch();
+        }
+        requests.push((req, fetch));
+    }
+
+    // Deliver deliberately delayed / out-of-order replies for earlier branches BEFORE and AFTER the active branch.
+    let out_of_order_stale = [0usize, 13, 5, 22, 1, 18, 9, 21, 3, 14, 7];
+    for &idx in &out_of_order_stale {
+        let (ref req, fetch) = requests[idx];
+        let stale_payload = vec![NativeMenuItem {
+            command_id: 8000 + idx as u32,
+            title: format!("Stale Child {idx}"),
+            enabled: true,
+            ..Default::default()
+        }];
+        assert!(
+            matches!(
+                session.deliver_reply(
+                    fetch.generation,
+                    fetch.deferred_index,
+                    stale_payload.clone()
+                ),
+                DeliverOutcome::Stale { .. }
+            ),
+            "late reply for branch {idx} must be rejected by session"
+        );
+        assert!(
+            !state.apply_deferred_branch(
+                req.generation,
+                req.deferred_index,
+                &simple_native_resolver(stale_payload),
+            ),
+            "late reply for branch {idx} must be rejected by NativeMenuState"
+        );
+    }
+    assert!(session.take_ready_updates().is_empty());
+
+    // Deliver the final active branch (BRANCHES - 1 = 23) -> applies cleanly!
+    let (ref final_req, final_fetch) = requests[BRANCHES - 1];
+    let final_payload = vec![
+        NativeMenuItem {
+            command_id: 9023,
+            title: "Final Branch Action A".into(),
+            enabled: true,
+            ..Default::default()
+        },
+        NativeMenuItem {
+            command_id: 9024,
+            title: "Final Branch Action B".into(),
+            enabled: true,
+            ..Default::default()
+        },
+    ];
+    assert_eq!(
+        session.deliver_reply(
+            final_fetch.generation,
+            final_fetch.deferred_index,
+            final_payload,
+        ),
+        DeliverOutcome::Applied
+    );
+    let ready = session.take_ready_updates();
+    assert_eq!(ready.len(), 1);
+    assert!(state.apply_deferred_branch(
+        ready[0].generation,
+        ready[0].deferred_index,
+        &ready[0].entries
+    ));
+
+    // Even a late reply arriving AFTER branch 23 applied is still rejected and never overwrites it!
+    let (_, late_after) = requests[2];
+    assert!(matches!(
+        session.deliver_reply(
+            late_after.generation,
+            late_after.deferred_index,
+            vec![NativeMenuItem {
+                command_id: 8002,
+                title: "Too Late".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+        ),
+        DeliverOutcome::Stale { .. }
+    ));
+
+    // Active submenu shows the EXACT expected children of branch 23.
+    assert_eq!(state.visible_items().len(), 2);
+    assert!(matches!(
+        &state.visible_items()[0],
+        MenuViewItem::Action(row) if row.title == "Final Branch Action A"
+            && row.command == MenuCommandRef::Native { command_id: 9023, verb: None }
+    ));
+    assert!(matches!(
+        &state.visible_items()[1],
+        MenuViewItem::Action(row) if row.title == "Final Branch Action B"
+    ));
+    let stats = session.stats();
+    assert!(
+        stats.stale_dropped > out_of_order_stale.len(),
+        "expected stale_dropped > 0, got {stats:?}"
+    );
+    assert_eq!(stats.applied, 1);
+    assert_eq!(*resolved_log.lock().unwrap(), vec![BRANCHES - 1]);
+
+    // Session cache prevents duplicate fetches when re-requesting branch 23.
+    assert!(matches!(
+        session.request_expand(final_req.deferred_index),
+        ExpandDispatch::Cached(update) if update.deferred_index == BRANCHES - 1 && update.entries.len() == 2
+    ));
+    assert_eq!(session.stats().cache_hits, 1);
+
+    // Hovering a deferred row triggers hover-expand; hovering away cancels it immediately.
+    assert_eq!(state.on_key(MenuKey::Left), StateOutcome::Changed);
+    let row0_y = state.layout().content_rect.y + state.layout().row * 0.5;
+    let row1_y = state.layout().content_rect.y + state.layout().row * 1.5;
+    let hover0 = state.on_mouse_move_with_hover(40.0, row0_y);
+    assert_eq!(hover0.hovered_deferred, Some((0, 0)));
+    let StateOutcome::RequestExpand(hover_req) = state.request_hover_expand(0) else {
+        panic!("expected hover RequestExpand for row 0");
+    };
+    let ExpandDispatch::Pending(hover_fetch) = session.submit_request(&hover_req) else {
+        panic!("expected Pending for hover row 0");
+    };
+    let _ = session.take_next_fetch();
+
+    // Move mouse away from row 0 onto row 1 -> cancels hover expand for row 0!
+    let hover1 = state.on_mouse_move_with_hover(40.0, row1_y);
+    assert!(hover1.cancelled_expand);
+    assert_eq!(hover1.hovered_deferred, Some((1, 1)));
+    session.cancel_active_expand();
+    assert!(matches!(
+        session.deliver_reply(
+            hover_fetch.generation,
+            hover_fetch.deferred_index,
+            vec![NativeMenuItem {
+                command_id: 9900,
+                title: "Abandoned Hover Child".into(),
+                enabled: true,
+                ..Default::default()
+            }],
+        ),
+        DeliverOutcome::Stale { .. }
+    ));
+}
+
+#[test]
+fn close_while_fetching_cancels_in_flight_stops_queued_fetches_and_returns_dismissed() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    let view = synthetic_deferred_view(3);
+    let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
+    let mut state = NativeMenuState::new(view, palette, Some((1280.0, 720.0)));
+    let session = NativeBranchSession::new(|_, raw| simple_native_resolver(raw));
+    let cancel_token = session.cancellation_token();
+    let guard = NativeDispatchGuard::new();
+
+    // Trigger deferred branch 0 expansion.
+    state.set_selection(Some(ActiveSelection::Item(0)));
+    let StateOutcome::RequestExpand(req0) = state.on_key(MenuKey::Right) else {
+        panic!("expected RequestExpand");
+    };
+    let ExpandDispatch::Pending(fetch0) = session.submit_request(&req0) else {
+        panic!("expected Pending");
+    };
+
+    let (started_tx, started_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let pipe_calls = Arc::new(AtomicUsize::new(0));
+    let pipe_calls_worker = Arc::clone(&pipe_calls);
+    let worker_session = session.clone();
+
+    // Simulate pipe worker blocking in Explorer `load(0)` while menu dismisses.
+    let worker = thread::spawn(move || {
+        let mut loader = move |index: usize| {
+            pipe_calls_worker.fetch_add(1, Ordering::AcqRel);
+            let _ = started_tx.send(index);
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+            vec![NativeMenuItem {
+                command_id: 6001,
+                title: "Late Explorer Item".into(),
+                enabled: true,
+                ..Default::default()
+            }]
+        };
+        worker_session.pump_with_loader(&mut loader, Duration::from_millis(5), || false);
+    });
+
+    assert_eq!(started_rx.recv_timeout(Duration::from_secs(2)).unwrap(), 0);
+    assert!(!cancel_token.load(Ordering::Acquire));
+
+    // Dismiss menu immediately while `load(0)` is in-flight!
+    assert_eq!(state.on_key(MenuKey::Escape), StateOutcome::Changed);
+    let dismissed = state.on_key(MenuKey::Escape);
+    assert_eq!(dismissed, StateOutcome::Dismissed);
+    let accepted = guard
+        .accept_outcome(dismissed)
+        .expect("single-shot dismissal");
+    assert_eq!(accepted, NativePopupOutcome::Dismissed);
+    session.cancel();
+
+    assert!(cancel_token.load(Ordering::Acquire));
+    assert!(session.is_cancelled());
+    // Any subsequent expand request after close is rejected immediately.
+    assert_eq!(session.request_expand(1), ExpandDispatch::Cancelled);
+    assert_eq!(session.request_expand(2), ExpandDispatch::Cancelled);
+
+    // Now unblock the in-flight pipe reply -> late reply MUST be dropped and worker stops!
+    release_tx.send(()).unwrap();
+    worker.join().unwrap();
+
+    assert_eq!(pipe_calls.load(Ordering::Acquire), 1);
+    assert!(session.take_ready_updates().is_empty());
+    assert!(
+        !state.apply_deferred_branch(
+            fetch0.generation,
+            fetch0.deferred_index,
+            &simple_native_resolver(vec![NativeMenuItem {
+                command_id: 6001,
+                title: "Late Explorer Item".into(),
+                enabled: true,
+                ..Default::default()
+            }]),
+        ),
+        "late reply after close must never apply"
+    );
+    assert!(session.stats().cancelled_dropped >= 1);
+    assert_eq!(guard.outcome(), NativePopupOutcome::Dismissed);
+    assert_eq!(guard.execution_count(), 0);
+}
+
+#[test]
+fn single_shot_dispatch_guard_enforces_at_most_once_and_zero_on_disabled_or_cancel() {
+    let mut actions = Vec::new();
+    let copy_cmd = MenuCommandRef::Native {
+        command_id: 4097,
+        verb: Some("copy".into()),
+    };
+    actions.push(MenuActionBinding {
+        id: "quick-copy".into(),
+        title: "Copy".into(),
+        command: copy_cmd.clone(),
+        from_quick_bar: true,
+    });
+    let leaf_cmd = MenuCommandRef::Custom {
+        rule_id: "open-terminal".into(),
+    };
+    actions.push(MenuActionBinding {
+        id: "open-terminal".into(),
+        title: "Open Terminal".into(),
+        command: leaf_cmd.clone(),
+        from_quick_bar: false,
+    });
+
+    let view = MenuView {
+        quick_actions: vec![
+            MenuQuickButton {
+                id: "quick-copy".into(),
+                title: "Copy".into(),
+                icon: MenuIconRef {
+                    key: Some("copy".into()),
+                    ..Default::default()
+                },
+                enabled: true,
+                command: Some(copy_cmd),
+                binding_index: Some(0),
+            },
+            MenuQuickButton {
+                id: "quick-paste".into(),
+                title: "Paste".into(),
+                icon: MenuIconRef {
+                    key: Some("paste".into()),
+                    ..Default::default()
+                },
+                enabled: false,
+                command: None,
+                binding_index: None,
+            },
+        ],
+        items: vec![
+            MenuViewItem::Action(MenuActionRow {
+                id: "disabled-row".into(),
+                title: "Disabled Row".into(),
+                icon: MenuIconRef::default(),
+                enabled: false,
+                checked: false,
+                command: MenuCommandRef::Custom {
+                    rule_id: "disabled-row".into(),
+                },
+                binding_index: None,
+            }),
+            MenuViewItem::Separator,
+            MenuViewItem::SubMenu(MenuSubMenuRow {
+                id: "disabled-parent".into(),
+                title: "Disabled Parent".into(),
+                icon: MenuIconRef::default(),
+                enabled: false,
+                deferred_index: None,
+                children: vec![MenuViewItem::Action(MenuActionRow {
+                    id: "disabled-child".into(),
+                    title: "Child Under Disabled".into(),
+                    icon: MenuIconRef::default(),
+                    enabled: true,
+                    checked: false,
+                    command: MenuCommandRef::Native {
+                        command_id: 4999,
+                        verb: None,
+                    },
+                    binding_index: None,
+                })],
+            }),
+            MenuViewItem::Action(MenuActionRow {
+                id: "open-terminal".into(),
+                title: "Open Terminal".into(),
+                icon: MenuIconRef::default(),
+                enabled: true,
+                checked: false,
+                command: leaf_cmd,
+                binding_index: Some(1),
+            }),
+        ],
+        search_enabled: true,
+        actions,
+    };
+
+    let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
+
+    // 1. Valid activation fires strictly ONCE; duplicate clicks, keypresses, and late dismissals are ignored.
+    let mut state = NativeMenuState::new(view.clone(), palette, Some((1280.0, 720.0)));
+    let guard = NativeDispatchGuard::new();
+    let q_disabled = state.layout().quick_button_rect(1, 2).unwrap();
+    assert_eq!(
+        guard.accept_outcome(state.on_click(q_disabled.x + 4.0, q_disabled.y + 4.0)),
+        None
+    );
+    let disabled_row_y = state.layout().content_rect.y + 6.0;
+    assert_eq!(
+        guard.accept_outcome(state.on_click(40.0, disabled_row_y)),
+        None
+    );
+    let sep_y = state.layout().content_rect.y + state.layout().row + 4.0;
+    assert_eq!(guard.accept_outcome(state.on_click(40.0, sep_y)), None);
+    let disabled_parent_y =
+        state.layout().content_rect.y + state.layout().row + SEPARATOR_HEIGHT + 6.0;
+    assert_eq!(
+        guard.accept_outcome(state.on_click(40.0, disabled_parent_y)),
+        None
+    );
+    assert_eq!(guard.execution_count(), 0);
+    assert!(!guard.is_completed());
+
+    // Select & activate the valid row -> accepted once!
+    assert_eq!(state.on_key(MenuKey::Down), StateOutcome::Changed);
+    let first = guard.accept_outcome(state.on_key(MenuKey::Enter));
+    assert!(matches!(
+        first,
+        Some(NativePopupOutcome::Activated(ref b)) if b.id == "open-terminal"
+    ));
+    assert_eq!(guard.execution_count(), 1);
+
+    // Fire duplicate Enter, quick-bar click, and late Esc/kill-focus dismissals -> ALL ignored!
+    assert_eq!(guard.accept_outcome(state.on_key(MenuKey::Enter)), None);
+    let q_enabled = state.layout().quick_button_rect(0, 2).unwrap();
+    assert_eq!(
+        guard.accept_outcome(state.on_click(q_enabled.x + 4.0, q_enabled.y + 4.0)),
+        None
+    );
+    assert_eq!(guard.accept_outcome(StateOutcome::Dismissed), None);
+    assert_eq!(guard.execution_count(), 1);
+    assert!(matches!(
+        guard.outcome(),
+        NativePopupOutcome::Activated(b) if b.id == "open-terminal"
+    ));
+
+    // 2. Esc dismissal or outside click locks in Dismissed with ZERO executions even if a late activation arrives.
+    let mut cancel_state = NativeMenuState::new(view, palette, Some((1280.0, 720.0)));
+    let cancel_guard = NativeDispatchGuard::new();
+    assert_eq!(
+        cancel_guard.accept_outcome(cancel_state.on_key(MenuKey::Escape)),
+        Some(NativePopupOutcome::Dismissed)
+    );
+    assert_eq!(cancel_guard.execution_count(), 0);
+    assert_eq!(cancel_state.on_key(MenuKey::Down), StateOutcome::Changed);
+    assert_eq!(
+        cancel_guard.accept_outcome(cancel_state.on_key(MenuKey::Enter)),
+        None
+    );
+    assert_eq!(cancel_guard.execution_count(), 0);
+    assert_eq!(cancel_guard.outcome(), NativePopupOutcome::Dismissed);
+}
+
+#[test]
+fn rename_native_command_enforces_hide_restore_focus_then_invoke_native_order() {
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum SeqEvent {
+        HidePopup(isize),
+        RestoreOriginFocus(isize),
+        EmitInvokeNative { command_id: u32 },
+        EmitCustom { rule_id: String },
+        EmitDismissed,
+    }
+
+    struct RecordingRestorer {
+        origin: isize,
+        events: Arc<Mutex<Vec<SeqEvent>>>,
+    }
+
+    impl FocusRestorer for RecordingRestorer {
+        fn capture_origin(&self) -> isize {
+            self.origin
+        }
+        fn hide_popup(&self, popup_hwnd: isize) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(SeqEvent::HidePopup(popup_hwnd));
+        }
+        fn restore_origin_focus(&self, origin_hwnd: isize) {
+            self.events
+                .lock()
+                .unwrap()
+                .push(SeqEvent::RestoreOriginFocus(origin_hwnd));
+        }
+    }
+
+    let origin_hwnd = 0x1234_5678isize;
+    let popup_hwnd = 0x00AB_CDEFisize;
+
+    // 1. Native "rename" command: HidePopup -> RestoreOriginFocus(origin_hwnd) -> InvokeNative { command_id }.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let restorer = RecordingRestorer {
+        origin: origin_hwnd,
+        events: Arc::clone(&events),
+    };
+    let guard = NativeDispatchGuard::new();
+    let session = NativeBranchSession::new(|_, raw| simple_native_resolver(raw));
+    let rename_binding = MenuActionBinding {
+        id: "quick-rename".into(),
+        title: "重命名".into(),
+        command: MenuCommandRef::Native {
+            command_id: 4099,
+            verb: Some("rename".into()),
+        },
+        from_quick_bar: true,
+    };
+
+    let emitted = finalize_popup_outcome(
+        &guard,
+        Some(&session),
+        &restorer,
+        popup_hwnd,
+        restorer.capture_origin(),
+        StateOutcome::Activated(rename_binding),
+        |outcome| {
+            if let NativePopupOutcome::Activated(MenuActionBinding {
+                command: MenuCommandRef::Native { command_id, .. },
+                ..
+            }) = &outcome
+            {
+                events.lock().unwrap().push(SeqEvent::EmitInvokeNative {
+                    command_id: *command_id,
+                });
+            }
+            outcome
+        },
+    );
+    assert!(emitted.is_some());
+    assert!(session.is_cancelled());
+    assert_eq!(guard.execution_count(), 1);
+
+    // Re-entrant WM_KILLFOCUS dismissal during SetForegroundWindow must be ignored!
+    assert!(
+        finalize_popup_outcome(
+            &guard,
+            Some(&session),
+            &restorer,
+            popup_hwnd,
+            origin_hwnd,
+            StateOutcome::Dismissed,
+            |_| {
+                events.lock().unwrap().push(SeqEvent::EmitDismissed);
+            },
+        )
+        .is_none()
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            SeqEvent::HidePopup(popup_hwnd),
+            SeqEvent::RestoreOriginFocus(origin_hwnd),
+            SeqEvent::EmitInvokeNative { command_id: 4099 },
+        ]
+    );
+
+    // 2. Dismissal also hides then restores origin focus before emitting Dismissed.
+    let dismiss_events = Arc::new(Mutex::new(Vec::new()));
+    let dismiss_restorer = RecordingRestorer {
+        origin: origin_hwnd,
+        events: Arc::clone(&dismiss_events),
+    };
+    let dismiss_guard = NativeDispatchGuard::new();
+    let _ = finalize_popup_outcome(
+        &dismiss_guard,
+        None,
+        &dismiss_restorer,
+        popup_hwnd,
+        origin_hwnd,
+        StateOutcome::Dismissed,
+        |_| {
+            dismiss_events.lock().unwrap().push(SeqEvent::EmitDismissed);
+        },
+    );
+    assert_eq!(
+        *dismiss_events.lock().unwrap(),
+        vec![
+            SeqEvent::HidePopup(popup_hwnd),
+            SeqEvent::RestoreOriginFocus(origin_hwnd),
+            SeqEvent::EmitDismissed,
+        ]
+    );
+
+    // 3. Custom action hides popup and emits Custom WITHOUT forcing focus back onto Explorer.
+    let custom_events = Arc::new(Mutex::new(Vec::new()));
+    let custom_restorer = RecordingRestorer {
+        origin: origin_hwnd,
+        events: Arc::clone(&custom_events),
+    };
+    let custom_guard = NativeDispatchGuard::new();
+    let _ = finalize_popup_outcome(
+        &custom_guard,
+        None,
+        &custom_restorer,
+        popup_hwnd,
+        origin_hwnd,
+        StateOutcome::Activated(MenuActionBinding {
+            id: "terminal".into(),
+            title: "Open Terminal".into(),
+            command: MenuCommandRef::Custom {
+                rule_id: "terminal".into(),
+            },
+            from_quick_bar: false,
+        }),
+        |outcome| {
+            if let NativePopupOutcome::Activated(MenuActionBinding {
+                command: MenuCommandRef::Custom { rule_id },
+                ..
+            }) = outcome
+            {
+                custom_events
+                    .lock()
+                    .unwrap()
+                    .push(SeqEvent::EmitCustom { rule_id });
+            }
+        },
+    );
+    assert_eq!(
+        *custom_events.lock().unwrap(),
+        vec![
+            SeqEvent::HidePopup(popup_hwnd),
+            SeqEvent::EmitCustom {
+                rule_id: "terminal".into(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn real_named_pipe_e2e_expands_submenus_dispatches_all_outcomes_and_stops_after_close() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, mpsc};
+    use std::thread;
+    use std::time::Duration;
+
+    use arem_core::{IpcRequest, IpcResponse};
+
+    use crate::pipe::{PipeClient, PipeServer, PopupCancellation};
+
+    let pipe_name = format!(r"\\.\pipe\arem-b03-native-e2e-{}", std::process::id());
+    let server_expand_after_close_blocked = Arc::new(AtomicUsize::new(0));
+    let blocked_ref = Arc::clone(&server_expand_after_close_blocked);
+
+    let _server = PipeServer::try_bind(&pipe_name)
+        .unwrap()
+        .unwrap()
+        .serve_with_submenus(move |req, load| {
+            let IpcRequest::ShowContextMenu {
+                request_id,
+                context,
+            } = req
+            else {
+                return IpcResponse::Ack;
+            };
+            let cancel = PopupCancellation::open(request_id).unwrap();
+            assert!(cancel.mark_shown());
+
+            let config = default_nilesoft_config_for(UiLocale::ZhCn);
+            let resolved = MenuEngine::resolve(&config, &context, None);
+            let view = MenuView::from_resolved(&resolved);
+            let session = NativeBranchSession::new(|_, raw| simple_native_resolver(raw));
+            let (ready_tx, ready_rx) = mpsc::channel();
+            session.set_notifier(Some(Arc::new(move || {
+                let _ = ready_tx.send(());
+            })));
+
+            let ui_session = session.clone();
+            let blocked_ui = Arc::clone(&blocked_ref);
+            let outcome = thread::scope(|scope| {
+                let ui = scope.spawn(move || {
+                    let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
+                    let mut state = NativeMenuState::new(view, palette, Some((1280.0, 720.0)));
+                    let guard = NativeDispatchGuard::new();
+
+                    match request_id {
+                        // Scenario 1: expand deferred submenu over real pipe, verify caching on
+                        // re-entry, then invoke expanded native command.
+                        8801 => {
+                            let row = state
+                                .visible_items()
+                                .iter()
+                                .position(|item| {
+                                    matches!(item, MenuViewItem::SubMenu(s) if s.deferred_index == Some(0))
+                                })
+                                .expect("deferred row 0");
+                            state.set_selection(Some(ActiveSelection::Item(row)));
+                            let StateOutcome::RequestExpand(expand) = state.on_key(MenuKey::Right)
+                            else {
+                                panic!("expected RequestExpand");
+                            };
+                            assert!(matches!(
+                                ui_session.submit_request(&expand),
+                                ExpandDispatch::Pending(_)
+                            ));
+                            ready_rx
+                                .recv_timeout(Duration::from_secs(2))
+                                .expect("pipe submenu ready");
+                            let updates = ui_session.take_ready_updates();
+                            assert_eq!(updates.len(), 1);
+                            assert!(state.apply_deferred_branch(
+                                updates[0].generation,
+                                updates[0].deferred_index,
+                                &updates[0].entries
+                            ));
+                            // Re-requesting same deferred_index hits cache (never hits pipe twice).
+                            assert!(matches!(
+                                ui_session.request_expand(0),
+                                ExpandDispatch::Cached(_)
+                            ));
+                            let activated = guard
+                                .accept_outcome(state.on_key(MenuKey::Enter))
+                                .expect("expanded native activation");
+                            ui_session.cancel();
+                            // Expanding branch 1 after close must be rejected!
+                            if ui_session.request_expand(1) == ExpandDispatch::Cancelled {
+                                blocked_ui.fetch_add(1, Ordering::AcqRel);
+                            }
+                            activated
+                        }
+                        // Scenario 2: activate custom rule binding cleanly.
+                        8802 => {
+                            let custom = state
+                                .view()
+                                .find_by_action_id("copy-full-path")
+                                .expect("copy-full-path")
+                                .clone();
+                            let activated = guard
+                                .accept_activation(custom)
+                                .expect("custom activation");
+                            ui_session.cancel();
+                            activated
+                        }
+                        // Scenario 3: dismiss immediately -> zero expand calls, Dismissed outcome.
+                        _ => {
+                            let dismissed = guard
+                                .accept_outcome(state.on_key(MenuKey::Escape))
+                                .expect("escape dismissal");
+                            ui_session.cancel();
+                            if ui_session.request_expand(0) == ExpandDispatch::Cancelled {
+                                blocked_ui.fetch_add(1, Ordering::AcqRel);
+                            }
+                            dismissed
+                        }
+                    }
+                });
+                session.pump_with_loader(load, Duration::from_millis(5), || cancel.is_cancelled());
+                ui.join().unwrap()
+            });
+
+            match outcome {
+                NativePopupOutcome::Dismissed => IpcResponse::Dismissed { request_id },
+                NativePopupOutcome::Activated(binding) => match binding.command {
+                    MenuCommandRef::Native { command_id, .. } => IpcResponse::InvokeNative {
+                        request_id,
+                        command_id,
+                    },
+                    MenuCommandRef::Custom { rule_id } => IpcResponse::ExecutedCustom {
+                        request_id,
+                        item_id: rule_id,
+                    },
+                },
+            }
+        })
+        .unwrap();
+
+    let make_req = |request_id: u64| {
+        let mut ctx = MenuContext::sample_file_for(UiLocale::ZhCn);
+        ctx.native_items = vec![
+            NativeMenuItem {
+                deferred: true,
+                title: "7-Zip".into(),
+                raw_title: "7-Zip".into(),
+                enabled: true,
+                ..Default::default()
+            },
+            NativeMenuItem {
+                deferred: true,
+                title: "Git".into(),
+                raw_title: "Git".into(),
+                enabled: true,
+                ..Default::default()
+            },
+        ];
+        IpcRequest::ShowContextMenu {
+            request_id,
+            context: ctx,
+        }
+    };
+
+    // 1. Expand + InvokeNative over real pipe.
+    let mut expanded_indices = Vec::new();
+    let res1 = PipeClient::request_popup_with_submenus(
+        &pipe_name,
+        &make_req(8801),
+        500,
+        1_500,
+        5_000,
+        Some(&mut |index| {
+            expanded_indices.push(index);
+            vec![NativeMenuItem {
+                command_id: 7071,
+                title: "Extract Files".into(),
+                raw_title: "Extract Files".into(),
+                enabled: true,
+                ..Default::default()
+            }]
+        }),
+    )
+    .unwrap();
+    assert_eq!(expanded_indices, vec![0]);
+    assert_eq!(
+        res1,
+        IpcResponse::InvokeNative {
+            request_id: 8801,
+            command_id: 7071,
+        }
+    );
+
+    // 2. ExecutedCustom over real pipe (zero unnecessary Expand frames).
+    let mut custom_expands = 0usize;
+    let res2 = PipeClient::request_popup_with_submenus(
+        &pipe_name,
+        &make_req(8802),
+        500,
+        1_500,
+        5_000,
+        Some(&mut |_| {
+            custom_expands += 1;
+            Vec::new()
+        }),
+    )
+    .unwrap();
+    assert_eq!(custom_expands, 0);
+    assert_eq!(
+        res2,
+        IpcResponse::ExecutedCustom {
+            request_id: 8802,
+            item_id: "copy-full-path".into(),
+        }
+    );
+
+    // 3. Dismissed over real pipe (zero Expand frames, post-close expand blocked).
+    let mut dismiss_expands = 0usize;
+    let res3 = PipeClient::request_popup_with_submenus(
+        &pipe_name,
+        &make_req(8803),
+        500,
+        1_500,
+        5_000,
+        Some(&mut |_| {
+            dismiss_expands += 1;
+            Vec::new()
+        }),
+    )
+    .unwrap();
+    assert_eq!(dismiss_expands, 0);
+    assert_eq!(res3, IpcResponse::Dismissed { request_id: 8803 });
+    assert_eq!(server_expand_after_close_blocked.load(Ordering::Acquire), 2);
+}

@@ -21,9 +21,9 @@ GPUI（`crates/arem-app/src/menu_view.rs`）与 Win32 原生渲染路径（`crat
 | 快捷栏按钮 | `MenuQuickButton { binding_index: Some(i), .. }`（`from_quick_bar = true`） | 顶部快捷栏 `HitTarget::QuickAction(idx)` → `MenuView::actions[i]` | 按 `origin` 派发 `Native` / `Custom` | 不可用原生动词对应按钮保持禁用，跳过焦点、不可触发 |
 | 禁用项 / 禁用父级子项 | `binding_index = None` | 灰显绘制，键盘跳过、点击恒返回 `None` | 跳过键盘焦点，点击无效 | 绝不进入 `MenuView.actions`，不可执行 |
 | 分隔线 | `MenuViewItem::Separator` | 1px 分隔线，不可选中、不可执行 | 分隔线元素 | 不可选中、不可执行 |
-| 延迟子菜单 | `MenuSubMenuRow { deferred_index: Some(idx), .. }` | `is_expandable() == true`，触发 `DeferredExpandRequest { deferred_index, generation, .. }`（B-03 接入管道） | `Branches` 异步请求 `IpcResponse::Expand` | 迟到响应按请求代次丢弃；关闭菜单后不再请求 |
+| 延迟子菜单 | `MenuSubMenuRow { deferred_index: Some(idx), .. }` | `is_expandable() == true`，触发 `DeferredExpandRequest { deferred_index, generation, .. }` → `NativeBranchSession` 经 `PipeServer::serve_with_submenus` 异步拉取并通过 `WM_APP + 1` 回注 | `Branches` 异步请求 `IpcResponse::Expand` | 迟到响应按请求代次丢弃（`stale_dropped`）；同会话缓存防重复拉取；关闭菜单后立即置位取消令牌不再请求 |
 
-## 3. Win32 原生渲染器与 GPUI 能力对齐状态（B-02 更新）
+## 3. Win32 原生渲染器与 GPUI 能力对齐状态（B-03 更新）
 
 > 架构决策详见 [`docs/native-menu-architecture.md`](./native-menu-architecture.md)（已从 B-01 的 `HMENU` 原型正式切至 `arem_win::native_menu` 轻量级自定义 Win32 弹出窗口）。
 
@@ -31,10 +31,10 @@ GPUI（`crates/arem-app/src/menu_view.rs`）与 Win32 原生渲染路径（`crat
 | :--- | :--- | :--- | :--- |
 | 共享规则解析与动作 ID 映射 | 已接入 `MenuEngine` | 直接消费 `MenuView::from_resolved`，与 GPUI 契约完全一致 | **B-01 已完成** |
 | 主题与明暗/高对比度配色 | 完整支持（含 Acrylic/Mica/圆角） | 已支持 `DarkFluent`/`LightFluent`/`NilesoftDark`/`MidnightGlass`/`Custom` 及系统高对比度（`SPI_GETHIGHCONTRAST` + `GetSysColor`）与 DWM 圆角/边框 | **B-02 已完成** |
-| 图标绘制（透明 RGBA / 内置 / 软件图标） | 完整支持（含图标包） | 已支持 32-bit 预乘 Alpha RGBA 合成（零黑框/光晕）、DPI 缩放语义矢量图标与 `launch_program` 会话缓存（图标包按需由 B-03/B-04 注入） | **B-02 已完成** |
+| 图标绘制（透明 RGBA / 内置 / 软件图标） | 完整支持（含图标包） | 已支持 32-bit 预乘 Alpha RGBA 合成（零黑框/光晕）、DPI 缩放语义矢量图标与 `launch_program` 会话缓存（图标包按需由 B-04 注入） | **B-02 已完成** |
 | 多屏与 Per-Monitor DPI 缩放（100%–200%） | 完整支持 | 已支持 Per-Monitor-V2 DPI（96/120/144/192）、`WM_DPICHANGED` 动态重绘与累计设备像素边界取整（零漂移/零裁切） | **B-02 已完成** |
 | 快捷操作栏（剪切/复制/粘贴/重命名/删除/属性） | 完整支持 | 已接入顶部快捷栏布局、绘制、悬浮/Tab 焦点、禁用跳过与 `MenuView::actions` 激活 | **B-02 已完成** |
 | 中英文键入搜索、超长菜单自动分栏与边缘滚动 | 完整支持 | 已接入中英文多词过滤+面包屑、IME 组合预览下划线、`Esc` 恢复原焦点、分隔线感知多列平衡与隐藏滚动条滚轮/14px 边缘滚动 | **B-02 已完成** |
-| 延迟子菜单按需展开、请求代次与关闭取消 | 完整支持（`Branches`） | 已在 `NativeMenuState` 预留 `DeferredExpandRequest`、`expand_generation` 取消与 `apply_deferred_branch` 钩子，待 B-03 接入真实管道 | **B-03** |
-| 真实右键管道回传与单次执行 / 故障回退 GPUI | 完整支持 | 已完成离屏渲染、GDI 零泄漏校验与 `native_popup` 升级，待 B-03 / B-04 接入 `arem-app` 实时路径 | **B-03 / B-04** |
+| 延迟子菜单按需展开、请求代次与关闭取消 | 完整支持（`Branches`） | 已实现 `NativeBranchSession` 请求代次与迟到丢弃、关闭/取消令牌（`Arc<AtomicBool>`）立即停发 `Expand`、会话缓存防重复拉取、`WM_APP + 1` 非阻塞窗口回注与悬停展开/移开取消 | **B-03 已完成** |
+| 真实右键管道回传、单次执行与 Rename 焦点保持 | 完整支持 | 已实现 `NativeDispatchGuard` 严格至多一次执行门禁、`FocusRestorer` / `restore_menu_origin`（先隐藏再同步恢复 Explorer 前台焦点以保持 Rename 原地编辑）、`arem-app/src/native_bridge.rs` 规则等价解析与真实命名管道闭环（默认实时入口切换与故障自动回退 GPUI 待 B-04） | **B-03 已完成（B-04 接入实时 opt-in 与回退）** |
 | 无障碍（UIA / 屏幕阅读器）与 IME 组合输入 | GPUI + AccessKit | 已完成 IME 组合输入（`WM_IME_COMPOSITION`）及显示前屏幕阅读器检测 `native_renderer_support`（读屏激活时由 B-04 自动回退 GPUI） | **B-02 已完成（B-04 接入回退调度）** |
