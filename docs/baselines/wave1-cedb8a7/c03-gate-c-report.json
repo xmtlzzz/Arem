@@ -1,0 +1,264 @@
+{
+    "run_id":  "c03-gate-c-20261214-072603",
+    "git_commit":  "ad6aa90",
+    "captured_utc":  "2026-12-14T07:26:26.2672667Z",
+    "packages":  {
+                     "standard":  {
+                                      "path":  "D:\\cargo-target\\Arem-wave1\\dist\\Arem-0.2.2-windows-x64.zip",
+                                      "sha256":  "116358539DA29210C5B3464DEC5CF4B442773E619EEB13D1D8278ADB0F446A7F",
+                                      "zip_bytes":  8476435,
+                                      "zip_mib":  8.084,
+                                      "common_raw_mib":  3.352,
+                                      "common_compressed_mib":  1.363,
+                                      "app_raw_mib":  18.111,
+                                      "app_compressed_mib":  6.71,
+                                      "single_exe_zip_est_mib":  6.951,
+                                      "entries":  [
+                                                      {
+                                                          "name":  "arem_hook.dll",
+                                                          "raw_bytes":  552960,
+                                                          "compressed_bytes":  240803,
+                                                          "raw_mib":  0.527,
+                                                          "compressed_mib":  0.23
+                                                      },
+                                                      {
+                                                          "name":  "arem-app.exe",
+                                                          "raw_bytes":  18991104,
+                                                          "compressed_bytes":  7036184,
+                                                          "raw_mib":  18.111,
+                                                          "compressed_mib":  6.71
+                                                      },
+                                                      {
+                                                          "name":  "arem-runtime.exe",
+                                                          "raw_bytes":  2961920,
+                                                          "compressed_bytes":  1188282,
+                                                          "raw_mib":  2.825,
+                                                          "compressed_mib":  1.133
+                                                      },
+                                                      {
+                                                          "name":  "AREM-VERSION.txt",
+                                                          "raw_bytes":  7,
+                                                          "compressed_bytes":  9,
+                                                          "raw_mib":  0,
+                                                          "compressed_mib":  0
+                                                      },
+                                                      {
+                                                          "name":  "LICENSE",
+                                                          "raw_bytes":  1064,
+                                                          "compressed_bytes":  629,
+                                                          "raw_mib":  0.001,
+                                                          "compressed_mib":  0.001
+                                                      },
+                                                      {
+                                                          "name":  "PORTABLE.md",
+                                                          "raw_bytes":  10137,
+                                                          "compressed_bytes":  4889,
+                                                          "raw_mib":  0.01,
+                                                          "compressed_mib":  0.005
+                                                      },
+                                                      {
+                                                          "name":  "SHA256SUMS.txt",
+                                                          "raw_bytes":  566,
+                                                          "compressed_bytes":  382,
+                                                          "raw_mib":  0.001,
+                                                          "compressed_mib":  0
+                                                      },
+                                                      {
+                                                          "name":  "Update-Arem.ps1",
+                                                          "raw_bytes":  15695,
+                                                          "compressed_bytes":  4419,
+                                                          "raw_mib":  0.015,
+                                                          "compressed_mib":  0.004
+                                                      }
+                                                  ]
+                                  },
+                     "lean":  {
+                                  "path":  "D:\\cargo-target\\Arem-wave1\\dist-lean\\Arem-0.2.2-windows-x64.zip",
+                                  "sha256":  "3EF5707BDAEFE0AF0D08A80DB9D7E3703A8090FB9EFBC9F51A349CB7B8F49877",
+                                  "zip_bytes":  8236533,
+                                  "zip_mib":  7.855,
+                                  "common_raw_mib":  3.352,
+                                  "common_compressed_mib":  1.363,
+                                  "app_raw_mib":  17.35,
+                                  "app_compressed_mib":  6.481,
+                                  "single_exe_zip_est_mib":  6.722,
+                                  "entries":  [
+                                                  {
+                                                      "name":  "arem_hook.dll",
+                                                      "raw_bytes":  552960,
+                                                      "compressed_bytes":  240804,
+                                                      "raw_mib":  0.527,
+                                                      "compressed_mib":  0.23
+                                                  },
+                                                  {
+                                                      "name":  "arem-app.exe",
+                                                      "raw_bytes":  18192384,
+                                                      "compressed_bytes":  6796282,
+                                                      "raw_mib":  17.35,
+                                                      "compressed_mib":  6.481
+                                                  },
+                                                  {
+                                                      "name":  "arem-runtime.exe",
+                                                      "raw_bytes":  2961920,
+                                                      "compressed_bytes":  1188282,
+                                                      "raw_mib":  2.825,
+                                                      "compressed_mib":  1.133
+                                                  },
+                                                  {
+                                                      "name":  "AREM-VERSION.txt",
+                                                      "raw_bytes":  7,
+                                                      "compressed_bytes":  9,
+                                                      "raw_mib":  0,
+                                                      "compressed_mib":  0
+                                                  },
+                                                  {
+                                                      "name":  "LICENSE",
+                                                      "raw_bytes":  1064,
+                                                      "compressed_bytes":  629,
+                                                      "raw_mib":  0.001,
+                                                      "compressed_mib":  0.001
+                                                  },
+                                                  {
+                                                      "name":  "PORTABLE.md",
+                                                      "raw_bytes":  10137,
+                                                      "compressed_bytes":  4889,
+                                                      "raw_mib":  0.01,
+                                                      "compressed_mib":  0.005
+                                                  },
+                                                  {
+                                                      "name":  "SHA256SUMS.txt",
+                                                      "raw_bytes":  566,
+                                                      "compressed_bytes":  381,
+                                                      "raw_mib":  0.001,
+                                                      "compressed_mib":  0
+                                                  },
+                                                  {
+                                                      "name":  "Update-Arem.ps1",
+                                                      "raw_bytes":  15695,
+                                                      "compressed_bytes":  4419,
+                                                      "raw_mib":  0.015,
+                                                      "compressed_mib":  0.004
+                                                  }
+                                              ]
+                              }
+                 },
+    "runtime_memory":  {
+                           "cold_start_samples_kib":  [
+                                                          2068,
+                                                          2020,
+                                                          1976,
+                                                          2004,
+                                                          2012
+                                                      ],
+                           "cold_start_p50_kib":  2012,
+                           "cold_start_p50_mib":  1.965,
+                           "cold_snapshot":  {
+                                                 "pid":  7148,
+                                                 "private_kib":  2012,
+                                                 "private_mib":  1.965,
+                                                 "working_set_kib":  12016,
+                                                 "handles":  161,
+                                                 "total_modules":  28,
+                                                 "graphics_modules":  [
+
+                                                                      ]
+                                             },
+                           "after_1st_open":  {
+                                                  "pid":  7148,
+                                                  "private_kib":  2480,
+                                                  "private_mib":  2.422,
+                                                  "working_set_kib":  16116,
+                                                  "handles":  186,
+                                                  "total_modules":  33,
+                                                  "graphics_modules":  [
+
+                                                                       ]
+                                              },
+                           "after_burst_15":  {
+                                                  "pid":  7148,
+                                                  "private_kib":  3240,
+                                                  "private_mib":  3.164,
+                                                  "working_set_kib":  16796,
+                                                  "handles":  186,
+                                                  "total_modules":  33,
+                                                  "graphics_modules":  [
+
+                                                                       ]
+                                              },
+                           "after_compat_delegation":  {
+                                                           "pid":  7148,
+                                                           "private_kib":  3364,
+                                                           "private_mib":  3.285,
+                                                           "working_set_kib":  17124,
+                                                           "handles":  192,
+                                                           "total_modules":  33,
+                                                           "graphics_modules":  [
+
+                                                                                ]
+                                                       }
+                       },
+    "live_txt":  {
+                     "valid":  15,
+                     "total":  15,
+                     "internal_p50_ms":  24.81,
+                     "internal_p95_ms":  35.42,
+                     "pixel_p50_ms":  179.3,
+                     "pixel_p95_ms":  552.05
+                 },
+    "reload_check":  {
+                         "ok_response":  {
+                                             "type":  "reload_result",
+                                             "ok":  true
+                                         },
+                         "invalid_response":  {
+                                                  "type":  "reload_result",
+                                                  "ok":  false,
+                                                  "error":  "C:\\Users\\Administrator\\AppData\\Roaming\\Arem\\config.toml\nTOML parse error at line 1, column 5\n  |\n1 | not valid toml = = = [broken\n  |     ^\nkey with no value, expected `=`\n"
+                                              },
+                         "served_after_invalid":  true,
+                         "recovered_ok":  true,
+                         "passed":  true
+                     },
+    "inspector_check":  {
+                            "captured":  true,
+                            "native_item_count":  39,
+                            "cleared_after_take":  true,
+                            "passed":  true
+                        },
+    "compat_delegation":  {
+                              "valid":  true,
+                              "popup_class":  "Zed::Window",
+                              "pixel_ms":  643.02,
+                              "compat_app_spawned":  true,
+                              "runtime_still_zero_gfx":  true,
+                              "passed":  true
+                          },
+    "gate_c":  {
+                   "tray_mem_le_5mib":  true,
+                   "zero_graphics_modules_loaded":  true,
+                   "reload_confirmed_and_safe":  true,
+                   "inspector_one_shot_and_cleared":  true,
+                   "compat_delegation_ok":  true,
+                   "full_zip_le_7mib":  false
+               },
+    "final_timings_lines":  [
+                                "最近一次采集初始化了 0 个子菜单 · 未检测到 Nilesoft Shell",
+                                "上次图标采集 · 候选 30 · 转换 15 · 失败 15 · 超预算 0 · 30.0 KiB · 耗时 12.49 ms",
+                                "渲染器统计 · Win32 原生 17 次 · GPUI 0 次 · 展示前回退 1 次",
+                                "最近展示前回退 · 场景不在小范围试用内（1 次）",
+                                "上次显示（毫秒）· 采集 11.74 · 排队 0.37 · 构建 0.00 · 显示 10.84 · 总计约 23.46",
+                                "最近 17 次显示 · 中位数 / P95（毫秒）",
+                                "服务探测    0.15 / 0.21   (n=17)",
+                                "菜单采集（含图标）    11.71 / 14.58   (n=17)",
+                                "其中图标耗时    11.46 / 14.24   (n=17)",
+                                "请求传输（估算）    0.41 / 0.75   (n=17)",
+                                "收到请求至窗口可见    12.49 / 24.72   (n=17)",
+                                "采集中的系统与扩展初始化    0.15 / 1.23   (n=17)",
+                                "请求排队与配置准备    0.39 / 0.75   (n=17)",
+                                "规则解析与菜单构建    0.00 / 0.00   (n=17)",
+                                "构建完成至窗口可见    12.11 / 23.98   (n=17)",
+                                "探测至窗口可见（估算）    24.81 / 35.42   (n=17)",
+                                "  新建窗口    35.42 / 35.42   (n=1)",
+                                "  已有窗口    24.76 / 29.39   (n=16)"
+                            ]
+}
