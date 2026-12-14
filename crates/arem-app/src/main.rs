@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 
 use arem_core::{
     BehaviorConfig, BuiltinCommand, EscapeKey, IpcRequest, IpcResponse, ItemAction, MenuContext,
-    PIPE_NAME,
+    NativeRendererMode, PIPE_NAME,
 };
 use arem_win::{PipeServer, TrayEvent, TrayHandle};
 use gpui_kit::component::TitleBar;
@@ -48,6 +48,7 @@ struct Status {
 
 struct MenuPolicy {
     enabled: bool,
+    settings: Arc<Settings>,
     behavior: BehaviorConfig,
     lazy_submenus: bool,
     icon_skip: Option<arem_core::IconSkipManifest>,
@@ -58,6 +59,7 @@ impl MenuPolicy {
         let icon_pack_active = !settings.appearance.icon_pack.trim().is_empty();
         Self {
             enabled: settings.core.enabled,
+            settings: Arc::new(settings.clone()),
             behavior: settings.core.behavior.clone(),
             // A non-standard quick action may depend on a nested command before
             // any branch has been opened. In that case send the complete tree.
@@ -193,10 +195,11 @@ impl AppState {
     }
 
     fn runtime_policy(&self) -> MenuPolicy {
-        MenuPolicy {
-            enabled: self.runtime_enabled,
-            ..MenuPolicy::new(&self.applied, self.policy_generation)
-        }
+        let mut settings = self.applied.clone();
+        settings.core.enabled = self.runtime_enabled;
+        let mut policy = MenuPolicy::new(&settings, self.policy_generation);
+        policy.enabled = self.runtime_enabled;
+        policy
     }
 
     fn edit(&mut self, edit: impl FnOnce(&mut Settings), cx: &mut Context<Self>) {
@@ -489,6 +492,26 @@ fn handle_ipc(
     inspector_armed: &std::sync::atomic::AtomicU64,
     load: &mut arem_win::pipe::BranchLoader<'_>,
 ) -> IpcResponse {
+    handle_ipc_with(
+        request,
+        bridge,
+        policy,
+        stopping,
+        inspector_armed,
+        load,
+        native_bridge::default_native_popup_executor(),
+    )
+}
+
+fn handle_ipc_with(
+    request: IpcRequest,
+    bridge: &UiSender,
+    policy: &Mutex<MenuPolicy>,
+    stopping: &AtomicBool,
+    inspector_armed: &std::sync::atomic::AtomicU64,
+    load: &mut arem_win::pipe::BranchLoader<'_>,
+    native_popup_executor: native_bridge::NativePopupExecutor,
+) -> IpcResponse {
     // A waiting popup must never hold the policy lock across UI dispatch.
     let policy = || policy.lock().unwrap_or_else(PoisonError::into_inner);
     match request {
@@ -505,6 +528,11 @@ fn handle_ipc(
                 active.enabled && !stopping.load(Ordering::Acquire) && !diagnostics::cooling_down();
             let popup = popup.filter(|_| enabled);
             let prepare = popup.is_some();
+            let native_trial = prepare
+                && native_bridge::native_trial_config_eligible(
+                    active.settings.as_ref(),
+                    inspection::is_armed_flag(inspector_armed),
+                );
             let reason = popup.and_then(|probe| {
                 active.fallback(&MenuContext {
                     window_class: probe.window_class,
@@ -519,13 +547,14 @@ fn handle_ipc(
             let icon_skip = (enabled
                 && reason.is_none()
                 && prepare
+                && !native_trial
                 && !inspection::is_armed_flag(inspector_armed))
             .then(|| active.icon_skip.clone())
             .flatten();
             drop(active);
             if let Some(reason) = reason {
                 diagnostics::record_bypass(reason);
-            } else if prepare {
+            } else if prepare && !native_trial {
                 // Let the main thread start GPUI while Explorer collects menu
                 // rows. The pipe thread never waits for the GPU.
                 bridge.prepare_graphics();
@@ -557,9 +586,17 @@ fn handle_ipc(
             context,
         } => {
             let sample = diagnostics::Request::start(&context);
-            let fallback = policy()
-                .fallback(&context)
-                .or_else(|| diagnostics::cooling_down().then_some(diagnostics::COOLDOWN_REASON));
+            let (fallback, settings, native_trial) = {
+                let active = policy();
+                (
+                    active.fallback(&context).or_else(|| {
+                        diagnostics::cooling_down().then_some(diagnostics::COOLDOWN_REASON)
+                    }),
+                    Arc::clone(&active.settings),
+                    active.settings.core.behavior.native_renderer
+                        == NativeRendererMode::TrialLocalFiles,
+                )
+            };
             if let Some(reason) = fallback {
                 return sample.finish(
                     None,
@@ -569,22 +606,189 @@ fn handle_ipc(
                     },
                 );
             }
-            let (reply, receiver) = PopupReply::new(request_id);
-            let ticket = reply.ticket.clone();
-            if !bridge.send(UiEvent::Show(context, reply)) {
-                return sample.finish(
-                    None,
-                    IpcResponse::FallbackNative {
-                        request_id,
-                        reason: "Arem UI is unavailable".into(),
-                    },
-                );
+            if native_trial {
+                show_native_trial(
+                    request_id,
+                    context,
+                    settings,
+                    sample,
+                    bridge,
+                    stopping,
+                    inspector_armed,
+                    load,
+                    native_popup_executor,
+                )
+            } else {
+                show_gpui(request_id, context, sample, bridge, stopping, load)
             }
-            let response = ticket.wait_with_submenus(&receiver, stopping, load);
-            bridge.send(UiEvent::MenuClosed(Arc::downgrade(&ticket)));
+        }
+    }
+}
+
+fn show_gpui(
+    request_id: u64,
+    context: MenuContext,
+    sample: diagnostics::Request,
+    bridge: &UiSender,
+    stopping: &AtomicBool,
+    load: &mut arem_win::pipe::BranchLoader<'_>,
+) -> IpcResponse {
+    let (reply, receiver) = PopupReply::new(request_id);
+    show_gpui_reply(
+        request_id, context, reply, receiver, sample, bridge, stopping, load,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_gpui_reply(
+    request_id: u64,
+    context: MenuContext,
+    reply: PopupReply,
+    receiver: mpsc::Receiver<IpcResponse>,
+    sample: diagnostics::Request,
+    bridge: &UiSender,
+    stopping: &AtomicBool,
+    load: &mut arem_win::pipe::BranchLoader<'_>,
+) -> IpcResponse {
+    let ticket = reply.ticket.clone();
+    if !bridge.send(UiEvent::Show(context, reply)) {
+        return sample
+            .with_renderer(diagnostics::RendererKind::Gpui)
+            .finish(
+                None,
+                IpcResponse::FallbackNative {
+                    request_id,
+                    reason: "Arem UI is unavailable".into(),
+                },
+            );
+    }
+    let response = ticket.wait_with_submenus(&receiver, stopping, load);
+    bridge.send(UiEvent::MenuClosed(Arc::downgrade(&ticket)));
+    sample
+        .with_renderer(diagnostics::RendererKind::Gpui)
+        .with_build(ticket.build_time.get().copied())
+        .finish(ticket.shown_at(), response)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_native_trial(
+    request_id: u64,
+    context: MenuContext,
+    settings: Arc<Settings>,
+    sample: diagnostics::Request,
+    bridge: &UiSender,
+    stopping: &AtomicBool,
+    inspector_armed: &std::sync::atomic::AtomicU64,
+    load: &mut arem_win::pipe::BranchLoader<'_>,
+    executor: native_bridge::NativePopupExecutor,
+) -> IpcResponse {
+    let armed = inspection::is_armed_flag(inspector_armed);
+    if let Err(reason) =
+        native_bridge::check_native_trial_eligibility(settings.as_ref(), &context, armed)
+    {
+        diagnostics::record_native_fallback(reason.code());
+        bridge.prepare_graphics();
+        return show_gpui(request_id, context, sample, bridge, stopping, load);
+    }
+
+    let build_start = Instant::now();
+    let native = native_bridge::NativeMenuBridge::new(
+        request_id,
+        settings.as_ref().clone(),
+        context.clone(),
+        None,
+    );
+    let build_end = Instant::now();
+    if native.is_empty() {
+        diagnostics::record_native_fallback(
+            native_bridge::NativeTrialFallbackReason::EmptyMenu.code(),
+        );
+        return sample
+            .with_renderer(diagnostics::RendererKind::Win32Native)
+            .finish(
+                None,
+                IpcResponse::FallbackNative {
+                    request_id,
+                    reason: "Arem resolved an empty menu".into(),
+                },
+            );
+    }
+
+    let (reply, receiver) = PopupReply::new(request_id);
+    match native_bridge::run_native_trial_popup(
+        &native,
+        &context,
+        settings.as_ref(),
+        build_start,
+        build_end,
+        reply,
+        receiver,
+        stopping,
+        load,
+        executor,
+    ) {
+        native_bridge::NativeTrialRun::Completed {
+            outcome,
+            shown_at,
+            build,
+        } => {
+            let result = native.finish_to_ipc(outcome);
+            tracing::debug!(activation = ?result.activation, "Native menu completed");
+            dispatch_native_custom(bridge, result.custom_execution);
             sample
-                .with_build(ticket.build_time.get().copied())
-                .finish(ticket.shown_at(), response)
+                .with_renderer(diagnostics::RendererKind::Win32Native)
+                .with_build(build)
+                .finish(shown_at, result.response)
+        }
+        native_bridge::NativeTrialRun::TryGpuiFallback {
+            reason,
+            context,
+            reply,
+            receiver,
+        } => {
+            diagnostics::record_native_fallback(reason.code());
+            bridge.prepare_graphics();
+            show_gpui_reply(
+                request_id, context, reply, receiver, sample, bridge, stopping, load,
+            )
+        }
+        native_bridge::NativeTrialRun::FallbackInstant { reason } => sample
+            .with_renderer(diagnostics::RendererKind::Win32Native)
+            .finish(
+                None,
+                IpcResponse::FallbackNative {
+                    request_id,
+                    reason: reason.into(),
+                },
+            ),
+    }
+}
+
+fn dispatch_native_custom(bridge: &UiSender, pending: Option<native_bridge::PendingCustomAction>) {
+    let Some(pending) = pending else {
+        return;
+    };
+    let builtin = match &pending.action {
+        ItemAction::Builtin { command } => Some(*command),
+        _ => None,
+    };
+    match builtin {
+        Some(BuiltinCommand::OpenStudio) => {
+            let _ = bridge.send(UiEvent::OpenStudio);
+        }
+        Some(BuiltinCommand::ReloadConfig) => {
+            let _ = bridge.send(UiEvent::Tray(TrayEvent::ReloadConfig));
+        }
+        _ => {
+            let _ = std::thread::Builder::new()
+                .name("arem-native-command".into())
+                .spawn(move || {
+                    if let Err(error) =
+                        native_bridge::NativeMenuBridge::execute_custom_windows(&pending)
+                    {
+                        tracing::warn!(rule_id = %pending.rule_id, %error, "Native menu command failed");
+                    }
+                });
         }
     }
 }
@@ -1025,9 +1229,14 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{MenuPolicy, Settings, UiEvent, UiSender, handle_ipc};
-    use arem_core::{EscapeKey, IpcRequest, IpcResponse, MenuContext};
-    use arem_win::{PipeClient, PipeServer};
+    use super::{MenuPolicy, Settings, UiEvent, UiSender, handle_ipc, handle_ipc_with};
+    use arem_core::{
+        EscapeKey, IpcRequest, IpcResponse, MenuContext, NativeRendererMode, TargetKind,
+    };
+    use arem_win::native_menu::{
+        NativePopupOutcome, NativeRendererSupport, native_renderer_support,
+    };
+    use arem_win::{PipeClient, PipeServer, WinError};
     use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
     use std::time::Duration;
 
@@ -1198,6 +1407,7 @@ mod tests {
         };
         let policy = Mutex::new(MenuPolicy {
             enabled: true,
+            settings: Arc::new(Settings::default()),
             lazy_submenus: true,
             icon_skip: None,
             behavior: arem_core::BehaviorConfig {
@@ -1341,5 +1551,336 @@ mod tests {
         else {
             panic!("expected full capture while file icon pack is active");
         };
+    }
+
+    static NATIVE_TRIAL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn trial_settings() -> Settings {
+        let mut settings = Settings::default();
+        settings.core.behavior.native_renderer = NativeRendererMode::TrialLocalFiles;
+        settings
+    }
+
+    fn trial_txt_context() -> MenuContext {
+        let mut context = MenuContext::sample_file();
+        context.paths = vec![r"C:\Users\Alex\Projects\Arem Studio\notes.txt".into()];
+        context.targets = vec![TargetKind::File];
+        context
+    }
+
+    fn trial_folder_context() -> MenuContext {
+        let mut context = MenuContext::sample_folder();
+        context.paths = vec![r"D:\Work\Arem".into()];
+        context.targets = vec![TargetKind::Directory];
+        context
+    }
+
+    fn noop_native_executor() -> crate::native_bridge::NativePopupExecutor {
+        Box::new(|_, _, _, _| Ok(NativePopupOutcome::Dismissed))
+    }
+
+    #[test]
+    fn trial_ping_and_local_txt_or_folder_never_prestart_or_show_gpui() {
+        let _guard = NATIVE_TRIAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let settings = trial_settings();
+        let native_ready = matches!(
+            native_renderer_support(&settings.core.theme),
+            NativeRendererSupport::Supported { .. }
+        );
+        let policy = Mutex::new(MenuPolicy::new(&settings, 1));
+        let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        let ping = IpcRequest::Ping {
+            popup: Some(arem_core::ipc::PopupProbe {
+                window_class: "CabinetWClass".into(),
+                ..Default::default()
+            }),
+        };
+        let IpcResponse::Pong { enabled: true, .. } = handle_ipc_with(
+            ping,
+            &bridge,
+            &policy,
+            &stopping,
+            &armed,
+            &mut |_| vec![],
+            noop_native_executor(),
+        ) else {
+            panic!("expected enabled pong");
+        };
+        if !native_ready {
+            // Screen readers or unsupported system themes intentionally keep the
+            // existing GPUI prewarm path.
+            assert!(matches!(events.try_recv(), Ok(UiEvent::PrepareGraphics)));
+            return;
+        }
+        assert!(
+            events.try_recv().is_err(),
+            "eligible trial pings must not prestart GPUI"
+        );
+
+        let txt_executor: crate::native_bridge::NativePopupExecutor =
+            Box::new(|view, _theme, _cursor, mut options| {
+                assert!((options.can_show.take().expect("can_show"))());
+                assert!((options.on_shown.take().expect("on_shown"))());
+                let binding = view
+                    .find_by_action_id("open-studio")
+                    .expect("open-studio binding")
+                    .clone();
+                Ok(NativePopupOutcome::Activated(binding))
+            });
+        assert_eq!(
+            handle_ipc_with(
+                IpcRequest::ShowContextMenu {
+                    request_id: 7001,
+                    context: trial_txt_context(),
+                },
+                &bridge,
+                &policy,
+                &stopping,
+                &armed,
+                &mut |_| vec![],
+                txt_executor,
+            ),
+            IpcResponse::ExecutedCustom {
+                request_id: 7001,
+                item_id: "open-studio".into(),
+            }
+        );
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(1)),
+            Ok(UiEvent::OpenStudio)
+        ));
+        assert!(events.try_recv().is_err());
+
+        let folder_executor: crate::native_bridge::NativePopupExecutor =
+            Box::new(|view, _theme, _cursor, mut options| {
+                assert!((options.can_show.take().expect("can_show"))());
+                assert!((options.on_shown.take().expect("on_shown"))());
+                let binding = view
+                    .find_by_action_id("reload-config")
+                    .expect("reload-config binding")
+                    .clone();
+                Ok(NativePopupOutcome::Activated(binding))
+            });
+        assert_eq!(
+            handle_ipc_with(
+                IpcRequest::ShowContextMenu {
+                    request_id: 7002,
+                    context: trial_folder_context(),
+                },
+                &bridge,
+                &policy,
+                &stopping,
+                &armed,
+                &mut |_| vec![],
+                folder_executor,
+            ),
+            IpcResponse::ExecutedCustom {
+                request_id: 7002,
+                item_id: "reload-config".into(),
+            }
+        );
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(1)),
+            Ok(UiEvent::Tray(arem_win::TrayEvent::ReloadConfig))
+        ));
+        assert!(events.try_recv().is_err());
+    }
+
+    #[test]
+    fn ineligible_trial_scene_records_reason_and_falls_back_to_gpui() {
+        let _guard = NATIVE_TRIAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let settings = trial_settings();
+        let policy = Mutex::new(MenuPolicy::new(&settings, 1));
+        let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                handle_ipc_with(
+                    IpcRequest::ShowContextMenu {
+                        request_id: 7101,
+                        context: MenuContext::sample_background(),
+                    },
+                    &bridge,
+                    &policy,
+                    &stopping,
+                    &armed,
+                    &mut |_| vec![],
+                    noop_native_executor(),
+                )
+            });
+            assert!(matches!(
+                events.recv_timeout(Duration::from_secs(2)),
+                Ok(UiEvent::PrepareGraphics)
+            ));
+            let Ok(UiEvent::Show(_, reply)) = events.recv_timeout(Duration::from_secs(2)) else {
+                panic!("expected GPUI fallback Show");
+            };
+            assert!(reply.pending());
+            drop(reply);
+            assert_eq!(
+                client.join().unwrap(),
+                IpcResponse::Dismissed { request_id: 7101 }
+            );
+        });
+        assert_eq!(
+            crate::diagnostics::last_native_fallback_code(),
+            Some("unsupported_scene")
+        );
+    }
+
+    #[test]
+    fn pre_display_window_failure_falls_back_with_the_original_ticket_deadline() {
+        let _guard = NATIVE_TRIAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let settings = trial_settings();
+        let policy = Mutex::new(MenuPolicy::new(&settings, 1));
+        let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| {
+                handle_ipc_with(
+                    IpcRequest::ShowContextMenu {
+                        request_id: 7201,
+                        context: trial_txt_context(),
+                    },
+                    &bridge,
+                    &policy,
+                    &stopping,
+                    &armed,
+                    &mut |_| vec![],
+                    Box::new(|_, _, _, _| {
+                        Err(WinError::Unavailable("injected native window init failure"))
+                    }),
+                )
+            });
+            assert!(matches!(
+                events.recv_timeout(Duration::from_secs(2)),
+                Ok(UiEvent::PrepareGraphics)
+            ));
+            let Ok(UiEvent::Show(_, reply)) = events.recv_timeout(Duration::from_secs(2)) else {
+                panic!("expected GPUI fallback Show");
+            };
+            assert!(reply.pending());
+            let first_deadline = reply.ticket.first_deadline();
+            let remaining = first_deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                remaining <= Duration::from_millis(1_200),
+                "fallback must retain the original first-show deadline, got {remaining:?}"
+            );
+            drop(reply);
+            assert_eq!(
+                client.join().unwrap(),
+                IpcResponse::Dismissed { request_id: 7201 }
+            );
+        });
+        assert_eq!(
+            crate::diagnostics::last_native_fallback_code(),
+            Some("window_init_failed")
+        );
+    }
+
+    #[test]
+    fn pre_display_timeout_releases_the_system_native_menu_without_gpui() {
+        let _guard = NATIVE_TRIAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let settings = trial_settings();
+        let policy = Mutex::new(MenuPolicy::new(&settings, 1));
+        let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        let response = handle_ipc_with(
+            IpcRequest::ShowContextMenu {
+                request_id: 7301,
+                context: trial_txt_context(),
+            },
+            &bridge,
+            &policy,
+            &stopping,
+            &armed,
+            &mut |_| vec![],
+            Box::new(|_, _, _, _| {
+                std::thread::sleep(Duration::from_millis(1_400));
+                Ok(NativePopupOutcome::Dismissed)
+            }),
+        );
+        assert_eq!(
+            response,
+            IpcResponse::FallbackNative {
+                request_id: 7301,
+                reason: "Arem menu did not appear in time".into(),
+            }
+        );
+        assert!(
+            events.try_recv().is_err(),
+            "timed-out pre-display must not start GPUI"
+        );
+    }
+
+    #[test]
+    fn post_show_error_is_terminal_and_never_falls_back_or_replays() {
+        let _guard = NATIVE_TRIAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let settings = trial_settings();
+        let policy = Mutex::new(MenuPolicy::new(&settings, 1));
+        let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        let response = handle_ipc_with(
+            IpcRequest::ShowContextMenu {
+                request_id: 7401,
+                context: trial_txt_context(),
+            },
+            &bridge,
+            &policy,
+            &stopping,
+            &armed,
+            &mut |_| vec![],
+            Box::new(|_, _, _, mut options| {
+                assert!((options.can_show.take().expect("can_show"))());
+                assert!((options.on_shown.take().expect("on_shown"))());
+                Err(WinError::Unavailable("injected post-show failure"))
+            }),
+        );
+        assert_eq!(response, IpcResponse::Dismissed { request_id: 7401 });
+        assert!(
+            events.try_recv().is_err(),
+            "a shown menu must never fall back to GPUI or replay"
+        );
     }
 }

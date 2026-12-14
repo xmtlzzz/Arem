@@ -1,31 +1,35 @@
 //! Bridge between `arem_win::native_menu` and `arem-app`'s rule resolution, IPC responses,
-//! inspection recording, and custom action execution (B-03; live opt-in wiring arrives in B-04).
-
-// Live Explorer popup switching belongs to B-04; keep B-03 bridge APIs warning-free under clippy.
-#![allow(dead_code)]
+//! inspection recording, and custom action execution (B-03/B-04 live opt-in wiring).
 
 use std::collections::BTreeSet;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use arem_core::eval::Evaluation;
 use arem_core::{
     ExecutionOutcome, IpcResponse, ItemAction, MenuActionBinding, MenuCommandRef, MenuContext,
-    MenuEngine, MenuItemRule, MenuView, NativeOperation, ResolvedAction, ResolvedEntry,
-    ResolvedMenu, ResolvedOrigin, ResolvedSubMenu, RuleKind, TargetKind,
+    MenuEngine, MenuItemRule, MenuView, NativeOperation, NativeRendererMode, ResolvedAction,
+    ResolvedEntry, ResolvedMenu, ResolvedOrigin, ResolvedSubMenu, RuleKind, TargetKind,
+    ThemeConfig,
 };
 use arem_win::WinError;
-use arem_win::native_menu::{NativeBranchSession, NativeDispatchGuard, NativePopupOutcome};
-use gpui_kit::{App, Entity, Task};
+use arem_win::native_menu::{
+    NativeBranchSession, NativeDispatchGuard, NativePaletteOverrides, NativePopupCancelHandle,
+    NativePopupOptions, NativePopupOutcome, NativePopupWindow, NativeRendererFallbackReason,
+    NativeRendererSupport, Win32FocusRestorer, native_renderer_support_with,
+};
+use arem_win::pipe::BranchLoader;
 
+use crate::diagnostics::BuildTime;
 use crate::inspection::Ticket;
 use crate::menu_view::MenuActivation;
+use crate::popup::PopupReply;
 use crate::settings::Settings;
-use crate::{AppState, dispatch_action};
 
 struct BridgeState {
     context: MenuContext,
     resolved: ResolvedMenu,
-    merged_indices: BTreeSet<usize>,
     inspection_dirty: bool,
 }
 
@@ -33,7 +37,6 @@ struct BridgeState {
 #[derive(Clone, Debug)]
 pub(crate) struct PendingCustomAction {
     pub rule_id: String,
-    pub title: String,
     pub action: ItemAction,
     pub context: MenuContext,
 }
@@ -43,6 +46,200 @@ pub(crate) struct NativeBridgeResult {
     pub response: IpcResponse,
     pub activation: MenuActivation,
     pub custom_execution: Option<PendingCustomAction>,
+}
+
+/// Stable, path-free reason codes for leaving the Win32 trial before display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NativeTrialFallbackReason {
+    InspectorArmed,
+    ScreenReader,
+    IconPack,
+    UnsupportedTheme,
+    UnsupportedScene,
+    EmptyMenu,
+    WindowInitFailed,
+}
+
+impl NativeTrialFallbackReason {
+    pub(crate) const fn code(self) -> &'static str {
+        match self {
+            Self::InspectorArmed => "inspector_armed",
+            Self::ScreenReader => "screen_reader",
+            Self::IconPack => "icon_pack",
+            Self::UnsupportedTheme => "unsupported_theme",
+            Self::UnsupportedScene => "unsupported_scene",
+            Self::EmptyMenu => "empty_menu",
+            Self::WindowInitFailed => "window_init_failed",
+        }
+    }
+}
+
+/// Win32 popup runner, injectable so integration tests never create a real
+/// interactive window.
+#[allow(clippy::type_complexity)]
+pub(crate) type NativePopupExecutor = Box<
+    dyn FnOnce(
+            MenuView,
+            ThemeConfig,
+            (i32, i32),
+            NativePopupOptions,
+        ) -> Result<NativePopupOutcome, WinError>
+        + Send,
+>;
+
+pub(crate) fn default_native_popup_executor() -> NativePopupExecutor {
+    Box::new(|view, theme, cursor, options| {
+        NativePopupWindow::show_with_options(view, &theme, cursor, options)
+    })
+}
+
+/// Result of one native trial attempt. A displayed menu can never become a GPUI
+/// fallback, even when the window later reports an error on shutdown.
+pub(crate) enum NativeTrialRun {
+    Completed {
+        outcome: NativePopupOutcome,
+        shown_at: Option<Instant>,
+        build: Option<BuildTime>,
+    },
+    TryGpuiFallback {
+        reason: NativeTrialFallbackReason,
+        context: MenuContext,
+        reply: PopupReply,
+        receiver: mpsc::Receiver<IpcResponse>,
+    },
+    FallbackInstant {
+        reason: &'static str,
+    },
+}
+
+static NATIVE_TRIAL_DISPLAYED: AtomicBool = AtomicBool::new(false);
+
+/// Deterministic eligibility gate for unit tests.
+pub(crate) fn evaluate_native_trial_eligibility(
+    settings: &Settings,
+    context: &MenuContext,
+    inspector_armed: bool,
+    screen_reader_active: bool,
+    high_contrast_active: bool,
+) -> Result<(), NativeTrialFallbackReason> {
+    if inspector_armed {
+        return Err(NativeTrialFallbackReason::InspectorArmed);
+    }
+    match native_renderer_support_with(
+        &settings.core.theme,
+        screen_reader_active,
+        high_contrast_active,
+    ) {
+        NativeRendererSupport::Supported { .. } => {}
+        NativeRendererSupport::FallbackToGpui(NativeRendererFallbackReason::ScreenReaderActive) => {
+            return Err(NativeTrialFallbackReason::ScreenReader);
+        }
+        NativeRendererSupport::FallbackToGpui(NativeRendererFallbackReason::UnsupportedTheme) => {
+            return Err(NativeTrialFallbackReason::UnsupportedTheme);
+        }
+    }
+    if !settings.appearance.icon_pack.trim().is_empty() {
+        return Err(NativeTrialFallbackReason::IconPack);
+    }
+    if settings
+        .appearance
+        .opacity
+        .is_some_and(|opacity| opacity < 0.999)
+    {
+        return Err(NativeTrialFallbackReason::UnsupportedTheme);
+    }
+
+    if context.virtual_context.is_some() || context.paths.len() != 1 {
+        return Err(NativeTrialFallbackReason::UnsupportedScene);
+    }
+    if context.targets.iter().any(|target| {
+        matches!(
+            target,
+            TargetKind::Taskbar
+                | TargetKind::Multiple
+                | TargetKind::Background
+                | TargetKind::Desktop
+                | TargetKind::Drive
+        )
+    }) {
+        return Err(NativeTrialFallbackReason::UnsupportedScene);
+    }
+    let path = &context.paths[0];
+    if !is_local_drive_path(path) {
+        return Err(NativeTrialFallbackReason::UnsupportedScene);
+    }
+    let file = context.targets.contains(&TargetKind::File);
+    let directory = context.targets.contains(&TargetKind::Directory);
+    if file && !directory && has_txt_extension(path) {
+        return Ok(());
+    }
+    if directory && !file {
+        return Ok(());
+    }
+    Err(NativeTrialFallbackReason::UnsupportedScene)
+}
+
+/// Live wrapper querying screen-reader and high-contrast system settings.
+pub(crate) fn check_native_trial_eligibility(
+    settings: &Settings,
+    context: &MenuContext,
+    inspector_armed: bool,
+) -> Result<(), NativeTrialFallbackReason> {
+    evaluate_native_trial_eligibility(
+        settings,
+        context,
+        inspector_armed,
+        arem_win::native_menu::is_screen_reader_active(),
+        arem_win::native_menu::is_system_high_contrast(),
+    )
+}
+
+/// Configuration-only gate used by `Ping` to avoid prestarting GPUI at all.
+pub(crate) fn native_trial_config_eligible(settings: &Settings, inspector_armed: bool) -> bool {
+    native_trial_config_eligible_with(
+        settings,
+        inspector_armed,
+        arem_win::native_menu::is_screen_reader_active(),
+        arem_win::native_menu::is_system_high_contrast(),
+    )
+}
+
+/// Deterministic variant of [`native_trial_config_eligible`] for unit tests.
+pub(crate) fn native_trial_config_eligible_with(
+    settings: &Settings,
+    inspector_armed: bool,
+    screen_reader_active: bool,
+    high_contrast_active: bool,
+) -> bool {
+    settings.core.behavior.native_renderer == NativeRendererMode::TrialLocalFiles
+        && !inspector_armed
+        && matches!(
+            native_renderer_support_with(
+                &settings.core.theme,
+                screen_reader_active,
+                high_contrast_active
+            ),
+            NativeRendererSupport::Supported { .. }
+        )
+        && settings.appearance.icon_pack.trim().is_empty()
+        && !settings
+            .appearance
+            .opacity
+            .is_some_and(|opacity| opacity < 0.999)
+}
+
+fn is_local_drive_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/')
+}
+
+fn has_txt_extension(path: &str) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
 }
 
 /// Coordinates a Win32 native menu popup with `arem-app`'s `Settings`, `MenuEngine`,
@@ -70,7 +267,6 @@ impl NativeMenuBridge {
         let state = Arc::new(Mutex::new(BridgeState {
             context,
             resolved: initial_resolved,
-            merged_indices: BTreeSet::new(),
             inspection_dirty: false,
         }));
 
@@ -88,7 +284,6 @@ impl NativeMenuBridge {
             // preserves original `parent_path` and `NativeItemRule` (`Rename`/`MoveToSubmenu`)
             // semantics identically to GPUI's `Branches::merge`.
             slot.children = raw_items;
-            guard.merged_indices.insert(deferred_index);
             guard.inspection_dirty = true;
             let resolved = resolve_shell_menu(&resolver_settings, &guard.context);
             let branch =
@@ -147,6 +342,7 @@ impl NativeMenuBridge {
     }
 
     /// Number of accepted command executions (strictly `0` or `1`).
+    #[cfg(test)]
     pub(crate) fn execution_count(&self) -> usize {
         self.dispatch_guard.execution_count()
     }
@@ -226,9 +422,7 @@ impl NativeMenuBridge {
                 custom_execution: None,
             },
             MenuActivation::Custom {
-                rule_id,
-                title,
-                action,
+                rule_id, action, ..
             } => {
                 // Custom actions need selection/view metadata without copying the HMENU tree.
                 let mut action_context = self.context_snapshot();
@@ -240,7 +434,6 @@ impl NativeMenuBridge {
                     },
                     custom_execution: Some(PendingCustomAction {
                         rule_id: rule_id.clone(),
-                        title: title.clone(),
                         action: action.clone(),
                         context: action_context,
                     }),
@@ -256,22 +449,139 @@ impl NativeMenuBridge {
     ) -> Result<ExecutionOutcome, WinError> {
         arem_win::execute_action_windows(&pending.action, &pending.context)
     }
-
-    /// Dispatches a resolved custom action through the existing GPUI `AppState` runner
-    /// (supporting `OpenStudio`, `ReloadConfig`, and background `execute_action_windows`).
-    pub(crate) fn dispatch_custom_in_app(
-        state: &Entity<AppState>,
-        pending: PendingCustomAction,
-        cx: &mut App,
-    ) -> Task<Result<(), String>> {
-        dispatch_action(state, pending.action, pending.context, cx)
-    }
 }
 
 impl Drop for NativeMenuBridge {
     fn drop(&mut self) {
         self.session.cancel();
         self.sync_inspection();
+    }
+}
+
+/// Runs one native Win32 popup and pumps lazy Explorer branches on the calling
+/// pipe thread until the popup closes or the shared request deadline expires.
+///
+/// The executor is injectable so integration tests can exercise timeout,
+/// initialization failure, and post-show terminal paths without real windows.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_native_trial_popup(
+    bridge: &NativeMenuBridge,
+    context: &MenuContext,
+    settings: &Settings,
+    build_start: Instant,
+    build_end: Instant,
+    reply: PopupReply,
+    receiver: mpsc::Receiver<IpcResponse>,
+    stopping: &AtomicBool,
+    load: &mut BranchLoader<'_>,
+    executor: NativePopupExecutor,
+) -> NativeTrialRun {
+    let ticket = Arc::clone(&reply.ticket);
+    let cancel_handle = NativePopupCancelHandle::new();
+    let session = bridge.session();
+    let view = bridge.initial_view().clone();
+    let theme = settings.core.theme.clone();
+    let cursor = (context.cursor_x, context.cursor_y);
+    let palette_overrides = NativePaletteOverrides {
+        item_height: Some(settings.appearance.item_height),
+        max_width: Some(settings.appearance.menu_max_width),
+        icon_size: Some(f32::from(settings.appearance.icon_size)),
+    };
+    let can_show_ticket = Arc::clone(&ticket);
+    let on_shown_ticket = Arc::clone(&ticket);
+    let options = NativePopupOptions {
+        session: Some(session.clone()),
+        restorer: Box::new(Win32FocusRestorer::new()),
+        cancel_handle: Some(cancel_handle.clone()),
+        palette_overrides,
+        can_show: Some(Box::new(move || can_show_ticket.pending())),
+        on_shown: Some(Box::new(move || on_shown_ticket.acknowledge())),
+        offscreen: false,
+    };
+
+    let popup = match std::thread::Builder::new()
+        .name("arem-native-popup".into())
+        .spawn(move || executor(view, theme, cursor, options))
+    {
+        Ok(popup) => popup,
+        Err(_) => {
+            return if ticket.pending() && !stopping.load(Ordering::Acquire) {
+                NativeTrialRun::TryGpuiFallback {
+                    reason: NativeTrialFallbackReason::WindowInitFailed,
+                    context: context.clone(),
+                    reply,
+                    receiver,
+                }
+            } else {
+                NativeTrialRun::FallbackInstant {
+                    reason: "Arem menu did not appear in time",
+                }
+            };
+        }
+    };
+
+    let mut timed_out = false;
+    {
+        let stop_ticket = Arc::clone(&ticket);
+        session.pump_with_loader(load, Duration::from_millis(5), || {
+            if stopping.load(Ordering::Acquire) || stop_ticket.cancelled() {
+                return true;
+            }
+            if stop_ticket.pending() {
+                if Instant::now() >= stop_ticket.first_deadline() {
+                    timed_out = true;
+                    return true;
+                }
+            } else if stop_ticket.shown_at().is_some() {
+                if Instant::now() >= stop_ticket.deadline() {
+                    timed_out = true;
+                    return true;
+                }
+            } else {
+                timed_out = true;
+                return true;
+            }
+            popup.is_finished()
+        });
+    }
+    if timed_out || !popup.is_finished() {
+        cancel_handle.cancel();
+    }
+    let joined = popup.join();
+    if let Some(shown_at) = ticket.shown_at() {
+        let outcome = match joined {
+            Ok(Ok(outcome)) => outcome,
+            _ => NativePopupOutcome::Dismissed,
+        };
+        let cold = !NATIVE_TRIAL_DISPLAYED.swap(true, Ordering::AcqRel);
+        return NativeTrialRun::Completed {
+            outcome,
+            shown_at: Some(shown_at),
+            build: Some(BuildTime {
+                start: build_start,
+                end: build_end,
+                cold,
+            }),
+        };
+    }
+
+    if stopping.load(Ordering::Acquire) || ticket.cancelled() {
+        return NativeTrialRun::Completed {
+            outcome: NativePopupOutcome::Dismissed,
+            shown_at: None,
+            build: None,
+        };
+    }
+    if !ticket.pending() {
+        return NativeTrialRun::FallbackInstant {
+            reason: "Arem menu did not appear in time",
+        };
+    }
+    NativeTrialRun::TryGpuiFallback {
+        reason: NativeTrialFallbackReason::WindowInitFailed,
+        context: context.clone(),
+        reply,
+        receiver,
     }
 }
 
@@ -560,9 +870,10 @@ mod tests {
     use std::time::Duration;
 
     use arem_core::{
-        BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuActionBinding, MenuCommandRef,
-        MenuContext, MenuViewItem, NativeItemRule, NativeMenuItem, NativeOperation, ResolvedEntry,
-        ThemeConfig, UiLocale, default_nilesoft_config_for,
+        BackdropStyle, BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuActionBinding,
+        MenuCommandRef, MenuContext, MenuViewItem, NativeItemRule, NativeMenuItem, NativeOperation,
+        ResolvedEntry, TargetKind, ThemeConfig, UiLocale, VirtualContext, VirtualFolder,
+        default_nilesoft_config_for,
     };
     use arem_win::native_menu::{
         ActiveSelection, DeliverOutcome, ExpandDispatch, MenuKey, NativeMenuPalette,
@@ -581,6 +892,169 @@ mod tests {
             core: default_nilesoft_config_for(UiLocale::ZhCn),
             ..Default::default()
         }
+    }
+
+    fn trial_settings() -> Settings {
+        let mut settings = sample_settings();
+        settings.core.behavior.native_renderer = NativeRendererMode::TrialLocalFiles;
+        settings
+    }
+
+    fn local_txt_context() -> MenuContext {
+        let mut context = MenuContext::sample_file();
+        context.paths = vec![r"C:\Users\Alex\Projects\Arem Studio\notes.txt".into()];
+        context.targets = vec![TargetKind::File];
+        context.virtual_context = None;
+        context
+    }
+
+    fn local_folder_context() -> MenuContext {
+        let mut context = MenuContext::sample_folder();
+        context.paths = vec![r"D:\Work\Arem".into()];
+        context.targets = vec![TargetKind::Directory];
+        context.virtual_context = None;
+        context
+    }
+
+    #[test]
+    fn native_trial_eligibility_covers_scene_theme_accessibility_and_config_gate() {
+        let settings = trial_settings();
+        let txt = local_txt_context();
+        let folder = local_folder_context();
+
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &txt, false, false, false),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &folder, false, false, false),
+            Ok(())
+        );
+        let mut upper = txt.clone();
+        upper.paths[0] = r"C:\Users\Alex\Projects\Arem Studio\NOTES.TXT".into();
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &upper, false, false, false),
+            Ok(())
+        );
+
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &txt, true, false, false),
+            Err(NativeTrialFallbackReason::InspectorArmed)
+        );
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &txt, false, true, false),
+            Err(NativeTrialFallbackReason::ScreenReader)
+        );
+
+        let mut icon_pack = settings.clone();
+        icon_pack.appearance.icon_pack = "Ocean".into();
+        assert_eq!(
+            evaluate_native_trial_eligibility(&icon_pack, &txt, false, false, false),
+            Err(NativeTrialFallbackReason::IconPack)
+        );
+
+        let mut opacity = settings.clone();
+        opacity.appearance.opacity = Some(0.75);
+        assert_eq!(
+            evaluate_native_trial_eligibility(&opacity, &txt, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedTheme)
+        );
+
+        let mut transparent_backdrop = settings.clone();
+        transparent_backdrop.core.theme.backdrop = BackdropStyle::Transparent;
+        assert_eq!(
+            evaluate_native_trial_eligibility(&transparent_backdrop, &txt, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedTheme)
+        );
+        let mut alpha_background = settings.clone();
+        alpha_background.core.theme.background = "#20202080".into();
+        assert_eq!(
+            evaluate_native_trial_eligibility(&alpha_background, &txt, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedTheme)
+        );
+        // System high contrast deliberately bypasses the transparency gate.
+        assert_eq!(
+            evaluate_native_trial_eligibility(&transparent_backdrop, &txt, false, false, true),
+            Ok(())
+        );
+
+        let mut markdown = txt.clone();
+        markdown.paths[0] = r"C:\Users\Alex\Projects\Arem Studio\notes.md".into();
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &markdown, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+
+        let mut multi = txt.clone();
+        multi
+            .paths
+            .push(r"C:\Users\Alex\Projects\Arem Studio\other.txt".into());
+        multi.targets.push(TargetKind::Multiple);
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &multi, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+
+        for target in [
+            TargetKind::Background,
+            TargetKind::Taskbar,
+            TargetKind::Desktop,
+            TargetKind::Drive,
+            TargetKind::Multiple,
+        ] {
+            let mut context = txt.clone();
+            context.targets = vec![target];
+            assert_eq!(
+                evaluate_native_trial_eligibility(&settings, &context, false, false, false),
+                Err(NativeTrialFallbackReason::UnsupportedScene)
+            );
+        }
+
+        let mut unc = txt.clone();
+        unc.paths[0] = r"\\server\share\notes.txt".into();
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &unc, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut virtual_folder = txt.clone();
+        virtual_folder.virtual_context = Some(VirtualContext {
+            id: VirtualFolder::ThisPc,
+            count: 1,
+        });
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &virtual_folder, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut background = MenuContext::sample_background();
+        background.paths = vec![r"C:\Users\Alex\Projects".into()];
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &background, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+
+        assert!(native_trial_config_eligible_with(
+            &settings, false, false, false
+        ));
+        assert!(!native_trial_config_eligible_with(
+            &settings, true, false, false
+        ));
+        assert!(!native_trial_config_eligible_with(
+            &icon_pack, false, false, false
+        ));
+        assert!(!native_trial_config_eligible_with(
+            &opacity, false, false, false
+        ));
+        assert!(!native_trial_config_eligible_with(
+            &transparent_backdrop,
+            false,
+            false,
+            false
+        ));
+        let mut off = settings.clone();
+        off.core.behavior.native_renderer = NativeRendererMode::Off;
+        assert!(!native_trial_config_eligible_with(
+            &off, false, false, false
+        ));
     }
 
     #[test]

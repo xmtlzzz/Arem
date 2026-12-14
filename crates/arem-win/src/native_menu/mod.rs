@@ -35,7 +35,8 @@ pub use state::{
 };
 pub use theme::{Color, NativeMenuPalette, is_system_high_contrast};
 pub use window::{
-    NativePopupWindow, NativeRendererFallbackReason, NativeRendererSupport, OffscreenSmokeReport,
+    NativePaletteOverrides, NativePopupCancelHandle, NativePopupOptions, NativePopupWindow,
+    NativeRendererFallbackReason, NativeRendererSupport, NoopFocusRestorer, OffscreenSmokeReport,
     WM_APP_BRANCH_READY, enable_per_monitor_dpi_v2, is_screen_reader_active,
     native_renderer_support, native_renderer_support_with, run_offscreen_smoke,
 };

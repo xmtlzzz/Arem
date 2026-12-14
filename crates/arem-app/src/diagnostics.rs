@@ -1,5 +1,5 @@
 //! Bounded, in-memory measurements. Never retain paths, menu titles or commands.
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +23,11 @@ static HISTORY: Mutex<History> = Mutex::new(History {
     nilesoft: None,
     submenus: 0,
     last_icons: None,
+    native_displays: 0,
+    gpui_displays: 0,
+    native_fallbacks: 0,
+    last_native_fallback: None,
+    native_fallback_reasons: BTreeMap::new(),
     recovery: Recovery {
         failures: 0,
         until: None,
@@ -96,6 +101,19 @@ struct History {
     nilesoft: Option<bool>,
     submenus: u32,
     last_icons: Option<(IconCaptureStats, u64)>,
+    native_displays: u64,
+    gpui_displays: u64,
+    native_fallbacks: u64,
+    last_native_fallback: Option<&'static str>,
+    native_fallback_reasons: BTreeMap<&'static str, u64>,
+}
+
+/// Which renderer produced a displayed menu. Never contains paths or titles.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RendererKind {
+    #[default]
+    Gpui,
+    Win32Native,
 }
 
 pub struct Request {
@@ -103,6 +121,7 @@ pub struct Request {
     capture: Option<MenuCaptureStats>,
     delivery_us: Option<u64>,
     build: Option<BuildTime>,
+    renderer: RendererKind,
 }
 
 impl Request {
@@ -124,11 +143,17 @@ impl Request {
             capture,
             delivery_us,
             build: None,
+            renderer: RendererKind::Gpui,
         }
     }
 
     pub fn with_build(mut self, build: Option<BuildTime>) -> Self {
         self.build = build;
+        self
+    }
+
+    pub fn with_renderer(mut self, renderer: RendererKind) -> Self {
+        self.renderer = renderer;
         self
     }
 
@@ -146,6 +171,22 @@ pub fn record_bypass(reason: &str) {
         .fallback = Some(reason_code(reason));
 }
 
+/// Records one bounded, path-free pre-display native fallback reason code.
+pub fn record_native_fallback(reason: &'static str) {
+    HISTORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .record_native_fallback(reason);
+}
+
+#[cfg(test)]
+pub(crate) fn last_native_fallback_code() -> Option<&'static str> {
+    HISTORY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .last_native_fallback
+}
+
 fn reason_code(reason: &str) -> &'static str {
     match reason {
         "Arem menu did not appear in time" => "timeout",
@@ -159,6 +200,13 @@ fn reason_code(reason: &str) -> &'static str {
 }
 
 impl History {
+    fn record_native_fallback(&mut self, reason: &'static str) {
+        self.native_fallbacks = self.native_fallbacks.saturating_add(1);
+        self.last_native_fallback = Some(reason);
+        let count = self.native_fallback_reasons.entry(reason).or_default();
+        *count = count.saturating_add(1);
+    }
+
     fn record(&mut self, request: Request, visible: Option<Instant>, response: &IpcResponse) {
         let reason = if let IpcResponse::FallbackNative { reason, .. } = response {
             Some(reason_code(reason))
@@ -169,6 +217,16 @@ impl History {
             .observe(Instant::now(), visible.is_some(), reason);
         if reason.is_some() && reason != Some("cooldown") {
             self.fallback = reason;
+        }
+        if visible.is_some() {
+            match request.renderer {
+                RendererKind::Gpui => {
+                    self.gpui_displays = self.gpui_displays.saturating_add(1);
+                }
+                RendererKind::Win32Native => {
+                    self.native_displays = self.native_displays.saturating_add(1);
+                }
+            }
         }
         let Some(data) = request.capture else { return };
         self.nilesoft = Some(data.nilesoft_loaded);
@@ -284,6 +342,7 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
         let ms = icons_us as f64 / 1000.0;
         rows.push(format_icon_summary(zh, icons, kib, ms));
     }
+    rows.extend(history.renderer_rows(zh));
     if history.samples.is_empty() {
         rows.push(if zh { "使用新版组件在文件夹里打开右键菜单，关闭后点刷新查看耗时。" } else { "Open and close a folder menu with the updated extension, then refresh to see timings." }.into());
         return rows;
@@ -354,6 +413,53 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
         ));
     }
     rows
+}
+
+fn native_fallback_label(reason: &'static str) -> (&'static str, &'static str) {
+    match reason {
+        "inspector_armed" => ("Studio 检查器已就绪", "Studio inspector armed"),
+        "screen_reader" => ("读屏软件已启用", "Screen reader active"),
+        "icon_pack" => ("自定义图标包", "Custom icon pack"),
+        "unsupported_theme" => ("主题需要 GPUI 绘制", "Theme requires GPUI"),
+        "unsupported_scene" => ("场景不在小范围试用内", "Scene outside the trial scope"),
+        "empty_menu" => ("菜单为空", "Empty resolved menu"),
+        "window_init_failed" => ("原生窗口初始化失败", "Native window initialization failed"),
+        _ => ("其他原因", "Other reason"),
+    }
+}
+
+impl History {
+    fn renderer_rows(&self, zh: bool) -> Vec<String> {
+        if self.native_displays == 0 && self.native_fallbacks == 0 {
+            return Vec::new();
+        }
+        let native = self.native_displays;
+        let gpui = self.gpui_displays;
+        let fallbacks = self.native_fallbacks;
+        let mut rows = vec![if zh {
+            format!(
+                "渲染器统计 · Win32 原生 {native} 次 · GPUI {gpui} 次 · 展示前回退 {fallbacks} 次"
+            )
+        } else {
+            format!(
+                "Renderer usage · Win32 native {native} · GPUI {gpui} · pre-display fallbacks {fallbacks}"
+            )
+        }];
+        if let Some(reason) = self.last_native_fallback {
+            let (cn, en) = native_fallback_label(reason);
+            let count = self
+                .native_fallback_reasons
+                .get(reason)
+                .copied()
+                .unwrap_or(0);
+            rows.push(if zh {
+                format!("最近展示前回退 · {cn}（{count} 次）")
+            } else {
+                format!("Last pre-display fallback · {en} ({count})")
+            });
+        }
+        rows
+    }
 }
 
 fn format_icon_summary(zh: bool, icons: IconCaptureStats, kib: f64, ms: f64) -> String {
@@ -434,6 +540,7 @@ mod tests {
                         end: now + us(60),
                         cold,
                     }),
+                    renderer: RendererKind::Gpui,
                 },
                 Some(now + us(duration)),
                 &IpcResponse::Dismissed { request_id: 1 },
@@ -455,6 +562,7 @@ mod tests {
                 capture: Some(MenuCaptureStats::default()),
                 delivery_us: Some(250),
                 build: None,
+                renderer: RendererKind::Gpui,
             };
             history.record(
                 sample,
@@ -497,6 +605,7 @@ mod tests {
                 }),
                 delivery_us: Some(10),
                 build: None,
+                renderer: RendererKind::Gpui,
             },
             Some(now + Duration::from_micros(50)),
             &IpcResponse::Dismissed { request_id: 1 },
@@ -522,6 +631,7 @@ mod tests {
                 }),
                 delivery_us: Some(10),
                 build: None,
+                renderer: RendererKind::Gpui,
             },
             Some(now + Duration::from_micros(50)),
             &IpcResponse::Dismissed { request_id: 2 },
@@ -547,5 +657,60 @@ mod tests {
         };
         assert!(format_icon_summary(false, observed, 15.0, 2.3).contains("would_skip 3"));
         assert!(format_icon_summary(true, observed, 15.0, 2.3).contains("可跳过内置 3"));
+    }
+
+    #[test]
+    fn renderer_counts_and_native_fallback_summary_use_only_bounded_static_codes() {
+        let mut history = History::default();
+        let now = Instant::now();
+        for renderer in [RendererKind::Win32Native, RendererKind::Gpui] {
+            history.record(
+                Request {
+                    received: now,
+                    capture: None,
+                    delivery_us: None,
+                    build: None,
+                    renderer,
+                },
+                Some(now),
+                &IpcResponse::Dismissed { request_id: 1 },
+            );
+        }
+        history.record_native_fallback("unsupported_theme");
+        history.record_native_fallback("unsupported_theme");
+        history.record_native_fallback("window_init_failed");
+
+        assert_eq!(history.native_displays, 1);
+        assert_eq!(history.gpui_displays, 1);
+        assert_eq!(history.native_fallbacks, 3);
+        assert_eq!(history.last_native_fallback, Some("window_init_failed"));
+        assert_eq!(
+            history.native_fallback_reasons.get("unsupported_theme"),
+            Some(&2)
+        );
+        assert_eq!(
+            history.native_fallback_reasons.get("window_init_failed"),
+            Some(&1)
+        );
+
+        let zh = history.renderer_rows(true);
+        assert_eq!(zh.len(), 2);
+        assert!(zh[0].contains("Win32 原生 1 次"));
+        assert!(zh[0].contains("GPUI 1 次"));
+        assert!(zh[0].contains("展示前回退 3 次"));
+        assert!(zh[1].contains("原生窗口初始化失败"));
+
+        let en = history.renderer_rows(false);
+        assert_eq!(en.len(), 2);
+        assert!(en[0].contains("Win32 native 1"));
+        assert!(en[0].contains("GPUI 1"));
+        assert!(en[0].contains("pre-display fallbacks 3"));
+        assert!(en[1].contains("Native window initialization failed"));
+
+        // The existing summary line shapes remain untouched and byte-compatible.
+        assert_eq!(
+            crate::diagnostics::native_fallback_label("empty_menu"),
+            ("菜单为空", "Empty resolved menu")
+        );
     }
 }

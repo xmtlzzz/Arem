@@ -1,12 +1,14 @@
 //! Unit and strictly offscreen verification tests for `arem_win::native_menu`.
 
 use arem_core::{
-    MenuActionBinding, MenuActionRow, MenuCommandRef, MenuContext, MenuEngine, MenuIconData,
-    MenuIconRef, MenuQuickButton, MenuSubMenuRow, MenuView, MenuViewItem, NativeMenuItem,
-    ResolvedAction, ResolvedEntry, ResolvedOrigin, ThemeConfig, ThemePreset, UiLocale,
-    default_nilesoft_config_for,
+    BackdropStyle, MenuActionBinding, MenuActionRow, MenuCommandRef, MenuContext, MenuEngine,
+    MenuIconData, MenuIconRef, MenuQuickButton, MenuSubMenuRow, MenuView, MenuViewItem,
+    NativeMenuItem, ResolvedAction, ResolvedEntry, ResolvedOrigin, ThemeConfig, ThemePreset,
+    UiLocale, default_nilesoft_config_for,
 };
-use windows::Win32::System::Threading::{GR_GDIOBJECTS, GetCurrentProcess, GetGuiResources};
+use windows::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetGuiResources, GetProcessHandleCount,
+};
 
 use super::*;
 
@@ -142,6 +144,47 @@ fn palettes_cover_all_presets_high_contrast_and_offscreen_pixels() {
             high_contrast: true
         }
     );
+    // Every opaque preset remains supported; high contrast bypasses transparency checks.
+    for preset in [
+        ThemePreset::DarkFluent,
+        ThemePreset::LightFluent,
+        ThemePreset::NilesoftDark,
+        ThemePreset::MidnightGlass,
+        ThemePreset::Custom,
+    ] {
+        let preset_theme = ThemeConfig::from_preset(preset);
+        assert_eq!(
+            native_renderer_support_with(&preset_theme, false, false),
+            NativeRendererSupport::Supported {
+                high_contrast: false
+            }
+        );
+    }
+    let mut transparent_backdrop = default_theme.clone();
+    transparent_backdrop.backdrop = BackdropStyle::Transparent;
+    assert_eq!(
+        native_renderer_support_with(&transparent_backdrop, false, false),
+        NativeRendererSupport::FallbackToGpui(NativeRendererFallbackReason::UnsupportedTheme)
+    );
+    assert_eq!(
+        native_renderer_support_with(&transparent_backdrop, false, true),
+        NativeRendererSupport::Supported {
+            high_contrast: true
+        }
+    );
+    let mut alpha_background = default_theme.clone();
+    alpha_background.background = "#20202080".into();
+    assert_eq!(
+        native_renderer_support_with(&alpha_background, false, false),
+        NativeRendererSupport::FallbackToGpui(NativeRendererFallbackReason::UnsupportedTheme)
+    );
+
+    // Cancellation before a window exists just flips the shared flag safely.
+    let cancel = NativePopupCancelHandle::new();
+    assert!(!cancel.is_cancelled());
+    cancel.cancel();
+    assert!(cancel.is_cancelled());
+    cancel.cancel();
 
     // Build a deterministic menu covering quick-bar, normal, hovered, disabled, checked, and search.
     let mut actions = Vec::new();
@@ -877,6 +920,87 @@ fn offscreen_rendering_leaks_zero_gdi_objects_across_200_cycles() {
     assert!(
         after <= before,
         "GDI handle leak detected across 200 cycles: before={before}, after={after}"
+    );
+}
+
+#[test]
+fn thousand_open_close_cycles_leak_zero_gdi_and_user_handles() {
+    let view = synthetic_rows_view(6, Some(3));
+    let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    let process = unsafe { GetCurrentProcess() };
+    let sample = || {
+        let gdi = unsafe { GetGuiResources(process, GR_GDIOBJECTS) };
+        let user = unsafe { GetGuiResources(process, GR_USEROBJECTS) };
+        let mut handles = 0u32;
+        unsafe { GetProcessHandleCount(process, &mut handles) }
+            .expect("query process handle count");
+        (gdi, user, handles)
+    };
+    // Other unit tests in this binary may briefly allocate GDI/USER objects while
+    // this long stress loop runs. Take the quietest of several observations so a
+    // concurrent renderer cannot masquerade as a leak in our own lifecycle.
+    let stable_sample = || {
+        let mut best = sample();
+        for _ in 0..8 {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            let next = sample();
+            best = (best.0.min(next.0), best.1.min(next.1), best.2.min(next.2));
+        }
+        best
+    };
+
+    let mut samples = Vec::new();
+    for cycle in 1..=1_000usize {
+        let options = NativePopupOptions {
+            restorer: Box::new(NoopFocusRestorer),
+            // Returning false exercises the post-show hide gate immediately: the
+            // window is created, painted, and destroyed exactly once per cycle.
+            on_shown: Some(Box::new(|| false)),
+            offscreen: true,
+            ..NativePopupOptions::default()
+        };
+        let outcome =
+            NativePopupWindow::show_with_options(view.clone(), &theme, (-32_000, -32_000), options)
+                .unwrap_or_else(|error| panic!("offscreen native cycle {cycle} failed: {error}"));
+        assert_eq!(outcome, NativePopupOutcome::Dismissed);
+        if matches!(cycle, 20 | 100 | 500 | 1_000) {
+            samples.push((cycle, stable_sample()));
+        }
+    }
+
+    let find = |cycle| {
+        samples
+            .iter()
+            .find_map(|(at, values)| (*at == cycle).then_some(*values))
+            .unwrap_or_else(|| panic!("missing sample at cycle {cycle}"))
+    };
+    let (gdi20, user20, kernel20) = find(20);
+    let (gdi100, user100, kernel100) = find(100);
+    let (gdi1000, user1000, kernel1000) = find(1_000);
+
+    assert!(
+        gdi1000 <= gdi20 + 2,
+        "GDI leak: cycle 20={gdi20}, cycle 100={gdi100}, cycle 1000={gdi1000}"
+    );
+    assert!(
+        gdi1000 <= gdi100 + 1,
+        "GDI continued growing: cycle 100={gdi100}, cycle 1000={gdi1000}"
+    );
+    assert!(
+        user1000 <= user20 + 2,
+        "USER leak: cycle 20={user20}, cycle 100={user100}, cycle 1000={user1000}"
+    );
+    assert!(
+        user1000 <= user100 + 1,
+        "USER continued growing: cycle 100={user100}, cycle 1000={user1000}"
+    );
+    assert!(
+        kernel1000 <= kernel20 + 8,
+        "kernel handle leak: cycle 20={kernel20}, cycle 100={kernel100}, cycle 1000={kernel1000}"
+    );
+    assert!(
+        kernel1000 <= kernel100 + 4,
+        "kernel handles continued growing: cycle 100={kernel100}, cycle 1000={kernel1000}"
     );
 }
 

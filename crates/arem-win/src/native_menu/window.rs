@@ -2,12 +2,12 @@
 //! eligibility check, and strictly offscreen smoke verification.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
-use arem_core::{MenuActionBinding, MenuView, ThemeConfig, ThemePreset};
+use arem_core::{BackdropStyle, MenuActionBinding, MenuView, ThemeConfig, ThemePreset};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient,
+    BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT, ScreenToClient, UpdateWindow,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
@@ -21,19 +21,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCursorPos, GetMessageW, GetWindowLongPtrW, HWND_TOPMOST, IDC_ARROW,
-    KillTimer, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SPI_GETSCREENREADER, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, UnregisterClassW,
-    WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
-    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW, PostQuitMessage,
+    RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    UnregisterClassW, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
+    WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_RBUTTONUP,
+    WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, w};
 
 use crate::WinError;
-use crate::window::{apply_popup_window_appearance, clamp_popup_rect, monitor_work_area};
+use crate::window::{
+    PopupPlacement, apply_popup_window_appearance, clamp_popup_rect, monitor_work_area,
+};
 
 use super::layout::{dpi_scale, scale_px};
 use super::render::NativeMenuRenderer;
@@ -42,7 +44,7 @@ use super::session::{
     Win32FocusRestorer, finalize_popup_outcome,
 };
 use super::state::{MenuKey, NativeMenuState, StateOutcome};
-use super::theme::{NativeMenuPalette, is_system_high_contrast};
+use super::theme::{Color, NativeMenuPalette, is_system_high_contrast};
 
 /// Custom Win32 message posted to the popup `HWND` when an async deferred submenu resolves.
 pub const WM_APP_BRANCH_READY: u32 = WM_APP + 1;
@@ -71,6 +73,8 @@ windows_core::link!("imm32.dll" "system" fn ImmGetCompositionStringW(
 pub enum NativeRendererFallbackReason {
     /// A screen reader is active (`SPI_GETSCREENREADER`); GPUI + AccessKit provides full UIA.
     ScreenReaderActive,
+    /// The configured backdrop/background needs real transparency that this GDI surface cannot draw.
+    UnsupportedTheme,
 }
 
 /// Pre-display eligibility result consulted by B-04 before presenting the Win32 native surface.
@@ -102,7 +106,7 @@ pub fn native_renderer_support(theme: &ThemeConfig) -> NativeRendererSupport {
 
 /// Deterministic variant of [`native_renderer_support`] for unit tests.
 pub fn native_renderer_support_with(
-    _theme: &ThemeConfig,
+    theme: &ThemeConfig,
     screen_reader_active: bool,
     high_contrast_active: bool,
 ) -> NativeRendererSupport {
@@ -110,6 +114,16 @@ pub fn native_renderer_support_with(
         return NativeRendererSupport::FallbackToGpui(
             NativeRendererFallbackReason::ScreenReaderActive,
         );
+    }
+    if !high_contrast_active {
+        let transparent_backdrop = theme.backdrop == BackdropStyle::Transparent;
+        let transparent_background =
+            Color::from_hex(&theme.background).is_some_and(|color| color.a < 255);
+        if transparent_backdrop || transparent_background {
+            return NativeRendererSupport::FallbackToGpui(
+                NativeRendererFallbackReason::UnsupportedTheme,
+            );
+        }
     }
     NativeRendererSupport::Supported {
         high_contrast: high_contrast_active,
@@ -119,6 +133,116 @@ pub fn native_renderer_support_with(
 /// Enables Per-Monitor-V2 DPI awareness for standalone executables (ignores if already set).
 pub fn enable_per_monitor_dpi_v2() {
     let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+}
+
+/// Thread-safe cancellation handle usable from the Explorer pipe worker.
+///
+/// Setting the flag and posting `WM_CLOSE` to the live popup lets the pipe worker
+/// retire a native window when its request expires, Explorer cancels the menu, or
+/// the process is shutting down.
+#[derive(Clone, Default)]
+pub struct NativePopupCancelHandle {
+    cancelled: Arc<AtomicBool>,
+    hwnd: Arc<AtomicIsize>,
+}
+
+impl NativePopupCancelHandle {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Requests cancellation. Safe to call before or after the window is created.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        let raw = self.hwnd.load(Ordering::Acquire);
+        if raw != 0 {
+            let _ = unsafe { PostMessageW(Some(HWND(raw as _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    fn bind_window(&self, hwnd: HWND) {
+        self.hwnd.store(hwnd.0 as isize, Ordering::Release);
+    }
+
+    fn clear_window(&self) {
+        self.hwnd.store(0, Ordering::Release);
+    }
+}
+
+/// Optional native-menu layout overrides sourced from Studio appearance settings.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct NativePaletteOverrides {
+    pub item_height: Option<f32>,
+    pub max_width: Option<f32>,
+    pub icon_size: Option<f32>,
+}
+
+impl NativePaletteOverrides {
+    fn apply(self, palette: &mut NativeMenuPalette) {
+        if let Some(value) = self.item_height.filter(|v| v.is_finite() && *v > 0.0) {
+            palette.item_height = value;
+        }
+        if let Some(value) = self.max_width.filter(|v| v.is_finite() && *v > 0.0) {
+            palette.max_width = value.max(palette.min_width);
+        }
+        if let Some(value) = self.icon_size.filter(|v| v.is_finite() && *v > 0.0) {
+            palette.icon_size = value;
+        }
+    }
+}
+
+/// Optional hooks and lifecycle controls for one native popup.
+pub struct NativePopupOptions {
+    /// Lazy submenu session shared with the Explorer pipe worker.
+    pub session: Option<NativeBranchSession>,
+    /// Focus restoration strategy. Defaults to [`Win32FocusRestorer`].
+    pub restorer: Box<dyn FocusRestorer>,
+    /// Cancellation handle usable from the pipe worker thread.
+    pub cancel_handle: Option<NativePopupCancelHandle>,
+    /// Optional Studio appearance overrides.
+    pub palette_overrides: NativePaletteOverrides,
+    /// Last-moment display gate, evaluated before `ShowWindow`.
+    pub can_show: Option<Box<dyn FnOnce() -> bool + Send>>,
+    /// Confirmation hook called immediately after the first frame is presented.
+    ///
+    /// Returning `false` hides the window before any input is accepted.
+    pub on_shown: Option<Box<dyn FnOnce() -> bool + Send>>,
+    /// Strictly offscreen automation: place outside every monitor, show without
+    /// activation, and never change foreground focus. Used by handle-leak tests.
+    #[doc(hidden)]
+    pub offscreen: bool,
+}
+
+impl Default for NativePopupOptions {
+    fn default() -> Self {
+        Self {
+            session: None,
+            restorer: Box::new(Win32FocusRestorer::new()),
+            cancel_handle: None,
+            palette_overrides: NativePaletteOverrides::default(),
+            can_show: None,
+            on_shown: None,
+            offscreen: false,
+        }
+    }
+}
+
+/// Focus restorer that deliberately does nothing, for strict offscreen tests.
+#[derive(Default)]
+pub struct NoopFocusRestorer;
+
+impl FocusRestorer for NoopFocusRestorer {
+    fn capture_origin(&self) -> isize {
+        0
+    }
+
+    fn hide_popup(&self, _popup_hwnd: isize) {}
+
+    fn restore_origin_focus(&self, _origin_hwnd: isize) {}
 }
 
 /// Lightweight custom Win32 popup window owning state, offscreen GDI renderer, and modal loop.
@@ -138,6 +262,10 @@ pub struct NativePopupWindow {
     origin_hwnd: isize,
     restorer: Box<dyn FocusRestorer>,
     guard: NativeDispatchGuard,
+    cancel_handle: Option<NativePopupCancelHandle>,
+    can_show: Option<Box<dyn FnOnce() -> bool + Send>>,
+    on_shown: Option<Box<dyn FnOnce() -> bool + Send>>,
+    offscreen: bool,
 }
 
 impl Drop for NativePopupWindow {
@@ -159,7 +287,10 @@ impl NativePopupWindow {
         theme: &ThemeConfig,
         cursor: (i32, i32),
     ) -> Result<Option<MenuActionBinding>, WinError> {
-        Ok(Self::show_with_session(view, theme, cursor, None)?.into_binding())
+        Ok(
+            Self::show_with_options(view, theme, cursor, NativePopupOptions::default())?
+                .into_binding(),
+        )
     }
 
     /// Displays the interactive popup window at `cursor` wired to an asynchronous
@@ -173,12 +304,14 @@ impl NativePopupWindow {
         cursor: (i32, i32),
         session: Option<NativeBranchSession>,
     ) -> Result<NativePopupOutcome, WinError> {
-        Self::show_with_session_and_restorer(
+        Self::show_with_options(
             view,
             theme,
             cursor,
-            session,
-            Box::new(Win32FocusRestorer::new()),
+            NativePopupOptions {
+                session,
+                ..NativePopupOptions::default()
+            },
         )
     }
 
@@ -190,6 +323,45 @@ impl NativePopupWindow {
         session: Option<NativeBranchSession>,
         restorer: Box<dyn FocusRestorer>,
     ) -> Result<NativePopupOutcome, WinError> {
+        Self::show_with_options(
+            view,
+            theme,
+            cursor,
+            NativePopupOptions {
+                session,
+                restorer,
+                ..NativePopupOptions::default()
+            },
+        )
+    }
+
+    /// Full-featured variant used by the B-04 native trial.
+    ///
+    /// Every fallible preparation step (offscreen render, class registration, window
+    /// creation, DPI query, DWM appearance) completes before `ShowWindow`. A failure
+    /// therefore returns `Err` without ever invoking `on_shown`.
+    pub fn show_with_options(
+        view: MenuView,
+        theme: &ThemeConfig,
+        cursor: (i32, i32),
+        options: NativePopupOptions,
+    ) -> Result<NativePopupOutcome, WinError> {
+        let NativePopupOptions {
+            session,
+            restorer,
+            cancel_handle,
+            palette_overrides,
+            can_show,
+            on_shown,
+            offscreen,
+        } = options;
+        // Offscreen automation must never restore or capture foreground focus,
+        // regardless of which restorer the caller supplied.
+        let restorer: Box<dyn FocusRestorer> = if offscreen {
+            Box::new(NoopFocusRestorer)
+        } else {
+            restorer
+        };
         enable_per_monitor_dpi_v2();
         let origin_hwnd = restorer.capture_origin();
         let anchor = POINT {
@@ -202,7 +374,8 @@ impl NativePopupWindow {
             (work_px.right - work_px.left).max(1) as f32 / scale,
             (work_px.bottom - work_px.top).max(1) as f32 / scale,
         );
-        let palette = NativeMenuPalette::resolve(theme, None);
+        let mut palette = NativeMenuPalette::resolve(theme, None);
+        palette_overrides.apply(&mut palette);
         let state = NativeMenuState::new(view, palette, Some(work_logical));
         let mut renderer = NativeMenuRenderer::new();
         renderer.render(&state, dpi)?;
@@ -223,6 +396,10 @@ impl NativePopupWindow {
             origin_hwnd,
             restorer,
             guard: NativeDispatchGuard::new(),
+            cancel_handle,
+            can_show,
+            on_shown,
+            offscreen,
         };
         popup.run_modal()?;
         Ok(popup.guard.outcome())
@@ -233,12 +410,16 @@ impl NativePopupWindow {
             hwnd: HWND,
             notify_hwnd: Arc<AtomicIsize>,
             session: Option<NativeBranchSession>,
+            cancel_handle: Option<NativePopupCancelHandle>,
         }
         impl Drop for WindowGuard {
             fn drop(&mut self) {
                 self.notify_hwnd.store(0, Ordering::Release);
                 if let Some(session) = &self.session {
                     session.cancel();
+                }
+                if let Some(cancel_handle) = &self.cancel_handle {
+                    cancel_handle.clear_window();
                 }
                 unsafe {
                     let _ = KillTimer(Some(self.hwnd), EDGE_SCROLL_TIMER_ID);
@@ -266,7 +447,19 @@ impl NativePopupWindow {
         }
 
         let (logical_w, logical_h) = self.state.layout().size;
-        let placement = clamp_popup_rect(self.anchor.x, self.anchor.y, logical_w, logical_h);
+        let placement = if self.offscreen {
+            let width = logical_w.round().max(1.0) as i32;
+            let height = logical_h.round().max(1.0) as i32;
+            PopupPlacement {
+                x: -32000,
+                y: -32000,
+                width,
+                height,
+                scale_factor: 1.0,
+            }
+        } else {
+            clamp_popup_rect(self.anchor.x, self.anchor.y, logical_w, logical_h)
+        };
         let hwnd_result = unsafe {
             CreateWindowExW(
                 WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
@@ -289,7 +482,11 @@ impl NativePopupWindow {
                 hwnd,
                 notify_hwnd: Arc::clone(&self.notify_hwnd),
                 session: self.session.clone(),
+                cancel_handle: self.cancel_handle.clone(),
             };
+            if let Some(cancel_handle) = &self.cancel_handle {
+                cancel_handle.bind_window(hwnd);
+            }
             if let Some(session) = &self.session {
                 self.notify_hwnd.store(hwnd.0 as isize, Ordering::Release);
                 let notify_hwnd = Arc::clone(&self.notify_hwnd);
@@ -311,19 +508,66 @@ impl NativePopupWindow {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, (self as *mut Self) as isize);
             }
             let win_dpi = unsafe { GetDpiForWindow(hwnd) };
+            if win_dpi == 0 {
+                return Err(WinError::Unavailable("failed to query window DPI"));
+            }
             if win_dpi >= 96 && win_dpi != self.dpi {
                 self.dpi = win_dpi;
                 self.renderer.render(&self.state, self.dpi)?;
             }
-            let _ = apply_popup_window_appearance(
+            apply_popup_window_appearance(
                 hwnd.0 as isize,
                 self.state.palette().popup_appearance(),
-            );
+            )?;
+
+            // The display gate runs after every fallible preparation step and immediately
+            // before the first frame becomes visible.
+            if let Some(can_show) = self.can_show.take()
+                && !can_show()
+            {
+                self.finish(hwnd, StateOutcome::Dismissed);
+                return Ok(());
+            }
+            if self
+                .cancel_handle
+                .as_ref()
+                .is_some_and(NativePopupCancelHandle::is_cancelled)
+            {
+                self.finish(hwnd, StateOutcome::Dismissed);
+                return Ok(());
+            }
+            if self.offscreen {
+                let _ = unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        EDGE_SCROLL_TIMER_ID,
+                        EDGE_SCROLL_INTERVAL_MS,
+                        None,
+                    )
+                };
+                self.edge_timer_active = true;
+            }
             unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-                let _ = SetFocus(Some(hwnd));
+                let command = if self.offscreen {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_SHOW
+                };
+                let _ = ShowWindow(hwnd, command);
                 let _ = InvalidateRect(Some(hwnd), None, false);
+                // Paint the first frame synchronously so no white/black frame flashes.
+                let _ = UpdateWindow(hwnd);
+                if !self.offscreen {
+                    let _ = SetForegroundWindow(hwnd);
+                    let _ = SetFocus(Some(hwnd));
+                }
+            }
+            if let Some(on_shown) = self.on_shown.take()
+                && !on_shown()
+            {
+                let _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
+                self.finish(hwnd, StateOutcome::Dismissed);
+                return Ok(());
             }
 
             let mut msg = MSG::default();
@@ -343,6 +587,10 @@ impl NativePopupWindow {
         });
 
         let _ = unsafe { UnregisterClassW(class_name, Some(instance.into())) };
+        // Drain any WM_QUIT posted by early finish paths so a subsequent modal loop on
+        // the same thread (such as multi-cycle tests) never exits prematurely.
+        let mut quit = MSG::default();
+        while unsafe { PeekMessageW(&mut quit, None, WM_QUIT, WM_QUIT, PM_REMOVE) }.as_bool() {}
         run_result
     }
 

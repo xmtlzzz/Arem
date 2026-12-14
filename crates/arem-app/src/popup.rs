@@ -61,13 +61,13 @@ pub(crate) struct PopupTicket {
 }
 
 impl PopupTicket {
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.cancel
             .as_ref()
             .is_some_and(PopupCancellation::is_cancelled)
     }
 
-    fn acknowledge(&self) -> bool {
+    pub(crate) fn acknowledge(&self) -> bool {
         matches!(
             self.presentation.get_or_init(|| {
                 if Instant::now() >= self.first_deadline {
@@ -93,7 +93,7 @@ impl PopupTicket {
         }
     }
 
-    fn pending(&self) -> bool {
+    pub(crate) fn pending(&self) -> bool {
         if self.presentation.get().is_none()
             && (Instant::now() >= self.first_deadline || self.cancelled())
         {
@@ -102,17 +102,17 @@ impl PopupTicket {
         self.presentation.get().is_none()
     }
 
-    fn expire(&self) -> Presentation {
-        *self.presentation.get_or_init(|| {
+    pub(crate) fn expire(&self) {
+        let _ = self.presentation.get_or_init(|| {
             if self.cancelled() {
                 Presentation::Cancelled
             } else {
                 Presentation::Expired
             }
-        })
+        });
     }
 
-    fn closed(&self) -> IpcResponse {
+    pub(crate) fn closed(&self) -> IpcResponse {
         let request_id = self.request_id;
         if matches!(self.presentation.get(), Some(Presentation::Expired)) && !self.cancelled() {
             IpcResponse::FallbackNative {
@@ -122,6 +122,14 @@ impl PopupTicket {
         } else {
             IpcResponse::Dismissed { request_id }
         }
+    }
+
+    pub(crate) fn first_deadline(&self) -> Instant {
+        self.first_deadline
+    }
+
+    pub(crate) fn deadline(&self) -> Instant {
+        self.deadline
     }
 
     #[cfg(test)]

@@ -23,6 +23,7 @@ use crate::menu_layout::{COLUMN_GAP, MenuLayout, Navigation, edge_step, entry_en
 use crate::settings::Settings;
 use crate::theme::{ParsedTheme, semantic_icon};
 
+#[derive(Debug)]
 pub(crate) enum MenuActivation {
     Custom {
         rule_id: String,

@@ -50,6 +50,9 @@ pub struct BehaviorConfig {
     pub menu_scene: MenuScene,
     #[serde(skip_serializing_if = "TaskbarMode::is_off")]
     pub taskbar_menu: TaskbarMode,
+    /// Opt-in renderer experiment. Defaults to the existing GPUI surface.
+    #[serde(skip_serializing_if = "NativeRendererMode::is_off")]
+    pub native_renderer: NativeRendererMode,
     pub show_quick_actions: bool,
     /// Suppress unedited root commands already available in the quick bar.
     pub compact_quick_actions: bool,
@@ -76,6 +79,7 @@ impl Default for BehaviorConfig {
             escape_key: EscapeKey::Win,
             menu_scene: MenuScene::Off,
             taskbar_menu: TaskbarMode::Off,
+            native_renderer: NativeRendererMode::Off,
             show_quick_actions: true,
             compact_quick_actions: false,
             show_native_items: true,
@@ -138,6 +142,23 @@ pub enum TaskbarMode {
 
 impl TaskbarMode {
     fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+}
+
+/// Optional Win32 native renderer. `Off` keeps the default GPUI path and never
+/// serializes the key, so older configuration files remain byte-compatible.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NativeRendererMode {
+    #[default]
+    Off,
+    /// Limited real right-click trial: single local `.txt` file or local folder.
+    TrialLocalFiles,
+}
+
+impl NativeRendererMode {
+    pub fn is_off(&self) -> bool {
         *self == Self::Off
     }
 }
@@ -738,6 +759,22 @@ mod tests {
             config.theme.background,
             ThemeConfig::from_preset(ThemePreset::LightFluent).background
         );
+    }
+
+    #[test]
+    fn native_renderer_defaults_off_and_only_writes_the_experiment_key_when_enabled() {
+        let legacy = AremConfig::from_toml_str("[behavior]\nshow_native_items = true\n").unwrap();
+        assert_eq!(legacy.behavior.native_renderer, NativeRendererMode::Off);
+        assert!(legacy.behavior.native_renderer.is_off());
+        let text = legacy.to_toml_pretty().unwrap();
+        assert!(!text.contains("native_renderer"));
+
+        let mut trial = legacy.clone();
+        trial.behavior.native_renderer = NativeRendererMode::TrialLocalFiles;
+        assert!(!trial.behavior.native_renderer.is_off());
+        let text = trial.to_toml_pretty().unwrap();
+        assert!(text.contains("native_renderer = \"trial_local_files\""));
+        assert_eq!(AremConfig::from_toml_str(&text).unwrap(), trial);
     }
 
     #[test]
