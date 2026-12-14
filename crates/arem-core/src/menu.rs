@@ -3,7 +3,12 @@
 pub mod apps;
 mod find;
 mod scene;
+pub mod view;
 pub use find::validate_native_find;
+pub use view::{
+    MenuActionBinding, MenuActionRow, MenuCommandRef, MenuIconRef, MenuQuickButton, MenuSubMenuRow,
+    MenuView, MenuViewItem,
+};
 
 use std::cell::LazyCell;
 use std::collections::HashMap;

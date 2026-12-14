@@ -1846,4 +1846,93 @@ mod tests {
             assert_eq!(target.delay(Some(4)), Some(SUBMENU_COLLAPSE_DELAY));
         }
     }
+
+    #[test]
+    fn gpui_model_and_shared_menu_view_agree_on_actions_and_origins() {
+        use super::{
+            MenuActivation, MenuContext, MenuModel, NativeMenuItem, ResolvedEntry, Settings,
+            UiLocale,
+        };
+        use arem_core::{MenuCommandRef, MenuView, MenuViewItem};
+
+        fn assert_tree_parity(
+            resolved: &[ResolvedEntry],
+            view_items: &[MenuViewItem],
+            view: &MenuView,
+            active: bool,
+        ) {
+            assert_eq!(resolved.len(), view_items.len());
+            for (r, v) in resolved.iter().zip(view_items) {
+                match (r, v) {
+                    (ResolvedEntry::Separator, MenuViewItem::Separator) => {}
+                    (ResolvedEntry::Action(ra), MenuViewItem::Action(va)) => {
+                        assert_eq!(ra.id, va.id);
+                        assert_eq!(ra.title, va.title);
+                        assert_eq!(ra.enabled, va.enabled);
+                        assert_eq!(ra.checked, va.checked);
+                        assert_eq!(
+                            va.binding_index.is_some(),
+                            active && ra.enabled,
+                            "binding mismatch for {}",
+                            ra.id
+                        );
+                        if let Some(idx) = va.binding_index {
+                            let binding = &view.actions[idx];
+                            match (
+                                MenuActivation::from_origin(&ra.origin, &ra.title),
+                                &binding.command,
+                            ) {
+                                (
+                                    MenuActivation::Custom { rule_id: g_id, .. },
+                                    MenuCommandRef::Custom { rule_id: v_id },
+                                ) => assert_eq!(&g_id, v_id),
+                                (
+                                    MenuActivation::Native {
+                                        command_id: g_cmd, ..
+                                    },
+                                    MenuCommandRef::Native {
+                                        command_id: v_cmd, ..
+                                    },
+                                ) => assert_eq!(g_cmd, *v_cmd),
+                                _ => panic!(
+                                    "origin mismatch between GPUI and MenuView for {}",
+                                    ra.id
+                                ),
+                            }
+                        }
+                    }
+                    (ResolvedEntry::SubMenu(rs), MenuViewItem::SubMenu(vs)) => {
+                        assert_eq!(rs.id, vs.id);
+                        assert_eq!(rs.title, vs.title);
+                        assert_eq!(rs.enabled, vs.enabled);
+                        assert_eq!(rs.deferred_index, vs.deferred_index);
+                        assert_tree_parity(&rs.children, &vs.children, view, active && rs.enabled);
+                    }
+                    _ => panic!("entry variant mismatch"),
+                }
+            }
+        }
+
+        let settings = Settings::preset(UiLocale::ZhCn);
+        for mut ctx in [
+            MenuContext::sample_file_for(UiLocale::ZhCn),
+            MenuContext::sample_folder_for(UiLocale::ZhCn),
+            MenuContext::sample_background_for(UiLocale::ZhCn),
+            MenuContext::sample_multi_select_for(UiLocale::ZhCn),
+        ] {
+            ctx.native_items.push(NativeMenuItem {
+                deferred: true,
+                command_id: 0,
+                title: "Deferred Sample".into(),
+                raw_title: "Deferred Sample".into(),
+                enabled: true,
+                ..Default::default()
+            });
+            let model = MenuModel::new(&settings, &ctx);
+            let view = MenuView::from_resolved(&model.menu);
+            assert_eq!(view.quick_actions.len(), model.menu.quick_actions.len());
+            assert_eq!(view.search_enabled, model.menu.search_enabled);
+            assert_tree_parity(&model.menu.entries, &view.items, &view, true);
+        }
+    }
 }

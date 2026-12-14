@@ -2,7 +2,7 @@ use std::mem::size_of;
 use std::ptr::NonNull;
 use std::time::{Duration, Instant};
 
-use arem_core::context::{MenuCaptureStats, infer_verb, native_display_title};
+use arem_core::context::{IconCaptureStats, MenuCaptureStats, infer_verb, native_display_title};
 use arem_core::{MenuIconData, NativeMenuItem};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -85,6 +85,7 @@ pub(crate) struct CaptureBudget {
     items: usize,
     icons: usize,
     icon_time: Duration,
+    icon_stats: IconCaptureStats,
     initialization_time: Duration,
     initialized_submenus: u32,
     owner: HWND,
@@ -147,6 +148,7 @@ pub unsafe fn capture_timed(
         items: MAX_ITEMS,
         icons: MAX_ICONS,
         icon_time: Duration::ZERO,
+        icon_stats: IconCaptureStats::default(),
         initialization_time: Duration::ZERO,
         initialized_submenus: 0,
         owner: hwnd_owner,
@@ -164,6 +166,7 @@ pub unsafe fn capture_timed(
     let stats = MenuCaptureStats {
         total_us: started.elapsed().as_micros() as u64,
         icons_us: budget.icon_time.as_micros() as u64,
+        icon_stats: Some(budget.icon_stats),
         initialization_us: Some(budget.initialization_time.as_micros() as u64),
         initialized_submenus: budget.initialized_submenus,
         ..Default::default()
@@ -300,30 +303,75 @@ fn capture_item_icon(
         Some(info.hbmpItem),
         (checkmark != info.hbmpItem).then_some(checkmark),
     ];
+    let is_real_bitmap = |bitmap: HBITMAP| {
+        !bitmap.is_invalid()
+            && bitmap != HBMMENU_CALLBACK
+            && !(1..=HBMMENU_POPUP_MINIMIZE.0 as usize).contains(&(bitmap.0 as usize))
+    };
+    let owner_draw_eligible = (info.hbmpItem == HBMMENU_CALLBACK
+        || info.fType.contains(MFT_OWNERDRAW))
+        && is_owner_thread(owner);
+    let has_bitmap = bitmaps.iter().flatten().copied().any(is_real_bitmap);
+    if !has_bitmap && !owner_draw_eligible {
+        return None;
+    }
+
+    budget.icon_stats.candidates += 1;
+    let mut attempted = false;
+
     for bitmap in bitmaps.into_iter().flatten() {
         if budget.icons == 0 {
+            if attempted {
+                budget.icon_stats.failed += 1;
+            } else {
+                budget.icon_stats.budget_capped += 1;
+            }
             return None;
         }
-        if bitmap.is_invalid()
-            || bitmap == HBMMENU_CALLBACK
-            || (1..=HBMMENU_POPUP_MINIMIZE.0 as usize).contains(&(bitmap.0 as usize))
-        {
+        if !is_real_bitmap(bitmap) {
             continue;
         }
         budget.icons -= 1;
+        attempted = true;
         if let Some(icon) = unsafe { arem_win::hbitmap_to_rgba(bitmap) } {
+            budget.icon_stats.converted += 1;
+            budget.icon_stats.image_bytes = budget
+                .icon_stats
+                .image_bytes
+                .saturating_add(icon.raw_rgba_bytes());
             return Some(icon);
         }
     }
 
-    if budget.icons == 0
-        || (info.hbmpItem != HBMMENU_CALLBACK && !info.fType.contains(MFT_OWNERDRAW))
-        || !is_owner_thread(owner)
-    {
+    if !owner_draw_eligible {
+        if attempted {
+            budget.icon_stats.failed += 1;
+        } else {
+            budget.icon_stats.budget_capped += 1;
+        }
+        return None;
+    }
+    if budget.icons == 0 {
+        if attempted {
+            budget.icon_stats.failed += 1;
+        } else {
+            budget.icon_stats.budget_capped += 1;
+        }
         return None;
     }
     budget.icons -= 1;
-    capture_drawn_icon(menu, owner, info, canvas)
+    let icon = capture_drawn_icon(menu, owner, info, canvas);
+    if let Some(icon) = icon {
+        budget.icon_stats.converted += 1;
+        budget.icon_stats.image_bytes = budget
+            .icon_stats
+            .image_bytes
+            .saturating_add(icon.raw_rgba_bytes());
+        Some(icon)
+    } else {
+        budget.icon_stats.failed += 1;
+        None
+    }
 }
 
 struct MenuIconDc {
@@ -1368,6 +1416,92 @@ mod tests {
             items[MAX_ICONS..]
                 .iter()
                 .all(|item| item.icon_rgba.is_none())
+        );
+    }
+
+    #[test]
+    fn icon_capture_telemetry_tracks_text_only_mixed_and_budget_capped_menus() {
+        // 1. Plain text-only menu: zero icon candidates and zero image bytes.
+        let plain = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe {
+            AppendMenuW(plain.0, MF_STRING, 1, w!("Open")).unwrap();
+            AppendMenuW(plain.0, MF_SEPARATOR, 0, None).unwrap();
+            AppendMenuW(plain.0, MF_STRING, 2, w!("Properties")).unwrap();
+        }
+        let (plain_items, plain_stats, _) =
+            unsafe { capture_timed(plain.0, HWND::default(), false) };
+        assert_eq!(plain_items.len(), 3);
+        assert_eq!(
+            plain_stats.icon_stats,
+            Some(IconCaptureStats {
+                candidates: 0,
+                converted: 0,
+                failed: 0,
+                budget_capped: 0,
+                image_bytes: 0,
+            })
+        );
+
+        // 2. Mixed owner-draw menu (1 failed plain background + 2 converted 24x24 icons).
+        let owner = MenuOwner::new(w!("AremIconTelemetryMixedWindow"));
+        let mixed = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        for id in 104..=106 {
+            let mut info = MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_OWNERDRAW,
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            };
+            if id == 106 {
+                info.fMask |= MIIM_BITMAP;
+                info.hbmpItem = HBMMENU_CALLBACK;
+            }
+            unsafe {
+                AppendMenuW(mixed.0, MF_STRING, id, w!("Menu item")).unwrap();
+                SetMenuItemInfoW(mixed.0, id as u32, false, &info).unwrap();
+            }
+        }
+        let (mixed_items, mixed_stats, _) = unsafe { capture_timed(mixed.0, owner.hwnd, false) };
+        let mixed_icon_stats = mixed_stats.icon_stats.expect("icon telemetry present");
+        assert_eq!(mixed_icon_stats.candidates, 3);
+        assert_eq!(mixed_icon_stats.converted, 2);
+        assert_eq!(mixed_icon_stats.failed, 1);
+        assert_eq!(mixed_icon_stats.budget_capped, 0);
+        assert_eq!(mixed_icon_stats.image_bytes, 2 * 24 * 24 * 4);
+        assert_eq!(
+            mixed_items.iter().filter(|i| i.icon_rgba.is_some()).count(),
+            2
+        );
+
+        // 3. Icon-dense menu exceeding MAX_ICONS budget.
+        let bitmap = menu_bitmap([50, 25, 10, 128]);
+        let item_info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_BITMAP,
+            hbmpItem: *bitmap,
+            ..Default::default()
+        };
+        let dense = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let total_rows = MAX_ICONS + 10;
+        for pos in 0..total_rows {
+            unsafe {
+                AppendMenuW(dense.0, MF_STRING, pos + 1, w!("Dense")).unwrap();
+                SetMenuItemInfoW(dense.0, pos as u32, true, &item_info).unwrap();
+            }
+        }
+        let (dense_items, dense_stats, _) =
+            unsafe { capture_timed(dense.0, HWND::default(), false) };
+        let dense_icon_stats = dense_stats.icon_stats.expect("icon telemetry present");
+        assert_eq!(dense_items.len(), total_rows);
+        assert_eq!(dense_icon_stats.candidates, total_rows as u32);
+        assert_eq!(dense_icon_stats.converted, MAX_ICONS as u32);
+        assert_eq!(dense_icon_stats.failed, 0);
+        assert_eq!(dense_icon_stats.budget_capped, 10);
+        assert_eq!(dense_icon_stats.image_bytes, MAX_ICONS as u64 * 16 * 16 * 4);
+        assert_eq!(
+            dense_icon_stats.candidates,
+            dense_icon_stats.converted + dense_icon_stats.failed + dense_icon_stats.budget_capped
         );
     }
 }

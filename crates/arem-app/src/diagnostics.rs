@@ -3,7 +3,7 @@ use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arem_core::{IpcResponse, MenuContext, UiLocale, context::MenuCaptureStats};
+use arem_core::{IconCaptureStats, IpcResponse, MenuContext, UiLocale, context::MenuCaptureStats};
 
 const LIMIT: usize = 128;
 pub const COOLDOWN_REASON: &str = "Arem is recovering from repeated display failures";
@@ -22,6 +22,7 @@ static HISTORY: Mutex<History> = Mutex::new(History {
     fallback: None,
     nilesoft: None,
     submenus: 0,
+    last_icons: None,
     recovery: Recovery {
         failures: 0,
         until: None,
@@ -94,6 +95,7 @@ struct History {
     fallback: Option<&'static str>,
     nilesoft: Option<bool>,
     submenus: u32,
+    last_icons: Option<(IconCaptureStats, u64)>,
 }
 
 pub struct Request {
@@ -171,6 +173,9 @@ impl History {
         let Some(data) = request.capture else { return };
         self.nilesoft = Some(data.nilesoft_loaded);
         self.submenus = data.initialized_submenus;
+        if let Some(icon_stats) = data.icon_stats {
+            self.last_icons = Some((icon_stats, data.icons_us));
+        }
         let (Some(at), Some(delivery)) = (visible, request.delivery_us) else {
             return;
         };
@@ -274,6 +279,11 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
             )
         });
     }
+    if let Some((icons, icons_us)) = history.last_icons {
+        let kib = icons.image_bytes as f64 / 1024.0;
+        let ms = icons_us as f64 / 1000.0;
+        rows.push(format_icon_summary(zh, icons, kib, ms));
+    }
     if history.samples.is_empty() {
         rows.push(if zh { "使用新版组件在文件夹里打开右键菜单，关闭后点刷新查看耗时。" } else { "Open and close a folder menu with the updated extension, then refresh to see timings." }.into());
         return rows;
@@ -344,6 +354,20 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
         ));
     }
     rows
+}
+
+fn format_icon_summary(zh: bool, icons: IconCaptureStats, kib: f64, ms: f64) -> String {
+    if zh {
+        format!(
+            "上次图标采集 · 候选 {} · 转换 {} · 失败 {} · 超预算 {} · {kib:.1} KiB · 耗时 {ms:.2} ms",
+            icons.candidates, icons.converted, icons.failed, icons.budget_capped
+        )
+    } else {
+        format!(
+            "Last icon capture · candidates {} · converted {} · failed {} · capped {} · {kib:.1} KiB · {ms:.2} ms",
+            icons.candidates, icons.converted, icons.failed, icons.budget_capped
+        )
+    }
 }
 
 #[cfg(test)]
@@ -442,5 +466,55 @@ mod tests {
         );
         assert!(history.samples.is_empty());
         assert_eq!(history.fallback, Some("timeout"));
+    }
+
+    #[test]
+    fn icon_capture_summary_records_counts_and_skips_legacy_hooks() {
+        let mut history = History::default();
+        let now = Instant::now();
+        history.record(
+            Request {
+                received: now,
+                capture: Some(MenuCaptureStats {
+                    icons_us: 1200,
+                    icon_stats: None,
+                    ..Default::default()
+                }),
+                delivery_us: Some(10),
+                build: None,
+            },
+            Some(now + Duration::from_micros(50)),
+            &IpcResponse::Dismissed { request_id: 1 },
+        );
+        assert_eq!(history.last_icons, None);
+
+        let stats = IconCaptureStats {
+            candidates: 18,
+            converted: 15,
+            failed: 2,
+            budget_capped: 1,
+            image_bytes: 15 * 1024,
+        };
+        history.record(
+            Request {
+                received: now,
+                capture: Some(MenuCaptureStats {
+                    icons_us: 2350,
+                    icon_stats: Some(stats),
+                    ..Default::default()
+                }),
+                delivery_us: Some(10),
+                build: None,
+            },
+            Some(now + Duration::from_micros(50)),
+            &IpcResponse::Dismissed { request_id: 2 },
+        );
+        assert_eq!(history.last_icons, Some((stats, 2350)));
+        let en = format_icon_summary(false, stats, 15.0, 2.35);
+        assert!(en.contains("candidates 18"));
+        assert!(en.contains("converted 15"));
+        assert!(en.contains("failed 2"));
+        assert!(en.contains("capped 1"));
+        assert!(en.contains("15.0 KiB"));
     }
 }

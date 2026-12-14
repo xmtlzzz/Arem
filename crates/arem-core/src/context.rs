@@ -33,6 +33,12 @@ impl MenuIconData {
         })
     }
 
+    pub fn raw_rgba_bytes(&self) -> u64 {
+        u64::from(self.width)
+            .saturating_mul(u64::from(self.height))
+            .saturating_mul(4)
+    }
+
     pub fn decode_rgba(&self) -> Option<Vec<u8>> {
         if self.width == 0 || self.height == 0 {
             return None;
@@ -158,6 +164,22 @@ pub struct MenuContext {
     pub capture: Option<Box<MenuCaptureStats>>,
 }
 
+/// Aggregate icon capture telemetry from Explorer. Never retains titles, paths or pixels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IconCaptureStats {
+    /// Menu rows eligible for bitmap or owner-draw icon extraction before the budget cap.
+    pub candidates: u32,
+    /// Eligible rows that produced an RGBA icon payload.
+    pub converted: u32,
+    /// Eligible rows where conversion was attempted but yielded no icon.
+    pub failed: u32,
+    /// Eligible rows skipped solely because the per-menu icon budget was exhausted.
+    pub budget_capped: u32,
+    /// Total straight RGBA8 image bytes (`width * height * 4`) converted across the menu.
+    pub image_bytes: u64,
+}
+
 /// Optional diagnostics from the Explorer side. No file names or menu titles.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -171,6 +193,9 @@ pub struct MenuCaptureStats {
     /// Older extensions did not measure this separately.
     pub initialization_us: Option<u64>,
     pub icons_us: u64,
+    /// Aggregate icon extraction counters. Older extensions omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_stats: Option<IconCaptureStats>,
     pub sent_unix_us: u64,
     pub initialized_submenus: u32,
     pub nilesoft_loaded: bool,

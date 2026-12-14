@@ -217,6 +217,25 @@ mod tests {
             serde_json::from_str::<crate::NativeMenuItem>(&json).unwrap(),
             item
         );
+        let legacy_stats: crate::MenuCaptureStats =
+            serde_json::from_str(r#"{"probe_us":12,"total_us":45,"icons_us":18}"#).unwrap();
+        assert_eq!(legacy_stats.icon_stats, None);
+        let stats = crate::MenuCaptureStats {
+            icons_us: 42,
+            icon_stats: Some(crate::IconCaptureStats {
+                candidates: 5,
+                converted: 3,
+                failed: 1,
+                budget_capped: 1,
+                image_bytes: 3072,
+            }),
+            ..Default::default()
+        };
+        let stats_json = serde_json::to_string(&stats).unwrap();
+        assert_eq!(
+            serde_json::from_str::<crate::MenuCaptureStats>(&stats_json).unwrap(),
+            stats
+        );
     }
 
     #[test]

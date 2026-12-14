@@ -2,7 +2,10 @@
 //! No arguments or --smoke paints offscreen. Only --show starts a menu loop.
 use std::error::Error;
 
-use arem_core::{MenuContext, MenuEngine, ResolvedEntry, UiLocale, default_nilesoft_config};
+use arem_core::{
+    MenuActionBinding, MenuContext, MenuEngine, MenuView, MenuViewItem, UiLocale,
+    default_nilesoft_config,
+};
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -16,38 +19,41 @@ type Result<T> = std::result::Result<T, Box<dyn Error>>;
 
 struct Row {
     title: String,
-    // Only enabled leaves have a selection. Never retain executable action data.
-    selection: Option<String>,
+    // Only enabled leaves carry a binding resolved through the shared MenuView contract.
+    binding: Option<MenuActionBinding>,
 }
 
 // TPM_RETURNCMD reserves zero for cancellation. Use dense, one-based indices
-// independent of Explorer's command IDs, which may overlap custom actions.
-fn build(entries: &[ResolvedEntry], rows: &mut Vec<Row>, active: bool) -> Result<Owned<HMENU>> {
+// mapped through the shared MenuView action table instead of Explorer's raw command IDs.
+fn build(items: &[MenuViewItem], view: &MenuView, rows: &mut Vec<Row>) -> Result<Owned<HMENU>> {
     let menu = unsafe { Owned::new(CreatePopupMenu()?) };
-    for entry in entries {
-        let (title, enabled, checked, selection, child) = match entry {
-            ResolvedEntry::Separator => {
+    for item in items {
+        let (title, enabled, checked, binding, child) = match item {
+            MenuViewItem::Separator => {
                 unsafe { AppendMenuW(*menu, MF_SEPARATOR, 0, None)? };
                 continue;
             }
-            ResolvedEntry::Action(a) => (
-                &a.title,
-                a.enabled,
-                a.checked,
-                (active && a.enabled).then(|| a.id.clone()),
+            MenuViewItem::Action(action) => (
+                &action.title,
+                action.enabled,
+                action.checked,
+                action
+                    .binding_index
+                    .and_then(|idx| view.actions.get(idx))
+                    .cloned(),
                 None,
             ),
-            ResolvedEntry::SubMenu(s) => (
-                &s.title,
-                s.enabled && !s.children.is_empty(),
+            MenuViewItem::SubMenu(sub) => (
+                &sub.title,
+                sub.is_expandable(),
                 false,
                 None,
-                Some(build(&s.children, rows, active && s.enabled)?),
+                Some(build(&sub.children, view, rows)?),
             ),
         };
         rows.push(Row {
             title: title.clone(),
-            selection,
+            binding,
         });
         let mut info = MENUITEMINFOW {
             cbSize: size_of::<MENUITEMINFOW>() as u32,
@@ -89,8 +95,9 @@ fn sample() -> Result<Popup> {
     config.behavior.show_quick_actions = false;
     let context = MenuContext::sample_file_for(UiLocale::ZhCn);
     let resolved = MenuEngine::resolve(&config, &context, None);
+    let view = MenuView::from_resolved(&resolved);
     let mut rows = Vec::new();
-    let menu = build(&resolved.entries, &mut rows, true)?;
+    let menu = build(&view.items, &view, &mut rows)?;
     let dpi = unsafe { GetDpiForSystem() } as i32;
     let font = unsafe {
         Owned::new(CreateFontW(
@@ -289,8 +296,8 @@ fn show(popup: &Popup, hwnd: HWND) -> Result<()> {
     match popup.row(choice) {
         Some(Row {
             title,
-            selection: Some(id),
-        }) => println!("selected {id} {title}"),
+            binding: Some(binding),
+        }) => println!("selected {} {:?} {title}", binding.id, binding.command),
         _ => println!("no selection"),
     }
     Ok(())
@@ -412,6 +419,7 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use arem_core::MenuCommandRef;
 
     #[test]
     fn native_tree_paints_through_hidden_owner() -> Result<()> {
@@ -423,14 +431,31 @@ mod tests {
     fn native_and_custom_ids_survive_nested_selection() -> Result<()> {
         let popup = sample()?;
         assert!(popup.row(0).is_none());
-        for id in ["copy-full-path", "native:4097"] {
-            assert!(
-                popup
-                    .rows
-                    .iter()
-                    .any(|r| r.selection.as_deref() == Some(id))
-            );
-        }
+        let custom = popup
+            .rows
+            .iter()
+            .filter_map(|r| r.binding.as_ref())
+            .find(|b| b.id == "copy-full-path")
+            .expect("custom copy-full-path binding");
+        assert_eq!(
+            custom.command,
+            MenuCommandRef::Custom {
+                rule_id: "copy-full-path".into()
+            }
+        );
+        let native = popup
+            .rows
+            .iter()
+            .filter_map(|r| r.binding.as_ref())
+            .find(|b| b.id == "native:4097")
+            .expect("native 4097 binding");
+        assert!(matches!(
+            native.command,
+            MenuCommandRef::Native {
+                command_id: 4097,
+                ..
+            }
+        ));
         Ok(())
     }
 }
