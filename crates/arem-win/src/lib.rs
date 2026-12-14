@@ -15,6 +15,7 @@ mod create;
 pub mod dialog;
 mod file_tools;
 pub mod icon;
+pub mod native_menu;
 pub mod pipe;
 pub mod registry;
 pub mod taskbar;

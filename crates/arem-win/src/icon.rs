@@ -4,6 +4,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::sync::Mutex;
 
 use arem_core::MenuIconData;
 use windows::Win32::Foundation::{HANDLE, MAX_PATH, RPC_E_CHANGED_MODE, SIZE};
@@ -54,6 +55,13 @@ pub fn extract_path_icon_rgba(path: &str, size: u32) -> Option<MenuIconData> {
     let executable = existing_path
         .filter(|_| is_batch)
         .and_then(batch_executable);
+
+    // Serialize Shell COM / SHGetFileInfoW extraction so concurrent callers never race on
+    // shell32's lazy process-wide system image list initialization.
+    static SHELL_EXTRACT_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = SHELL_EXTRACT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
 
     let _apartment = match StaApartment::initialize() {
         Ok(apartment) => Some(apartment),

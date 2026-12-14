@@ -271,7 +271,7 @@ pub fn clamp_popup_rect(
     )
 }
 
-fn monitor_work_area(point: POINT) -> (RECT, f32) {
+pub(crate) fn monitor_work_area(point: POINT) -> (RECT, f32) {
     let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,

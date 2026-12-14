@@ -1,0 +1,1329 @@
+//! Flicker-free offscreen 32-bit top-down BGRA `DIBSection` renderer with strict GDI RAII.
+
+use std::ptr::NonNull;
+
+use arem_core::MenuViewItem;
+use windows::Win32::Foundation::{RECT, SIZE};
+use windows::Win32::Graphics::Gdi::{
+    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
+    DeleteObject, DrawTextW, FW_NORMAL, GdiFlush, GetTextExtentPoint32W, HBITMAP, HDC, HFONT,
+    HGDIOBJ, IntersectClipRect, OUT_DEFAULT_PRECIS, RestoreDC, SRCCOPY, SaveDC, SelectObject,
+    SetBkMode, SetTextColor, TRANSPARENT,
+};
+use windows_core::w;
+
+use crate::WinError;
+
+use super::icons::{NativeIconCache, SemanticGlyph, composite_rgba_icon_clipped};
+use super::layout::{RectF, dpi_scale, scale_px};
+use super::state::{ActiveSelection, NativeMenuState, column_divider_x};
+use super::theme::{Color, NativeMenuPalette};
+
+/// RAII guard restoring the previously selected GDI object before leaving scope.
+struct SelectedGdiObject {
+    dc: HDC,
+    previous: HGDIOBJ,
+}
+
+impl SelectedGdiObject {
+    fn select(dc: HDC, object: HGDIOBJ) -> Option<Self> {
+        let previous = unsafe { SelectObject(dc, object) };
+        (!previous.is_invalid()).then_some(Self { dc, previous })
+    }
+}
+
+impl Drop for SelectedGdiObject {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SelectObject(self.dc, self.previous);
+        }
+    }
+}
+
+/// RAII wrapper around an owned GDI `HFONT`.
+struct OwnedFont(HFONT);
+
+impl OwnedFont {
+    fn create(pixel_height: i32) -> Result<Self, WinError> {
+        let height = pixel_height.max(8);
+        let font = unsafe {
+            CreateFontW(
+                -height,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                0,
+                w!("Microsoft YaHei UI"),
+            )
+        };
+        if font.is_invalid() {
+            return Err(WinError::Unavailable("CreateFontW failed"));
+        }
+        Ok(Self(font))
+    }
+
+    fn handle(&self) -> HGDIOBJ {
+        HGDIOBJ(self.0.0)
+    }
+}
+
+impl Drop for OwnedFont {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DeleteObject(HGDIOBJ(self.0.0));
+        }
+    }
+}
+
+/// Owned offscreen 32-bit top-down BGRA `DIBSection` bound to a memory `HDC`.
+///
+/// Guarantees deterministic GDI cleanup in strict reverse selection order:
+/// deselect bitmap -> `DeleteObject(HBITMAP)` -> `DeleteDC(HDC)`.
+pub struct OffscreenSurface {
+    width: i32,
+    height: i32,
+    dc: HDC,
+    bitmap: HBITMAP,
+    previous_bitmap: HGDIOBJ,
+    bits: NonNull<u8>,
+}
+
+impl OffscreenSurface {
+    pub fn new(width: i32, height: i32) -> Result<Self, WinError> {
+        if width <= 0 || height <= 0 {
+            return Err(WinError::InvalidInput(
+                "surface dimensions must be positive",
+            ));
+        }
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            return Err(WinError::Unavailable("CreateCompatibleDC failed"));
+        }
+
+        let info = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: width,
+                biHeight: -height,
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                biSizeImage: (width * height * 4) as u32,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let mut raw_bits = std::ptr::null_mut();
+        let bitmap = match unsafe {
+            CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut raw_bits, None, 0)
+        } {
+            Ok(bmp) if !bmp.is_invalid() => bmp,
+            Ok(_) => {
+                unsafe {
+                    let _ = DeleteDC(dc);
+                }
+                return Err(WinError::Unavailable("CreateDIBSection returned null"));
+            }
+            Err(err) => {
+                unsafe {
+                    let _ = DeleteDC(dc);
+                }
+                return Err(err.into());
+            }
+        };
+
+        let Some(bits) = NonNull::new(raw_bits.cast::<u8>()) else {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(dc);
+            }
+            return Err(WinError::Unavailable(
+                "CreateDIBSection returned null pixel buffer",
+            ));
+        };
+
+        let previous_bitmap = unsafe { SelectObject(dc, HGDIOBJ(bitmap.0)) };
+        if previous_bitmap.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(HGDIOBJ(bitmap.0));
+                let _ = DeleteDC(dc);
+            }
+            return Err(WinError::Unavailable(
+                "SelectObject failed for offscreen DIB",
+            ));
+        }
+
+        Ok(Self {
+            width,
+            height,
+            dc,
+            bitmap,
+            previous_bitmap,
+            bits,
+        })
+    }
+
+    pub fn width(&self) -> i32 {
+        self.width
+    }
+
+    pub fn height(&self) -> i32 {
+        self.height
+    }
+
+    pub fn dc(&self) -> HDC {
+        self.dc
+    }
+
+    /// Flushes pending GDI commands and returns a read-only BGRA32 top-down slice.
+    pub fn pixels(&self) -> &[u8] {
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts(
+                self.bits.as_ptr(),
+                (self.width as usize) * (self.height as usize) * 4,
+            )
+        }
+    }
+
+    /// Flushes pending GDI commands and returns a mutable BGRA32 top-down slice.
+    pub fn pixels_mut(&mut self) -> &mut [u8] {
+        unsafe {
+            let _ = GdiFlush();
+            std::slice::from_raw_parts_mut(
+                self.bits.as_ptr(),
+                (self.width as usize) * (self.height as usize) * 4,
+            )
+        }
+    }
+
+    /// Samples the RGB color at device pixel `(x, y)` (returning opaque `Color::rgb`).
+    pub fn pixel_rgb(&self, x: i32, y: i32) -> Option<Color> {
+        if x < 0 || y < 0 || x >= self.width || y >= self.height {
+            return None;
+        }
+        let pixels = self.pixels();
+        let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        Some(Color::rgb(pixels[idx + 2], pixels[idx + 1], pixels[idx]))
+    }
+
+    /// Single-blit submission to a window paint `HDC` (`WM_PAINT`).
+    pub fn blit_to(&self, target_dc: HDC) -> Result<(), WinError> {
+        unsafe {
+            BitBlt(
+                target_dc,
+                0,
+                0,
+                self.width,
+                self.height,
+                Some(self.dc),
+                0,
+                0,
+                SRCCOPY,
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for OffscreenSurface {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.previous_bitmap.is_invalid() {
+                let _ = SelectObject(self.dc, self.previous_bitmap);
+            }
+            let _ = DeleteObject(HGDIOBJ(self.bitmap.0));
+            let _ = DeleteDC(self.dc);
+        }
+    }
+}
+
+struct FontCache {
+    dpi: u32,
+    font_size_tenths: u32,
+    normal: OwnedFont,
+    small: OwnedFont,
+}
+
+/// Reusable offscreen menu renderer caching DPI-scaled ClearType fonts, DIBSurface, and icons.
+pub struct NativeMenuRenderer {
+    surface: Option<OffscreenSurface>,
+    fonts: Option<FontCache>,
+    icons: NativeIconCache,
+}
+
+impl Default for NativeMenuRenderer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NativeMenuRenderer {
+    pub fn new() -> Self {
+        Self {
+            surface: None,
+            fonts: None,
+            icons: NativeIconCache::new(),
+        }
+    }
+
+    pub fn surface(&self) -> Option<&OffscreenSurface> {
+        self.surface.as_ref()
+    }
+
+    pub fn icon_cache_mut(&mut self) -> &mut NativeIconCache {
+        &mut self.icons
+    }
+
+    /// Renders the complete menu frame into the internal offscreen `DIBSection` at `dpi`.
+    pub fn render(
+        &mut self,
+        state: &NativeMenuState,
+        dpi: u32,
+    ) -> Result<&OffscreenSurface, WinError> {
+        let dpi = dpi.max(96);
+        let scale = dpi_scale(dpi);
+        let palette = *state.palette();
+        let layout = state.layout();
+
+        let width = scale_px(layout.size.0, dpi).max(1);
+        let height = scale_px(layout.size.1, dpi).max(1);
+
+        self.ensure_surface(width, height)?;
+        self.ensure_fonts(dpi, palette.font_size)?;
+
+        let surface = self.surface.as_mut().expect("surface ensured");
+        let fonts = self.fonts.as_ref().expect("fonts ensured");
+        let full_clip = (0, 0, width, height);
+
+        // Phase 1: Fill background, frame border, chrome shapes, hover pills, and alpha icons.
+        {
+            let pixels = surface.pixels_mut();
+            fill_solid(pixels, palette.background);
+            let border_px = if palette.high_contrast {
+                scale_px(2.0, dpi).max(2)
+            } else {
+                1
+            };
+            draw_frame_border(
+                pixels,
+                width as usize,
+                height as usize,
+                border_px,
+                palette.border,
+            );
+
+            // Quick-action toolbar shapes & icons.
+            if state.quick_bar_visible() {
+                let total = state.view().quick_actions.len();
+                let icon_px = scale_px(palette.icon_size, dpi).max(12) as u32;
+                let pill_radius = if palette.rounded_corners && !palette.high_contrast {
+                    4.0 * scale
+                } else {
+                    0.0
+                };
+
+                for (idx, quick) in state.view().quick_actions.iter().enumerate() {
+                    let Some(rect) = layout.quick_button_rect(idx, total) else {
+                        continue;
+                    };
+                    let px_rect = rect_to_px(rect, scale);
+                    let selected =
+                        quick.enabled && state.selection() == Some(ActiveSelection::QuickBar(idx));
+                    if selected {
+                        fill_rounded_rect(
+                            pixels,
+                            width as usize,
+                            height as usize,
+                            px_rect,
+                            pill_radius,
+                            palette.quick_hover,
+                            full_clip,
+                        );
+                        if palette.high_contrast {
+                            stroke_rect_px(
+                                pixels,
+                                width as usize,
+                                height as usize,
+                                px_rect,
+                                1,
+                                palette.border,
+                                full_clip,
+                            );
+                        }
+                    }
+
+                    let tint = if !quick.enabled {
+                        palette.disabled
+                    } else if selected {
+                        palette.hover_foreground
+                    } else {
+                        palette.foreground
+                    };
+                    let opacity = if quick.enabled { 1.0 } else { 0.42 };
+                    if let Some(decoded) =
+                        self.icons
+                            .resolve(&quick.icon, Some(SemanticGlyph::File), icon_px, tint)
+                    {
+                        let ix = px_rect.0 + ((px_rect.2 - px_rect.0) - icon_px as i32) / 2;
+                        let iy = px_rect.1 + ((px_rect.3 - px_rect.1) - icon_px as i32) / 2;
+                        composite_rgba_icon_clipped(
+                            pixels,
+                            width as usize,
+                            height as usize,
+                            ix,
+                            iy,
+                            icon_px,
+                            &decoded.rgba,
+                            decoded.width,
+                            decoded.height,
+                            opacity,
+                            full_clip,
+                        );
+                    }
+                }
+
+                // Bottom divider under quick bar.
+                let div_y = scale_px(layout.quick_bar_rect.bottom() - 2.0, dpi);
+                let x0 = scale_px(layout.quick_bar_rect.x + 2.0, dpi);
+                let x1 = scale_px(layout.quick_bar_rect.right() - 2.0, dpi);
+                draw_hline(
+                    pixels,
+                    width as usize,
+                    height as usize,
+                    x0,
+                    x1,
+                    div_y,
+                    palette.separator,
+                    full_clip,
+                );
+            }
+
+            // Search box chrome & search icon.
+            if state.search_box_visible() {
+                let srect = rect_to_px(layout.search_bar_rect, scale);
+                let radius = if palette.rounded_corners && !palette.high_contrast {
+                    5.0 * scale
+                } else {
+                    0.0
+                };
+                fill_rounded_rect(
+                    pixels,
+                    width as usize,
+                    height as usize,
+                    srect,
+                    radius,
+                    palette.surface_elevated,
+                    full_clip,
+                );
+                let border_color = if state.search_active() || !state.ime_composition().is_empty() {
+                    palette.accent
+                } else {
+                    palette.border
+                };
+                stroke_rect_px(
+                    pixels,
+                    width as usize,
+                    height as usize,
+                    srect,
+                    if palette.high_contrast { 2 } else { 1 },
+                    border_color,
+                    full_clip,
+                );
+                let icon_px = scale_px((palette.icon_size - 2.0).max(12.0), dpi) as u32;
+                let glyph = self
+                    .icons
+                    .glyph(SemanticGlyph::Search, icon_px, palette.muted);
+                let ix = srect.0 + scale_px(7.0, dpi);
+                let iy = srect.1 + ((srect.3 - srect.1) - icon_px as i32) / 2;
+                composite_rgba_icon_clipped(
+                    pixels,
+                    width as usize,
+                    height as usize,
+                    ix,
+                    iy,
+                    icon_px,
+                    &glyph.rgba,
+                    glyph.width,
+                    glyph.height,
+                    1.0,
+                    full_clip,
+                );
+            }
+
+            // Submenu breadcrumb header chrome.
+            if state.breadcrumb_visible() {
+                let brect = rect_to_px(layout.breadcrumb_rect, scale);
+                if state.breadcrumb_hovered() {
+                    let radius = if palette.rounded_corners && !palette.high_contrast {
+                        4.0 * scale
+                    } else {
+                        0.0
+                    };
+                    fill_rounded_rect(
+                        pixels,
+                        width as usize,
+                        height as usize,
+                        brect,
+                        radius,
+                        palette.hover,
+                        full_clip,
+                    );
+                }
+                let icon_px = scale_px(13.0, dpi).max(10) as u32;
+                let glyph = self.icons.glyph(
+                    SemanticGlyph::ChevronLeft,
+                    icon_px,
+                    if state.breadcrumb_hovered() {
+                        palette.hover_foreground
+                    } else {
+                        palette.muted
+                    },
+                );
+                let ix = brect.0 + scale_px(4.0, dpi);
+                let iy = brect.1 + ((brect.3 - brect.1) - icon_px as i32) / 2;
+                composite_rgba_icon_clipped(
+                    pixels,
+                    width as usize,
+                    height as usize,
+                    ix,
+                    iy,
+                    icon_px,
+                    &glyph.rgba,
+                    glyph.width,
+                    glyph.height,
+                    1.0,
+                    full_clip,
+                );
+                let div_y = scale_px(layout.breadcrumb_rect.bottom() + 1.5, dpi);
+                draw_hline(
+                    pixels,
+                    width as usize,
+                    height as usize,
+                    brect.0 + 2,
+                    brect.2 - 2,
+                    div_y,
+                    palette.separator,
+                    full_clip,
+                );
+            }
+
+            // Multi-column vertical dividers.
+            let content_clip = rect_to_px(layout.content_rect, scale);
+            for col_idx in 1..layout.columns.len() {
+                if let Some(div_x_logical) = column_divider_x(layout, col_idx) {
+                    let dx = scale_px(div_x_logical, dpi);
+                    draw_vline(
+                        pixels,
+                        width as usize,
+                        height as usize,
+                        dx,
+                        content_clip.1 + 2,
+                        content_clip.3 - 2,
+                        palette.separator,
+                        content_clip,
+                    );
+                }
+            }
+
+            // Menu rows (highlights, separators, icons, checkmarks, submenu chevrons).
+            paint_rows_pixels(
+                pixels,
+                width as usize,
+                height as usize,
+                state,
+                &palette,
+                dpi,
+                content_clip,
+                &mut self.icons,
+            );
+        }
+
+        // Phase 2: ClearType text via GDI DrawTextW on the same offscreen DC.
+        let mut ime_underline: Option<(i32, i32, i32, Color)> = None;
+        unsafe {
+            let dc = surface.dc();
+            SetBkMode(dc, TRANSPARENT);
+
+            // Search box text + IME composition preview.
+            if state.search_box_visible() {
+                let srect = rect_to_px(layout.search_bar_rect, scale);
+                let text_left = srect.0 + scale_px(26.0, dpi);
+                let text_right = srect.2 - scale_px(6.0, dpi);
+                let text_top = srect.1 + 1;
+                let text_bottom = srect.3 - 1;
+                let _font_guard = SelectedGdiObject::select(dc, fonts.normal.handle());
+
+                if state.query().is_empty() && state.ime_composition().is_empty() {
+                    let placeholder = "搜索菜单…";
+                    draw_text_line(
+                        dc,
+                        placeholder,
+                        RECT {
+                            left: text_left,
+                            top: text_top,
+                            right: text_right,
+                            bottom: text_bottom,
+                        },
+                        palette.muted,
+                        false,
+                    );
+                } else {
+                    let mut cursor_x = text_left;
+                    if !state.query().is_empty() {
+                        let query_w = measure_text_px(dc, state.query());
+                        draw_text_line(
+                            dc,
+                            state.query(),
+                            RECT {
+                                left: cursor_x,
+                                top: text_top,
+                                right: text_right,
+                                bottom: text_bottom,
+                            },
+                            palette.foreground,
+                            false,
+                        );
+                        cursor_x = (cursor_x + query_w).min(text_right);
+                    }
+                    if !state.ime_composition().is_empty() && cursor_x < text_right {
+                        let comp_w = measure_text_px(dc, state.ime_composition());
+                        let comp_color = palette.accent;
+                        draw_text_line(
+                            dc,
+                            state.ime_composition(),
+                            RECT {
+                                left: cursor_x,
+                                top: text_top,
+                                right: text_right,
+                                bottom: text_bottom,
+                            },
+                            comp_color,
+                            false,
+                        );
+                        let end_x = (cursor_x + comp_w).min(text_right);
+                        let line_y = text_bottom - scale_px(3.0, dpi).max(2);
+                        ime_underline = Some((cursor_x, end_x, line_y, comp_color));
+                    }
+                }
+            }
+
+            // Submenu breadcrumb text.
+            if state.breadcrumb_visible() {
+                let brect = rect_to_px(layout.breadcrumb_rect, scale);
+                let _font_guard = SelectedGdiObject::select(dc, fonts.small.handle());
+                let trail: Vec<&str> = state
+                    .submenu_stack()
+                    .iter()
+                    .map(|l| l.title.as_str())
+                    .collect();
+                let label = format!("返回  {}", trail.join(" › "));
+                let color = if state.breadcrumb_hovered() {
+                    palette.hover_foreground
+                } else {
+                    palette.muted
+                };
+                draw_text_line(
+                    dc,
+                    &label,
+                    RECT {
+                        left: brect.0 + scale_px(20.0, dpi),
+                        top: brect.1,
+                        right: brect.2 - scale_px(6.0, dpi),
+                        bottom: brect.3,
+                    },
+                    color,
+                    false,
+                );
+            }
+
+            // Menu items text clipped strictly to content_rect.
+            let saved_dc = SaveDC(dc);
+            let content_clip = rect_to_px(layout.content_rect, scale);
+            IntersectClipRect(
+                dc,
+                content_clip.0,
+                content_clip.1,
+                content_clip.2,
+                content_clip.3,
+            );
+            paint_rows_text(dc, state, &palette, dpi, fonts);
+            if saved_dc != 0 {
+                let _ = RestoreDC(dc, saved_dc);
+            }
+            let _ = GdiFlush();
+        }
+
+        // Phase 3: IME composition underline drawn cleanly on top after GDI flush.
+        if let Some((x0, x1, y, color)) = ime_underline {
+            let pixels = surface.pixels_mut();
+            let thickness = scale_px(1.5, dpi).max(1);
+            for dy in 0..thickness {
+                draw_hline(
+                    pixels,
+                    width as usize,
+                    height as usize,
+                    x0,
+                    x1,
+                    y + dy,
+                    color,
+                    full_clip,
+                );
+            }
+        }
+
+        Ok(self.surface.as_ref().expect("surface present"))
+    }
+
+    fn ensure_surface(&mut self, width: i32, height: i32) -> Result<(), WinError> {
+        let recreate = self
+            .surface
+            .as_ref()
+            .is_none_or(|s| s.width() != width || s.height() != height);
+        if recreate {
+            // Drop old surface BEFORE creating new surface to keep peak GDI count minimal.
+            self.surface = None;
+            self.surface = Some(OffscreenSurface::new(width, height)?);
+        }
+        Ok(())
+    }
+
+    fn ensure_fonts(&mut self, dpi: u32, font_size: f32) -> Result<(), WinError> {
+        let tenths = (font_size * 10.0).round() as u32;
+        let recreate = self
+            .fonts
+            .as_ref()
+            .is_none_or(|f| f.dpi != dpi || f.font_size_tenths != tenths);
+        if recreate {
+            self.fonts = None;
+            let normal_px = scale_px(font_size, dpi).max(10);
+            let small_px = scale_px((font_size - 2.0).max(10.0), dpi).max(9);
+            self.fonts = Some(FontCache {
+                dpi,
+                font_size_tenths: tenths,
+                normal: OwnedFont::create(normal_px)?,
+                small: OwnedFont::create(small_px)?,
+            });
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_rows_pixels(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    state: &NativeMenuState,
+    palette: &NativeMenuPalette,
+    dpi: u32,
+    content_clip: (i32, i32, i32, i32),
+    icons: &mut NativeIconCache,
+) {
+    let layout = state.layout();
+    let items = state.visible_items();
+    if items.is_empty() {
+        return;
+    }
+
+    let scale = dpi_scale(dpi);
+    let icon_px = scale_px(palette.icon_size, dpi).max(12) as u32;
+    let chevron_px = scale_px(12.0, dpi).max(10) as u32;
+    let pill_radius = if palette.rounded_corners && !palette.high_contrast {
+        5.0 * scale
+    } else {
+        0.0
+    };
+    let ranges: Vec<(usize, std::ops::Range<usize>)> = if layout.columns.is_empty() {
+        vec![(0, 0..items.len())]
+    } else {
+        layout.columns.iter().cloned().enumerate().collect()
+    };
+
+    for (col_idx, range) in ranges {
+        let col_rect = rect_to_px(layout.column_rect(col_idx), scale);
+        let scroll = if layout.columns.is_empty() {
+            state.scroll_offset()
+        } else {
+            0.0
+        };
+        let bounds = layout.row_device_bounds(items, range, layout.content_rect.y, scroll, dpi);
+
+        for (idx, top, bottom) in bounds {
+            if bottom <= content_clip.1 || top >= content_clip.3 {
+                continue;
+            }
+            let item = &items[idx];
+            match item {
+                MenuViewItem::Separator => {
+                    let mid_y = (top + bottom) / 2;
+                    let inset = scale_px(8.0, dpi);
+                    draw_hline(
+                        pixels,
+                        width,
+                        height,
+                        col_rect.0 + inset,
+                        col_rect.2 - inset,
+                        mid_y,
+                        palette.separator,
+                        content_clip,
+                    );
+                }
+                MenuViewItem::Action(row) => {
+                    let selected =
+                        row.enabled && state.selection() == Some(ActiveSelection::Item(idx));
+                    let row_rect = (col_rect.0, top, col_rect.2, bottom);
+                    if selected {
+                        paint_selection_pill(
+                            pixels,
+                            width,
+                            height,
+                            row_rect,
+                            pill_radius,
+                            palette,
+                            dpi,
+                            content_clip,
+                        );
+                    }
+
+                    let icon_x = col_rect.0 + scale_px(8.0, dpi);
+                    let icon_y = top + ((bottom - top) - icon_px as i32) / 2;
+                    let tint = if !row.enabled {
+                        palette.disabled
+                    } else if selected {
+                        palette.selection_foreground
+                    } else {
+                        palette.foreground
+                    };
+                    let opacity = if row.enabled { 1.0 } else { 0.42 };
+
+                    if row.checked {
+                        let check_color = if !row.enabled {
+                            palette.disabled
+                        } else if selected {
+                            palette.selection_foreground
+                        } else {
+                            palette.accent
+                        };
+                        let check = icons.glyph(SemanticGlyph::Check, icon_px, check_color);
+                        composite_rgba_icon_clipped(
+                            pixels,
+                            width,
+                            height,
+                            icon_x,
+                            icon_y,
+                            icon_px,
+                            &check.rgba,
+                            check.width,
+                            check.height,
+                            opacity,
+                            content_clip,
+                        );
+                    } else if let Some(decoded) = icons.resolve(&row.icon, None, icon_px, tint) {
+                        composite_rgba_icon_clipped(
+                            pixels,
+                            width,
+                            height,
+                            icon_x,
+                            icon_y,
+                            icon_px,
+                            &decoded.rgba,
+                            decoded.width,
+                            decoded.height,
+                            opacity,
+                            content_clip,
+                        );
+                    }
+                }
+                MenuViewItem::SubMenu(sub) => {
+                    let enabled = sub.enabled;
+                    let selected = enabled && state.selection() == Some(ActiveSelection::Item(idx));
+                    let row_rect = (col_rect.0, top, col_rect.2, bottom);
+                    if selected {
+                        paint_selection_pill(
+                            pixels,
+                            width,
+                            height,
+                            row_rect,
+                            pill_radius,
+                            palette,
+                            dpi,
+                            content_clip,
+                        );
+                    }
+
+                    let icon_x = col_rect.0 + scale_px(8.0, dpi);
+                    let icon_y = top + ((bottom - top) - icon_px as i32) / 2;
+                    let tint = if !enabled {
+                        palette.disabled
+                    } else if selected {
+                        palette.selection_foreground
+                    } else {
+                        palette.foreground
+                    };
+                    let opacity = if enabled { 1.0 } else { 0.42 };
+
+                    if let Some(decoded) =
+                        icons.resolve(&sub.icon, Some(SemanticGlyph::Folder), icon_px, tint)
+                    {
+                        composite_rgba_icon_clipped(
+                            pixels,
+                            width,
+                            height,
+                            icon_x,
+                            icon_y,
+                            icon_px,
+                            &decoded.rgba,
+                            decoded.width,
+                            decoded.height,
+                            opacity,
+                            content_clip,
+                        );
+                    }
+
+                    let chev_color = if !sub.is_expandable() {
+                        palette.disabled
+                    } else if selected {
+                        palette.selection_foreground
+                    } else {
+                        palette.muted
+                    };
+                    let chevron = icons.glyph(SemanticGlyph::ChevronRight, chevron_px, chev_color);
+                    let chev_x = col_rect.2 - scale_px(8.0, dpi) - chevron_px as i32;
+                    let chev_y = top + ((bottom - top) - chevron_px as i32) / 2;
+                    composite_rgba_icon_clipped(
+                        pixels,
+                        width,
+                        height,
+                        chev_x,
+                        chev_y,
+                        chevron_px,
+                        &chevron.rgba,
+                        chevron.width,
+                        chevron.height,
+                        1.0,
+                        content_clip,
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_selection_pill(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    row_rect: (i32, i32, i32, i32),
+    radius: f32,
+    palette: &NativeMenuPalette,
+    dpi: u32,
+    clip: (i32, i32, i32, i32),
+) {
+    let inset_y = scale_px(1.0, dpi).max(1);
+    let pill = (
+        row_rect.0 + 1,
+        row_rect.1 + inset_y,
+        row_rect.2 - 1,
+        (row_rect.3 - inset_y).max(row_rect.1 + inset_y + 1),
+    );
+    fill_rounded_rect(pixels, width, height, pill, radius, palette.selection, clip);
+    if !palette.high_contrast {
+        // Subtle 3px Fluent accent indicator bar on the left edge of the selected row.
+        let bar_w = scale_px(3.0, dpi).max(2);
+        let bar_inset = scale_px(6.0, dpi).max(3);
+        let bar = (
+            pill.0 + 1,
+            (pill.1 + bar_inset).min((pill.1 + pill.3) / 2),
+            pill.0 + 1 + bar_w,
+            (pill.3 - bar_inset).max((pill.1 + pill.3) / 2 + 1),
+        );
+        fill_rounded_rect(
+            pixels,
+            width,
+            height,
+            bar,
+            bar_w as f32 * 0.5,
+            palette.accent,
+            clip,
+        );
+    }
+}
+
+fn paint_rows_text(
+    dc: HDC,
+    state: &NativeMenuState,
+    palette: &NativeMenuPalette,
+    dpi: u32,
+    fonts: &FontCache,
+) {
+    let layout = state.layout();
+    let items = state.visible_items();
+    let scale = dpi_scale(dpi);
+    let content_px = rect_to_px(layout.content_rect, scale);
+
+    if items.is_empty() {
+        let _font_guard = SelectedGdiObject::select(dc, fonts.normal.handle());
+        let label = if state.pending_expand().is_some() {
+            "正在加载…"
+        } else if state.filtering() {
+            "无匹配项"
+        } else {
+            "空菜单"
+        };
+        draw_text_line(
+            dc,
+            label,
+            RECT {
+                left: content_px.0 + scale_px(10.0, dpi),
+                top: content_px.1 + scale_px(6.0, dpi),
+                right: content_px.2 - scale_px(10.0, dpi),
+                bottom: content_px.1 + scale_px(38.0, dpi),
+            },
+            palette.muted,
+            false,
+        );
+        return;
+    }
+
+    let text_left_pad = scale_px(8.0 + palette.icon_size + 10.0, dpi);
+    let action_right_pad = scale_px(10.0, dpi);
+    let submenu_right_pad = scale_px(24.0, dpi);
+    let ranges: Vec<(usize, std::ops::Range<usize>)> = if layout.columns.is_empty() {
+        vec![(0, 0..items.len())]
+    } else {
+        layout.columns.iter().cloned().enumerate().collect()
+    };
+
+    for (col_idx, range) in ranges {
+        let col_rect = rect_to_px(layout.column_rect(col_idx), scale);
+        let scroll = if layout.columns.is_empty() {
+            state.scroll_offset()
+        } else {
+            0.0
+        };
+        let bounds = layout.row_device_bounds(items, range, layout.content_rect.y, scroll, dpi);
+
+        for (idx, top, bottom) in bounds {
+            if bottom <= content_px.1 || top >= content_px.3 {
+                continue;
+            }
+            match &items[idx] {
+                MenuViewItem::Separator => {}
+                MenuViewItem::Action(row) => {
+                    let selected =
+                        row.enabled && state.selection() == Some(ActiveSelection::Item(idx));
+                    let color = if !row.enabled {
+                        palette.disabled
+                    } else if selected {
+                        palette.selection_foreground
+                    } else {
+                        palette.foreground
+                    };
+                    let mut title_right = col_rect.2 - action_right_pad;
+
+                    // Draw dimmed breadcrumb trail on the right when filtering nested items.
+                    if let Some(crumb) = state.filtered_breadcrumb(idx)
+                        && !crumb.is_empty()
+                    {
+                        let crumb_text = crumb.join(" › ");
+                        let _small_guard = SelectedGdiObject::select(dc, fonts.small.handle());
+                        let max_crumb = ((col_rect.2 - col_rect.0) / 3).max(scale_px(40.0, dpi));
+                        let crumb_w = measure_text_px(dc, &crumb_text).min(max_crumb);
+                        let crumb_left =
+                            (title_right - crumb_w).max(col_rect.0 + text_left_pad + 30);
+                        let crumb_color = if selected && palette.high_contrast {
+                            palette.selection_foreground
+                        } else {
+                            palette.muted
+                        };
+                        draw_text_line(
+                            dc,
+                            &crumb_text,
+                            RECT {
+                                left: crumb_left,
+                                top,
+                                right: title_right,
+                                bottom,
+                            },
+                            crumb_color,
+                            true,
+                        );
+                        title_right =
+                            (crumb_left - scale_px(6.0, dpi)).max(col_rect.0 + text_left_pad);
+                    }
+
+                    let _normal_guard = SelectedGdiObject::select(dc, fonts.normal.handle());
+                    draw_text_line(
+                        dc,
+                        &row.title,
+                        RECT {
+                            left: col_rect.0 + text_left_pad,
+                            top,
+                            right: title_right,
+                            bottom,
+                        },
+                        color,
+                        false,
+                    );
+                }
+                MenuViewItem::SubMenu(sub) => {
+                    let selected =
+                        sub.enabled && state.selection() == Some(ActiveSelection::Item(idx));
+                    let color = if !sub.enabled {
+                        palette.disabled
+                    } else if selected {
+                        palette.selection_foreground
+                    } else {
+                        palette.foreground
+                    };
+                    let _normal_guard = SelectedGdiObject::select(dc, fonts.normal.handle());
+                    draw_text_line(
+                        dc,
+                        &sub.title,
+                        RECT {
+                            left: col_rect.0 + text_left_pad,
+                            top,
+                            right: col_rect.2 - submenu_right_pad,
+                            bottom,
+                        },
+                        color,
+                        false,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn draw_text_line(dc: HDC, text: &str, mut rect: RECT, color: Color, align_right: bool) {
+    if rect.right <= rect.left || rect.bottom <= rect.top || text.is_empty() {
+        return;
+    }
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+    flags |= if align_right { DT_RIGHT } else { DT_LEFT };
+    unsafe {
+        SetTextColor(dc, color.to_colorref());
+        let _ = DrawTextW(dc, &mut wide, &mut rect, flags);
+    }
+}
+
+fn measure_text_px(dc: HDC, text: &str) -> i32 {
+    if text.is_empty() {
+        return 0;
+    }
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let mut size = SIZE::default();
+    if unsafe { GetTextExtentPoint32W(dc, &wide, &mut size) }.as_bool() {
+        size.cx.max(0)
+    } else {
+        0
+    }
+}
+
+fn rect_to_px(rect: RectF, scale: f32) -> (i32, i32, i32, i32) {
+    let left = (rect.x * scale).round() as i32;
+    let top = (rect.y * scale).round() as i32;
+    let right = (rect.right() * scale).round() as i32;
+    let bottom = (rect.bottom() * scale).round() as i32;
+    (left, top, right, bottom)
+}
+
+fn fill_solid(pixels: &mut [u8], color: Color) {
+    let bgra = color.opaque().to_bgra();
+    for chunk in pixels.as_chunks_mut::<4>().0 {
+        chunk.copy_from_slice(&bgra);
+    }
+}
+
+fn draw_frame_border(pixels: &mut [u8], width: usize, height: usize, thickness: i32, color: Color) {
+    let clip = (0, 0, width as i32, height as i32);
+    stroke_rect_px(pixels, width, height, clip, thickness, color, clip);
+}
+
+fn stroke_rect_px(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    rect: (i32, i32, i32, i32),
+    thickness: i32,
+    color: Color,
+    clip: (i32, i32, i32, i32),
+) {
+    let t = thickness.max(1);
+    for i in 0..t {
+        draw_hline(
+            pixels,
+            width,
+            height,
+            rect.0,
+            rect.2,
+            rect.1 + i,
+            color,
+            clip,
+        );
+        draw_hline(
+            pixels,
+            width,
+            height,
+            rect.0,
+            rect.2,
+            rect.3 - 1 - i,
+            color,
+            clip,
+        );
+        draw_vline(
+            pixels,
+            width,
+            height,
+            rect.0 + i,
+            rect.1,
+            rect.3,
+            color,
+            clip,
+        );
+        draw_vline(
+            pixels,
+            width,
+            height,
+            rect.2 - 1 - i,
+            rect.1,
+            rect.3,
+            color,
+            clip,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_hline(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    x0: i32,
+    x1: i32,
+    y: i32,
+    color: Color,
+    clip: (i32, i32, i32, i32),
+) {
+    let top = clip.1.max(0);
+    let bottom = clip.3.min(height as i32);
+    if y < top || y >= bottom {
+        return;
+    }
+    let left = x0.max(clip.0).max(0);
+    let right = x1.min(clip.2).min(width as i32);
+    if left >= right {
+        return;
+    }
+    let bgra = color.opaque().to_bgra();
+    for x in left..right {
+        let idx = ((y as usize) * width + (x as usize)) * 4;
+        pixels[idx..idx + 4].copy_from_slice(&bgra);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_vline(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    x: i32,
+    y0: i32,
+    y1: i32,
+    color: Color,
+    clip: (i32, i32, i32, i32),
+) {
+    let left = clip.0.max(0);
+    let right = clip.2.min(width as i32);
+    if x < left || x >= right {
+        return;
+    }
+    let top = y0.max(clip.1).max(0);
+    let bottom = y1.min(clip.3).min(height as i32);
+    if top >= bottom {
+        return;
+    }
+    let bgra = color.opaque().to_bgra();
+    for y in top..bottom {
+        let idx = ((y as usize) * width + (x as usize)) * 4;
+        pixels[idx..idx + 4].copy_from_slice(&bgra);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rounded_rect(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    rect: (i32, i32, i32, i32),
+    radius: f32,
+    color: Color,
+    clip: (i32, i32, i32, i32),
+) {
+    let left = rect.0.max(clip.0).max(0);
+    let top = rect.1.max(clip.1).max(0);
+    let right = rect.2.min(clip.2).min(width as i32);
+    let bottom = rect.3.min(clip.3).min(height as i32);
+    if left >= right || top >= bottom {
+        return;
+    }
+    let bgra = color.opaque().to_bgra();
+    if radius <= 0.5 {
+        for y in top..bottom {
+            for x in left..right {
+                let idx = ((y as usize) * width + (x as usize)) * 4;
+                pixels[idx..idx + 4].copy_from_slice(&bgra);
+            }
+        }
+        return;
+    }
+    let rw = (rect.2 - rect.0) as f32;
+    let rh = (rect.3 - rect.1) as f32;
+    let r = radius.min(rw * 0.5).min(rh * 0.5);
+    let cx = rect.0 as f32 + rw * 0.5;
+    let cy = rect.1 as f32 + rh * 0.5;
+    let hx = rw * 0.5 - r;
+    let hy = rh * 0.5 - r;
+
+    for y in top..bottom {
+        let py = y as f32 + 0.5;
+        let qy = (py - cy).abs() - hy;
+        for x in left..right {
+            let px = x as f32 + 0.5;
+            let qx = (px - cx).abs() - hx;
+            let dist = qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov <= 0.0 {
+                continue;
+            }
+            let idx = ((y as usize) * width + (x as usize)) * 4;
+            if cov >= 0.999 {
+                pixels[idx..idx + 4].copy_from_slice(&bgra);
+            } else {
+                let a = (cov * 255.0).round() as u16;
+                let inv = 255 - a;
+                pixels[idx] =
+                    ((u16::from(color.b) * a + u16::from(pixels[idx]) * inv + 127) / 255) as u8;
+                pixels[idx + 1] =
+                    ((u16::from(color.g) * a + u16::from(pixels[idx + 1]) * inv + 127) / 255) as u8;
+                pixels[idx + 2] =
+                    ((u16::from(color.r) * a + u16::from(pixels[idx + 2]) * inv + 127) / 255) as u8;
+                pixels[idx + 3] = 255;
+            }
+        }
+    }
+}
