@@ -3,6 +3,7 @@
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use arem_core::{BackdropStyle, MenuActionBinding, MenuView, ThemeConfig, ThemePreset};
 use windows::Win32::Foundation::{
@@ -59,6 +60,7 @@ const HOVER_EXPAND_TIMER_ID: usize = 2;
 const HOVER_EXPAND_DELAY_MS: u32 = 150;
 const WATCH_TIMER_ID: usize = 3;
 const WATCH_INTERVAL_MS: u32 = 16;
+const FOCUS_DISMISS_GRACE: Duration = Duration::from_millis(80);
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const GCS_COMPSTR: u32 = 0x0008;
 const GCS_RESULTSTR: u32 = 0x0800;
@@ -297,6 +299,7 @@ pub struct NativePopupWindow {
     hover_timer_active: bool,
     watch_timer_active: bool,
     was_foreground: bool,
+    shown_at: Option<Instant>,
     watch_buttons: [i16; 4],
     hover_target: Option<(usize, usize)>,
     high_surrogate: Option<u16>,
@@ -517,6 +520,7 @@ impl NativePopupWindow {
             hover_timer_active: false,
             watch_timer_active: false,
             was_foreground: false,
+            shown_at: None,
             watch_buttons: [0; 4],
             hover_target: None,
             high_surrogate: None,
@@ -784,6 +788,7 @@ impl NativePopupWindow {
             // the background service, so SetForegroundWindow may not activate us.
             // Poll outside clicks, unfocused Escape, and foreground switches just like
             // GPUI's `popup::watch_popup`.
+            self.shown_at = Some(Instant::now());
             self.was_foreground = unsafe { GetForegroundWindow() } == hwnd;
             let _ = unsafe { SetTimer(Some(hwnd), WATCH_TIMER_ID, WATCH_INTERVAL_MS, None) };
             self.watch_timer_active = true;
@@ -826,6 +831,52 @@ impl NativePopupWindow {
             let _ = unsafe { KillTimer(Some(hwnd), WATCH_TIMER_ID) };
             self.watch_timer_active = false;
         }
+    }
+
+    fn focus_loss_dismissal_ready(&self) -> bool {
+        self.shown_at
+            .is_some_and(|shown_at| shown_at.elapsed() >= FOCUS_DISMISS_GRACE)
+    }
+
+    #[cfg(test)]
+    pub(super) fn simulate_focus_loss_grace() -> (bool, bool, bool) {
+        let make = |shown_at| {
+            let mut popup = Self::new(
+                MenuView::default(),
+                &ThemeConfig::from_preset(ThemePreset::DarkFluent),
+                (0, 0),
+                NativePopupOptions {
+                    restorer: Box::new(NoopFocusRestorer),
+                    offscreen: true,
+                    ..NativePopupOptions::default()
+                },
+                NativeMenuRenderer::new(),
+                0,
+            );
+            popup.shown_at = shown_at;
+            popup
+        };
+        let mut before_show = make(None);
+        let _ = before_show.handle_message(HWND::default(), WM_KILLFOCUS, WPARAM(0), LPARAM(0));
+        let mut within_grace = make(Some(Instant::now()));
+        let _ = within_grace.handle_message(
+            HWND::default(),
+            WM_ACTIVATE,
+            WPARAM(WA_INACTIVE as usize),
+            LPARAM(0),
+        );
+        let mut after_grace = make(Instant::now().checked_sub(Duration::from_millis(120)));
+        let _ = after_grace.handle_message(
+            HWND::default(),
+            WM_ACTIVATE,
+            WPARAM(WA_INACTIVE as usize),
+            LPARAM(0),
+        );
+        (
+            before_show.guard.is_completed(),
+            within_grace.guard.is_completed(),
+            after_grace.guard.is_completed(),
+        )
     }
 
     #[cfg(test)]
@@ -1066,7 +1117,8 @@ impl NativePopupWindow {
                 let [left, right, middle, escape] = popup_button_presses(self.watch_buttons, next);
                 self.watch_buttons = next;
                 let clicked_outside = (left || right || middle) && !cursor_inside_window(hwnd);
-                let lost_foreground = !active
+                let lost_foreground = self.focus_loss_dismissal_ready()
+                    && !active
                     && !foreground.is_invalid()
                     && (self.was_foreground
                         || (self.origin_hwnd != 0 && foreground.0 as isize != self.origin_hwnd));
@@ -1217,11 +1269,15 @@ impl NativePopupWindow {
                 Some(LRESULT(0))
             }
             WM_ACTIVATE if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE => {
-                self.finish(hwnd, StateOutcome::Dismissed);
+                if self.focus_loss_dismissal_ready() {
+                    self.finish(hwnd, StateOutcome::Dismissed);
+                }
                 Some(LRESULT(0))
             }
             WM_KILLFOCUS => {
-                self.finish(hwnd, StateOutcome::Dismissed);
+                if self.focus_loss_dismissal_ready() {
+                    self.finish(hwnd, StateOutcome::Dismissed);
+                }
                 Some(LRESULT(0))
             }
             WM_NCDESTROY => {

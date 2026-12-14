@@ -2340,3 +2340,21 @@ fn mouse_leave_stops_hover_and_edge_timers_without_killing_watch_timer() {
         "WM_MOUSELEAVE must keep WATCH_TIMER_ID running for outside clicks and unfocused Escape"
     );
 }
+
+#[test]
+fn transient_focus_loss_during_open_grace_does_not_dismiss_popup() {
+    let (dismissed_before_show, dismissed_in_grace, dismissed_after_grace) =
+        NativePopupWindow::simulate_focus_loss_grace();
+    assert!(
+        !dismissed_before_show,
+        "synchronous WM_KILLFOCUS during ShowWindow must not dismiss"
+    );
+    assert!(
+        !dismissed_in_grace,
+        "transient WA_INACTIVE bounce within 80ms of opening must not flash-dismiss"
+    );
+    assert!(
+        dismissed_after_grace,
+        "WA_INACTIVE after the open grace window must dismiss normally"
+    );
+}
