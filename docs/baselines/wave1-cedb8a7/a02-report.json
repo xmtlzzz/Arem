@@ -1,0 +1,521 @@
+{
+    "run_id":  "a02-wave1-cedb8a7",
+    "captured_utc":  "2026-12-14T04:22:21.3651825Z",
+    "arem_dll_sha256":  "8dc38bbc74753fe8508d4abd2b2f497e56e6fb195428818772a76c70628bb0ab",
+    "nilesoft_status":  "isolated_hkcu_ok (class=#32768, sha256=6df6d0b9ee39)",
+    "summary":  [
+                    {
+                        "product":  "arem",
+                        "profile":  "daily",
+                        "state":  "cold_explorer_cold_tray",
+                        "total_samples":  15,
+                        "valid_samples":  15,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  700.7,
+                        "window_hit_p95":  729.57,
+                        "pixel_p50":  706.65,
+                        "pixel_p95":  731.25,
+                        "internal_total_p50":  195.38,
+                        "internal_total_p95":  214.78,
+                        "capture_p50":  10.71,
+                        "icons_p50":  9.81,
+                        "model_p50":  0.52,
+                        "window_p50":  30.67,
+                        "icon_candidates_p50":  31,
+                        "icon_converted_p50":  17
+                    },
+                    {
+                        "product":  "arem",
+                        "profile":  "daily",
+                        "state":  "warm_explorer_recycled_tray",
+                        "total_samples":  15,
+                        "valid_samples":  15,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  311.76,
+                        "window_hit_p95":  329.54,
+                        "pixel_p50":  319.63,
+                        "pixel_p95":  334.07,
+                        "internal_total_p50":  200.41,
+                        "internal_total_p95":  211.03,
+                        "capture_p50":  12.8,
+                        "icons_p50":  11.81,
+                        "model_p50":  0.48,
+                        "window_p50":  30.36,
+                        "icon_candidates_p50":  31,
+                        "icon_converted_p50":  17
+                    },
+                    {
+                        "product":  "arem",
+                        "profile":  "daily",
+                        "state":  "warm_reuse",
+                        "total_samples":  30,
+                        "valid_samples":  30,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  139.65,
+                        "window_hit_p95":  155.47,
+                        "pixel_p50":  145.66,
+                        "pixel_p95":  160.9,
+                        "internal_total_p50":  12.2,
+                        "internal_total_p95":  13.48,
+                        "capture_p50":  10.11,
+                        "icons_p50":  9.86,
+                        "model_p50":  0.34,
+                        "window_p50":  1.23,
+                        "icon_candidates_p50":  31,
+                        "icon_converted_p50":  17
+                    },
+                    {
+                        "product":  "arem",
+                        "profile":  "minimal",
+                        "state":  "cold_explorer_cold_tray",
+                        "total_samples":  15,
+                        "valid_samples":  15,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  713.93,
+                        "window_hit_p95":  750.2,
+                        "pixel_p50":  723.7,
+                        "pixel_p95":  770.03,
+                        "internal_total_p50":  206.73,
+                        "internal_total_p95":  251.15,
+                        "capture_p50":  11.25,
+                        "icons_p50":  10.89,
+                        "model_p50":  0.41,
+                        "window_p50":  34.54,
+                        "icon_candidates_p50":  31,
+                        "icon_converted_p50":  17
+                    },
+                    {
+                        "product":  "arem",
+                        "profile":  "minimal",
+                        "state":  "warm_explorer_recycled_tray",
+                        "total_samples":  15,
+                        "valid_samples":  15,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  312.02,
+                        "window_hit_p95":  342.74,
+                        "pixel_p50":  332,
+                        "pixel_p95":  363.02,
+                        "internal_total_p50":  194.44,
+                        "internal_total_p95":  222.25,
+                        "capture_p50":  12.64,
+                        "icons_p50":  12.24,
+                        "model_p50":  0.41,
+                        "window_p50":  33.7,
+                        "icon_candidates_p50":  31,
+                        "icon_converted_p50":  17
+                    },
+                    {
+                        "product":  "arem",
+                        "profile":  "minimal",
+                        "state":  "warm_reuse",
+                        "total_samples":  30,
+                        "valid_samples":  30,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  140,
+                        "window_hit_p95":  154.21,
+                        "pixel_p50":  145.58,
+                        "pixel_p95":  157.54,
+                        "internal_total_p50":  12.04,
+                        "internal_total_p95":  13.55,
+                        "capture_p50":  9.86,
+                        "icons_p50":  9.61,
+                        "model_p50":  0.3,
+                        "window_p50":  1.3,
+                        "icon_candidates_p50":  31,
+                        "icon_converted_p50":  17
+                    },
+                    {
+                        "product":  "nilesoft",
+                        "profile":  "default",
+                        "state":  "cold_explorer_cold_tray",
+                        "total_samples":  15,
+                        "valid_samples":  15,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  715.84,
+                        "window_hit_p95":  730.47,
+                        "pixel_p50":  725.31,
+                        "pixel_p95":  740.61,
+                        "internal_total_p50":  null,
+                        "internal_total_p95":  null,
+                        "capture_p50":  null,
+                        "icons_p50":  null,
+                        "model_p50":  null,
+                        "window_p50":  null,
+                        "icon_candidates_p50":  null,
+                        "icon_converted_p50":  null
+                    },
+                    {
+                        "product":  "nilesoft",
+                        "profile":  "default",
+                        "state":  "warm_reuse",
+                        "total_samples":  30,
+                        "valid_samples":  30,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  186.51,
+                        "window_hit_p95":  200.46,
+                        "pixel_p50":  194.15,
+                        "pixel_p95":  206.43,
+                        "internal_total_p50":  null,
+                        "internal_total_p95":  null,
+                        "capture_p50":  null,
+                        "icons_p50":  null,
+                        "model_p50":  null,
+                        "window_p50":  null,
+                        "icon_candidates_p50":  null,
+                        "icon_converted_p50":  null
+                    },
+                    {
+                        "product":  "windows_native",
+                        "profile":  "native",
+                        "state":  "cold_explorer_cold_tray",
+                        "total_samples":  15,
+                        "valid_samples":  15,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  528.08,
+                        "window_hit_p95":  531.17,
+                        "pixel_p50":  536.86,
+                        "pixel_p95":  549.33,
+                        "internal_total_p50":  null,
+                        "internal_total_p95":  null,
+                        "capture_p50":  null,
+                        "icons_p50":  null,
+                        "model_p50":  null,
+                        "window_p50":  null,
+                        "icon_candidates_p50":  null,
+                        "icon_converted_p50":  null
+                    },
+                    {
+                        "product":  "windows_native",
+                        "profile":  "native",
+                        "state":  "warm_reuse",
+                        "total_samples":  30,
+                        "valid_samples":  30,
+                        "failed_samples":  0,
+                        "invalid_reasons":  "",
+                        "window_hit_p50":  139.71,
+                        "window_hit_p95":  142.52,
+                        "pixel_p50":  145.89,
+                        "pixel_p95":  161.13,
+                        "internal_total_p50":  null,
+                        "internal_total_p95":  null,
+                        "capture_p50":  null,
+                        "icons_p50":  null,
+                        "model_p50":  null,
+                        "window_p50":  null,
+                        "icon_candidates_p50":  null,
+                        "icon_converted_p50":  null
+                    }
+                ],
+    "module_checks":  [
+                          {
+                              "phase":  "cold_explorer_cold_tray",
+                              "product":  "windows_native",
+                              "profile":  "native",
+                              "explorer_pid":  29896,
+                              "modules":  [
+
+                                          ],
+                              "arem_sha_matches":  false,
+                              "nilesoft_sha_matches":  false
+                          },
+                          {
+                              "phase":  "cold_explorer_cold_tray",
+                              "product":  "arem",
+                              "profile":  "daily",
+                              "explorer_pid":  34756,
+                              "modules":  [
+                                              {
+                                                  "name":  "arem_hook.dll",
+                                                  "path":  "D:\\cargo-target\\Arem-wave1\\dist\\arem_hook.dll",
+                                                  "sha256":  "8dc38bbc74753fe8508d4abd2b2f497e56e6fb195428818772a76c70628bb0ab"
+                                              }
+                                          ],
+                              "arem_sha_matches":  true,
+                              "nilesoft_sha_matches":  false
+                          },
+                          {
+                              "phase":  "cold_explorer_cold_tray",
+                              "product":  "arem",
+                              "profile":  "minimal",
+                              "explorer_pid":  3240,
+                              "modules":  [
+                                              {
+                                                  "name":  "arem_hook.dll",
+                                                  "path":  "D:\\cargo-target\\Arem-wave1\\dist\\arem_hook.dll",
+                                                  "sha256":  "8dc38bbc74753fe8508d4abd2b2f497e56e6fb195428818772a76c70628bb0ab"
+                                              }
+                                          ],
+                              "arem_sha_matches":  true,
+                              "nilesoft_sha_matches":  false
+                          },
+                          {
+                              "phase":  "cold_explorer_cold_tray",
+                              "product":  "nilesoft",
+                              "profile":  "default",
+                              "explorer_pid":  14092,
+                              "modules":  [
+                                              {
+                                                  "name":  "shell.dll",
+                                                  "path":  "C:\\Program Files\\Nilesoft Shell\\shell.dll",
+                                                  "sha256":  "6df6d0b9ee39f941ef064ab4054ab7e5bb2c279bff79c7486322f8e682b06f4d"
+                                              }
+                                          ],
+                              "arem_sha_matches":  false,
+                              "nilesoft_sha_matches":  true
+                          },
+                          {
+                              "phase":  "warm_reuse",
+                              "product":  "windows_native",
+                              "profile":  "native",
+                              "explorer_pid":  32640,
+                              "modules":  [
+
+                                          ]
+                          },
+                          {
+                              "phase":  "warm_reuse",
+                              "product":  "arem",
+                              "profile":  "daily",
+                              "explorer_pid":  18012,
+                              "modules":  [
+                                              {
+                                                  "name":  "arem_hook.dll",
+                                                  "path":  "D:\\cargo-target\\Arem-wave1\\dist\\arem_hook.dll",
+                                                  "sha256":  "8dc38bbc74753fe8508d4abd2b2f497e56e6fb195428818772a76c70628bb0ab"
+                                              }
+                                          ]
+                          },
+                          {
+                              "phase":  "warm_reuse",
+                              "product":  "arem",
+                              "profile":  "minimal",
+                              "explorer_pid":  17316,
+                              "modules":  [
+                                              {
+                                                  "name":  "arem_hook.dll",
+                                                  "path":  "D:\\cargo-target\\Arem-wave1\\dist\\arem_hook.dll",
+                                                  "sha256":  "8dc38bbc74753fe8508d4abd2b2f497e56e6fb195428818772a76c70628bb0ab"
+                                              }
+                                          ]
+                          },
+                          {
+                              "phase":  "warm_reuse",
+                              "product":  "nilesoft",
+                              "profile":  "default",
+                              "explorer_pid":  34788,
+                              "modules":  [
+                                              {
+                                                  "name":  "shell.dll",
+                                                  "path":  "C:\\Program Files\\Nilesoft Shell\\shell.dll",
+                                                  "sha256":  "6df6d0b9ee39f941ef064ab4054ab7e5bb2c279bff79c7486322f8e682b06f4d"
+                                              }
+                                          ]
+                          }
+                      ],
+    "memory_points":  [
+                          {
+                              "target":  "windows_native_native",
+                              "point":  "startup",
+                              "tray":  null,
+                              "explorer":  {
+                                               "pid":  32640,
+                                               "private_kib":  151492,
+                                               "working_set_kib":  220012,
+                                               "handles":  2503
+                                           },
+                              "explorer_delta_kib":  0
+                          },
+                          {
+                              "target":  "windows_native_native",
+                              "point":  "first_open",
+                              "tray":  null,
+                              "explorer":  {
+                                               "pid":  32640,
+                                               "private_kib":  159536,
+                                               "working_set_kib":  234068,
+                                               "handles":  2569
+                                           },
+                              "explorer_delta_kib":  8120
+                          },
+                          {
+                              "target":  "windows_native_native",
+                              "point":  "burst_open",
+                              "tray":  null,
+                              "explorer":  {
+                                               "pid":  32640,
+                                               "private_kib":  164484,
+                                               "working_set_kib":  238372,
+                                               "handles":  2839
+                                           },
+                              "explorer_delta_kib":  13068
+                          },
+                          {
+                              "target":  "arem_daily",
+                              "point":  "startup",
+                              "tray":  {
+                                           "pid":  34812,
+                                           "private_kib":  3332,
+                                           "working_set_kib":  18688,
+                                           "handles":  227
+                                       },
+                              "explorer":  {
+                                               "pid":  18012,
+                                               "private_kib":  150768,
+                                               "working_set_kib":  219540,
+                                               "handles":  2485
+                                           },
+                              "explorer_delta_kib":  0
+                          },
+                          {
+                              "target":  "arem_daily",
+                              "point":  "first_open",
+                              "tray":  {
+                                           "pid":  34812,
+                                           "private_kib":  96576,
+                                           "working_set_kib":  68004,
+                                           "handles":  599
+                                       },
+                              "explorer":  {
+                                               "pid":  18012,
+                                               "private_kib":  159024,
+                                               "working_set_kib":  234036,
+                                               "handles":  2573
+                                           },
+                              "explorer_delta_kib":  8256
+                          },
+                          {
+                              "target":  "arem_daily",
+                              "point":  "burst_open",
+                              "tray":  {
+                                           "pid":  34812,
+                                           "private_kib":  76576,
+                                           "working_set_kib":  71020,
+                                           "handles":  601
+                                       },
+                              "explorer":  {
+                                               "pid":  18012,
+                                               "private_kib":  165220,
+                                               "working_set_kib":  238804,
+                                               "handles":  2837
+                                           },
+                              "explorer_delta_kib":  14452
+                          },
+                          {
+                              "target":  "arem_daily",
+                              "point":  "after_recycle (pid 34812 -\u003e 34036 in 82.5s)",
+                              "tray":  {
+                                           "pid":  34036,
+                                           "private_kib":  3340,
+                                           "working_set_kib":  23828,
+                                           "handles":  228
+                                       },
+                              "explorer":  {
+                                               "pid":  18012,
+                                               "private_kib":  164100,
+                                               "working_set_kib":  238360,
+                                               "handles":  2735
+                                           },
+                              "explorer_delta_kib":  13332
+                          },
+                          {
+                              "target":  "arem_minimal",
+                              "point":  "startup",
+                              "tray":  {
+                                           "pid":  34540,
+                                           "private_kib":  2892,
+                                           "working_set_kib":  15732,
+                                           "handles":  186
+                                       },
+                              "explorer":  {
+                                               "pid":  17316,
+                                               "private_kib":  149524,
+                                               "working_set_kib":  219812,
+                                               "handles":  2492
+                                           },
+                              "explorer_delta_kib":  0
+                          },
+                          {
+                              "target":  "arem_minimal",
+                              "point":  "first_open",
+                              "tray":  {
+                                           "pid":  34540,
+                                           "private_kib":  95940,
+                                           "working_set_kib":  67824,
+                                           "handles":  598
+                                       },
+                              "explorer":  {
+                                               "pid":  17316,
+                                               "private_kib":  156688,
+                                               "working_set_kib":  233044,
+                                               "handles":  2555
+                                           },
+                              "explorer_delta_kib":  7164
+                          },
+                          {
+                              "target":  "arem_minimal",
+                              "point":  "burst_open",
+                              "tray":  {
+                                           "pid":  34540,
+                                           "private_kib":  75936,
+                                           "working_set_kib":  65848,
+                                           "handles":  602
+                                       },
+                              "explorer":  {
+                                               "pid":  17316,
+                                               "private_kib":  160944,
+                                               "working_set_kib":  236356,
+                                               "handles":  2836
+                                           },
+                              "explorer_delta_kib":  11420
+                          },
+                          {
+                              "target":  "nilesoft_default",
+                              "point":  "startup",
+                              "tray":  null,
+                              "explorer":  {
+                                               "pid":  34788,
+                                               "private_kib":  149312,
+                                               "working_set_kib":  219868,
+                                               "handles":  2488
+                                           },
+                              "explorer_delta_kib":  0
+                          },
+                          {
+                              "target":  "nilesoft_default",
+                              "point":  "first_open",
+                              "tray":  null,
+                              "explorer":  {
+                                               "pid":  34788,
+                                               "private_kib":  161232,
+                                               "working_set_kib":  240104,
+                                               "handles":  2593
+                                           },
+                              "explorer_delta_kib":  11936
+                          },
+                          {
+                              "target":  "nilesoft_default",
+                              "point":  "burst_open",
+                              "tray":  null,
+                              "explorer":  {
+                                               "pid":  34788,
+                                               "private_kib":  172192,
+                                               "working_set_kib":  250752,
+                                               "handles":  2867
+                                           },
+                              "explorer_delta_kib":  22896
+                          }
+                      ],
+    "warm_timings_dumps":  {
+                               "arem_daily":  "本进程首次图形启动（毫秒）· 平台 12.25 · 图形启动 153.16 · 组件 2.00\n最近一次采集初始化了 0 个子菜单 · 未检测到 Nilesoft Shell\n上次图标采集 · 候选 31 · 转换 17 · 失败 14 · 超预算 0 · 34.5 KiB · 耗时 10.43 ms\n上次显示（毫秒）· 采集 10.69 · 排队 0.09 · 构建 0.34 · 显示 1.19 · 总计约 12.82\n最近 31 次显示 · 中位数 / P95（毫秒）\n服务探测    0.12 / 0.19   (n=31)\n菜单采集（含图标）    10.19 / 11.01   (n=31)\n其中图标耗时    9.86 / 10.74   (n=31)\n请求传输（估算）    0.35 / 0.45   (n=31)\n收到请求至窗口可见    1.73 / 2.03   (n=31)\n采集中的系统与扩展初始化    0.14 / 0.38   (n=31)\n请求排队与配置准备    0.09 / 0.23   (n=31)\n规则解析与菜单构建    0.34 / 0.51   (n=31)\n构建完成至窗口可见    1.25 / 1.59   (n=31)\n探测至窗口可见（估算）    12.41 / 13.70   (n=31)\n  新建窗口    197.99 / 197.99   (n=1)\n  已有窗口    12.20 / 13.48   (n=30)",
+                               "arem_minimal":  "本进程首次图形启动（毫秒）· 平台 14.26 · 图形启动 140.76 · 组件 2.09\n最近一次采集初始化了 0 个子菜单 · 未检测到 Nilesoft Shell\n上次图标采集 · 候选 31 · 转换 17 · 失败 14 · 超预算 0 · 34.5 KiB · 耗时 10.51 ms\n上次显示（毫秒）· 采集 10.77 · 排队 0.06 · 构建 0.29 · 显示 1.98 · 总计约 13.55\n最近 31 次显示 · 中位数 / P95（毫秒）\n服务探测    0.12 / 0.16   (n=31)\n菜单采集（含图标）    9.92 / 11.56   (n=31)\n其中图标耗时    9.66 / 11.21   (n=31)\n请求传输（估算）    0.35 / 0.51   (n=31)\n收到请求至窗口可见    1.69 / 3.17   (n=31)\n采集中的系统与扩展初始化    0.14 / 0.17   (n=31)\n请求排队与配置准备    0.06 / 0.08   (n=31)\n规则解析与菜单构建    0.30 / 0.45   (n=31)\n构建完成至窗口可见    1.32 / 2.79   (n=31)\n探测至窗口可见（估算）    12.10 / 13.82   (n=31)\n  新建窗口    192.01 / 192.01   (n=1)\n  已有窗口    12.04 / 13.55   (n=30)"
+                           }
+}

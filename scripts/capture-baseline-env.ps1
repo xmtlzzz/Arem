@@ -177,18 +177,37 @@ $backupFiles = @()
 if ($BackupRegistryDir) {
     New-Item -ItemType Directory -Path $BackupRegistryDir -Force | Out-Null
     $exports = @(
-        @{ name = 'hkcu-classic-menu.reg'; key = 'HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}' },
-        @{ name = 'hkcu-star-handlers.reg'; key = 'HKCU\Software\Classes\*\shellex\ContextMenuHandlers' },
-        @{ name = 'hkcu-dir-handlers.reg'; key = 'HKCU\Software\Classes\Directory\shellex\ContextMenuHandlers' },
-        @{ name = 'hkcu-bg-handlers.reg'; key = 'HKCU\Software\Classes\Directory\Background\shellex\ContextMenuHandlers' }
+        @{ name = 'hkcu-classic-menu.reg'; key = 'HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'; ps = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}' },
+        @{ name = 'hkcu-arem-clsid.reg'; key = 'HKCU\Software\Classes\CLSID\{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}'; ps = 'HKCU:\Software\Classes\CLSID\{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}' },
+        @{ name = 'hkcu-nilesoft-clsid.reg'; key = 'HKCU\Software\Classes\CLSID\{BAE3934B-8A6A-4BFB-81BD-3FC599A1BAF1}'; ps = 'HKCU:\Software\Classes\CLSID\{BAE3934B-8A6A-4BFB-81BD-3FC599A1BAF1}' },
+        @{ name = 'hkcu-star-handlers.reg'; key = 'HKCU\Software\Classes\*\shellex\ContextMenuHandlers'; ps = 'HKCU:\Software\Classes\*\shellex\ContextMenuHandlers' },
+        @{ name = 'hkcu-dir-handlers.reg'; key = 'HKCU\Software\Classes\Directory\shellex\ContextMenuHandlers'; ps = 'HKCU:\Software\Classes\Directory\shellex\ContextMenuHandlers' },
+        @{ name = 'hkcu-bg-handlers.reg'; key = 'HKCU\Software\Classes\Directory\Background\shellex\ContextMenuHandlers'; ps = 'HKCU:\Software\Classes\Directory\Background\shellex\ContextMenuHandlers' },
+        @{ name = 'hkcu-drive-handlers.reg'; key = 'HKCU\Software\Classes\Drive\shellex\ContextMenuHandlers'; ps = 'HKCU:\Software\Classes\Drive\shellex\ContextMenuHandlers' },
+        @{ name = 'hkcu-desktopbg-handlers.reg'; key = 'HKCU\Software\Classes\DesktopBackground\shellex\ContextMenuHandlers'; ps = 'HKCU:\Software\Classes\DesktopBackground\shellex\ContextMenuHandlers' },
+        @{ name = 'hkcu-folder-handlers.reg'; key = 'HKCU\Software\Classes\Folder\shellex\ContextMenuHandlers'; ps = 'HKCU:\Software\Classes\Folder\shellex\ContextMenuHandlers' }
     )
+    $backupMeta = @()
     foreach ($exp in $exports) {
+        $existed = Test-Path -LiteralPath $exp.ps
         $dest = Join-Path $BackupRegistryDir $exp.name
-        & reg.exe export $exp.key $dest /y 2>$null | Out-Null
-        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $dest)) {
-            $backupFiles += (Mask-Path $dest)
+        $exported = $false
+        if ($existed) {
+            $rp = Start-Process -FilePath 'reg.exe' -ArgumentList @('export', $exp.key, $dest, '/y') -WindowStyle Hidden -Wait -PassThru
+            if ($rp.ExitCode -eq 0 -and (Test-Path -LiteralPath $dest)) {
+                $exported = $true
+                $backupFiles += (Mask-Path $dest)
+            }
+        }
+        $backupMeta += [ordered]@{
+            name = $exp.name
+            key = $exp.key
+            existed = $existed
+            exported = $exported
         }
     }
+    $metaJson = $backupMeta | ConvertTo-Json -Depth 4
+    [IO.File]::WriteAllText((Join-Path $BackupRegistryDir 'backup-manifest.json'), $metaJson + "`n", [Text.UTF8Encoding]::new($false))
 }
 
 $manifest = [ordered]@{

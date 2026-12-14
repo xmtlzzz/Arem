@@ -6,14 +6,20 @@
 
 - [`environment-manifest.md`](./environment-manifest.md) / [`environment-manifest.json`](./environment-manifest.json)：由 [`scripts/capture-baseline-env.ps1`](../../../scripts/capture-baseline-env.ps1) 生成的匿名环境表、二进制 SHA-256 散列、`explorer.exe` 实载模块与 `HKCU` 扩展注册状态。
 - [`minimal-equivalent.toml`](./minimal-equivalent.toml)：最小等价功能基准配置（2 条常用自定义项 + 6 项快捷栏 + 键入搜索 + 深色 Fluent；不含外部图标包或动态目录扫描）。校验命令：`arem-app.exe --check-config docs/baselines/wave1-cedb8a7/minimal-equivalent.toml`。
-- [`a02-samples-template.csv`](./a02-samples-template.csv)：`A-02` 原始单次样本记录表头（同时包含外部像素观测、内部 `--menu-timings` 分段、A-03 图标采集计数、内存增量与无效样本原因）。
+- [`a02-samples-template.csv`](./a02-samples-template.csv)：`A-02` 原始单次样本记录表头。
+- [`a02-samples.csv`](./a02-samples.csv)：`A-02` 完整 210 条匿名实机原始样本（`210/210` 有效、零超时/零回退/零崩溃）。
+- [`a02-report.md`](./a02-report.md) / [`a02-report.json`](./a02-report.json)：由 [`scripts/run-a02-baseline.ps1`](../../../scripts/run-a02-baseline.ps1) 生成的三态 P50/P95 汇总、四时间点内存与句柄、自动闲置回收实测与模块 SHA-256 隔离核验。
 
-## 2. 本次 A-01 核验发现的关键前置项
+## 2. 本次 A-01 / A-02 关键发现
 
-运行只读采集后发现一项必须先对齐再进入 `A-02` 的环境差异：
-
-- 当前运行中的托盘为 `%USERPROFILE%\Desktop\code\Arem\target\dist\arem-app.exe`，但 `explorer.exe` 实际加载的 Hook 为 `%USERPROFILE%\Desktop\code\Arem\target\debug\arem_hook.dll`（`dist` EXE 与 `debug` DLL 混用）。
-- **进入 `A-02` 实机采数前**，需先用同一份 `dist` 构建重新注册 `arem_hook.dll` 并重启独立测试用 Explorer（同时备份注册表），再重跑一次 `capture-baseline-env.ps1` 核对 `explorer.exe` 加载路径与散列完全一致。
+- **A-01 发现并由 A-02 隔离对齐**：日常运行态存在 `target\dist\arem-app.exe` 与 `target\debug\arem_hook.dll` 混用；`A-02` 全程采用同一份 `dist` 构建（`arem_hook.dll` SHA-256 `8dc38bbc7475...`）在独立 `explorer.exe /separate` 进程中隔离运行（绕过第三方文件管理器 `Folder\shell\open\command` 接管，绝不终止桌面壳进程），并按进程核验零混载。
+- **A-02 核心量化结论**（详见 [`a02-report.md`](./a02-report.md)）：
+  - **外部像素变化 P50 / P95（ms）**：
+    - `cold_explorer_cold_tray`（n=15 交替）：Windows 原生 `536.86 / 549.33`，Arem `daily` `706.65 / 731.25`，Arem `minimal` `723.70 / 770.03`，Nilesoft `1.9.18` `725.31 / 740.61`。
+    - `warm_explorer_recycled_tray`（n=15 交替）：Arem `daily` `319.63 / 334.07`，Arem `minimal` `332.00 / 363.02`。
+    - `warm_reuse`（n=30）：Windows 原生 `145.89 / 161.13`，Arem `daily` `145.66 / 160.90`，Arem `minimal` `145.58 / 157.54`，Nilesoft `1.9.18` `194.15 / 206.43`。
+  - **内部耗时归因**：冷态内部 `probe->visible` P50 为 `195.38 ms`（其中 GPUI 图形启动占 `140–153 ms` + 建窗约 `30 ms`）；热态复用内部 P50 仅 `12.20 ms`（其中图标转换 `9.86 ms`，占 `81%`，`17/31` 项，`34.5 KiB`）。
+  - **四时间点内存与自动回收**：无头冷托盘 `3,332 KiB`（`3.25 MiB`）→ 首次弹窗 `96,576 KiB` → 连开 30 次 `76,576 KiB` → `82.5 s` 自然闲置交接后回落至 `3,340 KiB`（`228` 句柄）。
 
 ## 3. A-02 实机采数标准步骤（待单独确认后执行）
 
