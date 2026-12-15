@@ -2,11 +2,22 @@
 
 Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，确认布局和命令无误，再接入文件资源管理器。接入是可逆的：注册只写当前用户 `HKCU`，不改 `HKLM`，也不停用其他右键扩展。
 
-> 便携版、升级、回退与登录启动的完整说明见 [PORTABLE.md](PORTABLE.md)。最新安装包见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2)。
+> 便携版的升级、回退与登录启动细节见 [PORTABLE.md](PORTABLE.md)。最新版本见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3)。
 
-## 1. 便携版安装（v0.2.2）
+## 1. 安装包安装（推荐，v0.2.3）
 
-1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2) 下载 `Arem-0.2.2-windows-x64.zip` 和对应的 `.zip.sha256`。
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) 下载 `Arem-0.2.3-windows-x64-setup.exe` 和对应的 `.sha256`，先核对哈希。
+2. 双击安装包。向导为**纯当前用户安装**（`PrivilegesRequired=lowest`），不会弹出 UAC；默认目录是 `%LOCALAPPDATA%\Programs\Arem`。
+3. 保持默认勾选 **注册右键菜单 Hook 并启用经典菜单** 与 **登录 Windows 时自动启动**；桌面快捷方式默认不勾选，可按需选择。
+4. 安装完成后可直接启动 Arem Studio。向导还会提供「立即重启资源管理器」选项，首次安装时建议勾选以立刻加载扩展。
+
+安装包在覆盖升级前会自动执行 `arem-runtime.exe --stop-resident`，避免旧常驻进程占用文件。卸载时先 `--stop-resident`、再 `--unregister-hook`，最后询问是否删除 `%APPDATA%\Arem`（默认**否**，保留个人配置）。
+
+**Studio 内手动更新**：打开 **系统集成 → 软件更新**，点击「检查更新」才会访问 GitHub Releases。发现新版本后，Arem 下载安装包并在本地严格校验 SHA-256 与 PE 头；已安装版通过静默模式原地同步升级，完成后自动重新打开新版 Studio，便携版则打开标准安装向导让你确认目录。Arem 不会在启动、切页或托盘运行时自动联网。
+
+## 2. 便携版安装（v0.2.3，可选）
+
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) 下载 `Arem-0.2.3-windows-x64.zip` 和对应的 `.zip.sha256`。
 2. 解压到固定目录，例如 `D:\Apps\Arem`。不要直接在压缩包里运行，也不要把不同构建的文件混在一起。
 3. 让下面三个文件保持同目录。`Update-Arem.ps1` 会按 `SHA256SUMS.txt` 联合核对它们及全部清单文件。
 
@@ -17,7 +28,7 @@ Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，
 | `arem_hook.dll` | Explorer 进程内的 Rust Shell 扩展；负责读取原生 `HMENU` 和懒加载子菜单。注册后请保持路径不变。 |
 
 4. 双击 `arem-app.exe` 打开 Studio。首次打开可以直接预览菜单，不会自动注册 Shell 扩展。
-5. 配置保存在 `%APPDATA%\Arem\config.toml`。同一 Windows 用户的不同便携副本共用这份配置和常驻实例。
+5. 配置保存在 `%APPDATA%\Arem\config.toml`。同一 Windows 用户的不同副本共用这份配置和常驻实例。
 
 需要升级、回退或彻底卸载时，优先使用随包的 `Update-Arem.ps1`，它会把受管文件移入同级备份目录并保留个人配置。详见 [PORTABLE.md](PORTABLE.md)。
 
@@ -31,7 +42,7 @@ Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，
 
 把 `Status` 改为 `Enable` 或 `Disable`。脚本只使用当前用户的 Run 项，不会自动注册 Explorer 扩展；若同名启动项指向其他路径，脚本会拒绝覆盖。
 
-## 2. 从源码构建与预览
+## 3. 从源码构建与预览
 
 准备 Git、通过 rustup 安装的 Rust MSVC 工具链，以及 Visual Studio Build Tools 的 **使用 C++ 的桌面开发** 工作负载和 Windows SDK。仓库通过 [`../rust-toolchain.toml`](../rust-toolchain.toml) 固定 **Rust 1.100.1**。
 
@@ -55,6 +66,11 @@ cargo build --locked --workspace
 | `arem-app.exe --menu-timings` | 查询常驻实例最近一次分段耗时及最近 128 次有效样本的中位数 / P95，不打开 Studio。 |
 | `arem-app.exe --check-config <config.toml>` | 离线解析主配置和已启用模块；退出码 `0` 成功、`1` 读取失败、`2` 参数错误。不执行命令，也不验证程序是否安装。 |
 | `arem-app.exe --compat-server` | 内部兼容渲染入口，由常驻运行时按需拉起，通常无需手动执行。 |
+| `arem-runtime.exe --stop-resident` | 向正在监听的常驻实例发送优雅退出请求并等待命名管道释放；未运行时幂等返回 `0`。安装/升级/卸载器使用。 |
+| `arem-runtime.exe --register-hook` | 注册同目录 `arem_hook.dll`（仅 HKCU）。 |
+| `arem-runtime.exe --unregister-hook` | 注销 Hook，并按备份还原 Arem 拥有的经典菜单设置。 |
+| `arem-runtime.exe --enable-classic-menu` / `--disable-classic-menu` | 切换 Windows 11 经典右键菜单。 |
+| `arem-runtime.exe --restart-explorer` | 显式重启资源管理器以加载或卸载 DLL。 |
 
 `--check-config` 示例：
 
@@ -62,7 +78,7 @@ cargo build --locked --workspace
 .\target\debug\arem-app.exe --check-config "$env:APPDATA\Arem\config.toml"
 ```
 
-## 3. 接入文件资源管理器
+## 4. 接入文件资源管理器
 
 > **重启资源管理器前请先完成文件操作。** 重启会让任务栏短暂消失，也可能关闭已打开的文件夹窗口。
 
@@ -79,29 +95,39 @@ cargo build --locked --workspace
 
 ### 停用、卸载与经典菜单还原
 
-在删除或移动 DLL 之前：如需彻底卸载，先用 `.\Update-Arem.ps1 -InstallDir $PWD.Path -Startup Disable` 禁用本路径的登录启动；再到 **系统集成** 点击 **注销并清理 Hook（Unregister Hook）**；然后在没有文件操作时重启资源管理器，最后从托盘退出 Arem。启用过虚拟文件夹的，停用该项或注销 Hook 都会移除对应的 Folder 关联。
+安装包卸载会在删除文件前依次执行 `arem-runtime.exe --stop-resident` 与 `--unregister-hook`，因此不会与运行中的常驻进程或 Explorer 中的旧 DLL 冲突；随后在非静默模式下询问是否删除 `%APPDATA%\Arem`，默认保留。
+
+便携版在删除或移动 DLL 之前：先用 `.\Update-Arem.ps1 -InstallDir $PWD.Path -Startup Disable` 禁用本路径的登录启动；再到 **系统集成** 点击 **注销并清理 Hook（Unregister Hook）**；然后在没有文件操作时重启资源管理器，最后从托盘退出 Arem。启用过虚拟文件夹的，停用该项或注销 Hook 都会移除对应的 Folder 关联。
 
 注册、经典菜单开关和虚拟文件夹关联都只影响当前用户。Arem 只会还原**由它启用、有有效备份、且此后未被改动**的经典菜单设置；不会覆盖用户或其他工具后来做的修改。卸载时也可以执行随包的 `Update-Arem.ps1 -InstallDir <目录> -Uninstall`，脚本只移走清单内的程序文件，保留个人配置和其他文件。
 
-## 4. 可选：Win32 原生渲染器试用
+## 5. 菜单渲染器：GPUI / Win32 试用 / Win32 原生
 
-默认配置保持 `native_renderer = "off"`，即使用既有 GPUI 渲染路径。想试用零图形栈的 Win32 原生绘制，在 `[behavior]` 中改为：
+在 **系统集成 → 菜单渲染器** 可在三档之间切换，保存后在同一个常驻实例中生效：
+
+| 档位 | 配置值 | 覆盖范围 |
+| --- | --- | --- |
+| GPUI（默认） | `off` | 始终使用 `arem-app.exe` 的 GPUI 渲染路径。 |
+| Win32 试用 | `trial_local_files` | 单个本地 `.txt`、单个本地文件夹及任务栏菜单。 |
+| Win32 原生 | `enabled` | 任意后缀单文件、单个目录、本地多选（文件/目录/混合）、本地驱动器、文件夹空白处、桌面空白处及任务栏。 |
+
+也可以直接编辑：
 
 ```toml
 [behavior]
-native_renderer = "trial_local_files"
+native_renderer = "enabled" # "off" | "trial_local_files" | "enabled"
 ```
 
-试用范围仅限：**单个本地 `.txt` 文件**、**单个本地文件夹**，以及任务栏菜单。遇到下列情况会自动回退到 `arem-app.exe --compat-server`，无需手动切换：
+`trial_local_files` 与 `enabled` 共用全部展示前安全门禁。以下情况会自动回退到 `arem-app.exe --compat-server`，无需手动切换：
 
-- 其他文件类型、多选、混合选区、文件夹/桌面空白处、驱动器、虚拟目录；
-- 使用本地图标包、透明背景或透明主题、非不透明窗口；
+- 虚拟目录，或任何 UNC / 非本地盘符 / 相对路径；
+- 本地图标包、透明背景或透明主题、非不透明窗口；
 - 屏幕阅读器开启，或系统主题无法由 Win32 路径正确呈现；
-- 常驻运行时无法确认原生绘制条件。
+- 进程内菜单检查器已武装，或常驻运行时无法确认原生绘制条件。
 
-Win32 路径同样遵守快捷键、快捷栏、禁用项和 Acrylic 主题；回退时由兼容渲染进程复用同一份 `MenuView` 解析树，命令语义不变。详见 [原生菜单架构](native-menu-architecture.md) 与 [渲染契约](native-menu-contract.md)。
+Win32 路径同样遵守快捷键、快捷栏、禁用项和主题；回退时由兼容渲染进程复用同一份 `MenuView` 解析树，命令语义不变。详见 [原生菜单架构](native-menu-architecture.md) 与 [渲染契约](native-menu-contract.md)。
 
-## 5. 可选：任务栏空白处菜单
+## 6. 可选：任务栏空白处菜单
 
 该功能默认关闭，由常驻应用独立提供，不依赖 Explorer DLL，切换时**无需重启资源管理器**。
 

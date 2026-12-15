@@ -341,6 +341,11 @@ translations! {
     ExplorerIntegration => ("资源管理器集成", "Explorer Integration"),
     RegistrationHint => ("仅影响当前用户。注销 Hook 时，Arem 只还原由它启用且此后未被更改的经典菜单设置。原先已启用或没有还原记录的设置会保留。", "Applies to the current user. Unregistering the hook restores the previous menu only if Arem enabled classic mode and the value still matches. Existing settings without an Arem backup are kept."),
     HookUpdateHint => ("更新或重新构建 arem_hook.dll 后，点击「重启资源管理器」加载新版 DLL。", "After updating or rebuilding arem_hook.dll, click Restart Explorer to load the new DLL."),
+    MenuRenderer => ("菜单渲染器", "Menu renderer"),
+    MenuRendererDesc => ("本地全场景零图形栈渲染；透明/受限主题、图标包、虚拟目录、UNC 路径与读屏激活时自动回退 GPUI。", "Zero-graphics rendering for every local scene; falls back to GPUI for transparency-limited themes, icon packs, virtual folders, UNC paths, and screen readers."),
+    RendererGpui => ("GPUI（默认）", "GPUI (default)"),
+    RendererWin32Trial => ("Win32 试用", "Win32 trial"),
+    RendererWin32Native => ("Win32 原生", "Win32 native"),
     EnableClassic => ("启用经典菜单", "Enable Classic Menu"),
     RestoreWindowsMenu => ("还原原有菜单设置", "Restore Previous Menu Setting"),
     RegisterHook => ("注册 Hook", "Register Hook"),
@@ -472,6 +477,24 @@ translations! {
     InspectorStatusIdle => ("未捕获快照", "No snapshot"),
     InspectorStatusArmed => ("等待右键菜单…", "Waiting for menu…"),
     InspectorStatusCaptured => ("已捕获快照", "Snapshot ready"),
+
+    // Manual Studio updater
+    SoftwareUpdates => ("软件更新", "Software Updates"),
+    SoftwareUpdatesDesc => ("仅在你点击「检查更新」时联网访问 GitHub Releases；安装包在本地校验 SHA-256 后静默同步升级。", "Contacts GitHub Releases only when you click Check for updates. The installer is verified locally with SHA-256 before an in-place upgrade."),
+    CurrentVersion => ("当前版本", "Current version"),
+    UpdateNotChecked => ("尚未检查更新。", "Not checked yet."),
+    CheckForUpdates => ("检查更新", "Check for updates"),
+    CheckingUpdates => ("正在检查更新…", "Checking for updates…"),
+    UpToDate => ("已是最新版本", "You're up to date"),
+    UpdateAvailable => ("发现新版本", "Update available"),
+    DownloadAndInstall => ("下载并升级", "Download & install"),
+    ReleaseNotes => ("发布说明", "Release notes"),
+    DownloadingUpdate => ("正在下载并校验安装包…", "Downloading and verifying the installer…"),
+    DownloadingHint => ("下载完成后会校验 SHA-256 与 PE 头；任何失败都会删除临时文件。", "SHA-256 and the PE header are checked after download; any failure deletes the temporary file."),
+    UpdateInstalling => ("校验通过，正在启动安装程序…", "Verified. Launching the installer…"),
+    UpdateNoInstaller => ("此版本未提供 Windows 安装包，请打开发布页手动下载。", "This release has no Windows installer. Open the release page to download it manually."),
+    UpdateDraftWarning => ("存在未保存修改。请先保存或放弃草稿，再下载并升级。", "You have unsaved changes. Save or discard the draft before downloading and installing."),
+    Retry => ("重试", "Retry"),
 }
 
 /// A bilingual runtime message that never depends on a UI string type.

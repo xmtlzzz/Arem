@@ -2,11 +2,14 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use arem_core::{BuiltinCommand, EscapeKey, PIPE_NAME, TaskbarMode, default_config_path};
+use arem_core::{
+    BuiltinCommand, EscapeKey, NativeRendererMode, PIPE_NAME, TaskbarMode, default_config_path,
+};
 use arem_win::{ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSID};
 use gpui_kit::Stateful;
 
 use super::*;
+use crate::updater::{self, AvailableUpdate, UpdateCheck};
 use arem_runtime::settings::{ImportConflict, ImportItemKind, ImportPreview, MenuModule};
 
 pub(super) struct SystemPanel {
@@ -26,7 +29,18 @@ pub(super) struct SystemPanel {
     pub(super) show_diagnostics: bool,
     pub(super) show_modules: bool,
     pub(super) show_import: bool,
+    update: UpdateState,
     _monitor: Task<()>,
+}
+
+enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate { version: String },
+    Available(AvailableUpdate),
+    Downloading { version: String },
+    Launching { version: String },
+    Error { message: String },
 }
 
 pub(super) struct SystemSnapshot {
@@ -84,6 +98,7 @@ impl SystemPanel {
             show_diagnostics: false,
             show_modules: false,
             show_import: false,
+            update: UpdateState::Idle,
             _monitor: monitor,
         }
     }
@@ -465,7 +480,29 @@ impl StudioView {
             cx,
         );
 
-        // 2. Taskbar & Bypass Shortcuts
+        // 2. Menu renderer: GPUI (default), Win32 trial, or Win32 native.
+        let menu_renderer = data.draft.core.behavior.native_renderer;
+        let renderer_group = setting_group(
+            t(Text::MenuRenderer),
+            Some(t(Text::MenuRendererDesc).into()),
+            vec![
+                setting_block(segmented_control(
+                    "native-renderer",
+                    &renderer_options(locale),
+                    menu_renderer,
+                    |studio, mode, _, cx| {
+                        studio.edit(cx, |settings| {
+                            settings.core.behavior.native_renderer = mode;
+                        });
+                    },
+                    cx,
+                ))
+                .into_any_element(),
+            ],
+            cx,
+        );
+
+        // 3. Taskbar & Bypass Shortcuts
         let keys = [
             (EscapeKey::Win, "Win"),
             (EscapeKey::CtrlShift, "Ctrl+Shift"),
@@ -576,7 +613,7 @@ impl StudioView {
             cx,
         );
 
-        // 3. Configuration & Maintenance
+        // 4. Configuration & Maintenance
         let config_actions = div()
             .flex()
             .flex_wrap()
@@ -699,7 +736,7 @@ impl StudioView {
             cx,
         );
 
-        // 4. Collapsible Disclosures for Diagnostics, Modules & TOML Import
+        // 5. Collapsible Disclosures for Diagnostics, Modules & TOML Import
         let diag_open = self.system.show_diagnostics;
         let diag_body = if diag_open {
             Some(self.menu_diagnostics(window, cx).into_any_element())
@@ -865,14 +902,17 @@ impl StudioView {
             cx,
         );
 
+        let updates = self.updates_card(cx);
         div()
             .flex()
             .flex_col()
             .gap_5()
             .child(self.search_section(SearchTarget::SystemIntegration, integration))
+            .child(self.search_section(SearchTarget::SystemRenderer, renderer_group))
             .child(self.search_section(SearchTarget::SystemTaskbar, taskbar_and_bypass))
             .child(self.search_section(SearchTarget::SystemConfig, config))
             .child(self.search_section(SearchTarget::SystemHistory, history))
+            .child(self.search_section(SearchTarget::SystemUpdates, updates))
             .child(self.search_section(SearchTarget::SystemDiagnostics, diagnostics_disclosure))
             .child(self.search_section(SearchTarget::SystemModules, modules_disclosure))
             .child(self.search_section(SearchTarget::SystemImportToml, import_disclosure))
@@ -1176,6 +1216,272 @@ impl StudioView {
             ),
             Err(err) => AppState::report(&self.state, Text::CopyTomlFailed, err, true, cx),
         }
+    }
+
+    fn check_updates(&mut self, cx: &mut Context<Self>) {
+        if matches!(
+            &self.system.update,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Launching { .. }
+        ) {
+            return;
+        }
+        self.system.update = UpdateState::Checking;
+        cx.notify();
+        let locale = self.locale(cx);
+        let work = cx
+            .background_executor()
+            .spawn(async move { updater::check_for_updates() });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |view, cx| {
+                view.system.update = match result {
+                    Ok(UpdateCheck::UpToDate) => UpdateState::UpToDate {
+                        version: format!("v{}", updater::current_version()),
+                    },
+                    Ok(UpdateCheck::Available(update)) => UpdateState::Available(*update),
+                    Err(err) => UpdateState::Error {
+                        message: err.message(locale),
+                    },
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        if self.draft_is_dirty(cx) {
+            return;
+        }
+        let update = match &self.system.update {
+            UpdateState::Available(update) if update.installer.is_some() => update.clone(),
+            _ => return,
+        };
+        let version = format!("v{}", update.version);
+        self.system.update = UpdateState::Downloading {
+            version: version.clone(),
+        };
+        cx.notify();
+        let locale = self.locale(cx);
+        let work = cx
+            .background_executor()
+            .spawn(async move { updater::download_and_verify(&update) });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |view, cx| {
+                match result {
+                    Ok(prepared) => {
+                        if view.draft_is_dirty(cx) {
+                            view.system.update = UpdateState::Error {
+                                message: Text::UpdateDraftWarning.get(locale).to_owned(),
+                            };
+                            cx.notify();
+                            return;
+                        }
+                        let mode = updater::detect_install_mode();
+                        match updater::launch_installer(&prepared, mode) {
+                            Ok(()) => {
+                                view.system.update = UpdateState::Launching {
+                                    version: format!("v{}", prepared.version),
+                                };
+                                cx.notify();
+                                // Quit the whole process, including the resident
+                                // tray, so the installer can replace arem-app.exe
+                                // immediately.
+                                cx.quit();
+                            }
+                            Err(err) => {
+                                view.system.update = UpdateState::Error {
+                                    message: err.message(locale),
+                                };
+                                cx.notify();
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        view.system.update = UpdateState::Error {
+                            message: err.message(locale),
+                        };
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn open_update_page(&mut self, url: String, cx: &mut Context<Self>) {
+        if let Err(err) = arem_win::shell_execute(&url, "", None, false, false) {
+            AppState::report(&self.state, Text::ReleaseNotes, err.to_string(), true, cx);
+        }
+    }
+
+    fn updates_card(&self, cx: &mut Context<Self>) -> Div {
+        let palette = StudioPalette::new(cx);
+        let locale = self.locale(cx);
+        let t = |text: Text| text.get(locale);
+        let current = format!("v{}", updater::current_version());
+        let busy = matches!(
+            &self.system.update,
+            UpdateState::Checking | UpdateState::Downloading { .. } | UpdateState::Launching { .. }
+        );
+        let checking = matches!(&self.system.update, UpdateState::Checking);
+        let dirty = self.draft_is_dirty(cx);
+
+        let check_button = Button::new("check-updates")
+            .small()
+            .secondary()
+            .icon(IconName::RefreshCw)
+            .label(t(if checking {
+                Text::CheckingUpdates
+            } else {
+                Text::CheckForUpdates
+            }))
+            .disabled(busy)
+            .on_click(cx.listener(|studio, _, _, cx| studio.check_updates(cx)));
+        let version_row = setting_row(
+            t(Text::CurrentVersion),
+            None,
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(status_badge(current, StatusTone::Muted, cx))
+                .child(check_button),
+            cx,
+        );
+
+        let mut status = div().w_full().flex().flex_col().gap_2();
+        match &self.system.update {
+            UpdateState::Idle => {
+                status = status.child(note(t(Text::UpdateNotChecked), cx));
+            }
+            UpdateState::Checking => {
+                status = status.child(div().flex().items_center().gap_2().child(status_badge(
+                    t(Text::CheckingUpdates),
+                    StatusTone::Warning,
+                    cx,
+                )));
+            }
+            UpdateState::UpToDate { version } => {
+                status = status
+                    .child(status_badge(t(Text::UpToDate), StatusTone::Success, cx))
+                    .child(note(version.clone(), cx));
+            }
+            UpdateState::Available(update) => {
+                let release_url = update.release_url.clone();
+                let download = Button::new("download-update")
+                    .small()
+                    .primary()
+                    .icon(IconName::Cloud)
+                    .label(t(Text::DownloadAndInstall))
+                    .disabled(dirty)
+                    .on_click(cx.listener(|studio, _, _, cx| studio.install_update(cx)));
+                let notes = Button::new("release-notes")
+                    .small()
+                    .secondary()
+                    .icon(IconName::ExternalLink)
+                    .label(t(Text::ReleaseNotes))
+                    .on_click(cx.listener(move |studio, _, _, cx| {
+                        studio.open_update_page(release_url.clone(), cx);
+                    }));
+                let available = div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
+                            .child(status_badge(
+                                t(Text::UpdateAvailable),
+                                StatusTone::Success,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(palette.text)
+                                    .child(format!("v{}", update.version)),
+                            ),
+                    )
+                    .when(!update.summary.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .child(update.summary.clone()),
+                        )
+                    })
+                    .when(update.installer.is_none(), |card| {
+                        card.child(note(t(Text::UpdateNoInstaller), cx))
+                    })
+                    .when(dirty && update.installer.is_some(), |card| {
+                        card.child(Alert::warning("update-draft", t(Text::UpdateDraftWarning)))
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .when(update.installer.is_some(), |row| row.child(download))
+                            .child(notes),
+                    );
+                status = status.child(available);
+            }
+            UpdateState::Downloading { version } => {
+                status = status
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(status_badge(
+                                t(Text::DownloadingUpdate),
+                                StatusTone::Warning,
+                                cx,
+                            ))
+                            .child(note(version.clone(), cx)),
+                    )
+                    .child(note(t(Text::DownloadingHint), cx));
+            }
+            UpdateState::Launching { version } => {
+                status = status
+                    .child(status_badge(
+                        t(Text::UpdateInstalling),
+                        StatusTone::Success,
+                        cx,
+                    ))
+                    .child(note(version.clone(), cx));
+            }
+            UpdateState::Error { message } => {
+                status = status
+                    .child(Alert::error("update-error", message.clone()))
+                    .child(
+                        Button::new("retry-update")
+                            .small()
+                            .secondary()
+                            .icon(IconName::RefreshCw)
+                            .label(t(Text::Retry))
+                            .disabled(busy)
+                            .on_click(cx.listener(|studio, _, _, cx| studio.check_updates(cx))),
+                    );
+            }
+        }
+
+        setting_group(
+            t(Text::SoftwareUpdates),
+            Some(t(Text::SoftwareUpdatesDesc).into()),
+            vec![
+                version_row.into_any_element(),
+                setting_block(status).into_any_element(),
+            ],
+            cx,
+        )
     }
 
     fn fill_toml(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1751,6 +2057,20 @@ fn toggle_import_selection(panel: &mut SystemPanel, kind: ImportItemKind, id: &s
     }
 }
 
+fn renderer_options(locale: UiLocale) -> [(NativeRendererMode, &'static str); 3] {
+    [
+        (NativeRendererMode::Off, Text::RendererGpui.get(locale)),
+        (
+            NativeRendererMode::TrialLocalFiles,
+            Text::RendererWin32Trial.get(locale),
+        ),
+        (
+            NativeRendererMode::Enabled,
+            Text::RendererWin32Native.get(locale),
+        ),
+    ]
+}
+
 fn integration_button(
     id: &'static str,
     action: IntegrationAction,
@@ -1810,4 +2130,50 @@ fn confirmation(
                         })),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NativeRendererMode, Settings, Text, UiLocale, renderer_options};
+
+    #[test]
+    fn renderer_options_are_bilingual_and_cover_every_mode() {
+        for locale in [UiLocale::ZhCn, UiLocale::EnUs] {
+            let options = renderer_options(locale);
+            assert_eq!(options[0].0, NativeRendererMode::Off);
+            assert_eq!(options[1].0, NativeRendererMode::TrialLocalFiles);
+            assert_eq!(options[2].0, NativeRendererMode::Enabled);
+            for (_, label) in options {
+                assert!(!label.trim().is_empty());
+            }
+        }
+        for text in [
+            Text::MenuRenderer,
+            Text::MenuRendererDesc,
+            Text::RendererGpui,
+            Text::RendererWin32Trial,
+            Text::RendererWin32Native,
+        ] {
+            assert_ne!(text.get(UiLocale::ZhCn), text.get(UiLocale::EnUs));
+        }
+        let english = renderer_options(UiLocale::EnUs);
+        assert_eq!(english[0].1, "GPUI (default)");
+        assert_eq!(english[1].1, "Win32 trial");
+        assert_eq!(english[2].1, "Win32 native");
+    }
+
+    #[test]
+    fn renderer_mode_round_trips_through_the_draft_toml() {
+        for mode in [
+            NativeRendererMode::Off,
+            NativeRendererMode::TrialLocalFiles,
+            NativeRendererMode::Enabled,
+        ] {
+            let mut settings = Settings::default();
+            settings.core.behavior.native_renderer = mode;
+            let text = settings.core.to_toml_pretty().unwrap();
+            let parsed = arem_core::AremConfig::from_toml_str(&text).unwrap();
+            assert_eq!(parsed.behavior.native_renderer, mode);
+        }
+    }
 }

@@ -16,6 +16,7 @@ mod popup_stress;
 mod runtime_parity;
 mod studio;
 mod theme;
+mod updater;
 
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,8 +25,7 @@ use std::task::{Poll, Waker};
 use std::time::{Duration, Instant};
 
 use arem_core::{
-    BuiltinCommand, COMPAT_PIPE_NAME, IpcRequest, IpcResponse, ItemAction, MenuContext,
-    NativeRendererMode, PIPE_NAME,
+    BuiltinCommand, COMPAT_PIPE_NAME, IpcRequest, IpcResponse, ItemAction, MenuContext, PIPE_NAME,
 };
 use arem_runtime::policy::MenuPolicy;
 use arem_runtime::settings::Settings;
@@ -532,6 +532,15 @@ fn handle_ipc_with(
         }
         IpcRequest::ArmInspector | IpcRequest::CancelInspector => IpcResponse::Ack,
         IpcRequest::TakeInspectorSnapshot => IpcResponse::InspectorSnapshot { context: None },
+        // An installer asks the resident process to exit gracefully. Reuse the
+        // existing tray-exit path so tray, taskbar, popups and Studio all shut
+        // down exactly as a user-initiated exit would.
+        IpcRequest::StopResident => {
+            if !bridge.send(UiEvent::Tray(TrayEvent::Exit)) {
+                stopping.store(true, Ordering::Release);
+            }
+            IpcResponse::Ack
+        }
         IpcRequest::ShowContextMenu {
             request_id,
             context,
@@ -544,8 +553,7 @@ fn handle_ipc_with(
                         diagnostics::cooling_down().then_some(diagnostics::COOLDOWN_REASON)
                     }),
                     Arc::clone(&active.settings),
-                    active.settings.core.behavior.native_renderer
-                        == NativeRendererMode::TrialLocalFiles,
+                    !active.settings.core.behavior.native_renderer.is_off(),
                 )
             };
             if let Some(reason) = fallback {
@@ -1140,7 +1148,7 @@ fn delegate_to_runtime() -> bool {
     let Ok(settings) = Settings::load() else {
         return false;
     };
-    if settings.core.behavior.native_renderer == NativeRendererMode::Off {
+    if settings.core.behavior.native_renderer.is_off() {
         return false;
     }
     let Ok(executable) = std::env::current_exe() else {
@@ -1416,7 +1424,7 @@ mod tests {
     use arem_win::native_menu::{
         NativePopupOutcome, NativeRendererSupport, native_renderer_support,
     };
-    use arem_win::{PipeClient, PipeServer, WinError};
+    use arem_win::{PipeClient, PipeServer, TrayEvent, WinError};
     use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
     use std::time::Duration;
 
@@ -1579,6 +1587,38 @@ mod tests {
         assert!(matches!(events.try_recv(), Ok(UiEvent::PrepareGraphics)));
         stopping.store(true, std::sync::atomic::Ordering::Release);
         assert!(!check("CabinetWClass", false));
+    }
+
+    #[test]
+    fn stop_resident_queues_the_same_graceful_exit_as_the_tray() {
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let policy = Mutex::new(MenuPolicy::new(&Settings::default(), 1));
+        let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(
+            handle_ipc(
+                IpcRequest::StopResident,
+                &bridge,
+                &policy,
+                &stopping,
+                &armed,
+                &mut |_| vec![],
+            ),
+            IpcResponse::Ack
+        );
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(1)),
+            Ok(UiEvent::Tray(TrayEvent::Exit))
+        ));
+        assert!(
+            !stopping.load(std::sync::atomic::Ordering::Acquire),
+            "teardown stays on the existing UI/tray exit path"
+        );
     }
 
     #[test]

@@ -1,0 +1,175 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to publish (for example v0.2.3)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event_name == 'workflow_dispatch' && format('refs/tags/{0}', github.event.inputs.tag) || github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Validate tag and workspace version
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Release tag must look like v0.2.3, got '$tag'"
+          }
+          $tagVersion = $Matches[1]
+          $cargo = Get-Content -LiteralPath Cargo.toml -Raw
+          $section = [regex]::Match($cargo, '(?ms)^\[workspace\.package\]\s*(.*?)(?=^\[|\Z)')
+          if (-not $section.Success) { throw 'Cargo.toml has no [workspace.package] section' }
+          $versionMatch = [regex]::Match($section.Groups[1].Value, '(?m)^version\s*=\s*"([^"]+)"')
+          if (-not $versionMatch.Success) { throw 'Cannot read the workspace version' }
+          $version = $versionMatch.Groups[1].Value
+          if ($tagVersion -ne $version) {
+            throw "Tag $tag does not match Cargo.toml version $version"
+          }
+          "AREM_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "AREM_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "Releasing Arem $version from $tag"
+
+      - name: Check workspace
+        shell: pwsh
+        run: |
+          rustup component add rustfmt clippy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo fmt --all --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --workspace --locked
+
+      - name: Test portable upgrade and rollback
+        shell: pwsh
+        run: ./scripts/test-portable-update.ps1
+
+      - name: Test installer contract
+        shell: pwsh
+        run: ./scripts/test-installer.ps1
+
+      - name: Build and verify portable files
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+
+      - name: Prepare Inno Setup 6
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidates = @()
+            if (${env:ProgramFiles(x86)}) {
+              $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+            }
+            if ($env:ProgramFiles) {
+              $candidates += (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+            }
+            $found = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+              Select-Object -First 1
+            if ($found) { $env:Path += ';' + (Split-Path -Parent $found) }
+          }
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+            $env:Path += ';C:\Program Files (x86)\Inno Setup 6'
+          }
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) is unavailable' }
+          Write-Output $iscc.Source
+          Split-Path -Parent $iscc.Source | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Compile installer smoke test
+        shell: pwsh
+        run: ./scripts/test-installer.ps1 -CompileSmoke
+
+      - name: Build and verify installer
+        shell: pwsh
+        run: ./scripts/package-installer.ps1 -DistDir target/dist
+
+      - name: Verify release assets
+        shell: pwsh
+        run: |
+          $version = $env:AREM_VERSION
+          $setup = "target/installer/Arem-$version-windows-x64-setup.exe"
+          $portable = "target/dist/Arem-$version-windows-x64.zip"
+          foreach ($path in @($setup, "$setup.sha256", $portable, "$portable.sha256")) {
+            if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+              throw "Missing release asset: $path"
+            }
+          }
+          Write-Output "Verified $setup and $portable"
+
+      - name: Publish GitHub release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = $env:AREM_VERSION
+          $tag = $env:AREM_TAG
+          $setup = "target/installer/Arem-$version-windows-x64-setup.exe"
+          $portable = "target/dist/Arem-$version-windows-x64.zip"
+          $assets = @(
+            $setup,
+            "$setup.sha256",
+            $portable,
+            "$portable.sha256"
+          )
+          $notes = @'
+          ## Arem __VERSION__
+
+          **Windows 11 x64 · 推荐使用安装包 / Installer recommended**
+
+          ### 中文
+          - 新增单文件 x64 安装包：纯当前用户安装、无需 UAC，支持覆盖升级与完整卸载。
+          - Studio「系统集成」新增手动检查更新与一键自动同步升级：仅手动点击时通过 HTTPS 访问 GitHub Releases，本地校验 SHA-256 与 PE 头后自动原地静默升级并重启新版 Studio（零后台轮询、未保存草稿保护）。
+          - 安装包内置简体中文与英文向导，自动复用 `arem-runtime.exe` 的 `--stop-resident`、`--register-hook`、`--unregister-hook`、`--enable-classic-menu` 与 `--restart-explorer` 维护命令。
+          - Studio「系统集成」新增菜单渲染器三档开关：GPUI（默认）、Win32 试用、Win32 原生；Win32 原生覆盖全部本地文件系统场景，透明主题、图标包、虚拟目录、UNC 与读屏仍自动回退 GPUI。
+          - 修复 Windows 11 上第三方 Shell 扩展双注册导致的灰显重复占位项。
+          - 便携 ZIP 继续提供，供 `Update-Arem.ps1 -Latest` 与便携用户使用。
+
+          ### English
+          - New single-file x64 installer: per-user, no UAC, with in-place upgrades and a complete uninstall path.
+          - Studio System Integration adds manual check-for-updates and one-click in-place sync: contacts GitHub Releases over HTTPS only when clicked, verifies SHA-256 and PE headers locally, protects unsaved drafts, and relaunches the updated Studio automatically (zero background polling).
+          - Bilingual Simplified Chinese / English wizard, built on the new `arem-runtime.exe` maintenance commands (`--stop-resident`, `--register-hook`, `--unregister-hook`, `--enable-classic-menu`, `--restart-explorer`).
+          - Studio adds a three-way menu renderer switch: GPUI (default), Win32 trial, and Win32 native. Win32 native covers every local filesystem scene and still falls back to GPUI for transparent themes, icon packs, virtual folders, UNC paths, and screen readers.
+          - Removes grey duplicate placeholder rows caused by dual Windows 11 shell registrations.
+          - The portable ZIP remains available for `Update-Arem.ps1 -Latest` and portable installs.
+
+          ### Assets
+          - `Arem-__VERSION__-windows-x64-setup.exe` (+ `.sha256`) — recommended download
+          - `Arem-__VERSION__-windows-x64.zip` (+ `.sha256`) — portable package
+          '@
+          $notes = $notes.Replace('__VERSION__', $version)
+          Set-Content -LiteralPath release-notes.md -Value $notes -Encoding utf8
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload $tag $assets --clobber
+            if ($LASTEXITCODE) { throw 'GitHub release asset upload failed' }
+            gh release edit $tag --title "Arem $version" --notes-file release-notes.md
+            if ($LASTEXITCODE) { throw 'GitHub release metadata update failed' }
+          } else {
+            gh release create $tag $assets --title "Arem $version" --notes-file release-notes.md
+            if ($LASTEXITCODE) { throw 'GitHub release creation failed' }
+          }
+          Remove-Item -LiteralPath release-notes.md -Force

@@ -167,34 +167,82 @@ pub fn evaluate_native_trial_eligibility(
         return Err(NativeTrialFallbackReason::UnsupportedTheme);
     }
 
-    if context.virtual_context.is_some() || context.paths.len() != 1 {
+    if context.virtual_context.is_some() {
         return Err(NativeTrialFallbackReason::UnsupportedScene);
     }
-    if context.targets.iter().any(|target| {
-        matches!(
-            target,
-            TargetKind::Taskbar
-                | TargetKind::Multiple
-                | TargetKind::Background
-                | TargetKind::Desktop
-                | TargetKind::Drive
-        )
-    }) {
-        return Err(NativeTrialFallbackReason::UnsupportedScene);
+    let scene = match settings.core.behavior.native_renderer {
+        NativeRendererMode::Off => false,
+        NativeRendererMode::TrialLocalFiles => trial_scene_eligible(context),
+        NativeRendererMode::Enabled => enabled_scene_eligible(context),
+    };
+    if scene {
+        Ok(())
+    } else {
+        Err(NativeTrialFallbackReason::UnsupportedScene)
+    }
+}
+
+/// The original, deliberately narrow trial: one local `.txt` file or one local
+/// folder. Kept byte-for-byte compatible with D-01/D-02 acceptance.
+fn trial_scene_eligible(context: &MenuContext) -> bool {
+    if context.paths.len() != 1
+        || context.targets.iter().any(|target| {
+            matches!(
+                target,
+                TargetKind::Taskbar
+                    | TargetKind::Multiple
+                    | TargetKind::Background
+                    | TargetKind::Desktop
+                    | TargetKind::Drive
+            )
+        })
+    {
+        return false;
     }
     let path = &context.paths[0];
     if !is_local_drive_path(path) {
-        return Err(NativeTrialFallbackReason::UnsupportedScene);
+        return false;
     }
     let file = context.targets.contains(&TargetKind::File);
     let directory = context.targets.contains(&TargetKind::Directory);
-    if file && !directory && has_txt_extension(path) {
-        return Ok(());
+    (file && !directory && has_txt_extension(path)) || (directory && !file)
+}
+
+/// `Enabled` covers every local filesystem scene: any single file extension,
+/// single folder, local drive, blank folder/desktop space, and local
+/// multi-selection. Blank folder and desktop captures carry no selected path,
+/// so locality is proven by the owning folder instead.
+fn enabled_scene_eligible(context: &MenuContext) -> bool {
+    if context.virtual_context.is_some()
+        || context.targets.is_empty()
+        || context.targets.iter().any(|target| {
+            !matches!(
+                target,
+                TargetKind::File
+                    | TargetKind::Directory
+                    | TargetKind::Multiple
+                    | TargetKind::Drive
+                    | TargetKind::Background
+                    | TargetKind::Desktop
+            )
+        })
+    {
+        return false;
     }
-    if directory && !file {
-        return Ok(());
+    let blank = context
+        .targets
+        .iter()
+        .any(|target| matches!(target, TargetKind::Background | TargetKind::Desktop));
+    if context.paths.is_empty() {
+        return blank
+            && context
+                .directory
+                .as_deref()
+                .is_some_and(is_local_drive_path);
     }
-    Err(NativeTrialFallbackReason::UnsupportedScene)
+    // Every selected path must be on a local drive. UNC shares, device
+    // namespaces and relative paths keep the GPUI renderer.
+    context.paths.iter().all(|path| is_local_drive_path(path))
 }
 
 /// Live wrapper querying screen-reader and high-contrast system settings.
@@ -260,7 +308,7 @@ pub fn native_trial_config_eligible_with(
     screen_reader_active: bool,
     high_contrast_active: bool,
 ) -> bool {
-    settings.core.behavior.native_renderer == NativeRendererMode::TrialLocalFiles
+    !settings.core.behavior.native_renderer.is_off()
         && !inspector_armed
         && matches!(
             native_renderer_support_with(
@@ -1159,6 +1207,256 @@ mod tests {
         let mut transparent = settings.clone();
         transparent.core.theme.backdrop = BackdropStyle::Transparent;
         assert!(!native_taskbar_eligible(&transparent));
+    }
+
+    fn enabled_settings() -> Settings {
+        let mut settings = sample_settings();
+        settings.core.behavior.native_renderer = NativeRendererMode::Enabled;
+        settings
+    }
+
+    #[test]
+    fn enabled_mode_covers_every_local_scene() {
+        let settings = enabled_settings();
+        let eligible = |context: &MenuContext| {
+            evaluate_native_trial_eligibility(&settings, context, false, false, false)
+        };
+        let txt = local_txt_context();
+        let folder = local_folder_context();
+        assert_eq!(eligible(&txt), Ok(()));
+        assert_eq!(eligible(&folder), Ok(()));
+
+        // Any extension, not just `.txt`.
+        for name in ["notes.md", "archive.zip", "script.ps1", "LICENSE"] {
+            let mut context = txt.clone();
+            context.paths[0] = format!(r"C:\Users\Alex\Projects\Arem Studio\{name}");
+            assert_eq!(eligible(&context), Ok(()), "{name}");
+        }
+
+        // Local multi-selection: files, folders, and a mixture.
+        let mut files = txt.clone();
+        files
+            .paths
+            .push(r"C:\Users\Alex\Projects\Arem Studio\other.md".into());
+        files.targets.push(TargetKind::Multiple);
+        assert_eq!(eligible(&files), Ok(()));
+        let mut mixed = files.clone();
+        mixed.paths[1] = r"D:\Work\Arem".into();
+        mixed.targets = vec![
+            TargetKind::File,
+            TargetKind::Directory,
+            TargetKind::Multiple,
+        ];
+        assert_eq!(eligible(&mixed), Ok(()));
+
+        // A local drive root.
+        let mut drive = txt.clone();
+        drive.paths[0] = r"C:\".into();
+        drive.targets = vec![TargetKind::Drive];
+        assert_eq!(eligible(&drive), Ok(()));
+
+        // Blank folder and desktop space: no selection, local owning folder.
+        let background = MenuContext::sample_background();
+        assert!(background.paths.is_empty());
+        assert_eq!(eligible(&background), Ok(()));
+        let mut desktop = background.clone();
+        desktop.targets = vec![TargetKind::Desktop];
+        assert_eq!(eligible(&desktop), Ok(()));
+        // A blank capture may also carry the folder as an explicit local path.
+        let mut folder_background = background.clone();
+        folder_background.paths = vec![r"C:\Users\Alex\Projects".into()];
+        assert_eq!(eligible(&folder_background), Ok(()));
+    }
+
+    #[test]
+    fn enabled_mode_keeps_every_display_time_safety_fallback() {
+        let settings = enabled_settings();
+        let txt = local_txt_context();
+        let eligible = |settings: &Settings, context: &MenuContext| {
+            evaluate_native_trial_eligibility(settings, context, false, false, false)
+        };
+
+        let mut taskbar = txt.clone();
+        taskbar.targets = vec![TargetKind::Taskbar];
+        assert_eq!(
+            eligible(&settings, &taskbar),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut virtual_target = txt.clone();
+        virtual_target.targets = vec![TargetKind::Virtual];
+        assert_eq!(
+            eligible(&settings, &virtual_target),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut virtual_folder = txt.clone();
+        virtual_folder.virtual_context = Some(VirtualContext {
+            id: VirtualFolder::ThisPc,
+            count: 1,
+        });
+        assert_eq!(
+            eligible(&settings, &virtual_folder),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut unc = txt.clone();
+        unc.paths[0] = r"\\server\share\notes.txt".into();
+        assert_eq!(
+            eligible(&settings, &unc),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut unc_multi = txt.clone();
+        unc_multi.paths = vec![
+            r"C:\Users\Alex\Projects\Arem Studio\notes.txt".into(),
+            r"\\server\share\other.txt".into(),
+        ];
+        unc_multi.targets = vec![TargetKind::File, TargetKind::Multiple];
+        assert_eq!(
+            eligible(&settings, &unc_multi),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut relative = txt.clone();
+        relative.paths[0] = r"notes.txt".into();
+        assert_eq!(
+            eligible(&settings, &relative),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut empty = txt.clone();
+        empty.paths.clear();
+        assert_eq!(
+            eligible(&settings, &empty),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut unc_background = MenuContext::sample_background();
+        unc_background.directory = Some(r"\\server\share".into());
+        assert_eq!(
+            eligible(&settings, &unc_background),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+        let mut no_folder = MenuContext::sample_background();
+        no_folder.directory = None;
+        assert_eq!(
+            eligible(&settings, &no_folder),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &txt, true, false, false),
+            Err(NativeTrialFallbackReason::InspectorArmed)
+        );
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &txt, false, true, false),
+            Err(NativeTrialFallbackReason::ScreenReader)
+        );
+        let mut icon_pack = settings.clone();
+        icon_pack.appearance.icon_pack = "Ocean".into();
+        assert_eq!(
+            eligible(&icon_pack, &txt),
+            Err(NativeTrialFallbackReason::IconPack)
+        );
+        let mut opacity = settings.clone();
+        opacity.appearance.opacity = Some(0.75);
+        assert_eq!(
+            eligible(&opacity, &txt),
+            Err(NativeTrialFallbackReason::UnsupportedTheme)
+        );
+        let mut transparent = settings.clone();
+        transparent.core.theme.backdrop = BackdropStyle::Transparent;
+        assert_eq!(
+            eligible(&transparent, &txt),
+            Err(NativeTrialFallbackReason::UnsupportedTheme)
+        );
+        // System high contrast deliberately bypasses the transparency gate.
+        assert_eq!(
+            evaluate_native_trial_eligibility(&transparent, &txt, false, false, true),
+            Ok(())
+        );
+        let mut off = settings.clone();
+        off.core.behavior.native_renderer = NativeRendererMode::Off;
+        assert_eq!(
+            eligible(&off, &txt),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+    }
+
+    #[test]
+    fn enabled_mode_is_config_eligible_and_keeps_the_shared_gates() {
+        let settings = enabled_settings();
+        assert!(native_trial_config_eligible_with(
+            &settings, false, false, false
+        ));
+        assert!(!native_trial_config_eligible_with(
+            &settings, true, false, false
+        ));
+        assert!(!native_trial_config_eligible_with(
+            &settings, false, true, false
+        ));
+        let mut icon_pack = settings.clone();
+        icon_pack.appearance.icon_pack = "Ocean".into();
+        assert!(!native_trial_config_eligible_with(
+            &icon_pack, false, false, false
+        ));
+        let mut opacity = settings.clone();
+        opacity.appearance.opacity = Some(0.5);
+        assert!(!native_trial_config_eligible_with(
+            &opacity, false, false, false
+        ));
+        let mut transparent = settings.clone();
+        transparent.core.theme.backdrop = BackdropStyle::Transparent;
+        assert!(!native_trial_config_eligible_with(
+            &transparent,
+            false,
+            false,
+            false
+        ));
+        let mut off = settings.clone();
+        off.core.behavior.native_renderer = NativeRendererMode::Off;
+        assert!(!native_trial_config_eligible_with(
+            &off, false, false, false
+        ));
+        assert!(native_taskbar_eligible(&settings));
+    }
+
+    #[test]
+    fn shared_shell_resolution_drops_third_party_disabled_placeholders_for_both_renderers() {
+        let settings = sample_settings();
+        let mut context = MenuContext::sample_file_for(UiLocale::ZhCn);
+        context.native_items.push(NativeMenuItem {
+            command_id: 42001,
+            title: "7-Zip".into(),
+            enabled: true,
+            ..Default::default()
+        });
+        context.native_items.push(NativeMenuItem {
+            command_id: 42002,
+            title: "7-Zip".into(),
+            enabled: false,
+            ..Default::default()
+        });
+        let menu = resolve_shell_menu(&settings, &context);
+        let rows = menu.filter_flat("7-Zip");
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].enabled);
+        assert_eq!(
+            rows[0].origin,
+            ResolvedOrigin::Native {
+                command_id: 42001,
+                verb: None,
+            }
+        );
+        // The same cleanup feeds `MenuView::from_resolved` for the GPUI renderer.
+        let view = MenuView::from_resolved(&menu);
+        fn count_rows(items: &[MenuViewItem]) -> usize {
+            items
+                .iter()
+                .map(|item| match item {
+                    MenuViewItem::Action(row) => usize::from(row.title.contains("7-Zip")),
+                    MenuViewItem::SubMenu(row) => {
+                        usize::from(row.title.contains("7-Zip")) + count_rows(&row.children)
+                    }
+                    MenuViewItem::Separator => 0,
+                })
+                .sum()
+        }
+        assert_eq!(count_rows(&view.items), 1);
     }
 
     #[test]

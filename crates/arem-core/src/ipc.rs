@@ -46,6 +46,14 @@ pub enum IpcRequest {
     TakeInspectorSnapshot,
     /// Cancels the pending arm and drops any capture held by the runtime.
     CancelInspector,
+    /// Asks the resident runtime to shut down gracefully.
+    ///
+    /// Additive in 0.2.3 so installers and the uninstaller can stop a running
+    /// `arem-runtime.exe`/`arem-app.exe` without killing unrelated processes.
+    /// Existing requests, responses and their wire formats are unchanged, so
+    /// older hooks and clients keep working; older servers simply do not
+    /// understand this new request.
+    StopResident,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -407,6 +415,42 @@ mod tests {
         assert_eq!(
             serde_json::from_str::<IpcResponse>(&captured_json).unwrap(),
             captured
+        );
+    }
+
+    #[test]
+    fn stop_resident_is_additive_and_keeps_every_legacy_wire_format() {
+        // The installer-facing graceful-exit request has a stable new tag.
+        assert_eq!(
+            serde_json::to_string(&IpcRequest::StopResident).unwrap(),
+            r#"{"type":"stop_resident"}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<IpcRequest>(r#"{"type":"stop_resident"}"#).unwrap(),
+            IpcRequest::StopResident
+        );
+        // Every request an older 0.2.2 hook can send still decodes identically.
+        for (legacy, expected) in [
+            (r#"{"type":"ping"}"#, IpcRequest::Ping { popup: None }),
+            (r#"{"type":"menu_timings"}"#, IpcRequest::MenuTimings),
+            (r#"{"type":"open_studio"}"#, IpcRequest::OpenStudio),
+            (r#"{"type":"preview_popup"}"#, IpcRequest::PreviewPopup),
+            (r#"{"type":"reload_config"}"#, IpcRequest::ReloadConfig),
+            (r#"{"type":"arm_inspector"}"#, IpcRequest::ArmInspector),
+            (
+                r#"{"type":"take_inspector_snapshot"}"#,
+                IpcRequest::TakeInspectorSnapshot,
+            ),
+        ] {
+            assert_eq!(
+                serde_json::from_str::<IpcRequest>(legacy).unwrap(),
+                expected
+            );
+        }
+        // Responses are untouched, including the bare Ack older clients expect.
+        assert_eq!(
+            serde_json::to_string(&IpcResponse::Ack).unwrap(),
+            r#"{"type":"ack"}"#
         );
     }
 

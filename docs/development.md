@@ -16,7 +16,7 @@ Arem 是一个 Rust 2024 工作区，目标平台为 **Windows 11 x64 MSVC**。�
 
 菜单采集默认先读根菜单，用户展开或搜索时才向 Explorer 请求原生子菜单；旧版组件或依赖非常规原生命令的快捷栏会触发完整采集。GPUI 在独立进程绘制窗口，原生命令仍由 Explorer 执行。
 
-菜单窗口按需创建：主菜单首次打开只创建一个窗口，首次展开子菜单时才创建并缓存第二个。0.2.2 会按近期使用频率回收隐藏窗口（只预热、单次使用、连续使用的检查间隔分别为 4、12、30 秒），全部关闭后尝试释放图形设备；空闲约 20 秒（连续使用时约 45 秒）后交接给新的托盘实例，撤销历史与响应统计随之重置。存在未保存草稿、配置读取错误或执行中的文件任务时暂缓交接。
+菜单窗口按需创建：主菜单首次打开只创建一个窗口，首次展开子菜单时才创建并缓存第二个。当前版本会按近期使用频率回收隐藏窗口（只预热、单次使用、连续使用的检查间隔分别为 4、12、30 秒），全部关闭后尝试释放图形设备；空闲约 20 秒（连续使用时约 45 秒）后交接给新的托盘实例，撤销历史与响应统计随之重置。存在未保存草稿、配置读取错误或执行中的文件任务时暂缓交接。
 
 ## 五 Crate 工作区
 
@@ -41,7 +41,7 @@ cargo build --locked --workspace
 .\target\debug\arem-app.exe --preview-popup
 ```
 
-去掉 `--preview-popup` 打开 Studio；`--runtime`（或兼容别名 `--daemon`）只启动托盘服务；`--edit` 单独启动编辑器。已有常驻实例时，Studio 和预览请求会交给该实例。完整命令表见[快速开始](getting-started.md)。
+去掉 `--preview-popup` 打开 Studio；`--runtime`（或兼容别名 `--daemon`）只启动托盘服务；`--edit` 单独启动编辑器。已有常驻实例时，Studio 和预览请求会交给该实例。`arem-runtime.exe` 另外提供 `--stop-resident`、`--register-hook`、`--unregister-hook`、`--enable-classic-menu`、`--disable-classic-menu` 和 `--restart-explorer` 零图形栈维护命令，安装包与卸载器直接复用它们。完整命令表见[快速开始](getting-started.md)。
 
 ## 格式化、Clippy 与测试
 
@@ -72,6 +72,28 @@ CI 使用 `cargo fmt --all --check`。图形相关测试需要可用的 Windows 
 ```
 
 `package-lean.ps1` 在 Cargo 输出目录的临时副本中，仅修改 `gpui-pre` / `gpui-pre-windows 0.3.16` 的图像解码特性，保留 BMP、GIF、ICO、JPEG、PNG、WebP，去掉 EXR、TIFF；工作区与 Cargo 缓存不被改动。`-Test` 会先跑后台检查，`-Offline` 使用缓存依赖，默认输出 `target/dist-lean`。当前精简包约 **7.99 MiB**（`8,381,269 B`），比标准包小约 0.24 MiB。两者都含完整 Wave 1–6 能力；发布时不要混用不同构建的 EXE 与 DLL。
+
+## 安装包
+
+单文件 x64 安装包复用已经校验的便携 ZIP，不重复编译：
+
+```powershell
+./scripts/package-windows.ps1 -Offline
+./scripts/package-installer.ps1 -Offline -DistDir target/dist
+```
+
+`package-installer.ps1` 校验 ZIP 的 `.sha256`、解压后的 `SHA256SUMS.txt`、`AREM-VERSION.txt` 与三二进制 PE 头，然后调用 Inno Setup 6 的 `ISCC.exe` 编译 `installer/arem.iss`，产出 `target/installer/Arem-0.2.3-windows-x64-setup.exe` 与同名 `.sha256`。可用 `-Lean` 改为先调用 `package-lean.ps1`，或用 `-OutputDir` / `-IsccPath` 覆盖默认路径。
+
+安装脚本固定 `PrivilegesRequired=lowest`、`DefaultDirName={autopf}\Arem` 和 `x64compatible`，全程只写 HKCU；升级前调用 `--stop-resident`，卸载时调用 `--stop-resident` 与 `--unregister-hook`，并默认保留 `%APPDATA%\Arem`。中英双语向导依赖仓库自带的 `installer/ChineseSimplified.isl`（UTF-8 BOM），不依赖 GitHub Actions 上未安装的第三方语言包。
+
+无需安装 Inno Setup 也可运行契约检查：
+
+```powershell
+./scripts/test-installer.ps1
+./scripts/test-installer.ps1 -CompileSmoke
+```
+
+前者检查 PowerShell AST、`.iss` 安全约束、任务/生命周期、双语自定义消息、ISL BOM 与版本号对齐；`-CompileSmoke` 在本机存在 `ISCC.exe` 时用临时 staging 做一次真实编译。
 
 ## 冷启动测量
 

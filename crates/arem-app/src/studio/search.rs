@@ -19,11 +19,13 @@ pub(super) enum SearchTarget {
     ThemeColors,
     ThemeBehavior,
     SystemIntegration,
+    SystemRenderer,
     SystemTaskbar,
     SystemBypass,
     SystemDiagnostics,
     SystemConfig,
     SystemHistory,
+    SystemUpdates,
     SystemModules,
     SystemImportToml,
 }
@@ -40,11 +42,13 @@ impl SearchTarget {
                 Tab::Theme
             }
             Self::SystemIntegration
+            | Self::SystemRenderer
             | Self::SystemTaskbar
             | Self::SystemBypass
             | Self::SystemDiagnostics
             | Self::SystemHistory
             | Self::SystemConfig
+            | Self::SystemUpdates
             | Self::SystemModules
             | Self::SystemImportToml => Tab::System,
         }
@@ -180,6 +184,15 @@ const ENTRIES: &[SearchEntry] = &[
         keywords_en: "explorer hook com register unregister restart classic menu win11 tray pipe ipc",
     },
     SearchEntry {
+        id: "search-system-renderer",
+        target: SearchTarget::SystemRenderer,
+        title: Text::MenuRenderer,
+        tab_label: Text::SystemTab,
+        icon: IconName::Monitor,
+        keywords_zh: "菜单渲染器 渲染 win32 原生 试用 gpui 零图形栈 透明 图标包 虚拟目录 unc 读屏 回退",
+        keywords_en: "menu renderer render win32 native trial gpui zero graphics transparency icon pack virtual folder unc screen reader fallback",
+    },
+    SearchEntry {
         id: "search-system-taskbar",
         target: SearchTarget::SystemTaskbar,
         title: Text::TaskbarBlank,
@@ -223,6 +236,15 @@ const ENTRIES: &[SearchEntry] = &[
         icon: IconName::FileText,
         keywords_zh: "配置历史 备份 恢复 撤销 重做 导出配置包",
         keywords_en: "undo redo restore recover backup export bundle",
+    },
+    SearchEntry {
+        id: "search-system-updates",
+        target: SearchTarget::SystemUpdates,
+        title: Text::SoftwareUpdates,
+        tab_label: Text::SystemTab,
+        icon: IconName::Cloud,
+        keywords_zh: "软件更新 检查更新 升级 下载 安装 版本 github 发布 sha256",
+        keywords_en: "software updates check update upgrade download install version github release sha256",
     },
     SearchEntry {
         id: "search-system-modules",
@@ -338,5 +360,46 @@ mod tests {
                 .iter()
                 .any(|e| e.target == SearchTarget::SystemIntegration)
         );
+    }
+
+    #[test]
+    fn finds_the_menu_renderer_control_in_both_languages() {
+        for query in [
+            "渲染器",
+            "菜单渲染器",
+            "renderer",
+            "win32 native",
+            "win32 trial gpui",
+            "零图形栈",
+            "screen reader fallback",
+        ] {
+            assert!(
+                search_settings(query)
+                    .iter()
+                    .any(|entry| entry.target == SearchTarget::SystemRenderer),
+                "{query}"
+            );
+        }
+        assert_eq!(SearchTarget::SystemRenderer.tab(), Tab::System);
+    }
+
+    #[test]
+    fn finds_software_updates_in_both_languages() {
+        for query in [
+            "软件更新",
+            "检查更新",
+            "升级",
+            "software updates",
+            "check update",
+            "upgrade sha256",
+        ] {
+            assert!(
+                search_settings(query)
+                    .iter()
+                    .any(|entry| entry.target == SearchTarget::SystemUpdates),
+                "{query}"
+            );
+        }
+        assert_eq!(SearchTarget::SystemUpdates.tab(), Tab::System);
     }
 }

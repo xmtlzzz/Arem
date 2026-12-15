@@ -6,7 +6,7 @@
 
 <p align="center"><strong>A lightweight, customizable Windows 11 context menu and visual editor built with Rust and GPUI</strong></p>
 
-<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/release-v0.2.2-2ea44f?style=flat-square" height="20" alt="Release v0.2.2"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
+<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/release-v0.2.3-2ea44f?style=flat-square" height="20" alt="Release v0.2.3"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
 
 <p align="center"><a href="README.md">简体中文</a> · English · <a href="https://xmtlzzz.github.io/Arem/">Website</a></p>
 
@@ -88,19 +88,21 @@ Explorer deltas in the table are A-02 **first-open** values; the same baseline's
 - **Current user only** — registration, classic-menu state and virtual-folder associations live in `HKCU`. Arem never edits `HKLM`, uninstalls or disables other context-menu extensions.
 - **Bypass any time** — hold `Win` or `Ctrl + Shift` while right-clicking, or change `escape_key` to `shift`, `alt` or `none`.
 - **Fail open** — if Arem is stopped, disabled, unreachable, or three popups fail in a row, Explorer gets its native menu back; Arem retries after 30 seconds.
-- **Clean removal** — unregister the Hook, disable startup, restart Explorer, quit the tray, then delete the files or run `Update-Arem.ps1 -InstallDir <folder> -Uninstall`. Arem restores the classic-menu setting only when it enabled it, has a valid backup, and the value is unchanged.
+- **Clean removal** — the installer stops the resident process and unregisters the Hook before removing files, then asks whether to delete your personal settings; the portable build can run `Update-Arem.ps1 -InstallDir <folder> -Uninstall`. Arem restores the classic-menu setting only when it enabled it, has a valid backup, and the value is unchanged.
 
 ## Scope and design boundaries
 
 - Arem uses **its own TOML format**. The rule design is inspired by Nilesoft Shell, but **`.nss` scripts cannot be imported directly**. System Integration reports overlapping registrations and changes neither side.
-- The Win32 native renderer is an **optional experiment**, limited to a single local `.txt`, a single local folder, and the taskbar. Everything else is handed to `--compat-server` automatically.
+- The Win32 native renderer is off by default; Studio offers **Win32 trial** and **Win32 native**. The native mode covers any local file, a single folder, local drives, folder/desktop blanks, and local multi-selections. Transparent themes, icon packs, virtual folders, UNC paths, and screen readers still hand off to `--compat-server` automatically.
 - The update script never checks on a schedule and contacts the official Releases only when you run it.
+- **Manual updates in Studio** — **System Integration → Software Updates → Check for updates** is the only path that contacts GitHub Releases. The download is verified locally with SHA-256 and a PE check; installed builds upgrade silently in place and reopen Studio, while portable builds open the standard setup wizard. No background polling.
 
 ## Quick start
 
-1. Download the **`v0.2.2` portable ZIP** from [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2) and extract it to a permanent folder. Keep `arem-app.exe`, `arem-runtime.exe` and `arem_hook.dll` together.
-2. Launch `arem-app.exe`, preview layouts, themes and commands in Studio, then save.
-3. Open **System Integration** → **Enable Classic Menu** → **Register Hook** → **Enable Arem**, finish file operations, then **Restart Explorer**.
+1. Download **`Arem-0.2.3-windows-x64-setup.exe` (recommended)** from [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) and run it. The wizard registers the context-menu Hook, enables the classic menu, and configures sign-in startup by default. It installs per user under `%LOCALAPPDATA%\Programs\Arem` without a UAC prompt.
+   Portable users can download `Arem-0.2.3-windows-x64.zip`, extract it to a permanent folder, and keep `arem-app.exe`, `arem-runtime.exe` and `arem_hook.dll` together.
+2. Launch Arem Studio, preview layouts, themes and commands, then save.
+3. Open **System Integration** to confirm the Hook and classic-menu state. The installer already registered them; portable users should click **Enable Classic Menu** → **Register Hook** → **Enable Arem**, finish file operations, then **Restart Explorer**.
 
 Build from source (Rust 1.100.1, pinned by [`rust-toolchain.toml`](rust-toolchain.toml)):
 
@@ -122,10 +124,23 @@ For installation, bypass, removal and taskbar details, read the [getting-started
 
 ### Before upgrading
 
-- Save the Studio draft and back up the whole `%APPDATA%\Arem` folder (including `imports` and `icons`).
-- Unregister the Hook in the old build, restart Explorer after file operations, then quit the tray.
-- Use the bundled `Update-Arem.ps1` or extract the full new package; **replace all three binaries together**, never mix builds.
-- Reopen Studio, check the preview, and register the Hook again if needed. Program files never overwrite your config or icon packs.
+- The installer calls `arem-runtime.exe --stop-resident` before replacing program files, so an in-place upgrade does not fight the running tray. Your config and icon packs are preserved.
+- Portable users should save the Studio draft, back up the whole `%APPDATA%\Arem` folder (including `imports` and `icons`), and use `Update-Arem.ps1` or extract the full new package; **replace all three binaries together**, never mix builds.
+- Uninstalling stops the resident process, unregisters the Hook, and asks whether to delete `%APPDATA%\Arem` (No by default).
+
+### Menu renderer and maintenance commands
+
+Choose **System Integration → Menu renderer** to switch between `GPUI (default)`, `Win32 trial`, and `Win32 native`. The matching TOML key is `[behavior] native_renderer = "off" | "trial_local_files" | "enabled"`.
+
+The installer and uninstaller use the zero-GPU `arem-runtime.exe` commands, which you can also run manually:
+
+| Command | Purpose |
+| --- | --- |
+| `--stop-resident` | Ask the listening resident instance to exit gracefully and wait for the pipe to be released; returns 0 when nothing is running. |
+| `--register-hook` | Register the sibling `arem_hook.dll` for the current user. |
+| `--unregister-hook` | Unregister the Hook and restore Arem-owned classic-menu state from its backup. |
+| `--enable-classic-menu` / `--disable-classic-menu` | Toggle the Windows 11 classic context menu. |
+| `--restart-explorer` | Explicitly restart Explorer to load the DLL. |
 
 ### Keyboard essentials
 

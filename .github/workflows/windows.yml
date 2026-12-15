@@ -26,6 +26,9 @@ jobs:
           cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --workspace --locked
+      - name: Test installer contract
+        shell: pwsh
+        run: ./scripts/test-installer.ps1
       - name: Test portable upgrade and rollback
         shell: pwsh
         run: ./scripts/test-portable-update.ps1
@@ -33,10 +36,51 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: pwsh
         run: ./scripts/package-windows.ps1
+      - name: Prepare Inno Setup 6
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $candidates = @()
+            if (${env:ProgramFiles(x86)}) {
+              $candidates += (Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe')
+            }
+            if ($env:ProgramFiles) {
+              $candidates += (Join-Path $env:ProgramFiles 'Inno Setup 6\ISCC.exe')
+            }
+            $found = $candidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+              Select-Object -First 1
+            if ($found) { $env:Path += ';' + (Split-Path -Parent $found) }
+          }
+          if (-not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup --no-progress -y
+            $env:Path += ';C:\Program Files (x86)\Inno Setup 6'
+          }
+          $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          if (-not $iscc) { throw 'Inno Setup 6 (ISCC.exe) is unavailable' }
+          Write-Output $iscc.Source
+          Split-Path -Parent $iscc.Source | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Compile installer smoke test
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: ./scripts/test-installer.ps1 -CompileSmoke
+      - name: Build and verify installer
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: ./scripts/package-installer.ps1 -DistDir target/dist
       - uses: actions/upload-artifact@v4
         if: github.event_name != 'pull_request'
         with:
-          name: Arem-windows-x64
+          name: Arem-windows-x64-installer
+          if-no-files-found: error
+          path: |
+            target/installer/Arem-*-windows-x64-setup.exe
+            target/installer/Arem-*-windows-x64-setup.exe.sha256
+      - uses: actions/upload-artifact@v4
+        if: github.event_name != 'pull_request'
+        with:
+          name: Arem-windows-x64-portable
           if-no-files-found: error
           path: |
             target/dist/Arem-*-windows-x64.zip

@@ -424,6 +424,11 @@ impl StudioView {
         self.state.read(cx).draft.core.behavior.locale
     }
 
+    fn draft_is_dirty(&self, cx: &App) -> bool {
+        let data = self.state.read(cx);
+        data.draft != data.applied
+    }
+
     fn toggle_locale(&mut self, cx: &mut Context<Self>) {
         let next = match self.locale(cx) {
             UiLocale::ZhCn => UiLocale::EnUs,

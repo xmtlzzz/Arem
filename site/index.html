@@ -100,7 +100,7 @@
       <a class="brand" href="#top" aria-label="Arem home">
         <img src="./assets/arem-icon-256.png" width="26" height="26" alt="">
         <span class="brand-name">Arem</span>
-        <span class="brand-version">0.2.2</span>
+        <span class="brand-version">0.2.3</span>
       </a>
       <nav class="mast-nav" id="mast-nav" data-mast-nav aria-label="Primary navigation" data-i18n-aria-label="a11y.nav">
         <a href="#demo" data-nav="demo" data-i18n="nav.demo">Demo</a>
@@ -123,7 +123,7 @@
         <button class="lang-button" type="button" data-lang-toggle aria-label="Switch language" data-i18n-aria-label="a11y.lang">
           <span data-lang-choice="zh">中文</span><span class="lang-divider">/</span><span data-lang-choice="en">EN</span>
         </button>
-        <a class="download-button download-button--compact dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.2/Arem-0.2.2-windows-x64.zip" data-i18n="nav.download">Download</a>
+        <a class="download-button download-button--compact dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64-setup.exe" data-i18n="nav.download">Download</a>
         <button class="icon-button nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="mast-nav" aria-label="Open navigation" data-i18n-aria-label="a11y.menu">
           <svg class="icon nav-toggle-open" aria-hidden="true"><use href="#i-menu"></use></svg>
           <svg class="icon nav-toggle-close" aria-hidden="true"><use href="#i-close"></use></svg>
@@ -138,7 +138,7 @@
       <div class="hero-copy">
         <p class="eyebrow hero-eyebrow">
           <span class="live-dot" aria-hidden="true"></span>
-          <span data-i18n="hero.eyebrow">Windows 11 · Rust + GPUI · v0.2.2</span>
+          <span data-i18n="hero.eyebrow">Windows 11 · Rust + GPUI · v0.2.3</span>
         </p>
         <h1 data-i18n="hero.title">A fast, visual context menu for Windows 11</h1>
         <div class="shortcut-strip">
@@ -148,21 +148,25 @@
         </div>
         <p class="hero-lead" data-i18n-html="hero.lead">A Rust + GPUI visual Studio paired with a <strong>1.98 MiB</strong> zero-GPU Win32 resident runtime — native-class speed, zero <code>HKLM</code> edits.</p>
         <div class="hero-actions">
-          <a class="download-button dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.2/Arem-0.2.2-windows-x64.zip">
+          <a class="download-button dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64-setup.exe">
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-            <span data-i18n="hero.download">Download Portable v0.2.2</span>
+            <span data-i18n="hero.download">Download Installer v0.2.3</span>
           </a>
-          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2">
+          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64.zip">
+            <span data-i18n="hero.portable">Download Portable v0.2.3</span>
+            <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+          </a>
+          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3">
             <span data-i18n="hero.secondary">Checksums &amp; Release Notes</span>
             <svg class="icon" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg>
           </a>
         </div>
         <p class="hero-meta">
-          <span class="hero-meta-strong">v0.2.2</span>
+          <span class="hero-meta-strong">v0.2.3</span>
           <span data-i18n="hero.meta.sep" class="hero-meta-sep">·</span>
           <span>Windows 11 x64</span>
           <span aria-hidden="true">·</span>
-          <span data-i18n="hero.meta.zip">7.99 MiB Lean ZIP</span>
+          <span data-i18n="hero.meta.zip">Installer + portable ZIP</span>
           <span aria-hidden="true">·</span>
           <span data-i18n="hero.meta.ram">1.98 MiB Idle RAM</span>
           <span aria-hidden="true">·</span>
@@ -335,7 +339,7 @@
           <figure class="studio-frame">
             <div class="studio-chrome">
               <span class="chrome-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="chrome-title">arem-app.exe · Arem Studio 0.2.2</span>
+              <span class="chrome-title">arem-app.exe · Arem Studio 0.2.3</span>
               <span class="chrome-meta" data-i18n="stage.studio.capture">Real Studio capture</span>
             </div>
             <div class="studio-image-wrap">
@@ -870,14 +874,31 @@
       <header class="section-head">
         <p class="eyebrow" data-i18n="releases.eyebrow">#releases / shipping small</p>
         <h2 data-i18n="releases.title">A short, deliberate changelog.</h2>
-        <p class="section-lead" data-i18n="releases.lead">Three releases in three days. Each one made the resident path smaller or the rule engine more observable.</p>
+        <p class="section-lead" data-i18n="releases.lead">Four releases, each one tightening reversibility and observability.</p>
       </header>
 
       <div class="timeline">
         <article class="release is-latest">
           <div class="release-marker" aria-hidden="true"></div>
           <div class="release-head">
-            <div class="release-version"><span>v0.2.2</span><span class="latest-badge" data-i18n="releases.latest">Latest</span></div>
+            <div class="release-version"><span>v0.2.3</span><span class="latest-badge" data-i18n="releases.latest">Latest</span></div>
+            <time datetime="2026-12-15">2026-12-15</time>
+          </div>
+          <p class="release-summary" data-i18n="releases.023.summary">A per-user installer, a wider Win32 renderer, and cleaner third-party menus.</p>
+          <ul class="release-list">
+            <li data-i18n="releases.023.installer">Single-file x64 installer · per-user, no UAC</li>
+            <li data-i18n="releases.023.renderer">Menu renderer · GPUI · Win32 trial · Win32 native</li>
+            <li data-i18n="releases.023.coverage">Native local files, folders, drives, blanks and multi-select</li>
+            <li data-i18n="releases.023.duplicates">Grey duplicate placeholder cleanup for third-party menus</li>
+            <li data-i18n="releases.023.cli">Zero-GPU installer CLI · stop, register, classic menu, restart</li>
+          </ul>
+          <div class="release-tags"><span data-i18n="releases.tag.installer">Installer</span><span>Win32</span><span>GPUI</span></div>
+        </article>
+
+        <article class="release">
+          <div class="release-marker" aria-hidden="true"></div>
+          <div class="release-head">
+            <div class="release-version"><span>v0.2.2</span></div>
             <time datetime="2026-12-14">2026-12-14</time>
           </div>
           <p class="release-summary" data-i18n="releases.022.summary">The lean three-binary split lands: a zero-GPU tray, a fast Win32 popup host, and a visual rule workflow that can explain itself.</p>
@@ -1012,19 +1033,23 @@
         <div class="cta-halo" aria-hidden="true"></div>
         <img class="cta-icon" src="./assets/arem-icon-256.png" width="72" height="72" alt="">
         <p class="eyebrow" data-i18n="cta.eyebrow">Ready when you are</p>
-        <h2 data-i18n="cta.title">Download Arem v0.2.2</h2>
-        <p class="cta-lead" data-i18n="cta.lead">A 7.99 MiB portable ZIP. Unpack it, keep the three binaries together, and make the Explorer menu yours.</p>
+        <h2 data-i18n="cta.title">Download Arem v0.2.3</h2>
+        <p class="cta-lead" data-i18n="cta.lead">The recommended per-user installer needs no UAC. Prefer a portable build? The ZIP keeps the same three binaries together.</p>
         <div class="cta-actions">
-          <a class="download-button download-button--large dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.2/Arem-0.2.2-windows-x64.zip">
+          <a class="download-button download-button--large dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64-setup.exe">
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-            <span data-i18n="cta.download">Download Windows Portable ZIP</span>
+            <span data-i18n="cta.download">Download Windows Installer</span>
           </a>
-          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2">
+          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64.zip">
+            <span data-i18n="cta.portable">Download Portable ZIP</span>
+            <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+          </a>
+          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3">
             <span data-i18n="cta.secondary">Releases &amp; SHA-256</span>
             <svg class="icon" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg>
           </a>
         </div>
-        <p class="cta-fineprint" data-i18n-html="cta.fineprint"><code>SHA-256: EFB2C5406C20…</code> · Windows 11 x64 · MIT</p>
+        <p class="cta-fineprint" data-i18n-html="cta.fineprint">SHA-256 in the <code>.sha256</code> files · Windows 11 x64 · MIT</p>
       </div>
     </section>
   </main>

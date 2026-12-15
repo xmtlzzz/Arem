@@ -9,9 +9,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use arem_core::{
-    BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuContext, NativeRendererMode, UiLocale,
-};
+use arem_core::{BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuContext, UiLocale};
 use arem_win::TrayEvent;
 use arem_win::pipe::BranchLoader;
 
@@ -76,6 +74,7 @@ pub struct RuntimeService {
     host: Arc<dyn RuntimeHost>,
     inspector: RuntimeInspectorSlot,
     stopping: Arc<AtomicBool>,
+    exit_requested: Arc<AtomicBool>,
     loader: SettingsLoader,
     scanner: FolderScanner,
     next_taskbar_id: Arc<AtomicU64>,
@@ -110,6 +109,7 @@ impl RuntimeService {
             host,
             inspector: RuntimeInspectorSlot::new(),
             stopping: Arc::new(AtomicBool::new(false)),
+            exit_requested: Arc::new(AtomicBool::new(false)),
             loader,
             scanner,
             next_taskbar_id: Arc::new(AtomicU64::new(1)),
@@ -156,6 +156,12 @@ impl RuntimeService {
             }
             IpcRequest::CancelInspector => {
                 self.cancel_inspector();
+                IpcResponse::Ack
+            }
+            // Additive 0.2.3 request: legacy hooks never send it, and older
+            // clients only ever see the requests they already understand.
+            IpcRequest::StopResident => {
+                self.exit_requested.store(true, Ordering::Release);
                 IpcResponse::Ack
             }
             IpcRequest::ShowContextMenu {
@@ -226,6 +232,12 @@ impl RuntimeService {
         self.stopping.store(true, Ordering::Release);
         self.cancel_inspector();
         self.host.shutdown();
+    }
+
+    /// Whether a `StopResident` request asked the host process to exit. The
+    /// host loop owns teardown so the acknowledgement is flushed first.
+    pub fn exit_requested(&self) -> bool {
+        self.exit_requested.load(Ordering::Acquire)
     }
 
     fn ping(&self) -> IpcResponse {
@@ -309,7 +321,7 @@ impl RuntimeService {
             self.inspector.record_if_armed(&context);
         }
 
-        if native_mode != NativeRendererMode::TrialLocalFiles {
+        if native_mode.is_off() {
             diagnostics::record_native_fallback("native_off");
             return self.compat(
                 request_id,
@@ -951,6 +963,26 @@ mod tests {
     }
 
     #[test]
+    fn stop_resident_acknowledges_and_requests_a_graceful_exit() {
+        let native: NativeFn = Arc::new(dismiss);
+        let (service, _counts) = service(trial_settings(), native);
+        let mut loader = |_| vec![];
+        assert!(!service.exit_requested());
+        assert_eq!(
+            service.handle(IpcRequest::StopResident, &mut loader),
+            IpcResponse::Ack
+        );
+        assert!(service.exit_requested());
+        // The acknowledgement was already produced; the host still answers
+        // control traffic once more before tearing down.
+        assert!(matches!(
+            service.handle(IpcRequest::Ping { popup: None }, &mut loader),
+            IpcResponse::Pong { .. }
+        ));
+        assert!(service.exit_requested());
+    }
+
+    #[test]
     fn launcher_requests_and_tray_events_do_not_create_a_second_runtime() {
         let native: NativeFn = Arc::new(dismiss);
         let (service, counts) = service(trial_settings(), native);
@@ -1026,6 +1058,14 @@ mod tests {
             IpcResponse::InspectorSnapshot { context: None }
         ));
         assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+
+        // The additive graceful-exit request is answered over the same pipe.
+        assert!(!service.exit_requested());
+        assert_eq!(
+            arem_win::PipeClient::request(&name, &IpcRequest::StopResident, 1_000).unwrap(),
+            IpcResponse::Ack
+        );
+        assert!(service.exit_requested());
         drop(server);
     }
 }

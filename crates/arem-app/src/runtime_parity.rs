@@ -206,3 +206,35 @@ fn lazy_branch_rules_and_inspection_capture_match_gpui_branches_parity() {
     assert_eq!(recorded.native_items[0].children[0].title, "Test entry");
     assert!(capture.take().is_none());
 }
+
+#[test]
+fn gpui_and_runtime_deduplicate_dual_notepad_entries_identically() {
+    let settings = Settings::default();
+    let mut ctx = MenuContext::sample_file();
+    ctx.native_items.push(NativeMenuItem {
+        command_id: 31001,
+        title: "以 Notepad++ 编辑".into(),
+        enabled: true,
+        ..Default::default()
+    });
+    ctx.native_items.push(NativeMenuItem {
+        command_id: 31110,
+        title: "以 Notepad++ 编辑".into(),
+        enabled: false,
+        ..Default::default()
+    });
+
+    let gpui = MenuModel::from_shell(&settings, &ctx);
+    let runtime = resolve_shell_menu(&settings, &ctx);
+    assert_eq!(gpui.menu, runtime);
+    let editors = gpui.menu.filter_flat("Notepad++");
+    assert_eq!(editors.len(), 1);
+    assert!(editors[0].enabled);
+    assert_eq!(
+        editors[0].origin,
+        arem_core::ResolvedOrigin::Native {
+            command_id: 31001,
+            verb: None,
+        }
+    );
+}

@@ -20,74 +20,258 @@ use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
 
 const COMPAT_RESPONSE_TIMEOUT_MS: u32 = 110_000;
+const STOP_RESIDENT_CONNECT_TIMEOUT_MS: u32 = 400;
+const STOP_RESIDENT_RESPONSE_TIMEOUT_MS: u32 = 2_000;
+const STOP_RESIDENT_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Zero-argument maintenance commands used by the installer and uninstaller.
+/// Every one of them runs against HKCU for the current user and never starts
+/// GPUI, the tray, the taskbar listener or a resident pipe server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ZeroArgCommand {
+    MenuTimings,
+    CheckIntegration,
+    RegisterHook,
+    UnregisterHook,
+    EnableClassicMenu,
+    DisableClassicMenu,
+    RestartExplorer,
+    StopResident,
+}
+
+impl ZeroArgCommand {
+    fn parse(arg: &std::ffi::OsStr) -> Option<Self> {
+        match arg.to_str()? {
+            "--menu-timings" => Some(Self::MenuTimings),
+            "--check-integration" => Some(Self::CheckIntegration),
+            "--register-hook" => Some(Self::RegisterHook),
+            "--unregister-hook" => Some(Self::UnregisterHook),
+            "--enable-classic-menu" => Some(Self::EnableClassicMenu),
+            "--disable-classic-menu" => Some(Self::DisableClassicMenu),
+            "--restart-explorer" => Some(Self::RestartExplorer),
+            "--stop-resident" => Some(Self::StopResident),
+            _ => None,
+        }
+    }
+
+    const fn flag(self) -> &'static str {
+        match self {
+            Self::MenuTimings => "--menu-timings",
+            Self::CheckIntegration => "--check-integration",
+            Self::RegisterHook => "--register-hook",
+            Self::UnregisterHook => "--unregister-hook",
+            Self::EnableClassicMenu => "--enable-classic-menu",
+            Self::DisableClassicMenu => "--disable-classic-menu",
+            Self::RestartExplorer => "--restart-explorer",
+            Self::StopResident => "--stop-resident",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CliCommand {
+    ZeroArg(ZeroArgCommand),
+    CheckConfig(PathBuf),
+}
+
+/// Strictly parses the installer-facing commands. `--daemon`, `--edit` and the
+/// other resident flags are intentionally not handled here.
+fn parse_cli(args: &[std::ffi::OsString]) -> Result<Option<CliCommand>, String> {
+    let Some(first) = args.first() else {
+        return Ok(None);
+    };
+    if first.to_str() == Some("--check-config") {
+        let [_, path] = args else {
+            return Err("Usage: arem-runtime.exe --check-config <config.toml>".into());
+        };
+        let path = PathBuf::from(path);
+        if path.as_os_str().is_empty() {
+            return Err("Usage: arem-runtime.exe --check-config <config.toml>".into());
+        }
+        return Ok(Some(CliCommand::CheckConfig(path)));
+    }
+    let Some(command) = ZeroArgCommand::parse(first) else {
+        return Ok(None);
+    };
+    if args.len() > 1 {
+        return Err(format!("Usage: arem-runtime.exe {}", command.flag()));
+    }
+    Ok(Some(CliCommand::ZeroArg(command)))
+}
+
+fn run_cli(command: CliCommand) -> i32 {
+    let result = match command {
+        CliCommand::CheckConfig(path) => check_config(&path),
+        CliCommand::ZeroArg(ZeroArgCommand::MenuTimings) => menu_timings(),
+        CliCommand::ZeroArg(ZeroArgCommand::CheckIntegration) => check_integration(),
+        CliCommand::ZeroArg(ZeroArgCommand::RegisterHook) => register_hook(),
+        CliCommand::ZeroArg(ZeroArgCommand::UnregisterHook) => unregister_hook(),
+        CliCommand::ZeroArg(ZeroArgCommand::EnableClassicMenu) => set_classic_menu(true),
+        CliCommand::ZeroArg(ZeroArgCommand::DisableClassicMenu) => set_classic_menu(false),
+        CliCommand::ZeroArg(ZeroArgCommand::RestartExplorer) => restart_explorer(),
+        CliCommand::ZeroArg(ZeroArgCommand::StopResident) => stop_resident(),
+    };
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            eprintln!("{message}");
+            1
+        }
+    }
+}
+
+fn menu_timings() -> Result<(), String> {
+    match PipeClient::request(PIPE_NAME, &IpcRequest::MenuTimings, 1_500) {
+        Ok(IpcResponse::MenuTimings { rows }) => {
+            for row in rows {
+                println!("{row}");
+            }
+            Ok(())
+        }
+        _ => Err("Menu timings unavailable. Check that the Arem runtime is running.".into()),
+    }
+}
+
+fn check_integration() -> Result<(), String> {
+    let status = arem_win::query_hook_status();
+    println!("Arem optional Folder handler: {}", status.folder_handler);
+    println!(
+        "Arem COM registered: {}\nArem handlers complete: {}\nArem DLL present: {}",
+        status.com_registered, status.handlers_registered, status.dll_exists_on_disk
+    );
+    let Some(shared) = status.shared_handlers else {
+        return Err("Nilesoft Shell registration overlap: unknown".into());
+    };
+    if shared.is_empty() {
+        println!("Nilesoft Shell registration overlap: 0");
+    } else {
+        println!(
+            "Nilesoft Shell registration overlap: {} ({})",
+            shared.len(),
+            shared.join(", ")
+        );
+    }
+    println!("Registration only. Loaded Explorer modules were not checked.");
+    Ok(())
+}
+
+fn check_config(path: &Path) -> Result<(), String> {
+    match Settings::read_file(path, false) {
+        Ok(settings) => {
+            let expanded = settings.expanded();
+            println!(
+                "OK: {} top-level items, {} native rules",
+                expanded.core.items.len(),
+                expanded.core.native_rules.len()
+            );
+            Ok(())
+        }
+        Err(error) => Err(error.get(UiLocale::EnUs).to_owned()),
+    }
+}
+
+/// The hook DLL always ships next to `arem-runtime.exe`; never search PATH.
+fn locate_hook_dll(runtime: &Path) -> Result<PathBuf, String> {
+    let dll = runtime.with_file_name("arem_hook.dll");
+    if dll.is_file() {
+        Ok(dll)
+    } else {
+        Err(format!(
+            "arem_hook.dll was not found next to {}",
+            runtime.display()
+        ))
+    }
+}
+
+fn register_hook() -> Result<(), String> {
+    let runtime = std::env::current_exe()
+        .map_err(|error| format!("Could not locate arem-runtime.exe: {error}"))?;
+    let dll = locate_hook_dll(&runtime)?;
+    arem_win::register_hook_dll(&dll).map_err(|error| error.to_string())?;
+    println!("Registered {}", dll.display());
+    Ok(())
+}
+
+fn unregister_hook() -> Result<(), String> {
+    arem_win::unregister_hook_dll().map_err(|error| error.to_string())?;
+    println!("Unregistered the Arem shell hook and restored the previous menu setting.");
+    Ok(())
+}
+
+fn set_classic_menu(enabled: bool) -> Result<(), String> {
+    arem_win::set_win11_classic_menu(enabled).map_err(|error| error.to_string())?;
+    println!(
+        "Windows 11 classic context menu {}.",
+        if enabled { "enabled" } else { "disabled" }
+    );
+    Ok(())
+}
+
+fn restart_explorer() -> Result<(), String> {
+    arem_win::restart_explorer().map_err(|error| error.to_string())?;
+    println!("Explorer restarted.");
+    Ok(())
+}
+
+/// Asks the resident `arem-runtime.exe`/`arem-app.exe` to exit through the
+/// same graceful tray-exit path and waits for the named pipe to be released.
+fn stop_resident() -> Result<(), String> {
+    stop_resident_in(PIPE_NAME, STOP_RESIDENT_RELEASE_TIMEOUT)
+}
+
+fn stop_resident_in(pipe_name: &str, release_timeout: Duration) -> Result<(), String> {
+    // A missing or already stopped resident is an idempotent success so an
+    // installer can retry without failing the upgrade.
+    if PipeClient::request(
+        pipe_name,
+        &IpcRequest::Ping { popup: None },
+        STOP_RESIDENT_CONNECT_TIMEOUT_MS,
+    )
+    .is_err()
+    {
+        println!("Arem resident runtime is not running.");
+        return Ok(());
+    }
+    let _ = PipeClient::request(
+        pipe_name,
+        &IpcRequest::StopResident,
+        STOP_RESIDENT_RESPONSE_TIMEOUT_MS,
+    );
+    if wait_for_pipe_release(pipe_name, release_timeout) {
+        println!("Arem resident runtime stopped.");
+        Ok(())
+    } else {
+        Err(
+            "The Arem resident runtime did not release its named pipe in time; close it from the tray and retry."
+                .into(),
+        )
+    }
+}
+
+fn wait_for_pipe_release(pipe_name: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        // Claiming and immediately dropping the first pipe instance proves the
+        // previous owner is gone without touching any other process.
+        if let Ok(Some(listener)) = PipeServer::try_bind(pipe_name) {
+            drop(listener);
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
 
 fn main() {
-    let mut args = std::env::args_os().skip(1);
-    let first = args.next();
-    if first.as_deref() == Some(std::ffi::OsStr::new("--menu-timings")) {
-        if args.next().is_some() {
-            eprintln!("Usage: arem-runtime.exe --menu-timings");
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    match parse_cli(&args) {
+        Ok(Some(command)) => std::process::exit(run_cli(command)),
+        Ok(None) => {}
+        Err(usage) => {
+            eprintln!("{usage}");
             std::process::exit(2);
-        }
-        match PipeClient::request(PIPE_NAME, &IpcRequest::MenuTimings, 1_500) {
-            Ok(IpcResponse::MenuTimings { rows }) => {
-                for row in rows {
-                    println!("{row}");
-                }
-                return;
-            }
-            _ => {
-                eprintln!("Menu timings unavailable. Check that the Arem runtime is running.");
-                std::process::exit(1);
-            }
-        }
-    }
-    if first.as_deref() == Some(std::ffi::OsStr::new("--check-integration")) {
-        if args.next().is_some() {
-            eprintln!("Usage: arem-runtime.exe --check-integration");
-            std::process::exit(2);
-        }
-        let status = arem_win::query_hook_status();
-        println!("Arem optional Folder handler: {}", status.folder_handler);
-        println!(
-            "Arem COM registered: {}\nArem handlers complete: {}\nArem DLL present: {}",
-            status.com_registered, status.handlers_registered, status.dll_exists_on_disk
-        );
-        let Some(shared) = status.shared_handlers else {
-            eprintln!("Nilesoft Shell registration overlap: unknown");
-            std::process::exit(1);
-        };
-        if shared.is_empty() {
-            println!("Nilesoft Shell registration overlap: 0");
-        } else {
-            println!(
-                "Nilesoft Shell registration overlap: {} ({})",
-                shared.len(),
-                shared.join(", ")
-            );
-        }
-        println!("Registration only. Loaded Explorer modules were not checked.");
-        return;
-    }
-    if first.as_deref() == Some(std::ffi::OsStr::new("--check-config")) {
-        let (Some(path), None) = (args.next(), args.next()) else {
-            eprintln!("Usage: arem-runtime.exe --check-config <config.toml>");
-            std::process::exit(2);
-        };
-        match Settings::read_file(Path::new(&path), false) {
-            Ok(settings) => {
-                let expanded = settings.expanded();
-                println!(
-                    "OK: {} top-level items, {} native rules",
-                    expanded.core.items.len(),
-                    expanded.core.native_rules.len()
-                );
-                return;
-            }
-            Err(error) => {
-                eprintln!("{}", error.get(UiLocale::EnUs));
-                std::process::exit(1);
-            }
         }
     }
 
@@ -185,9 +369,16 @@ fn main() {
             });
     }
 
-    // No GPUI loop owns this process. Block until the tray asks us to exit; the
-    // pipe workers, tray and taskbar listener are joined on drop afterwards.
-    let _ = quit_receiver.recv();
+    // No GPUI loop owns this process. Block until the tray or a `StopResident`
+    // installer request asks us to exit; the pipe workers, tray and taskbar
+    // listener are joined on drop afterwards.
+    loop {
+        match quit_receiver.recv_timeout(Duration::from_millis(100)) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(mpsc::RecvTimeoutError::Timeout) if service.exit_requested() => break,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
     service.shutdown();
     drop(server);
 }
@@ -472,5 +663,133 @@ impl RuntimeHost for RuntimeHostImpl {
         // The reusable native popup host owns a hidden window and a worker thread once the
         // first interactive menu has been shown; tear both down so the process exits clean.
         arem_win::native_menu::shutdown_warm_popup_host();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use arem_win::PipeServer;
+
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<OsString> {
+        values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_every_zero_argument_maintenance_command_strictly() {
+        for (flag, expected) in [
+            ("--menu-timings", ZeroArgCommand::MenuTimings),
+            ("--check-integration", ZeroArgCommand::CheckIntegration),
+            ("--register-hook", ZeroArgCommand::RegisterHook),
+            ("--unregister-hook", ZeroArgCommand::UnregisterHook),
+            ("--enable-classic-menu", ZeroArgCommand::EnableClassicMenu),
+            ("--disable-classic-menu", ZeroArgCommand::DisableClassicMenu),
+            ("--restart-explorer", ZeroArgCommand::RestartExplorer),
+            ("--stop-resident", ZeroArgCommand::StopResident),
+        ] {
+            assert_eq!(
+                parse_cli(&args(&[flag])),
+                Ok(Some(CliCommand::ZeroArg(expected))),
+                "{flag}"
+            );
+            let error = parse_cli(&args(&[flag, "unexpected"])).unwrap_err();
+            assert!(error.starts_with("Usage: arem-runtime.exe "), "{flag}");
+        }
+    }
+
+    #[test]
+    fn parses_check_config_and_ignores_resident_flags() {
+        assert_eq!(
+            parse_cli(&args(&["--check-config", "config.toml"])),
+            Ok(Some(CliCommand::CheckConfig(PathBuf::from("config.toml"))))
+        );
+        assert!(parse_cli(&args(&["--check-config"])).is_err());
+        assert!(parse_cli(&args(&["--check-config", "a", "b"])).is_err());
+        for resident in [
+            "--daemon",
+            "--runtime",
+            "--edit",
+            "--preview-popup",
+            "--after-pid=12",
+        ] {
+            assert_eq!(parse_cli(&args(&[resident])), Ok(None), "{resident}");
+        }
+        assert_eq!(parse_cli(&[]), Ok(None));
+        assert_eq!(
+            parse_cli(&[OsString::from("--daemon"), OsString::from("--after-pid=12")]),
+            Ok(None)
+        );
+    }
+
+    #[test]
+    fn locates_the_hook_only_next_to_the_runtime() {
+        assert!(locate_hook_dll(Path::new(r"C:\Arem\missing\arem-runtime.exe")).is_err());
+        let dir = std::env::temp_dir().join(format!("arem-cli-hook-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = dir.join("arem-runtime.exe");
+        std::fs::write(&runtime, b"").unwrap();
+        assert!(locate_hook_dll(&runtime).is_err());
+        let dll = dir.join("arem_hook.dll");
+        std::fs::write(&dll, b"").unwrap();
+        assert_eq!(locate_hook_dll(&runtime).unwrap(), dll);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stop_resident_is_idempotent_when_nothing_is_listening() {
+        let name = format!(
+            r"\\.\pipe\arem-stop-absent-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        assert!(stop_resident_in(&name, Duration::from_millis(100)).is_ok());
+    }
+
+    #[test]
+    fn stop_resident_requests_a_graceful_exit_and_waits_for_the_pipe() {
+        let name = format!(
+            r"\\.\pipe\arem-stop-present-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let requested = Arc::new(AtomicBool::new(false));
+        let mut server = PipeServer::try_bind(&name)
+            .unwrap()
+            .unwrap()
+            .serve({
+                let requested = Arc::clone(&requested);
+                move |request| {
+                    if request == IpcRequest::StopResident {
+                        requested.store(true, Ordering::Release);
+                    }
+                    IpcResponse::Ack
+                }
+            })
+            .unwrap();
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| stop_resident_in(&name, Duration::from_secs(5)));
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !requested.load(Ordering::Acquire) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(
+                requested.load(Ordering::Acquire),
+                "the resident never received StopResident"
+            );
+            // Model the resident's graceful teardown: stop owning the pipe.
+            server.shutdown();
+            let result = client.join().unwrap();
+            assert!(result.is_ok(), "{result:?}");
+        });
     }
 }

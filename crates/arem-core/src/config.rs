@@ -164,6 +164,11 @@ pub enum NativeRendererMode {
     Off,
     /// Limited real right-click trial: single local `.txt` file or local folder.
     TrialLocalFiles,
+    /// Every local filesystem scene: any single file, folder, drive, blank
+    /// folder/desktop space, and local multi-selection. The same display-time
+    /// safety fallbacks (virtual folders, UNC paths, transparency, icon packs,
+    /// unsupported themes, and screen readers) still apply.
+    Enabled,
 }
 
 impl NativeRendererMode {
@@ -792,6 +797,32 @@ mod tests {
         let text = trial.to_toml_pretty().unwrap();
         assert!(text.contains("native_renderer = \"trial_local_files\""));
         assert_eq!(AremConfig::from_toml_str(&text).unwrap(), trial);
+    }
+
+    #[test]
+    fn native_renderer_enabled_round_trips_without_breaking_older_values() {
+        // A pre-0.2.3 file keeps its exact meaning and stays byte-clean.
+        let trial =
+            AremConfig::from_toml_str("[behavior]\nnative_renderer = \"trial_local_files\"\n")
+                .unwrap();
+        assert_eq!(
+            trial.behavior.native_renderer,
+            NativeRendererMode::TrialLocalFiles
+        );
+
+        let mut enabled = trial.clone();
+        enabled.behavior.native_renderer = NativeRendererMode::Enabled;
+        assert!(!enabled.behavior.native_renderer.is_off());
+        let text = enabled.to_toml_pretty().unwrap();
+        assert!(text.contains("native_renderer = \"enabled\""));
+        assert!(!text.contains("trial_local_files"));
+        assert_eq!(AremConfig::from_toml_str(&text).unwrap(), enabled);
+
+        // `off` remains accepted for hand-written files even though it is never
+        // written by Arem itself.
+        let off = AremConfig::from_toml_str("[behavior]\nnative_renderer = \"off\"\n").unwrap();
+        assert_eq!(off.behavior.native_renderer, NativeRendererMode::Off);
+        assert!(!off.to_toml_pretty().unwrap().contains("native_renderer"));
     }
 
     #[test]

@@ -6,7 +6,7 @@
 
 <p align="center"><strong>用 Rust 与 GPUI 打造的 Windows 11 轻量自定义右键菜单与可视化编辑器</strong></p>
 
-<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/release-v0.2.2-2ea44f?style=flat-square" height="20" alt="Release v0.2.2"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
+<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/release-v0.2.3-2ea44f?style=flat-square" height="20" alt="Release v0.2.3"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
 
 <p align="center">简体中文 · <a href="README.en.md">English</a> · <a href="https://xmtlzzz.github.io/Arem/">官网展示页</a></p>
 
@@ -61,7 +61,7 @@ Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中
 
 ![内存与 Wave 1–5 演进](docs/images/benchmark-memory-evolution.svg)
 
-> **如何阅读这些数字。** 延迟来自 D-01 复测（commit `8bf761c`），Explorer 内存增量来自 A-02 基线（`cedb8a7`）首次打开。**层 1** 是 Arem 内部「探测→可见」耗时：冷态 **31.93 ms**、热复用 **17.42 ms**（显示阶段 **4.16 ms**）。**层 2** 是用户从松开右键到看到像素变化的完整体感，包含 Windows 自身初始化原生菜单的成本：标准冷态 **536.39 ms**，而同机裸 Windows 冷态已需 **518.32 ms**（屏蔽第三方 COM 后 **410.36 ms**），Arem 仅增加约 **18.07 ms**（无第三方 COM 时 **2.35 ms**）。热复用与原生持平，并比 Nilesoft 快 **48.20 ms**。连续 30 次连开后常驻私有内存峰值为 **5.027 MiB**。我们**不会**宣称冷态端到端 `< 150 ms`。`native_renderer` 默认 `off`，`trial_local_files` 为可选实验。完整口径、限制与原始样本见 [性能报告](docs/performance.md) 和 [Wave 1 基线](docs/baselines/wave1-cedb8a7/)。
+> **如何阅读这些数字。** 延迟来自 D-01 复测（commit `8bf761c`），Explorer 内存增量来自 A-02 基线（`cedb8a7`）首次打开。**层 1** 是 Arem 内部「探测→可见」耗时：冷态 **31.93 ms**、热复用 **17.42 ms**（显示阶段 **4.16 ms**）。**层 2** 是用户从松开右键到看到像素变化的完整体感，包含 Windows 自身初始化原生菜单的成本：标准冷态 **536.39 ms**，而同机裸 Windows 冷态已需 **518.32 ms**（屏蔽第三方 COM 后 **410.36 ms**），Arem 仅增加约 **18.07 ms**（无第三方 COM 时 **2.35 ms**）。热复用与原生持平，并比 Nilesoft 快 **48.20 ms**。连续 30 次连开后常驻私有内存峰值为 **5.027 MiB**。我们**不会**宣称冷态端到端 `< 150 ms`。`native_renderer` 默认 `off`，可在 Studio 切换 `trial_local_files` 或覆盖本地全场景的 `enabled`；完整口径、限制与原始样本见 [性能报告](docs/performance.md) 和 [Wave 1 基线](docs/baselines/wave1-cedb8a7/)。
 
 D-01 共 **239/240** 个有效样本：标准冷态 15/15、热复用 30/30，无第三方 COM 对照冷态 14/15；所有慢样本保留在原始 CSV 中。测试不修改 `HKLM`，第三方 COM 仅在 `HKCU` 临时屏蔽后恢复。
 
@@ -88,19 +88,21 @@ D-01 共 **239/240** 个有效样本：标准冷态 15/15、热复用 30/30，�
 - **只写当前用户**　注册、经典菜单开关、虚拟文件夹关联都在 `HKCU`；不改 `HKLM`，不卸载或禁用其他右键扩展。
 - **随时绕过**　按住 `Win` 或 `Ctrl + Shift` 再右键；也可在 `escape_key` 改为 `shift` / `alt` / `none`。
 - **失败即放行**　Arem 未启动、被禁用、DLL 不可用或连续三次弹窗失败时，右键回到 Windows 原生菜单；30 秒后自动重试。
-- **干净卸载**　先注销 Hook、禁用登录启动、重启 Explorer、退出托盘，再删除文件或运行 `Update-Arem.ps1 -InstallDir <目录> -Uninstall`。Arem 只还原由它启用且有有效备份的经典菜单设置。
+- **干净卸载**　安装包在删除文件前自动执行 `--stop-resident` 与 `--unregister-hook`，并询问是否删除个人配置；便携版可运行 `Update-Arem.ps1 -InstallDir <目录> -Uninstall`。Arem 只还原由它启用且有有效备份的经典菜单设置。
 
 ## 设计边界
 
 - Arem 使用**自己的 TOML 格式**，规则设计受 Nilesoft Shell 启发，但**不能直接导入 `.nss` 脚本**；系统集成会提示重叠注册，但不会改动对方。
-- Win32 原生渲染器目前是**可选实验**，仅覆盖单个本地 `.txt`、单个本地文件夹和任务栏；其余场景自动交给 `--compat-server`。
+- Win32 原生渲染器默认关闭，可在 Studio 选择「Win32 试用」或「Win32 原生」。原生档覆盖任意本地文件、单个文件夹、本地驱动器、文件夹/桌面空白处与本地多选；透明主题、图标包、虚拟目录、UNC 路径与读屏仍自动交给 `--compat-server`。
 - 更新脚本不会定期联网，只在你手动运行时访问正式 Releases。
+- **Studio 内手动更新**　在 **系统集成 → 软件更新** 点击「检查更新」时才会访问 GitHub Releases；下载后本地校验 SHA-256 与 PE 头。已安装版静默原地同步升级并自动重开 Studio，便携版则打开标准安装向导。没有后台轮询。
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2) 下载 **`v0.2.2` 便携 ZIP**，解压到固定目录；保持 `arem-app.exe`、`arem-runtime.exe`、`arem_hook.dll` 同目录。
-2. 双击 `arem-app.exe`，在 Studio 里预览布局、主题和命令，满意后保存。
-3. 打开 **系统集成** → **启用经典菜单** → **注册 Hook** → **启用 Arem**，完成文件操作后再 **重启资源管理器**。
+1. 从 [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) 下载 **`Arem-0.2.3-windows-x64-setup.exe`（推荐）** 并运行。向导默认注册右键菜单 Hook、启用经典菜单并设置登录启动；安装目录位于 `%LOCALAPPDATA%\Programs\Arem`，纯当前用户、不弹 UAC。
+   便携用户可下载 `Arem-0.2.3-windows-x64.zip`，解压到固定目录并保持 `arem-app.exe`、`arem-runtime.exe`、`arem_hook.dll` 同目录。
+2. 启动 Arem Studio，在 Studio 里预览布局、主题和命令，满意后保存。
+3. 打开 **系统集成** 确认 Hook 与经典菜单状态；安装包已自动完成注册。便携版请依次点击 **启用经典菜单** → **注册 Hook** → **启用 Arem**，完成文件操作后再 **重启资源管理器**。
 
 从源码构建（Rust 1.100.1，见 [`rust-toolchain.toml`](rust-toolchain.toml)）：
 
@@ -112,7 +114,7 @@ cargo build --locked --workspace
 
 详细的安装、临时绕过、卸载与任务栏说明见 [快速开始](docs/getting-started.md)，升级/回退与登录启动见 [便携版指南](docs/PORTABLE.md)。
 
-### 安装包里的三个文件
+### 安装目录里的三个文件
 
 | 文件 | 作用 |
 | --- | --- |
@@ -122,10 +124,23 @@ cargo build --locked --workspace
 
 ### 升级前
 
-- 保存 Studio 草稿，并备份整个 `%APPDATA%\Arem`（含 `imports` 与 `icons`）。
-- 在旧版 **系统集成** 注销 Hook，完成文件操作后重启 Explorer，再从托盘退出。
-- 用随包的 `Update-Arem.ps1` 或完整解压新包，**三个二进制必须一起替换**，不要新旧混搭。
-- 升级后重新打开 Studio 检查预览，按需注册 Hook；配置和图标包不会被程序文件覆盖。
+- 安装包会先调用 `arem-runtime.exe --stop-resident` 优雅停止旧常驻进程，再覆盖程序文件；配置和图标包不会被覆盖。
+- 便携版请保存 Studio 草稿并备份整个 `%APPDATA%\Arem`（含 `imports` 与 `icons`），再用 `Update-Arem.ps1` 或完整解压新包，**三个二进制必须一起替换**，不要新旧混搭。
+- 卸载安装包时会自动注销 Hook，并在非静默模式下询问是否删除 `%APPDATA%\Arem`，默认保留。
+
+### 菜单渲染器与维护命令
+
+在 **系统集成 → 菜单渲染器** 可在 `GPUI（默认）`、`Win32 试用`、`Win32 原生` 之间切换并保存。对应配置项为 `[behavior] native_renderer = "off" | "trial_local_files" | "enabled"`。
+
+安装包与卸载器通过 `arem-runtime.exe` 的零图形栈命令完成维护，也可以手动执行：
+
+| 命令 | 用途 |
+| --- | --- |
+| `--stop-resident` | 向正在监听的常驻实例发送优雅退出请求并等待管道释放；未运行时幂等返回 0。 |
+| `--register-hook` | 注册同目录 `arem_hook.dll`（仅 HKCU）。 |
+| `--unregister-hook` | 注销 Hook，并按备份还原 Arem 拥有的经典菜单设置。 |
+| `--enable-classic-menu` / `--disable-classic-menu` | 切换 Windows 11 经典右键菜单。 |
+| `--restart-explorer` | 显式重启资源管理器以加载 DLL。 |
 
 ### 常用快捷键
 
