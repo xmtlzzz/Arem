@@ -1,0 +1,1081 @@
+<!doctype html>
+<html lang="en" data-theme="dark" data-theme-pref="auto" data-lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arem — A fast, visual context menu for Windows 11</title>
+  <meta name="description" content="Arem is a lightweight, visual context menu for Windows 11 built with Rust and GPUI. 1.98 MiB zero-GPU resident runtime, native-class speed, zero HKLM edits.">
+  <meta name="theme-color" content="#0a0b0d">
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="Arem — A fast, visual context menu for Windows 11">
+  <meta property="og:description" content="A Rust + GPUI visual Studio and a 1.98 MiB zero-GPU Win32 runtime. Native-class speed, zero HKLM edits.">
+  <meta property="og:image" content="./assets/arem-icon-256.png">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="Arem — A fast, visual context menu for Windows 11">
+  <meta name="twitter:description" content="A Rust + GPUI visual Studio and a 1.98 MiB zero-GPU Win32 runtime. Native-class speed, zero HKLM edits.">
+  <link rel="icon" href="./assets/arem-icon-256.png" type="image/png">
+  <script>
+    (function () {
+      try {
+        var params = new URLSearchParams(location.search);
+        var lang = params.get('lang');
+        if (lang !== 'zh' && lang !== 'en') { lang = localStorage.getItem('arem-lang'); }
+        if (lang !== 'zh' && lang !== 'en') { lang = /^zh/i.test(navigator.language || '') ? 'zh' : 'en'; }
+        else if (params.get('lang')) { localStorage.setItem('arem-lang', lang); }
+        document.documentElement.lang = lang === 'zh' ? 'zh-CN' : 'en-US';
+        document.documentElement.setAttribute('data-lang', lang);
+        var pref = localStorage.getItem('arem-theme');
+        if (pref !== 'auto' && pref !== 'dark' && pref !== 'light') { pref = 'auto'; }
+        var prefersLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+        var dark = pref === 'dark' || (pref === 'auto' && !prefersLight);
+        document.documentElement.setAttribute('data-theme', dark ? 'dark' : 'light');
+        document.documentElement.setAttribute('data-theme-pref', pref);
+        var accent = localStorage.getItem('arem-accent');
+        if (/^#[0-9a-f]{6}$/i.test(accent || '')) {
+          var rootStyle = document.documentElement.style;
+          rootStyle.setProperty('--accent', accent);
+          rootStyle.setProperty('--accent-hover', accent);
+          rootStyle.setProperty('--accent-text', accent);
+          rootStyle.setProperty('--series-arem', accent);
+        }
+      } catch (error) { /* Local previews can run with storage disabled. */ }
+    })();
+  </script>
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./i18n.js"></script>
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <a class="skip-link" href="#main" data-i18n="a11y.skip">Skip to content</a>
+
+  <svg class="svg-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="i-github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .7a11.5 11.5 0 0 0-3.64 22.4c.58.1.79-.25.79-.56v-2.2c-3.22.7-3.9-1.37-3.9-1.37-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.7.08-.7 1.17.08 1.78 1.2 1.78 1.2 1.04 1.77 2.72 1.26 3.39.96.1-.75.4-1.26.73-1.55-2.57-.3-5.28-1.29-5.28-5.69 0-1.26.45-2.28 1.2-3.09-.12-.3-.52-1.47.11-3.05 0 0 .97-.31 3.18 1.18a11.1 11.1 0 0 1 5.8 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.05.75.81 1.2 1.83 1.2 3.09 0 4.42-2.72 5.38-5.3 5.67.42.36.79 1.07.79 2.16v3.2c0 .31.21.67.8.56A11.5 11.5 0 0 0 12 .7Z"/></symbol>
+    <symbol id="i-auto" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2.2"/><path d="M8 21h8M12 17v4"/><path d="M7.5 13.5 10 7l2.5 6.5M8.6 11.3h2.8"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M20.3 14.2A8.4 8.4 0 0 1 9.8 3.7 8.5 8.5 0 1 0 20.3 14.2Z"/></symbol>
+    <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+    <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-arrow-up-right" viewBox="0 0 24 24"><path d="M7 17 17 7M8 7h9v9"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m0 0 4.5-4.5M12 15l-4.5-4.5M4 19.5h16"/></symbol>
+    <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M4 12h16m0 0-6-6m6 6-6 6"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11.5" height="11.5" rx="2"/><path d="M15.5 8.5v-2a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v7.5a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="m4.5 12.5 5 5 10-11"/></symbol>
+    <symbol id="i-cut" viewBox="0 0 24 24"><circle cx="6" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M8.3 7.5 20 18M8.3 16.5 20 6"/></symbol>
+    <symbol id="i-paste" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="16" rx="2"/><path d="M9 5V3h6v2M8.5 10h7M8.5 14h7M8.5 18h4"/></symbol>
+    <symbol id="i-pen" viewBox="0 0 24 24"><path d="m14.5 5.5 4 4M4 20l4.5-1 10-10a2.8 2.8 0 0 0-4-4l-10 10L4 20Z"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 3h6l1 4H8l1-4ZM6 7l1 14h10l1-14M10 11v6M14 11v6"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7.5v.5"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6V3Z"/><path d="M14 3v5h4M9 12h6M9 16h6"/></symbol>
+    <symbol id="i-code" viewBox="0 0 24 24"><path d="m8 7-5 5 5 5M16 7l5 5-5 5M14 4l-4 16"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><path d="m7 9 3 3-3 3M13 15h4"/></symbol>
+    <symbol id="i-git" viewBox="0 0 24 24"><circle cx="6" cy="5" r="2"/><circle cx="18" cy="7" r="2"/><circle cx="6" cy="19" r="2"/><path d="M6 7v10M8 5h3a5 5 0 0 1 5 5v5M8 16h4a4 4 0 0 0 4-4"/></symbol>
+    <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.88l.06.06-2.83 2.83-.06-.06a1.7 1.7 0 0 0-1.88-.34 1.7 1.7 0 0 0-1.03 1.56V21h-4v-.08A1.7 1.7 0 0 0 8.96 19.4a1.7 1.7 0 0 0-1.88.34l-.06.06-2.83-2.83.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1.03H3v-4h.08A1.7 1.7 0 0 0 4.6 8.94a1.7 1.7 0 0 0-.34-1.88L4.2 7l2.83-2.83.06.06A1.7 1.7 0 0 0 8.97 4.6 1.7 1.7 0 0 0 10 3.04V3h4v.08a1.7 1.7 0 0 0 1.03 1.56 1.7 1.7 0 0 0 1.88-.34l.06-.06L19.8 7l-.06.06a1.7 1.7 0 0 0-.34 1.88A1.7 1.7 0 0 0 20.96 10H21v4h-.08A1.7 1.7 0 0 0 19.4 15Z"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="m12 3 2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 16.9 6.6 19.8l1-6.1-4.4-4.3 6.1-.9L12 3Z"/></symbol>
+    <symbol id="i-archive" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="5" rx="1.5"/><path d="M5 9v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9M10 13h4"/></symbol>
+    <symbol id="i-share" viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.5"/><circle cx="6" cy="12" r="2.5"/><circle cx="18" cy="19" r="2.5"/><path d="m8.3 10.8 7.4-4.4M8.3 13.2l7.4 4.4"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4.5 4.5 0 0 0 6.4 0l2.1-2.1A4.5 4.5 0 0 0 12 5.5l-1.2 1.2M14 10a4.5 4.5 0 0 0-6.4 0l-2.1 2.1A4.5 4.5 0 0 0 12 18.5l1.2-1.2"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4.5 6v5.4c0 4.8 3.2 8.2 7.5 9.6 4.3-1.4 7.5-4.8 7.5-9.6V6L12 3Z"/><path d="m8.5 12 2.3 2.3 4.7-5"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="4.5" y="10" width="15" height="11" rx="2.5"/><path d="M8 10V7.5a4 4 0 0 1 8 0V10M12 14v3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.4 15.4 4.6 4.6"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5M4 17v-5h5M6.2 9a7 7 0 0 1 11.6-2L20 12M4 12l2.2 5a7 7 0 0 0 11.6-2"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="i-more" viewBox="0 0 24 24"><circle cx="5" cy="12" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.5-6 9.5-6 9.5 6 9.5 6-3.5 6-9.5 6-9.5-6-9.5-6Z"/><circle cx="12" cy="12" r="2.7"/></symbol>
+    <symbol id="i-sort" viewBox="0 0 24 24"><path d="M4 7h12M4 12h8M4 17h4M17 6v12m0 0 3-3m-3 3-3-3"/></symbol>
+    <symbol id="i-windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M3 4.7 10.7 3.6v8.1H3V4.7Zm8.7-1.3L21 2v9.7h-9.3V3.4ZM3 12.8h7.7V21L3 19.7v-6.9Zm8.7 0H21V22l-9.3-1.3v-7.9Z"/></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7L12 3ZM19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z"/></symbol>
+    <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5ZM3 12l9 5 9-5M3 16l9 5 9-5"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 4 14h7l-1 8 9-12h-7l1-8Z"/></symbol>
+    <symbol id="i-route" viewBox="0 0 24 24"><circle cx="5" cy="5" r="2"/><circle cx="19" cy="19" r="2"/><path d="M7 5h5a4 4 0 0 1 4 4v2a4 4 0 0 1-4 4H9a4 4 0 0 0-4 4v0"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15" r="4"/><path d="m11 12 9-9M17 6l3 3M14 9l3 3"/></symbol>
+  </svg>
+
+  <header class="mast">
+    <div class="mast-inner">
+      <a class="brand" href="#top" aria-label="Arem home">
+        <img src="./assets/arem-icon-256.png" width="26" height="26" alt="">
+        <span class="brand-name">Arem</span>
+        <span class="brand-version">0.2.2</span>
+      </a>
+      <nav class="mast-nav" id="mast-nav" data-mast-nav aria-label="Primary navigation" data-i18n-aria-label="a11y.nav">
+        <a href="#demo" data-nav="demo" data-i18n="nav.demo">Demo</a>
+        <a href="#speed" data-nav="speed" data-i18n="nav.speed">Speed</a>
+        <a href="#architecture" data-nav="architecture" data-i18n="nav.architecture">Architecture</a>
+        <a href="#compare" data-nav="compare" data-i18n="nav.compare">Compare</a>
+        <a href="#releases" data-nav="releases" data-i18n="nav.releases">Releases</a>
+        <a href="#faq" data-nav="faq" data-i18n="nav.faq">FAQ</a>
+      </nav>
+      <div class="mast-actions">
+        <a class="icon-button" href="https://github.com/xmtlzzz/Arem" target="_blank" rel="noopener noreferrer" aria-label="GitHub — xmtlzzz/Arem" data-i18n-aria-label="a11y.github">
+          <svg class="icon" aria-hidden="true"><use href="#i-github"></use></svg>
+        </a>
+        <button class="icon-button theme-button" type="button" data-theme-toggle aria-label="Theme: Auto. Activate to cycle." data-i18n-aria-label="theme.aria">
+          <span class="theme-glyph" data-theme-glyph="auto"><svg class="icon" aria-hidden="true"><use href="#i-auto"></use></svg></span>
+          <span class="theme-glyph" data-theme-glyph="dark"><svg class="icon" aria-hidden="true"><use href="#i-moon"></use></svg></span>
+          <span class="theme-glyph" data-theme-glyph="light"><svg class="icon" aria-hidden="true"><use href="#i-sun"></use></svg></span>
+          <span class="theme-label" data-theme-label>Auto</span>
+        </button>
+        <button class="lang-button" type="button" data-lang-toggle aria-label="Switch language" data-i18n-aria-label="a11y.lang">
+          <span data-lang-choice="zh">中文</span><span class="lang-divider">/</span><span data-lang-choice="en">EN</span>
+        </button>
+        <a class="download-button download-button--compact dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.2/Arem-0.2.2-windows-x64.zip" data-i18n="nav.download">Download</a>
+        <button class="icon-button nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="mast-nav" aria-label="Open navigation" data-i18n-aria-label="a11y.menu">
+          <svg class="icon nav-toggle-open" aria-hidden="true"><use href="#i-menu"></use></svg>
+          <svg class="icon nav-toggle-close" aria-hidden="true"><use href="#i-close"></use></svg>
+        </button>
+      </div>
+    </div>
+    <div class="nav-scrim" data-nav-scrim hidden></div>
+  </header>
+
+  <main id="main">
+    <section class="hero site-wrap" id="top">
+      <div class="hero-copy">
+        <p class="eyebrow hero-eyebrow">
+          <span class="live-dot" aria-hidden="true"></span>
+          <span data-i18n="hero.eyebrow">Windows 11 · Rust + GPUI · v0.2.2</span>
+        </p>
+        <h1 data-i18n="hero.title">A fast, visual context menu for Windows 11</h1>
+        <div class="shortcut-strip">
+          <span class="shortcut-part" data-i18n="hero.shortcut.reversible">Reversible Explorer integration</span>
+          <span class="shortcut-dot" aria-hidden="true"></span>
+          <span class="shortcut-part shortcut-part--bypass" data-i18n-html="hero.shortcut.bypass">Hold <kbd>Ctrl</kbd> <kbd>Shift</kbd> + Right-Click to bypass anytime</span>
+        </div>
+        <p class="hero-lead" data-i18n-html="hero.lead">A Rust + GPUI visual Studio paired with a <strong>1.98 MiB</strong> zero-GPU Win32 resident runtime — native-class speed, zero <code>HKLM</code> edits.</p>
+        <div class="hero-actions">
+          <a class="download-button dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.2/Arem-0.2.2-windows-x64.zip">
+            <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+            <span data-i18n="hero.download">Download Portable v0.2.2</span>
+          </a>
+          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2">
+            <span data-i18n="hero.secondary">Checksums &amp; Release Notes</span>
+            <svg class="icon" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg>
+          </a>
+        </div>
+        <p class="hero-meta">
+          <span class="hero-meta-strong">v0.2.2</span>
+          <span data-i18n="hero.meta.sep" class="hero-meta-sep">·</span>
+          <span>Windows 11 x64</span>
+          <span aria-hidden="true">·</span>
+          <span data-i18n="hero.meta.zip">7.99 MiB Lean ZIP</span>
+          <span aria-hidden="true">·</span>
+          <span data-i18n="hero.meta.ram">1.98 MiB Idle RAM</span>
+          <span aria-hidden="true">·</span>
+          <span data-i18n="hero.meta.license">MIT License</span>
+        </p>
+      </div>
+    </section>
+
+    <section class="stage-shell" id="demo" aria-labelledby="stage-heading">
+      <h2 class="sr-only" id="stage-heading" data-i18n="stage.heading">Interactive Arem demo</h2>
+      <div class="stage" data-stage>
+        <div class="stage-view stage-view--playground is-active" data-stage-view="playground" role="tabpanel" aria-labelledby="stage-tab-playground" id="stage-panel-playground">
+          <div class="stage-view-head">
+            <div class="stage-view-title">
+              <span class="stage-kicker"><span class="live-dot" aria-hidden="true"></span><span data-i18n="stage.playground.kicker">Live · interactive playground</span></span>
+              <p class="stage-title" data-i18n="stage.playground.title">Click a target. Break the menu. Try the fallback.</p>
+            </div>
+            <div class="stage-toolbar">
+              <div class="scene-control">
+                <span class="control-label" id="scene-label" data-i18n="stage.scene.label">Scene</span>
+                <div class="segmented" role="group" aria-labelledby="scene-label">
+                  <button type="button" class="segment" data-scene="off" aria-pressed="false" data-i18n="scene.off">Off</button>
+                  <button type="button" class="segment" data-scene="auto" aria-pressed="true" data-i18n="scene.auto">Auto</button>
+                  <button type="button" class="segment" data-scene="dev" aria-pressed="false" data-i18n="scene.dev">Dev</button>
+                  <button type="button" class="segment" data-scene="daily" aria-pressed="false" data-i18n="scene.daily">Daily</button>
+                  <button type="button" class="segment" data-scene="minimal" aria-pressed="false" data-i18n="scene.minimal">Minimal</button>
+                </div>
+              </div>
+              <button type="button" class="bypass-toggle" data-bypass-toggle aria-pressed="false" aria-label="Toggle Ctrl+Shift native menu bypass" data-i18n-aria-label="stage.bypass.aria">
+                <span class="bypass-copy">
+                  <span data-i18n="stage.bypass.label">Bypass</span>
+                  <span class="bypass-hint">Ctrl + Shift</span>
+                </span>
+                <span class="switch" aria-hidden="true"><span class="switch-thumb"></span></span>
+              </button>
+            </div>
+          </div>
+
+          <div class="demo-desktop" data-demo>
+            <div class="wallpaper-bloom" aria-hidden="true"></div>
+            <div class="demo-frame">
+              <div class="explorer-window">
+                <div class="explorer-titlebar">
+                  <div class="explorer-tab">
+                    <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg>
+                    <span data-i18n="demo.window.title">Arem · Projects</span>
+                  </div>
+                  <div class="window-controls" aria-hidden="true">
+                    <span class="window-control"></span>
+                    <span class="window-control window-control--max"></span>
+                    <span class="window-control window-control--close"></span>
+                  </div>
+                </div>
+                <div class="explorer-addressbar">
+                  <div class="explorer-navicons" aria-hidden="true">
+                    <span class="explorer-navicon"><svg class="icon"><use href="#i-arrow-right"></use></svg></span>
+                    <span class="explorer-navicon is-muted"><svg class="icon"><use href="#i-arrow-right"></use></svg></span>
+                    <span class="explorer-navicon"><svg class="icon"><use href="#i-refresh"></use></svg></span>
+                  </div>
+                  <div class="address-pill">
+                    <svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg>
+                    <span class="address-crumb" data-i18n="demo.address.projects">Projects</span>
+                    <svg class="icon address-chevron" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
+                    <span class="address-crumb" data-i18n="demo.address.arem">Arem</span>
+                    <svg class="icon address-chevron" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
+                    <span class="address-current">src</span>
+                  </div>
+                  <div class="explorer-search" aria-hidden="true">
+                    <svg class="icon"><use href="#i-search"></use></svg>
+                    <span data-i18n="demo.search.placeholder">Search Arem</span>
+                  </div>
+                </div>
+                <div class="explorer-body">
+                  <aside class="explorer-sidebar" aria-hidden="true">
+                    <span class="sidebar-row is-active"><svg class="icon"><use href="#i-star"></use></svg><span data-i18n="demo.sidebar.home">Home</span></span>
+                    <span class="sidebar-row"><svg class="icon"><use href="#i-folder"></use></svg><span data-i18n="demo.sidebar.projects">Projects</span></span>
+                    <span class="sidebar-row"><svg class="icon"><use href="#i-file"></use></svg><span data-i18n="demo.sidebar.documents">Documents</span></span>
+                    <span class="sidebar-row"><svg class="icon"><use href="#i-download"></use></svg><span data-i18n="demo.sidebar.downloads">Downloads</span></span>
+                    <span class="sidebar-sep"></span>
+                    <span class="sidebar-row"><svg class="icon"><use href="#i-monitor"></use></svg><span data-i18n="demo.sidebar.thispc">This PC</span></span>
+                  </aside>
+                  <div class="explorer-main">
+                    <div class="explorer-main-head">
+                      <span class="path-heading">src</span>
+                      <span class="explorer-count" data-i18n="demo.explorer.count">3 items</span>
+                    </div>
+                    <div class="explorer-listhead" aria-hidden="true">
+                      <span data-i18n="demo.list.name">Name</span>
+                      <span data-i18n="demo.list.type">Type</span>
+                    </div>
+                    <div class="file-list">
+                      <button class="file-row is-selected" type="button" data-target="main" aria-label="main.rs, Rust source file. Open the Arem demo menu.">
+                        <span class="file-icon file-icon--code"><svg class="icon" aria-hidden="true"><use href="#i-code"></use></svg></span>
+                        <span class="file-copy"><span class="file-name">main.rs</span><span class="file-type" data-i18n="demo.file.main.type">Code file · Rust source</span></span>
+                        <span class="file-meta">4.2 KB</span>
+                      </button>
+                      <button class="file-row" type="button" data-target="notes" aria-label="notes.txt, local text file. Open the Arem demo menu.">
+                        <span class="file-icon file-icon--text"><svg class="icon" aria-hidden="true"><use href="#i-file"></use></svg></span>
+                        <span class="file-copy"><span class="file-name">notes.txt</span><span class="file-type" data-i18n="demo.file.notes.type">Local TXT · Win32 path</span></span>
+                        <span class="file-meta">1 KB</span>
+                      </button>
+                      <button class="file-row" type="button" data-target="projects" aria-label="Projects folder. Open the Arem demo menu.">
+                        <span class="file-icon file-icon--folder"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg></span>
+                        <span class="file-copy"><span class="file-name">Projects/</span><span class="file-type" data-i18n="demo.file.projects.type">Folder · Win32 path</span></span>
+                        <span class="file-meta">—</span>
+                      </button>
+                    </div>
+                    <button class="explorer-blank" type="button" data-target="blank" aria-label="Directory background. Open the Arem demo menu.">
+                      <span class="blank-hint"><svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg><span data-i18n="demo.blank.hint">Directory background · click or right-click</span></span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="renderer-pill" data-renderer data-mode="runtime">
+                <span class="renderer-status" aria-hidden="true"></span>
+                <span class="renderer-copy">
+                  <strong data-renderer-name>arem-runtime.exe</strong>
+                  <span data-renderer-detail>Win32 · 0 GPU DLLs · 4.16 ms</span>
+                </span>
+              </div>
+
+              <div class="demo-target-dock" role="group" aria-label="Demo targets" data-i18n-aria-label="demo.targets.aria">
+                <span class="dock-label" data-i18n="demo.targets.label">Try a target</span>
+                <button class="target-pill is-active" type="button" data-target-pill="main"><span class="target-dot target-dot--code"></span>main.rs</button>
+                <button class="target-pill" type="button" data-target-pill="notes"><span class="target-dot target-dot--text"></span>notes.txt</button>
+                <button class="target-pill" type="button" data-target-pill="projects"><span class="target-dot target-dot--folder"></span><span data-i18n="demo.target.projects">Projects/</span></button>
+                <button class="target-pill" type="button" data-target-pill="blank"><span class="target-dot target-dot--blank"></span><span data-i18n="demo.target.blank">Blank space</span></button>
+                <button class="target-pill" type="button" data-target-pill="taskbar"><span class="target-dot target-dot--taskbar"></span><span data-i18n="demo.target.taskbar">Taskbar</span></button>
+              </div>
+
+              <div class="demo-menu-layer" data-menu-layer aria-live="off"></div>
+
+              <div class="stage-toast" data-toast role="status" aria-live="polite" hidden></div>
+
+              <div class="taskbar" data-target="taskbar" role="button" tabindex="0" aria-label="Empty Windows 11 taskbar. Open the Arem taskbar menu.">
+                <div class="taskbar-left">
+                  <span class="weather-pill"><span class="weather-sun" aria-hidden="true"></span><span>18°</span></span>
+                </div>
+                <div class="taskbar-center">
+                  <span class="taskbar-launcher" aria-hidden="true"><svg class="icon"><use href="#i-windows"></use></svg></span>
+                  <span class="taskbar-app taskbar-app--search" aria-hidden="true"><svg class="icon"><use href="#i-search"></use></svg></span>
+                  <span class="taskbar-app taskbar-app--folder" aria-hidden="true"><svg class="icon"><use href="#i-folder"></use></svg></span>
+                  <span class="taskbar-app taskbar-app--code" aria-hidden="true"><svg class="icon"><use href="#i-code"></use></svg></span>
+                  <span class="taskbar-app taskbar-app--term" aria-hidden="true"><svg class="icon"><use href="#i-terminal"></use></svg></span>
+                </div>
+                <div class="taskbar-right" aria-hidden="true">
+                  <span class="taskbar-tray"><svg class="icon"><use href="#i-auto"></use></svg></span>
+                  <span class="taskbar-clock">14:32<br>2026/12/14</span>
+                  <span class="taskbar-showdesk"></span>
+                </div>
+                <span class="taskbar-target-label"><span class="target-reticle" aria-hidden="true"></span><span data-i18n="demo.target.taskbar.hint">Empty taskbar space</span></span>
+              </div>
+            </div>
+            <p class="stage-helper">
+              <span class="helper-key"><kbd data-i18n="demo.helper.click">Click</kbd><span data-i18n="demo.helper.or">or</span><kbd data-i18n="demo.helper.rightClick">Right-click</kbd></span>
+              <span data-i18n="demo.helper.text">any target — menus, submenus, search, scene presets and the classic fallback are all live.</span>
+            </p>
+          </div>
+        </div>
+
+        <div class="stage-view" data-stage-view="studio" role="tabpanel" aria-labelledby="stage-tab-studio" id="stage-panel-studio" hidden>
+          <div class="stage-view-head">
+            <div class="stage-view-title">
+              <span class="stage-kicker"><span class="live-dot" aria-hidden="true"></span><span data-i18n="stage.studio.kicker">Arem Studio · on demand</span></span>
+              <p class="stage-title" data-i18n="stage.studio.title">Edit the rules, watch the menu rebuild live.</p>
+            </div>
+            <span class="stage-badge">GPUI</span>
+          </div>
+          <figure class="studio-frame">
+            <div class="studio-chrome">
+              <span class="chrome-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+              <span class="chrome-title">arem-app.exe · Arem Studio 0.2.2</span>
+              <span class="chrome-meta" data-i18n="stage.studio.capture">Real Studio capture</span>
+            </div>
+            <div class="studio-image-wrap">
+              <img data-studio-image src="./assets/arem-studio-en.png" width="2082" height="1291" loading="lazy" alt="Arem Studio visual editor with menu structure and live preview" data-i18n-alt="studio.image.alt">
+              <span class="studio-focus-box" data-studio-focus aria-hidden="true"></span>
+              <button class="studio-callout studio-callout--1" type="button" data-callout="0" aria-label="Show callout 1: Menu structure and scenes" data-i18n-aria-label="studio.callout1.aria">
+                <span class="callout-index">1</span><span class="callout-text" data-i18n="studio.callout1">Menu structure</span>
+              </button>
+              <button class="studio-callout studio-callout--2" type="button" data-callout="1" aria-label="Show callout 2: Live preview" data-i18n-aria-label="studio.callout2.aria">
+                <span class="callout-index">2</span><span class="callout-text" data-i18n="studio.callout2">Live preview</span>
+              </button>
+              <button class="studio-callout studio-callout--3" type="button" data-callout="2" aria-label="Show callout 3: Menu Inspector" data-i18n-aria-label="studio.callout3.aria">
+                <span class="callout-index">3</span><span class="callout-text" data-i18n="studio.callout3">Menu Inspector</span>
+              </button>
+            </div>
+          </figure>
+          <div class="studio-caption">
+            <span class="callout-badge" data-studio-callout-number>01</span>
+            <p data-studio-caption data-i18n="studio.callout1.body">Reorder items, nest submenus and switch scenes on the left. The preview follows every change.</p>
+            <span class="studio-caption-hint" data-i18n="studio.hint">Click a numbered callout to inspect the real UI.</span>
+          </div>
+        </div>
+
+        <div class="stage-view" data-stage-view="capture" role="tabpanel" aria-labelledby="stage-tab-capture" id="stage-panel-capture" hidden>
+          <div class="stage-view-head">
+            <div class="stage-view-title">
+              <span class="stage-kicker"><span class="live-dot" aria-hidden="true"></span><span data-i18n="stage.capture.kicker">Real acrylic · not a mockup</span></span>
+              <p class="stage-title" data-i18n="stage.capture.title">The shipped menu, captured on Windows 11.</p>
+            </div>
+            <span class="stage-badge">1:1</span>
+          </div>
+          <figure class="capture-frame">
+            <div class="capture-glow" aria-hidden="true"></div>
+            <img data-capture-image src="./assets/arem-popup-preview.png" width="1100" height="1080" loading="lazy" alt="Real Arem acrylic context menu with a floating submenu on Windows 11" data-i18n-alt="capture.image.alt">
+          </figure>
+          <div class="capture-caption">
+            <span class="capture-mark" aria-hidden="true"><svg class="icon"><use href="#i-sparkle"></use></svg></span>
+            <p><strong data-i18n="capture.caption.strong">Acrylic, Fluent spacing, real shell verbs.</strong> <span data-i18n="capture.caption.text">Quick-action bar, grouped commands, floating submenus and keyboard navigation, rendered by the Win32 path with zero GPU DLLs.</span></p>
+          </div>
+        </div>
+
+        <div class="stage-chapters" role="tablist" aria-label="Interactive stage views" data-i18n-aria-label="stage.tablist">
+          <button class="chapter is-active" type="button" role="tab" id="stage-tab-playground" aria-controls="stage-panel-playground" aria-selected="true" data-stage-tab="playground">
+            <span class="chapter-index">01</span>
+            <span class="chapter-copy"><span class="chapter-kicker" data-i18n="stage.tab.playground.kicker">Interactive</span><span class="chapter-title" data-i18n="stage.tab.playground.title">Interactive Playground</span></span>
+            <span class="chapter-arrow" aria-hidden="true"><svg class="icon"><use href="#i-arrow-right"></use></svg></span>
+          </button>
+          <button class="chapter" type="button" role="tab" id="stage-tab-studio" aria-controls="stage-panel-studio" aria-selected="false" data-stage-tab="studio" tabindex="-1">
+            <span class="chapter-index">02</span>
+            <span class="chapter-copy"><span class="chapter-kicker" data-i18n="stage.tab.studio.kicker">Visual Studio</span><span class="chapter-title" data-i18n="stage.tab.studio.title">Arem Studio Editor</span></span>
+            <span class="chapter-arrow" aria-hidden="true"><svg class="icon"><use href="#i-arrow-right"></use></svg></span>
+          </button>
+          <button class="chapter" type="button" role="tab" id="stage-tab-capture" aria-controls="stage-panel-capture" aria-selected="false" data-stage-tab="capture" tabindex="-1">
+            <span class="chapter-index">03</span>
+            <span class="chapter-copy"><span class="chapter-kicker" data-i18n="stage.tab.capture.kicker">Real Acrylic</span><span class="chapter-title" data-i18n="stage.tab.capture.title">Real Acrylic Capture</span></span>
+            <span class="chapter-arrow" aria-hidden="true"><svg class="icon"><use href="#i-arrow-right"></use></svg></span>
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section class="stat-band site-wrap" aria-label="Arem key metrics" data-i18n-aria-label="stats.aria">
+      <div class="stat">
+        <div class="stat-value"><span>1.98</span><span class="stat-unit">MiB</span></div>
+        <div class="stat-label" data-i18n="stats.ram.label">Cold idle tray RAM</div>
+        <div class="stat-sub" data-i18n="stats.ram.sub">0 GPU DLLs · −97.9% vs GPUI</div>
+      </div>
+      <div class="stat">
+        <div class="stat-value"><span>4.16</span><span class="stat-unit">ms</span></div>
+        <div class="stat-label" data-i18n="stats.display.label">Warm Win32 display</div>
+        <div class="stat-sub" data-i18n="stats.display.sub">17.42 ms Layer 1 P50</div>
+      </div>
+      <div class="stat">
+        <div class="stat-value"><span>-189</span><span class="stat-unit">ms</span></div>
+        <div class="stat-label" data-i18n="stats.nilesoft.label">Faster than Nilesoft 1.9.18</div>
+        <div class="stat-sub" data-i18n="stats.nilesoft.sub">Standard cold P50</div>
+      </div>
+      <div class="stat">
+        <div class="stat-value"><span>20</span><span class="stat-unit">/ 20</span></div>
+        <div class="stat-label" data-i18n="stats.compat.label">Live desktop compatibility</div>
+        <div class="stat-sub" data-i18n="stats.compat.sub">6 fallback drills passed · 52 s</div>
+      </div>
+    </section>
+
+    <section class="intro site-wrap" aria-label="Why Arem" data-i18n-aria-label="intro.aria">
+      <p class="intro-statement" data-i18n-html="intro.statement">Hand-written <code>.nss</code> scripts and heavy resident graphics runtimes should not be the price of a better context menu. Arem keeps the resident path at <strong>1.98 MiB</strong> of zero-GPU Win32, and wakes a GPUI Studio only when you need visual editing or compatibility rendering.</p>
+    </section>
+
+    <section class="section site-wrap" id="speed">
+      <header class="section-head">
+        <p class="eyebrow" data-i18n="speed.eyebrow">#speed / measured, not vibes</p>
+        <h2 data-i18n="speed.title">Fast enough to forget it is there.</h2>
+        <p class="section-lead" data-i18n-html="speed.lead">Layer 2 is the honest path: mouse-up to screen-pixel change. Arem matches native on warm reuse and stays close to Windows on cold — while beating Nilesoft by <strong>189.3 ms</strong>.</p>
+      </header>
+
+      <div class="bench-toolbar">
+        <div class="scenario-picker">
+          <span class="control-label" id="scenario-label" data-i18n="speed.scenario.label">Scenario</span>
+          <div class="segmented segmented--large" role="group" aria-labelledby="scenario-label">
+            <button type="button" class="segment is-active" data-scenario="standard" aria-pressed="true">
+              <span class="segment-title" data-i18n="speed.scenario.standard">Standard</span>
+              <span class="segment-sub" data-i18n="speed.scenario.standard.note">9 third-party COM</span>
+            </button>
+            <button type="button" class="segment" data-scenario="nocom" aria-pressed="false">
+              <span class="segment-title" data-i18n="speed.scenario.nocom">No third-party COM</span>
+              <span class="segment-sub" data-i18n="speed.scenario.nocom.note">OS floor</span>
+            </button>
+          </div>
+          <p class="focus-note" data-i18n="speed.focusNote">Selected scenario gets focus; all four P50 groups remain visible for honest comparison.</p>
+        </div>
+        <button type="button" class="replay-button" data-replay>
+          <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>
+          <span data-replay-label data-i18n="speed.replay">Replay in real time</span>
+        </button>
+      </div>
+
+      <div class="bench-card cell">
+        <div class="bench-card-head">
+          <div>
+            <span class="bench-kicker"><span class="live-dot" aria-hidden="true"></span><span data-i18n="speed.card.kicker">D-01 · Layer 2 · P50</span></span>
+            <h3 data-i18n="speed.card.title">Mouse-up to screen-pixel change</h3>
+          </div>
+          <div class="bench-meta">
+            <span class="sample-badge">239<span>/</span>240 <span data-i18n="speed.samples">valid samples</span></span>
+            <span class="bench-spec">Windows 11 26200 · 4K 150% · <span data-i18n="speed.realtimeHint">1 ms real time = 1 ms bar time</span></span>
+          </div>
+        </div>
+        <div class="bench-legend" aria-hidden="true">
+          <span><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.legend.native">Windows 11 Native</span></span>
+          <span><i class="legend-swatch legend-swatch--arem"></i>Arem 0.2.2</span>
+          <span><i class="legend-swatch legend-swatch--nilesoft"></i>Nilesoft Shell 1.9.18</span>
+        </div>
+
+        <div class="bench-groups" data-bench-groups>
+          <article class="bench-group is-focused" data-scenario-group="standard" data-group="std-cold">
+            <header class="bench-group-head">
+              <h4 data-i18n="speed.group.stdCold">Standard cold · release → pixel</h4>
+              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=15</span>
+            </header>
+            <div class="bar-row bar-row--native">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 Native</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="518.32" style="width:71.43%"></div></div>
+              <div class="bar-read"><span data-bar-ms>518.32</span><span class="bar-unit">ms</span></div>
+            </div>
+            <div class="bar-row bar-row--arem">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem 0.2.2</span><span class="bar-version">Win32</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="536.39" style="width:73.92%"></div></div>
+              <div class="bar-read"><span data-bar-ms>536.39</span><span class="bar-unit">ms</span></div>
+            </div>
+            <div class="bar-row bar-row--nilesoft">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--nilesoft"></i><span data-i18n="speed.bar.nilesoft">Nilesoft Shell 1.9.18</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="725.64" style="width:100%"></div></div>
+              <div class="bar-read"><span data-bar-ms>725.64</span><span class="bar-unit">ms</span></div>
+            </div>
+            <footer class="group-deltas">
+              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.cold">−189.3 ms vs Nilesoft</span>
+              <span class="delta-pill" data-i18n="speed.delta.coldNative">+18.07 ms vs Native</span>
+            </footer>
+          </article>
+
+          <article class="bench-group is-focused" data-scenario-group="standard" data-group="std-warm">
+            <header class="bench-group-head">
+              <h4 data-i18n="speed.group.stdWarm">Standard warm reuse (30×) · release → pixel</h4>
+              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=30</span>
+            </header>
+            <div class="bar-row bar-row--native">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 Native</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="163.29" style="width:22.50%"></div></div>
+              <div class="bar-read"><span data-bar-ms>163.29</span><span class="bar-unit">ms</span></div>
+            </div>
+            <div class="bar-row bar-row--arem">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem 0.2.2</span><span class="bar-version">Win32</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="162.47" style="width:22.39%"></div></div>
+              <div class="bar-read"><span data-bar-ms>162.47</span><span class="bar-unit">ms</span></div>
+            </div>
+            <div class="bar-row bar-row--nilesoft">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--nilesoft"></i><span data-i18n="speed.bar.nilesoft">Nilesoft Shell 1.9.18</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="210.67" style="width:29.03%"></div></div>
+              <div class="bar-read"><span data-bar-ms>210.67</span><span class="bar-unit">ms</span></div>
+            </div>
+            <footer class="group-deltas">
+              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.warm">−0.82 ms vs Native · −48.2 ms vs Nilesoft</span>
+            </footer>
+          </article>
+
+          <article class="bench-group" data-scenario-group="nocom" data-group="nocom-cold">
+            <header class="bench-group-head">
+              <h4 data-i18n="speed.group.noCold">No 3rd-party COM · cold · release → pixel</h4>
+              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=14/15</span>
+            </header>
+            <div class="bar-row bar-row--native">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 Native</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="410.36" style="width:56.55%"></div></div>
+              <div class="bar-read"><span data-bar-ms>410.36</span><span class="bar-unit">ms</span></div>
+            </div>
+            <div class="bar-row bar-row--arem">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem 0.2.2</span><span class="bar-version">Win32</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="412.71" style="width:56.87%"></div></div>
+              <div class="bar-read"><span data-bar-ms>412.71</span><span class="bar-unit">ms</span></div>
+            </div>
+            <div class="bar-row bar-row--nilesoft">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--nilesoft"></i><span data-i18n="speed.bar.nilesoft">Nilesoft Shell 1.9.18</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="593.19" style="width:81.75%"></div></div>
+              <div class="bar-read"><span data-bar-ms>593.19</span><span class="bar-unit">ms</span></div>
+            </div>
+            <footer class="group-deltas">
+              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.noCold">−180.5 ms vs Nilesoft</span>
+              <span class="delta-pill" data-i18n="speed.delta.noColdNative">+2.35 ms vs Native</span>
+            </footer>
+          </article>
+
+          <article class="bench-group" data-scenario-group="nocom" data-group="nocom-warm">
+            <header class="bench-group-head">
+              <h4 data-i18n="speed.group.noWarm">No 3rd-party COM · warm reuse · release → pixel</h4>
+              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=30</span>
+            </header>
+            <div class="bar-row bar-row--native">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 Native</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="128.86" style="width:17.76%"></div></div>
+              <div class="bar-read"><span data-bar-ms>128.86</span><span class="bar-unit">ms</span></div>
+            </div>
+            <div class="bar-row bar-row--arem">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem 0.2.2</span><span class="bar-version">Win32</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="129.88" style="width:17.90%"></div></div>
+              <div class="bar-read"><span data-bar-ms>129.88</span><span class="bar-unit">ms</span></div>
+            </div>
+            <div class="bar-row bar-row--nilesoft">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--nilesoft"></i><span data-i18n="speed.bar.nilesoft">Nilesoft Shell 1.9.18</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="176.03" style="width:24.26%"></div></div>
+              <div class="bar-read"><span data-bar-ms>176.03</span><span class="bar-unit">ms</span></div>
+            </div>
+            <footer class="group-deltas">
+              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.noWarm">−46.2 ms vs Nilesoft · +1.02 ms vs Native</span>
+            </footer>
+          </article>
+        </div>
+      </div>
+
+      <div class="layer-card cell">
+        <div class="layer-head">
+          <span class="layer-kicker">Layer 1</span>
+          <h3 data-i18n="speed.layer.title">Inside Arem's own path</h3>
+          <p data-i18n="speed.layer.note">Probe → visible, measured independently from Windows' native-menu initialization.</p>
+        </div>
+        <div class="layer-metrics">
+          <div class="layer-metric">
+            <span class="layer-metric-label" data-i18n="speed.layer.cold.label">Cold</span>
+            <strong><span>31.93</span><em>ms</em></strong>
+            <p data-i18n="speed.layer.cold.detail">capture 10.36 · queue 0.68 · display 20.29</p>
+          </div>
+          <div class="layer-metric">
+            <span class="layer-metric-label" data-i18n="speed.layer.warm.label">Warm</span>
+            <strong><span>17.42</span><em>ms</em></strong>
+            <p data-i18n="speed.layer.warm.detail">display 4.16 ms</p>
+          </div>
+          <div class="layer-metric">
+            <span class="layer-metric-label" data-i18n="speed.layer.recycled.label">Recycled tray</span>
+            <strong><span>177.11</span><em>ms</em></strong>
+            <p data-i18n="speed.layer.recycled.detail">−44.6% vs GPUI</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="bench-disclosure">
+        <span class="disclosure-icon" aria-hidden="true"><svg class="icon"><use href="#i-info"></use></svg></span>
+        <div>
+          <p data-i18n-html="speed.disclosure">239/240 valid samples, no slow outliers removed. Layer 2 cold does not claim &lt; 150 ms. <code>native_renderer</code> defaults to <code>"off"</code>, with <code>trial_local_files</code> opt-in.</p>
+          <div class="source-links">
+            <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.method">Full methodology</a>
+            <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/baselines/wave1-cedb8a7/d01-retest-samples.csv" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.csv">Raw CSV</a>
+            <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/baselines/wave1-cedb8a7/d01-retest-report.json" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.json">Raw JSON</a>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="section site-wrap" id="architecture">
+      <header class="section-head">
+        <p class="eyebrow" data-i18n="architecture.eyebrow">#architecture / lean by construction</p>
+        <h2 data-i18n="architecture.title">Three binaries. One quiet system.</h2>
+        <p class="section-lead" data-i18n="architecture.lead">A tiny Win32 resident handles the everyday right-click. GPUI, the visual Studio and compatibility rendering only appear when asked.</p>
+      </header>
+
+      <div class="bento">
+        <article class="cell bento-card bento-card--architecture">
+          <header class="card-head">
+            <span class="card-index">01 · <span data-i18n="architecture.card1.kicker">Split runtime</span></span>
+            <h3 data-i18n="architecture.card1.title">Zero-graphics resident + on-demand GPUI</h3>
+            <p data-i18n="architecture.card1.subtitle">Explorer hook → 1.98 MiB tray → Studio. Each process has one job.</p>
+          </header>
+          <div class="arch-flow" role="img" aria-label="arem_hook.dll to arem-runtime.exe to arem-app.exe" data-i18n-aria-label="architecture.flow.aria">
+            <div class="arch-node arch-node--hook">
+              <span class="arch-icon"><svg class="icon" aria-hidden="true"><use href="#i-link"></use></svg></span>
+              <div><strong>arem_hook.dll</strong><span>540 KiB · Explorer hook</span></div>
+            </div>
+            <span class="arch-arrow" aria-hidden="true"><svg class="icon"><use href="#i-arrow-right"></use></svg><em data-i18n="architecture.flow.ipc">IPC</em></span>
+            <div class="arch-node arch-node--runtime">
+              <span class="arch-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+              <div><strong>arem-runtime.exe</strong><span>1.98 MiB · 0 GPU DLLs</span></div>
+            </div>
+            <span class="arch-arrow" aria-hidden="true"><svg class="icon"><use href="#i-arrow-right"></use></svg><em data-i18n="architecture.flow.onDemand">on demand</em></span>
+            <div class="arch-node arch-node--app">
+              <span class="arch-icon"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"></use></svg></span>
+              <div><strong>arem-app.exe</strong><span data-i18n="architecture.app.detail">On-demand GPUI Studio</span></div>
+            </div>
+          </div>
+          <div class="memory-strip">
+            <div class="memory-copy">
+              <span class="memory-label" data-i18n="architecture.memory.label">Resident private memory</span>
+              <div class="memory-route">
+                <span class="memory-old">96.58 MiB <em>GPUI</em></span>
+                <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
+                <strong>1.98 MiB <em data-i18n="architecture.memory.idle">idle</em></strong>
+                <span class="memory-peak">/ 5.03 MiB <em data-i18n="architecture.memory.peak">30× warm peak</em></span>
+              </div>
+            </div>
+            <div class="explorer-delta">
+              <span data-i18n="architecture.memory.explorer">Explorer delta</span>
+              <strong>+14.5 MB</strong>
+              <span class="explorer-vs" data-i18n="architecture.memory.vsNilesoft">vs Nilesoft +22.9 MB</span>
+            </div>
+          </div>
+        </article>
+
+        <article class="cell bento-card bento-card--accent" data-accent-card>
+          <header class="card-head">
+            <span class="card-index">02 · <span data-i18n="architecture.card2.kicker">Fluent appearance</span></span>
+            <h3 data-i18n="architecture.card2.title">Accent color &amp; menu density, live</h3>
+            <p data-i18n="architecture.card2.subtitle">Fluent accents re-theme this whole page. Density changes the real row rhythm.</p>
+          </header>
+          <div class="accent-control">
+            <span class="mini-label" id="accent-label" data-i18n="architecture.accent.label">Accent</span>
+            <div class="accent-swatches" role="group" aria-labelledby="accent-label">
+              <button type="button" class="accent-swatch is-active" data-accent="#4cc2ff" style="--swatch:#4cc2ff" aria-label="Cyan accent" aria-pressed="true" data-i18n-aria-label="architecture.accent.cyan"></button>
+              <button type="button" class="accent-swatch" data-accent="#34d399" style="--swatch:#34d399" aria-label="Emerald accent" aria-pressed="false" data-i18n-aria-label="architecture.accent.green"></button>
+              <button type="button" class="accent-swatch" data-accent="#a78bfa" style="--swatch:#a78bfa" aria-label="Violet accent" aria-pressed="false" data-i18n-aria-label="architecture.accent.purple"></button>
+              <button type="button" class="accent-swatch" data-accent="#f59e0b" style="--swatch:#f59e0b" aria-label="Amber accent" aria-pressed="false" data-i18n-aria-label="architecture.accent.amber"></button>
+              <button type="button" class="accent-swatch" data-accent="#ff7aa8" style="--swatch:#ff7aa8" aria-label="Rose accent" aria-pressed="false" data-i18n-aria-label="architecture.accent.rose"></button>
+            </div>
+            <span class="accent-value" data-accent-value>#4CC2FF</span>
+          </div>
+          <div class="density-control">
+            <span class="mini-label" id="density-label" data-i18n="architecture.density.label">Density</span>
+            <div class="mini-segmented" role="group" aria-labelledby="density-label">
+              <button type="button" data-density="compact" aria-pressed="false" data-i18n="architecture.density.compact">Compact</button>
+              <button type="button" class="is-active" data-density="standard" aria-pressed="true" data-i18n="architecture.density.standard">Standard</button>
+              <button type="button" data-density="comfortable" aria-pressed="false" data-i18n="architecture.density.comfortable">Comfortable</button>
+            </div>
+          </div>
+          <div class="mini-menu" data-mini-menu data-density="standard" aria-label="Accent and density preview menu" data-i18n-aria-label="architecture.miniMenu.aria">
+            <div class="mini-menu-head"><span class="mini-menu-dot"></span><span>arem-runtime.exe</span><span class="mini-menu-ms">4.16 ms</span></div>
+            <div class="mini-menu-row"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span data-i18n="menu.open">Open</span><span class="mini-menu-tag" data-i18n="menu.tag.native">Native</span></div>
+            <div class="mini-menu-row is-accent"><svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg><span data-i18n="menu.openTerminal">Open in Terminal</span><span class="mini-menu-chevron" aria-hidden="true"><svg class="icon"><use href="#i-chevron-right"></use></svg></span></div>
+            <div class="mini-menu-row"><svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg><span data-i18n="menu.copyPath">Copy Path</span><span class="mini-menu-chevron" aria-hidden="true"><svg class="icon"><use href="#i-chevron-right"></use></svg></span></div>
+            <div class="mini-menu-row"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span data-i18n="menu.openWith">Open with</span><span class="mini-menu-tag" data-i18n="menu.tag.native">Native</span></div>
+          </div>
+        </article>
+
+        <article class="cell bento-card bento-card--inspector">
+          <header class="card-head">
+            <span class="card-index">03 · <span data-i18n="architecture.card3.kicker">Menu Inspector</span></span>
+            <h3 data-i18n="architecture.card3.title">Rule lookup, without guessing</h3>
+            <p data-i18n="architecture.card3.subtitle">See what matched, what was preserved and what was shadowed — from a real HMENU.</p>
+          </header>
+          <div class="inspector" data-inspector>
+            <div class="inspector-list" role="group" aria-label="Rule lookup examples" data-i18n-aria-label="architecture.inspector.aria">
+              <button type="button" class="inspector-row is-active" data-inspector-index="0" aria-pressed="true">
+                <span class="inspector-name"><svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg><span data-i18n="architecture.inspector.terminal">Open in Terminal</span></span>
+                <span class="rule-badge rule-badge--hit"><span data-i18n="architecture.inspector.hit">Hit #1</span></span>
+              </button>
+              <button type="button" class="inspector-row" data-inspector-index="1" aria-pressed="false">
+                <span class="inspector-name"><svg class="icon" aria-hidden="true"><use href="#i-pen"></use></svg><span data-i18n="architecture.inspector.notepad">Edit with Notepad++</span></span>
+                <span class="rule-badge rule-badge--raw"><span data-i18n="architecture.inspector.disabled">Raw Disabled · Preserved</span></span>
+              </button>
+              <button type="button" class="inspector-row" data-inspector-index="2" aria-pressed="false">
+                <span class="inspector-name"><svg class="icon" aria-hidden="true"><use href="#i-archive"></use></svg><span data-i18n="architecture.inspector.archive">Archive (*.zip)</span></span>
+                <span class="rule-badge rule-badge--shadow"><span data-i18n="architecture.inspector.shadowed">Shadowed by Hide #2</span></span>
+              </button>
+            </div>
+            <div class="inspector-detail" data-inspector-detail>
+              <div class="inspector-detail-top">
+                <span class="detail-label" data-i18n="architecture.inspector.why">Why this row?</span>
+                <span class="detail-rule">#1</span>
+              </div>
+              <p data-inspector-body data-i18n-html="architecture.inspector.detail1">Matched <code>title</code> + <code>targets = ["file"]</code> and kept the native icon. The custom command is inserted above the separator.</p>
+            </div>
+          </div>
+          <div class="predicate-badge">
+            <span class="predicate-icon" aria-hidden="true"><svg class="icon"><use href="#i-shield"></use></svg></span>
+            <div><strong data-i18n="architecture.inspector.unc">UNC \\192.0.2.1 → 85.5 ms · 0 SMB hang</strong><span data-i18n="architecture.inspector.uncNote">Read-only predicate probe. No network walk, no shell freeze.</span></div>
+          </div>
+        </article>
+
+        <article class="cell bento-card bento-card--safety">
+          <header class="card-head">
+            <span class="card-index">04 · <span data-i18n="architecture.card4.kicker">Safety contract</span></span>
+            <h3 data-i18n="architecture.card4.title">Non-invasive, reversible, auditable</h3>
+            <p data-i18n="architecture.card4.subtitle">No system-wide edits. No disabled extensions. A real escape hatch.</p>
+          </header>
+          <div class="guarantee-list">
+            <div class="guarantee">
+              <span class="guarantee-icon"><svg class="icon" aria-hidden="true"><use href="#i-key"></use></svg></span>
+              <div><strong data-i18n="architecture.safety.hkcu.title">HKCU-Only</strong><p data-i18n="architecture.safety.hkcu.body">Every integration key lives under the current user.</p></div>
+            </div>
+            <div class="guarantee">
+              <span class="guarantee-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
+              <div><strong data-i18n="architecture.safety.hklm.title">Zero HKLM Edits</strong><p data-i18n="architecture.safety.hklm.body">No machine-wide registry changes, ever.</p></div>
+            </div>
+            <div class="guarantee">
+              <span class="guarantee-icon"><svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg></span>
+              <div><strong data-i18n="architecture.safety.extensions.title">Never Disables Extensions</strong><p data-i18n="architecture.safety.extensions.body">Third-party shell items keep their original state.</p></div>
+            </div>
+            <div class="guarantee">
+              <span class="guarantee-icon"><svg class="icon" aria-hidden="true"><use href="#i-zap"></use></svg></span>
+              <div><strong data-i18n="architecture.safety.rollback.title">Instant Bypass &amp; Atomic Rollback</strong><p data-i18n="architecture.safety.rollback.body">Ctrl+Shift returns native instantly; updates roll back as one unit.</p></div>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <section class="section site-wrap" id="compare">
+      <header class="section-head">
+        <p class="eyebrow" data-i18n="compare.eyebrow">#compare / no hand-waving</p>
+        <h2 data-i18n="compare.title">What changes, concretely.</h2>
+        <p class="section-lead" data-i18n="compare.lead">Arem 0.2.2 against Windows 11 Native and Nilesoft Shell 1.9.18. Ten rows, three inline demo jumps, zero invented numbers.</p>
+      </header>
+
+      <div class="compare-grid">
+        <div class="cell diff-card">
+          <div class="table-scroll">
+            <table class="diff-table">
+              <caption class="sr-only" data-i18n="compare.caption">Feature comparison between Arem, Windows 11 Native and Nilesoft Shell</caption>
+              <thead>
+                <tr>
+                  <th scope="col" data-i18n="compare.feature">Dimension</th>
+                  <th scope="col" class="col-arem">Arem 0.2.2</th>
+                  <th scope="col" data-i18n="compare.native">Windows 11 Native</th>
+                  <th scope="col">Nilesoft 1.9.18</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.editor.label">Visual editor + live preview</th>
+                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><span data-i18n="compare.row.editor.arem">GPUI Studio</span></td>
+                  <td data-i18n="compare.row.editor.native">—</td>
+                  <td data-i18n="compare.row.editor.nilesoft">.nss config</td>
+                </tr>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.footprint.label">Resident footprint</th>
+                  <td class="col-arem"><strong>1.98 MiB</strong><span class="table-sub">0 GPU DLLs</span></td>
+                  <td data-i18n="compare.row.footprint.native">Inside explorer.exe</td>
+                  <td data-i18n="compare.row.footprint.nilesoft">Inside explorer.exe</td>
+                </tr>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.cold.label">Standard cold · P50</th>
+                  <td class="col-arem"><strong>536.39 ms</strong><span class="table-sub" data-i18n="compare.row.cold.arem">+18.07 vs native</span></td>
+                  <td><strong>518.32 ms</strong></td>
+                  <td><strong>725.64 ms</strong></td>
+                </tr>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.warm.label">Standard warm reuse (30×)</th>
+                  <td class="col-arem"><strong>162.47 ms</strong><span class="table-sub" data-i18n="compare.row.warm.arem">matches / beats native</span></td>
+                  <td><strong>163.29 ms</strong></td>
+                  <td><strong>210.67 ms</strong></td>
+                </tr>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.search.label">Type-to-search &amp; submenu filter</th>
+                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><span data-i18n="compare.row.search.arem">Live</span><button class="try-demo" type="button" data-demo-target="main" data-demo-scene="dev" data-demo-focus="search" data-i18n="compare.try">Try in demo ↑</button></td>
+                  <td data-i18n="compare.row.search.native">—</td>
+                  <td data-i18n="compare.row.search.nilesoft">Static .nss</td>
+                </tr>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.explainer.label">Rule hit explainer</th>
+                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><span data-i18n="compare.row.explainer.arem">Inspector</span><button class="try-demo" type="button" data-demo-target="projects" data-demo-scene="auto" data-demo-focus="menu" data-i18n="compare.try">Try in demo ↑</button></td>
+                  <td data-i18n="compare.row.explainer.native">—</td>
+                  <td data-i18n="compare.row.explainer.nilesoft">—</td>
+                </tr>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.unc.label">Read-only UNC predicates</th>
+                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><span data-i18n="compare.row.unc.arem">85.5 ms · 0 hang</span></td>
+                  <td data-i18n="compare.row.unc.native">—</td>
+                  <td data-i18n="compare.row.unc.nilesoft">—</td>
+                </tr>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.taskbar.label">Taskbar empty-space menu</th>
+                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><span data-i18n="compare.row.taskbar.arem">Built-in</span><button class="try-demo" type="button" data-demo-target="taskbar" data-demo-scene="daily" data-demo-focus="menu" data-i18n="compare.try">Try in demo ↑</button></td>
+                  <td data-i18n="compare.row.taskbar.native">Limited</td>
+                  <td data-i18n="compare.row.taskbar.nilesoft">Manual</td>
+                </tr>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.registry.label">Registry footprint</th>
+                  <td class="col-arem"><strong>HKCU</strong><span class="table-sub" data-i18n="compare.row.registry.arem">0 HKLM edits</span></td>
+                  <td data-i18n="compare.row.registry.native">OS-owned</td>
+                  <td data-i18n="compare.row.registry.nilesoft">Shell hook</td>
+                </tr>
+                <tr>
+                  <th scope="row" data-i18n="compare.row.bypass.label">Instant bypass &amp; rollback</th>
+                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><span data-i18n="compare.row.bypass.arem">Ctrl+Shift</span></td>
+                  <td data-i18n="compare.row.bypass.native">The OS menu</td>
+                  <td data-i18n="compare.row.bypass.nilesoft">Config reload</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <aside class="cell toml-card" aria-labelledby="toml-title">
+          <div class="toml-head">
+            <div>
+              <span class="card-index">config.toml</span>
+              <h3 id="toml-title" data-i18n="toml.title">Small, readable rules.</h3>
+            </div>
+            <button class="copy-button" type="button" data-copy-toml aria-label="Copy code" data-i18n-aria-label="toml.copyAria">
+              <svg class="icon copy-icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon checked-icon" aria-hidden="true"><use href="#i-check"></use></svg>
+              <span data-copy-label data-i18n="toml.copy">Copy</span>
+            </button>
+          </div>
+          <div class="toml-tabs" role="tablist" aria-label="TOML examples" data-i18n-aria-label="toml.tabs.aria">
+            <button type="button" class="toml-tab is-active" role="tab" aria-selected="true" data-toml-tab="hide" data-i18n="toml.tab.hide">Hide under Open With</button>
+            <button type="button" class="toml-tab" role="tab" aria-selected="false" data-toml-tab="filter" data-i18n="toml.tab.filter">Conditional size filter</button>
+            <button type="button" class="toml-tab" role="tab" aria-selected="false" data-toml-tab="taskbar" data-i18n="toml.tab.taskbar">Taskbar entry</button>
+          </div>
+          <pre class="toml-code" tabindex="0"><code data-toml-code></code></pre>
+          <p class="toml-foot" data-i18n="toml.foot">Saved atomically. Malformed reloads are rejected; the last good config stays live.</p>
+        </aside>
+      </div>
+    </section>
+
+    <section class="section site-wrap" id="releases">
+      <header class="section-head">
+        <p class="eyebrow" data-i18n="releases.eyebrow">#releases / shipping small</p>
+        <h2 data-i18n="releases.title">A short, deliberate changelog.</h2>
+        <p class="section-lead" data-i18n="releases.lead">Three releases in three days. Each one made the resident path smaller or the rule engine more observable.</p>
+      </header>
+
+      <div class="timeline">
+        <article class="release is-latest">
+          <div class="release-marker" aria-hidden="true"></div>
+          <div class="release-head">
+            <div class="release-version"><span>v0.2.2</span><span class="latest-badge" data-i18n="releases.latest">Latest</span></div>
+            <time datetime="2026-12-14">2026-12-14</time>
+          </div>
+          <p class="release-summary" data-i18n="releases.022.summary">The lean three-binary split lands: a zero-GPU tray, a fast Win32 popup host, and a visual rule workflow that can explain itself.</p>
+          <ul class="release-list">
+            <li data-i18n="releases.022.split">Three-binary lean split · <strong>7.99 MiB</strong> ZIP</li>
+            <li data-i18n="releases.022.runtime"><code>arem-runtime.exe</code> · <strong>1.98 MiB</strong> idle, <strong>0 GPU DLLs</strong></li>
+            <li data-i18n="releases.022.warm"><code>WarmPopupHost</code> · <strong>4.16 ms</strong> warm display</li>
+            <li data-i18n="releases.022.apps">Menu Apps manager · Rule Lookup Explainer · read-only file predicates</li>
+            <li data-i18n="releases.022.imports">Modular import preview + one-click undo</li>
+            <li data-i18n="releases.022.tests"><strong>20/20</strong> live compatibility · <strong>416</strong> automated tests</li>
+          </ul>
+          <div class="release-tags"><span>Win32</span><span>GPUI</span><span data-i18n="releases.tag.portable">Portable</span></div>
+        </article>
+
+        <article class="release">
+          <div class="release-marker" aria-hidden="true"></div>
+          <div class="release-head">
+            <div class="release-version"><span>v0.2.1</span></div>
+            <time datetime="2026-12-13">2026-12-13</time>
+          </div>
+          <p class="release-summary" data-i18n="releases.021.summary">Shell integration gets deeper without getting heavier.</p>
+          <ul class="release-list">
+            <li data-i18n="releases.021.virtual">Virtual Shell folders</li>
+            <li data-i18n="releases.021.submenu">Deferred submenu window</li>
+            <li data-i18n="releases.021.compact"><strong>6.73 MiB</strong> compact single-EXE build</li>
+          </ul>
+        </article>
+
+        <article class="release">
+          <div class="release-marker" aria-hidden="true"></div>
+          <div class="release-head">
+            <div class="release-version"><span>v0.2.0</span></div>
+            <time datetime="2026-12-13">2026-12-13</time>
+          </div>
+          <p class="release-summary" data-i18n="releases.020.summary">The rule engine becomes a real toolkit, with safe updates built in.</p>
+          <ul class="release-list">
+            <li data-i18n="releases.020.icons">Local icon packs · native command identities</li>
+            <li data-i18n="releases.020.expressions">Expressions · file tools</li>
+            <li data-i18n="releases.020.updater"><code>Update-Arem.ps1</code> atomic updater</li>
+          </ul>
+        </article>
+      </div>
+    </section>
+
+    <section class="section site-wrap" id="open-source">
+      <header class="section-head">
+        <p class="eyebrow" data-i18n="oss.eyebrow">#open-source / readable by daylight</p>
+        <h2 data-i18n="oss.title">A small surface you can audit.</h2>
+        <p class="section-lead" data-i18n="oss.lead">No telemetry, no mystery services. Clone it, build it locked, verify it before touching the shell.</p>
+      </header>
+
+      <div class="open-bento">
+        <article class="cell repo-card">
+          <div class="repo-top">
+            <span class="repo-icon"><svg class="icon" aria-hidden="true"><use href="#i-github"></use></svg></span>
+            <div>
+              <span class="repo-owner">xmtlzzz /</span>
+              <h3>Arem</h3>
+            </div>
+            <span class="mit-badge">MIT</span>
+          </div>
+          <p class="repo-summary" data-i18n="oss.summary">Rust + GPUI Studio, a Win32 native popup path and a rules engine designed to be inspected. Five crates, no background network calls, 416 automated tests and 20/20 live desktop compatibility.</p>
+          <div class="repo-chips">
+            <span>Rust 1.100.1</span><span>GPUI</span><span>Win32</span><span>MIT</span><span data-i18n="oss.chip.crates">5 crates</span><span data-i18n="oss.chip.tests">416 tests</span>
+          </div>
+          <div class="repo-links">
+            <a href="https://github.com/xmtlzzz/Arem" target="_blank" rel="noopener noreferrer"><svg class="icon" aria-hidden="true"><use href="#i-github"></use></svg><span data-i18n="oss.link.github">GitHub repository</span><svg class="icon link-arrow" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+            <a href="https://github.com/xmtlzzz/Arem/issues" target="_blank" rel="noopener noreferrer"><span data-i18n="oss.link.issues">Issues &amp; feedback</span><svg class="icon link-arrow" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+            <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer"><span data-i18n="oss.link.performance">Performance report</span><svg class="icon link-arrow" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
+          </div>
+        </article>
+
+        <article class="cell terminal-card">
+          <div class="terminal-head">
+            <span class="chrome-dots" aria-hidden="true"><i></i><i></i><i></i></span>
+            <span class="terminal-title">PowerShell</span>
+            <button type="button" class="copy-button copy-button--terminal" data-copy-terminal aria-label="Copy build commands" data-i18n-aria-label="oss.terminal.copyAria">
+              <svg class="icon copy-icon" aria-hidden="true"><use href="#i-copy"></use></svg>
+              <svg class="icon checked-icon" aria-hidden="true"><use href="#i-check"></use></svg>
+              <span data-copy-label data-i18n="oss.terminal.copy">Copy</span>
+            </button>
+          </div>
+          <pre class="terminal-code" data-terminal-code tabindex="0"><code><span class="terminal-comment" data-i18n="oss.terminal.comment1"># clone, build locked, open a preview</span>
+<span class="terminal-prompt">PS&gt;</span> git clone https://github.com/xmtlzzz/Arem.git
+<span class="terminal-prompt">PS&gt;</span> cd Arem
+<span class="terminal-prompt">PS&gt;</span> cargo build --locked --workspace
+<span class="terminal-prompt">PS&gt;</span> .\target\debug\arem-app.exe --preview-popup
+
+<span class="terminal-comment" data-i18n="oss.terminal.comment2"># verify downloaded package files before install</span>
+<span class="terminal-prompt">PS&gt;</span> .\Update-Arem.ps1 -VerifyOnly</code></pre>
+          <p class="terminal-note"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg><span data-i18n="oss.terminal.note">Runs locally after checkout. No telemetry, no background update checks.</span></p>
+        </article>
+      </div>
+    </section>
+
+    <section class="section site-wrap" id="faq">
+      <header class="section-head section-head--center">
+        <p class="eyebrow" data-i18n="faq.eyebrow">#faq / straight answers</p>
+        <h2 data-i18n="faq.title">The questions worth asking.</h2>
+        <p class="section-lead" data-i18n="faq.lead">Safety, speed and the boundaries of the current build — answered without footnotes hidden in a marketing deck.</p>
+      </header>
+      <div class="faq-list">
+        <details class="faq-item">
+          <summary><span data-i18n="faq.q1">Does Arem modify HKLM or disable other shell extensions?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer" data-i18n-html="faq.a1"><p>No. Registration, the classic-menu toggle and virtual-folder associations are written under <code>HKCU</code> only. Arem never edits <code>HKLM</code> and never disables third-party extensions. While benchmarking third-party COM, the test harness temporarily blocks entries under <code>HKCU</code> and restores them afterwards.</p></div>
+        </details>
+        <details class="faq-item">
+          <summary><span data-i18n="faq.q2">Why is <code>native_renderer = "off"</code> the default?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer" data-i18n-html="faq.a2"><p>The Win32 renderer is intentionally scoped. It currently covers one local <code>.txt</code>, one local folder and the taskbar; other shapes fall back to the on-demand GPUI compatibility server. Keeping it off by default makes the safe path explicit. Power users can opt in with <code>native_renderer</code> and <code>trial_local_files</code>.</p></div>
+        </details>
+        <details class="faq-item">
+          <summary><span data-i18n="faq.q3">Why is cold end-to-end 536 ms when native is 518 ms?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer" data-i18n-html="faq.a3"><p>Layer 2 includes Windows creating its own native menu, which already costs about 518 ms in the standard scenario. Arem adds roughly 18 ms on top; with third-party COM blocked, the gap is 2.35 ms. Warm reuse matches native (162.47 ms vs 163.29 ms) and beats Nilesoft by 48.2 ms. We do not claim sub-150 ms cold end-to-end.</p></div>
+        </details>
+        <details class="faq-item">
+          <summary><span data-i18n="faq.q4">Can Arem import existing Nilesoft <code>.nss</code> scripts?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer" data-i18n-html="faq.a4"><p>Not directly. Arem uses its own readable TOML format, inspired by Nilesoft but deliberately not source-compatible. The system integration panel warns about overlapping registrations, yet leaves the other tool untouched. Recreate rules in Studio or TOML — imports are previewed and undoable.</p></div>
+        </details>
+        <details class="faq-item">
+          <summary><span data-i18n="faq.q5">How do I bypass Arem, and how clean is uninstall?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer" data-i18n-html="faq.a5"><p>Hold <code>Ctrl+Shift</code> (or <code>Win</code>) while right-clicking for a native menu. If Arem is not running, the hook fails open, or three consecutive popups fail, Explorer gets the native menu back automatically. To uninstall, unregister the hook, disable login startup, restart Explorer, quit the tray app, then remove the folder or run <code>Update-Arem.ps1 -InstallDir &lt;dir&gt; -Uninstall</code>.</p></div>
+        </details>
+        <details class="faq-item">
+          <summary><span data-i18n="faq.q6">Why ship three binaries instead of one EXE?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer" data-i18n-html="faq.a6"><p>Because the resident path and the visual path have different costs. <code>arem-runtime.exe</code> stays at 1.98 MiB with zero GPU DLLs; <code>arem_hook.dll</code> is the in-process Explorer bridge; <code>arem-app.exe</code> carries GPUI and only starts for Studio or compatibility rendering. You trade one extra file for a tray that does not carry a graphics stack all day.</p></div>
+        </details>
+      </div>
+    </section>
+
+    <section class="cta-wrap site-wrap">
+      <div class="cta cell">
+        <div class="cta-halo" aria-hidden="true"></div>
+        <img class="cta-icon" src="./assets/arem-icon-256.png" width="72" height="72" alt="">
+        <p class="eyebrow" data-i18n="cta.eyebrow">Ready when you are</p>
+        <h2 data-i18n="cta.title">Download Arem v0.2.2</h2>
+        <p class="cta-lead" data-i18n="cta.lead">A 7.99 MiB portable ZIP. Unpack it, keep the three binaries together, and make the Explorer menu yours.</p>
+        <div class="cta-actions">
+          <a class="download-button download-button--large dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.2/Arem-0.2.2-windows-x64.zip">
+            <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
+            <span data-i18n="cta.download">Download Windows Portable ZIP</span>
+          </a>
+          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2">
+            <span data-i18n="cta.secondary">Releases &amp; SHA-256</span>
+            <svg class="icon" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg>
+          </a>
+        </div>
+        <p class="cta-fineprint" data-i18n-html="cta.fineprint"><code>SHA-256: EFB2C5406C20…</code> · Windows 11 x64 · MIT</p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer site-wrap">
+    <div class="footer-main">
+      <div class="footer-brand">
+        <a class="brand" href="#top" aria-label="Arem home">
+          <img src="./assets/arem-icon-256.png" width="28" height="28" alt="">
+          <span class="brand-name">Arem</span>
+        </a>
+        <p data-i18n="footer.tagline">A visual, reversible Windows 11 context menu. Built in Rust, measured honestly.</p>
+        <p class="footer-status"><span class="live-dot" aria-hidden="true"></span><span data-i18n="footer.status">Static site · no trackers · MIT</span></p>
+      </div>
+      <nav class="footer-links" aria-label="Footer navigation" data-i18n-aria-label="a11y.footerNav">
+        <div class="footer-column">
+          <h3 data-i18n="footer.col.product">Product</h3>
+          <a href="#demo" data-i18n="footer.link.demo">Demo</a>
+          <a href="#speed" data-i18n="footer.link.speed">Speed</a>
+          <a href="#architecture" data-i18n="footer.link.architecture">Architecture</a>
+          <a href="https://github.com/xmtlzzz/Arem/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.download">Download</a>
+        </div>
+        <div class="footer-column">
+          <h3 data-i18n="footer.col.docs">Documentation</h3>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/getting-started.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.start">Getting started</a>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/configuration-and-rules.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.rules">Configuration &amp; rules</a>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/menu-apps.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.apps">Menu apps</a>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/PORTABLE.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.portable">Portable guide</a>
+        </div>
+        <div class="footer-column">
+          <h3 data-i18n="footer.col.bench">Benchmarks</h3>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.performance">Performance report</a>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/baselines/wave1-cedb8a7/d01-retest-samples.csv" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.csv">D-01 samples CSV</a>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/baselines/wave1-cedb8a7/d01-retest-report.json" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.json">D-01 report JSON</a>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/baselines/wave1-cedb8a7/d02-live-compat-report.json" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.compat">D-02 compatibility</a>
+        </div>
+        <div class="footer-column">
+          <h3 data-i18n="footer.col.project">Project</h3>
+          <a href="https://github.com/xmtlzzz/Arem" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/xmtlzzz/Arem/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.releases">Releases</a>
+          <a href="https://github.com/xmtlzzz/Arem/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.issues">Issues</a>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/LICENSE" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.license">MIT License</a>
+        </div>
+      </nav>
+    </div>
+    <div class="footer-bottom">
+      <p>© <span data-year>2026</span> xmtlzzz. <span data-i18n="footer.copyright">Arem is open source under the MIT License.</span></p>
+      <a class="back-top" href="#top"><span data-i18n="footer.top">Back to top</span><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg></a>
+    </div>
+  </footer>
+
+  <noscript><p class="noscript-note">Arem's interactive demo needs JavaScript. Download links and documentation remain fully available without it.</p></noscript>
+</body>
+</html>

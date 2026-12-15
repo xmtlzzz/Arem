@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="400" viewBox="0 0 960 400" role="img" aria-labelledby="memoryTitle memoryDesc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <title id="memoryTitle">Resident memory and Wave 1 to Wave 5 latency evolution</title>
+  <desc id="memoryDesc">Left panel compares Arem GPUI first-open memory with Arem 0.2.2 runtime memory at first open, after 30 warm reuses, and at idle. Right panel compares Wave 1 GPUI and Arem 0.2.2 Win32 P50 latency for cold end-to-end, recycled tray, and internal cold stages.</desc>
+  <defs>
+    <linearGradient id="aremBar2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#2563eb"/>
+    </linearGradient>
+    <linearGradient id="topGlow2" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee" stop-opacity="0"/>
+      <stop offset="0.4" stop-color="#22d3ee" stop-opacity="0.4"/>
+      <stop offset="1" stop-color="#10b981" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="400" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <rect x="24" y="0.5" width="912" height="1" fill="url(#topGlow2)"/>
+
+  <text x="32" y="38" fill="#f0f6fc" font-size="19" font-weight="700" letter-spacing="-0.2">Resident Memory &amp; Wave 1 → Wave 5 Latency Evolution</text>
+  <text x="32" y="58" fill="#8b949e" font-size="10.5">Private memory in MiB (lower is better) · Layer 2 P50 in ms · Arem 0.2.2 arem-runtime path loads 0 GPU DLLs</text>
+
+  <rect x="24" y="76" width="444" height="280" rx="10" fill="#161b22" stroke="#21262d"/>
+  <rect x="492" y="76" width="444" height="280" rx="10" fill="#161b22" stroke="#21262d"/>
+
+  <text x="40" y="98" fill="#f0f6fc" font-size="12" font-weight="700">Resident Memory &amp; Graphics Stack</text>
+  <text x="40" y="112" fill="#8b949e" font-size="8.2">Arem private memory · MiB · first open vs idle</text>
+
+  <line x1="40" y1="256" x2="420" y2="256" stroke="#30363d"/>
+  <g stroke="#30363d">
+    <line x1="40" y1="256" x2="40" y2="261"/>
+    <line x1="131" y1="256" x2="131" y2="261"/>
+    <line x1="221" y1="256" x2="221" y2="261"/>
+    <line x1="311" y1="256" x2="311" y2="261"/>
+    <line x1="402" y1="256" x2="402" y2="261"/>
+  </g>
+  <g fill="#6e7681" font-size="7.5" text-anchor="middle">
+    <text x="40" y="270">0</text>
+    <text x="131" y="270">25</text>
+    <text x="221" y="270">50</text>
+    <text x="311" y="270">75</text>
+    <text x="402" y="270">100 MiB</text>
+  </g>
+
+  <g font-size="9">
+    <text x="40" y="132" fill="#c9d1d9">Arem 0.2.1 / GPUI (1st open)</text>
+    <text x="420" y="132" fill="#fca5a5" font-size="8.2" text-anchor="end">96.58 MiB · 4 GPU DLLs</text>
+    <rect x="40" y="137" width="349.51" height="10" rx="2" fill="#ef4444"/>
+
+    <text x="40" y="166" fill="#c9d1d9">Arem 0.2.2 · 30x Warm Reuse</text>
+    <text x="420" y="166" fill="#7dd3fc" font-size="8.2" text-anchor="end">5.03 MiB · 0 GPU DLLs</text>
+    <rect x="40" y="171" width="18.20" height="10" rx="2" fill="#38bdf8"/>
+
+    <text x="40" y="200" fill="#c9d1d9">Arem 0.2.2 · After 1st Open</text>
+    <text x="420" y="200" fill="#67e8f9" font-size="8.2" text-anchor="end">4.57 MiB · 0 GPU DLLs</text>
+    <rect x="40" y="205" width="16.54" height="10" rx="2" fill="#22d3ee"/>
+
+    <text x="40" y="234" fill="#e6edf3" font-weight="600">Arem 0.2.2 · Idle Tray P50</text>
+    <text x="420" y="234" fill="#6ee7b7" font-size="8.2" text-anchor="end">1.98 MiB · −97.9% · 0 GPU DLLs</text>
+    <rect x="40" y="239" width="7.17" height="10" rx="2" fill="#10b981"/>
+  </g>
+
+  <rect x="40" y="280" width="412" height="62" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="52" y="296" fill="#c9d1d9" font-size="8.8" font-weight="600">Explorer.exe RAM Delta (30x opens)</text>
+  <text x="52" y="311" fill="#e6edf3" font-size="8.2">Native +13.1 MB · Arem +14.5 MB · Nilesoft +22.9 MB</text>
+  <text x="52" y="325" fill="#6e7681" font-size="7.3">Private delta vs startup · 13,068 / 14,452 / 22,896 KiB</text>
+  <text x="52" y="336" fill="#6e7681" font-size="7.3">No samples removed · isolated Explorer processes</text>
+
+  <text x="508" y="98" fill="#f0f6fc" font-size="12" font-weight="700">Wave 1 → Wave 5 Latency Reduction (P50)</text>
+  <text x="508" y="112" fill="#8b949e" font-size="8.2">Old GPUI baseline cedb8a7 vs Arem 0.2.2 arem-runtime · ms</text>
+
+  <g font-size="7.8" fill="#c9d1d9">
+    <rect x="508" y="121" width="8" height="8" rx="2" fill="#64748b"/>
+    <text x="520" y="129">Wave 1 GPUI (cedb8a7)</text>
+    <rect x="654" y="121" width="8" height="8" rx="2" fill="url(#aremBar2)"/>
+    <text x="666" y="129">Arem 0.2.2 Win32</text>
+  </g>
+
+  <line x1="568" y1="296" x2="880" y2="296" stroke="#30363d"/>
+  <g stroke="#30363d">
+    <line x1="568" y1="296" x2="568" y2="301"/>
+    <line x1="646" y1="296" x2="646" y2="301"/>
+    <line x1="724" y1="296" x2="724" y2="301"/>
+    <line x1="802" y1="296" x2="802" y2="301"/>
+    <line x1="880" y1="296" x2="880" y2="301"/>
+  </g>
+  <g fill="#6e7681" font-size="7.5" text-anchor="middle">
+    <text x="568" y="309">0</text>
+    <text x="646" y="309">200</text>
+    <text x="724" y="309">400</text>
+    <text x="802" y="309">600</text>
+    <text x="880" y="309">800 ms</text>
+  </g>
+
+  <g font-size="9.5" font-weight="600" fill="#e6edf3">
+    <text x="508" y="147">Cold End-to-End</text>
+    <text x="508" y="203">Recycled Tray</text>
+    <text x="508" y="257">Internal Cold (L1)</text>
+  </g>
+
+  <g font-size="6.8" fill="#8b949e" text-anchor="end">
+    <text x="560" y="160">Wave 1</text>
+    <text x="560" y="176">0.2.2</text>
+    <text x="560" y="214">Wave 1</text>
+    <text x="560" y="230">0.2.2</text>
+    <text x="560" y="268">Wave 1</text>
+    <text x="560" y="284">0.2.2</text>
+  </g>
+
+  <g>
+    <rect x="568" y="153" width="275.61" height="10" rx="2" fill="#64748b"/>
+    <text x="851" y="160.5" fill="#c9d1d9" font-size="8.2">706.7 ms</text>
+    <rect x="568" y="169" width="209.20" height="10" rx="2" fill="url(#aremBar2)"/>
+    <text x="785" y="176.5" fill="#e6f6ff" font-size="8.2" font-weight="600">536.4 ms</text>
+    <text x="828" y="176.5" fill="#34d399" font-size="8.2">−24.1%</text>
+
+    <rect x="568" y="207" width="124.64" height="10" rx="2" fill="#64748b"/>
+    <text x="700" y="214.5" fill="#c9d1d9" font-size="8.2">319.6 ms</text>
+    <rect x="568" y="223" width="69.07" height="10" rx="2" fill="url(#aremBar2)"/>
+    <text x="645" y="230.5" fill="#e6f6ff" font-size="8.2" font-weight="600">177.1 ms</text>
+    <text x="685" y="230.5" fill="#34d399" font-size="8.2">−44.6%</text>
+
+    <rect x="568" y="261" width="76.21" height="10" rx="2" fill="#64748b"/>
+    <text x="652" y="268.5" fill="#c9d1d9" font-size="8.2">195.4 ms</text>
+    <rect x="568" y="277" width="12.44" height="10" rx="2" fill="url(#aremBar2)"/>
+    <text x="588" y="284.5" fill="#e6f6ff" font-size="8.2" font-weight="600">31.9 ms</text>
+    <text x="628" y="284.5" fill="#34d399" font-size="8.2">−83.7%</text>
+  </g>
+
+  <text x="508" y="327" fill="#6e7681" font-size="7.3">Wave 1 n=15/15 cold, 15/15 recycled, 30/30 warm reuse.</text>
+  <text x="508" y="339" fill="#6e7681" font-size="7.3">Wave 5 n=15/15 cold, 15/15 recycled, 30/30 warm reuse.</text>
+
+  <text x="32" y="380" fill="#6e7681" font-size="7.8">Sources: docs/baselines/wave1-cedb8a7 · a02-report.md · b04-gate-b-report.md · d01-retest-report.md · P50, no outliers removed</text>
+</svg>

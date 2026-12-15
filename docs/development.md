@@ -1,0 +1,120 @@
+# 开发与架构
+
+Arem 是一个 Rust 2024 工作区，目标平台为 **Windows 11 x64 MSVC**。它把常驻托盘、GPUI 编辑器、Explorer 扩展和 Win32 基础设施拆成五个 crate，并用一套共享的 `MenuView` 契约保证 GPUI 与 Win32 两条渲染路径的命令语义一致。
+
+## 三二进制架构
+
+![三二进制架构](images/architecture-split.svg)
+
+发布包由三个二进制组成：
+
+- `arem-runtime.exe`：零 GPUI / 零 Direct3D 的常驻服务，负责托盘、IPC、配置与模块、任务栏菜单和 Win32 原生菜单桥。
+- `arem-app.exe`：按需启动的 GPUI 进程，承载 Studio、实时预览、菜单检查器；复杂场景由它以 `--compat-server` 接管兼容渲染。
+- `arem_hook.dll`：Explorer 进程内的 Rust Shell 扩展，负责 IAT 菜单 Hook、`HMENU` 读取和懒加载子菜单捕获。
+
+三者必须来自同一次构建。常驻进程不链接图形栈，只有打开 Studio 或遇到 Win32 渲染器不支持的场景时才拉起 `arem-app.exe`。
+
+菜单采集默认先读根菜单，用户展开或搜索时才向 Explorer 请求原生子菜单；旧版组件或依赖非常规原生命令的快捷栏会触发完整采集。GPUI 在独立进程绘制窗口，原生命令仍由 Explorer 执行。
+
+菜单窗口按需创建：主菜单首次打开只创建一个窗口，首次展开子菜单时才创建并缓存第二个。0.2.2 会按近期使用频率回收隐藏窗口（只预热、单次使用、连续使用的检查间隔分别为 4、12、30 秒），全部关闭后尝试释放图形设备；空闲约 20 秒（连续使用时约 45 秒）后交接给新的托盘实例，撤销历史与响应统计随之重置。存在未保存草稿、配置读取错误或执行中的文件任务时暂缓交接。
+
+## 五 Crate 工作区
+
+旧 README 只列了四个 crate；实际工作区是五个，**`arem-runtime`** 是三二进制拆分后的常驻核心。
+
+| Crate | 职责 | 图形栈 |
+| --- | --- | --- |
+| [`arem-runtime`](../crates/arem-runtime) | GPUI-free 常驻托盘、Win32 原生菜单桥、IPC 服务、设置与模块、任务栏处理。 | 无 |
+| [`arem-app`](../crates/arem-app) | GPUI Studio 可视化编辑器、实时预览、菜单检查器、按需 `--compat-server`。 | `gpui-kit` |
+| [`arem-core`](../crates/arem-core) | TOML 配置、规则引擎、表达式与文件谓词、变量展开、共享 `MenuView` 契约。 | 无 |
+| [`arem-hook`](../crates/arem-hook) | Explorer Rust Shell 扩展、IAT 菜单 Hook、`HMENU` 与懒加载子菜单捕获。 | 无 |
+| [`arem-win`](../crates/arem-win) | Win32 原生弹出菜单渲染器与 `WarmPopupHost`、命名管道、注册表、图标、DWM Acrylic、托盘。 | 无 |
+
+职责边界和依赖树见 [C-01 运行时边界报告](runtime-boundary-c01.md)；Win32 渲染方案见 [原生菜单架构](native-menu-architecture.md)；双渲染器能力差异见 [菜单视图契约](native-menu-contract.md)。
+
+## 本地构建
+
+准备 Git、rustup 的 Rust MSVC 工具链，以及 Visual Studio Build Tools 的 **使用 C++ 的桌面开发** 工作负载和 Windows SDK。仓库通过 [`../rust-toolchain.toml`](../rust-toolchain.toml) 固定 **Rust 1.100.1**。
+
+```powershell
+cargo build --locked --workspace
+.\target\debug\arem-app.exe --preview-popup
+```
+
+去掉 `--preview-popup` 打开 Studio；`--runtime`（或兼容别名 `--daemon`）只启动托盘服务；`--edit` 单独启动编辑器。已有常驻实例时，Studio 和预览请求会交给该实例。完整命令表见[快速开始](getting-started.md)。
+
+## 格式化、Clippy 与测试
+
+提交前在仓库根目录运行：
+
+```powershell
+cargo fmt --all
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
+```
+
+CI 使用 `cargo fmt --all --check`。图形相关测试需要可用的 Windows 图形设备；它们创建隐藏窗口，不向桌面发送鼠标键盘事件。D-02 基线（`b93f960`）记录了 **416 项自动化测试全部通过**，覆盖配置与规则、IPC 管道所有权、模块导入冲突、任务栏修饰键分组、1,000 次建毁零泄漏、`WarmPopupHost` 连续复用、3 主题 × 4 DPI 离屏渲染及双渲染器等价校验；终版实机兼容矩阵 **20/20** 单次 52 秒通过。
+
+## 便携包
+
+标准包：
+
+```powershell
+./scripts/package-windows.ps1
+```
+
+脚本执行 `cargo build --workspace --profile dist`，使用 `[profile.dist]` 的体积优先设置（`opt-level = "z"`、fat LTO、`strip = "debuginfo"`），校验 PE 类型并确认 `arem-runtime.exe` 没有图形 DLL 静态导入，生成经过解压和校验的便携 ZIP、`SHA256SUMS.txt` 和 `.zip.sha256`，输出位于 `target/dist`。当前标准包约 **8.23 MiB**（`8,627,511 B`）。
+
+精简包：
+
+```powershell
+./scripts/package-lean.ps1 -Offline -Test
+```
+
+`package-lean.ps1` 在 Cargo 输出目录的临时副本中，仅修改 `gpui-pre` / `gpui-pre-windows 0.3.16` 的图像解码特性，保留 BMP、GIF、ICO、JPEG、PNG、WebP，去掉 EXR、TIFF；工作区与 Cargo 缓存不被改动。`-Test` 会先跑后台检查，`-Offline` 使用缓存依赖，默认输出 `target/dist-lean`。当前精简包约 **7.99 MiB**（`8,381,269 B`），比标准包小约 0.24 MiB。两者都含完整 Wave 1–6 能力；发布时不要混用不同构建的 EXE 与 DLL。
+
+## 冷启动测量
+
+```powershell
+./scripts/measure-cold-start.ps1 -Profile dist -Offline
+```
+
+脚本在全新进程中比较串行与并行字体查找，测到**隐藏弹窗**为止，不等同于 Explorer 右键首帧。真实可见菜单请在关闭菜单后、托盘进程回收前运行 `arem-app.exe --menu-timings`。两者口径不同，不能直接拼接或相加。
+
+## 后台验证
+
+日常回归可从 PowerShell 启动隐藏进程，原窗口立即返回：
+
+```powershell
+$run = ./scripts/test-background.ps1 -Detached
+Get-Content -LiteralPath $run.Output -Tail 15
+Get-Content -LiteralPath $run.Diagnostics -Tail 15
+```
+
+- `-Offline`：使用已缓存的依赖。
+- `-Package`：额外构建并校验便携包。
+- 省略 `-Detached`：在当前终端等待结果。
+
+脚本检查 `cargo fmt --all --check`、严格 Clippy、工作区测试、`menu_latency` / `native_popup` 示例、四个隐藏 GPUI 生命周期/压测/滚动测试，以及三代便携包的升级、回滚、篡改/错误 PE/锁文件拒收和 PowerShell 5.1 校验。成功时输出 `Arem background checks passed.`。
+
+它**不**重启服务、不安装扩展，也不向桌面发送鼠标键盘事件。窗口创建时间与 Explorer 右键首帧是不同指标；真实焦点切换、重命名和第三方菜单交互仍需单独验证。图形测试需要可用的 Windows 图形设备。
+
+## 阶段评审与基线
+
+| 阶段 | 记录 |
+| --- | --- |
+| 3 | [与 Nilesoft Shell 的对照](phase-3-review.md) |
+| 4 | [计划与验收](phase-4-plan.md) |
+| 5 | [交互与兼容性](phase-5-review.md) |
+| 6 | [验收范围与已知限制](phase-6-review.md) |
+| 7 | [菜单模块与批量复制](phase-7-modules.md) |
+| 8–9 | [分组、通配符与扩展共存](phase-8-9-review.md) |
+| 10 | [快速新建](phase-10-create.md) |
+| 11–13 | [复制工具、常用位置、动态目录与 Nilesoft 对照](phase-11-13-review.md) |
+| 14 | [长菜单布局实测](phase-14-review.md) |
+| 15–17 | [检查、恢复与连续失败回退](phase-15-17-review.md) |
+| 18 | [菜单耗时统计](phase-18-review.md) |
+| 19–25 | [0.2.0 更新说明](phase-19-25-review.md) |
+| 27–31 | [0.2.2 轻量化记录](phase-27-31-review.md) |
+
+性能与兼容性基线归档在 [`baselines/wave1-cedb8a7/`](baselines/wave1-cedb8a7/README.md)，包含环境清单、A-02 三态原始样本、`minimal-equivalent.toml`、D-01 双层复测和 D-02 20 项兼容性报告。架构决策另见 [C-01 运行时边界](runtime-boundary-c01.md)、[B-02 原生菜单架构](native-menu-architecture.md) 和 [B-01 菜单视图契约](native-menu-contract.md)。

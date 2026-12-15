@@ -1,0 +1,91 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="350" viewBox="0 0 960 350" role="img" aria-labelledby="archTitle archDesc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif">
+  <title id="archTitle">Arem 0.2.2 hybrid three-binary architecture</title>
+  <desc id="archDesc">Three columns: File Explorer with the arem_hook.dll in-process hook, the zero-GPU arem-runtime.exe tray connected by named pipe IPC, and the on-demand arem-app.exe GPUI Studio and compatibility server. A bottom safety bar lists HKCU-only registration, zero HKLM edits, no disabling of third-party extensions, and reversible atomic updates.</desc>
+  <defs>
+    <linearGradient id="runtimeAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="appAccent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#a78bfa"/>
+      <stop offset="1" stop-color="#6366f1"/>
+    </linearGradient>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 Z" fill="#64748b"/>
+    </marker>
+  </defs>
+
+  <rect x="0" y="0" width="960" height="350" rx="16" fill="#0d1117" stroke="#30363d" stroke-width="1"/>
+  <rect x="24" y="0.5" width="912" height="1" fill="url(#runtimeAccent)" opacity="0.35"/>
+
+  <text x="32" y="36" fill="#f0f6fc" font-size="19" font-weight="700" letter-spacing="-0.2">Arem 0.2.2 Hybrid Three-Binary Architecture (Option A)</text>
+  <text x="32" y="56" fill="#8b949e" font-size="10.5">Zero-GPU resident tray for fast daily right-clicks + On-demand GPUI Studio &amp; compatibility fallback</text>
+
+  <rect x="24" y="88" width="256" height="198" rx="12" fill="#161b22" stroke="#30363d"/>
+  <line x1="40" y1="89" x2="264" y2="89" stroke="#64748b" stroke-width="3" stroke-linecap="round"/>
+  <text x="40" y="116" fill="#f0f6fc" font-size="13" font-weight="700">File Explorer</text>
+  <text x="40" y="130" fill="#8b949e" font-size="8.3">explorer.exe</text>
+  <rect x="40" y="138" width="184" height="22" rx="6" fill="#0b1220" stroke="#30363d"/>
+  <circle cx="50" cy="149" r="3" fill="#64748b"/>
+  <text x="58" y="152" fill="#c9d1d9" font-size="7.8">arem_hook.dll · 540 KiB</text>
+  <g>
+    <circle cx="44" cy="181" r="2" fill="#64748b"/>
+    <text x="52" y="184" fill="#c9d1d9" font-size="8.5">IAT Menu Hook &amp; HMENU Capture</text>
+    <circle cx="44" cy="203" r="2" fill="#64748b"/>
+    <text x="52" y="206" fill="#c9d1d9" font-size="8.5">Lazy Submenu Loading (0 pre-scan)</text>
+    <circle cx="44" cy="225" r="2" fill="#64748b"/>
+    <text x="52" y="228" fill="#c9d1d9" font-size="8.5">Instant Fallback to Native #32768</text>
+  </g>
+  <text x="40" y="262" fill="#6e7681" font-size="7.2">In-process hook · isolated Explorer test host</text>
+
+  <rect x="350" y="88" width="260" height="198" rx="12" fill="#0f1f1c" stroke="#1f6f5c"/>
+  <line x1="366" y1="89" x2="594" y2="89" stroke="url(#runtimeAccent)" stroke-width="3" stroke-linecap="round"/>
+  <text x="366" y="116" fill="#f0f6fc" font-size="12.5" font-weight="700">arem-runtime.exe</text>
+  <text x="366" y="130" fill="#8b949e" font-size="8.3">2.92 MiB · resident tray</text>
+  <rect x="366" y="138" width="222" height="22" rx="11" fill="#0c2b25" stroke="#1f6f5c"/>
+  <circle cx="377" cy="149" r="3" fill="#10b981"/>
+  <text x="385" y="152" fill="#a7f3d0" font-size="7.8">1.98 MiB Idle · 0 GPU DLLs</text>
+  <g>
+    <circle cx="370" cy="179" r="2" fill="#22d3ee"/>
+    <text x="378" y="182" fill="#d1fae5" font-size="8.5">Win32 32-bit BGRA DIB + Acrylic</text>
+    <circle cx="370" cy="198" r="2" fill="#22d3ee"/>
+    <text x="378" y="201" fill="#d1fae5" font-size="8.5">WarmPopupHost (4.16 ms warm draw)</text>
+    <circle cx="370" cy="217" r="2" fill="#22d3ee"/>
+    <text x="378" y="220" fill="#d1fae5" font-size="8.5">Bounded 704 KiB SharedIconCache</text>
+    <circle cx="370" cy="236" r="2" fill="#22d3ee"/>
+    <text x="378" y="239" fill="#d1fae5" font-size="8.5">Taskbar Menu &amp; Confirmed Reload</text>
+  </g>
+  <text x="366" y="264" fill="#6e7681" font-size="7.2">No D3D / DXGI / DComp imports on this path</text>
+
+  <rect x="680" y="88" width="256" height="198" rx="12" fill="#17152b" stroke="#4338ca"/>
+  <line x1="696" y1="89" x2="920" y2="89" stroke="url(#appAccent)" stroke-width="3" stroke-linecap="round"/>
+  <text x="696" y="116" fill="#f0f6fc" font-size="12.5" font-weight="700">arem-app.exe</text>
+  <text x="696" y="130" fill="#8b949e" font-size="8.3">17.74 MiB · on demand</text>
+  <rect x="696" y="138" width="212" height="22" rx="11" fill="#1e1b4b" stroke="#4338ca"/>
+  <circle cx="707" cy="149" r="3" fill="#a78bfa"/>
+  <text x="715" y="152" fill="#ddd6fe" font-size="7.8">GPUI Visual Studio &amp; Compat</text>
+  <g>
+    <circle cx="704" cy="179" r="2" fill="#a78bfa"/>
+    <text x="712" y="182" fill="#e9e5ff" font-size="8.5">Visual Rule Editor &amp; Live Preview</text>
+    <circle cx="704" cy="198" r="2" fill="#a78bfa"/>
+    <text x="712" y="201" fill="#e9e5ff" font-size="8.5">Menu Inspector &amp; Rule Explainer</text>
+    <circle cx="704" cy="217" r="2" fill="#a78bfa"/>
+    <text x="712" y="220" fill="#e9e5ff" font-size="8.5">Multi-Select, Icon Packs &amp; Themes</text>
+    <circle cx="704" cy="236" r="2" fill="#a78bfa"/>
+    <text x="712" y="239" fill="#e9e5ff" font-size="8.5">Closed at Idle → 0 Resident RAM</text>
+  </g>
+  <text x="696" y="264" fill="#6e7681" font-size="7.2">Spawned only for Studio or compatibility fallback</text>
+
+  <line x1="282" y1="198" x2="344" y2="198" stroke="#64748b" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <text x="315" y="171" fill="#c9d1d9" font-size="8" font-weight="600" text-anchor="middle">Named Pipe IPC</text>
+  <text x="315" y="183" fill="#7dd3fc" font-size="7.6" text-anchor="middle">0.35–0.68 ms</text>
+
+  <line x1="612" y1="198" x2="674" y2="198" stroke="#64748b" stroke-width="1.4" marker-end="url(#arrow)"/>
+  <text x="645" y="151" fill="#c9d1d9" font-size="7.8" font-weight="600" text-anchor="middle">On-Demand</text>
+  <text x="645" y="162" fill="#c9d1d9" font-size="7.8" font-weight="600" text-anchor="middle">Spawn</text>
+  <text x="645" y="174" fill="#a78bfa" font-size="7.2" text-anchor="middle">--compat-server</text>
+  <text x="645" y="185" fill="#a78bfa" font-size="7.2" text-anchor="middle">/ Studio</text>
+
+  <rect x="24" y="298" width="912" height="36" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="480" y="320" fill="#c9d1d9" font-size="8.5" text-anchor="middle">HKCU-Only Registration · Zero HKLM Registry Edits · Never Disables 3rd-Party Extensions · Reversible Atomic Updates (Update-Arem.ps1)</text>
+</svg>

@@ -1,166 +1,150 @@
 <p align="center">
-  <img src="assets/arem-app.png" width="108" height="108" alt="Arem crab claw icon">
+  <img src="assets/arem-icon-256.png" width="96" height="96" alt="Arem">
 </p>
+
 <h1 align="center">Arem</h1>
+
+<p align="center"><strong>A lightweight, customizable Windows 11 context menu and visual editor built with Rust and GPUI</strong></p>
+
+<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2"><img src="https://img.shields.io/badge/release-v0.2.2-2ea44f?style=flat-square" height="20" alt="Release v0.2.2"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
+
+<p align="center"><a href="README.md">简体中文</a> · English · <a href="https://xmtlzzz.github.io/Arem/">Website</a></p>
+
+![Arem Studio visual editor with live preview](docs/images/arem-studio-en.png)
+
+<p align="center"><sub>Arem Studio: edit on the left, preview live on the right. Menu Inspector captures a real Windows context menu and explains why each rule hit, was shadowed, or missed.</sub></p>
+
+Arem turns the Windows 11 context menu into a workspace you can compose: pin **Open in Terminal** to the top, tuck rarely used shell commands into a submenu, or show a tool only for the file types you care about. No `.nss` file to hand-write — arrange it in Studio, preview it live, and save.
+
+It is also **lightweight**: the resident `arem-runtime.exe` links against neither GPUI nor Direct3D and uses only **1.98 MiB** of private memory when cold. The GPUI process starts on demand — for Studio or for scenes the native renderer cannot handle.
+
+## Why Arem?
+
+| What you get | Why it matters |
+| --- | --- |
+| **Visual GPUI Studio + live preview** | No hand-written `.nss` configuration. Compose menus, themes and layouts with instant feedback; Menu Inspector captures a real context menu and explains every **hit, shadowed rule, and miss**. |
+| **Zero-graphics resident process (`1.98 MiB`) + on-demand GPUI** | The three-binary split keeps `arem-runtime.exe` free of Direct3D and GPUI. `arem-app.exe` starts only for Studio or complex compatibility scenes — about **97.9%** less private memory than a GPUI-resident process at its first popup (~96.58 MiB, archived decimal basis). |
+| **Native-class speed, ahead of Nilesoft** | Win32 `WarmPopupHost` repaints in **4.16 ms** at the display stage; deferred submenus load on demand without pre-scanning third-party extensions. Standard warm reuse is **162.47 ms**, ahead of native (**163.29 ms**) and Nilesoft (**210.67 ms**). |
+| **Non-invasive and reversible in seconds** | Registry writes stay under the current user's `HKCU`; Arem never touches `HKLM` or disables third-party extensions. Bypass keys, paused takeover, a stopped process, or a missing DLL fall straight back to the Windows menu. A corrupt config is rejected on hot reload and degrades to defaults on cold start. |
+| **A complete, extensible rule engine** | Conditional expressions with read-only file predicates (zero SMB blocking on UNC), Menu apps, local icon packs, split TOML modules (conflict preview + one-click undo), virtual folders, and an empty-taskbar menu. |
+
+## What can it do?
+
+| Need | How Arem handles it |
+| --- | --- |
+| **Tidy the existing menu** | Match built-in and third-party commands by title, verb and parent path; hide, rename, change icons, pin, group or reorder them. Dynamic titles can use `find` globs. |
+| **Add your own tools** | Show commands by target type, extension and selection count; launch programs, copy text, open URLs or run scripts. |
+| **Find a command fast** | The quick-action bar covers cut, copy, paste, rename, delete and properties; type to search across submenus. |
+| **Fit long menus** | Lay out the fewest columns that fit the work area, preferring full expansion. Wheel, edge hover and keyboard paging remain when the list still overflows. |
+| **Make it yours** | Preview themes, Acrylic opacity, fonts, density and spacing in Studio. The UI ships in Simplified Chinese and English. |
+
+## Real-world workflows
+
+- **Clean up "Open with" only** — hide Visual Studio Code under that one submenu without touching the same title elsewhere: `parent_path = ["verb:openwith"]`.
+- **Tools that match the file** — right-click `report.pdf` and copy `report`; or show a command only when the first item is a TXT file smaller than 1 KiB via `where_expr`.
+- **Debug “why didn’t my rule apply?”** — capture one real menu, inspect hit order, which Hide rule shadowed it, and the exact reason a rule missed. Drag an item before a sibling to reorder it.
+- **Add your own taskbar entry** — enable `Ctrl + right-click` under **System Integration → Empty taskbar space**, then add commands with `targets = ["taskbar"]`. No Explorer restart required.
+
+## Benchmarks (vs Windows 11 native & Nilesoft Shell `1.9.18`)
+
+Same machine, same isolated folder, same `sample.txt`; all three products sampled in alternating rotation. **Every sample is kept — no slow samples removed.** Latency is the P50 from right-button release to pixel change; memory and Explorer deltas come from the same environment.
+
+![Latency comparison](docs/images/benchmark-latency.svg)
+
+| Scenario (same-machine P50) | Arem | Windows 11 native | Nilesoft Shell 1.9.18 |
+| --- | ---: | ---: | ---: |
+| Standard cold · release → pixel | **536.39 ms** | 518.32 ms | 725.64 ms |
+| Standard warm reuse · release → pixel | **162.47 ms** | 163.29 ms | 210.67 ms |
+| No third-party COM, cold · release → pixel | **412.71 ms** | 410.36 ms | 593.19 ms |
+| Resident tray private memory · cold | **1.98 MiB** (0 graphics DLLs) | — (lives in Explorer) | — (lives in Explorer) |
+| Explorer memory delta · first open | +8,256 KiB | +8,120 KiB | +11,936 KiB |
+
+![Memory and Wave 1–5 evolution](docs/images/benchmark-memory-evolution.svg)
+
+> **How to read these numbers.** Latencies are from the D-01 retest (commit `8bf761c`); Explorer deltas are from the A-02 baseline (`cedb8a7`) at first open. **Layer 1** is Arem-internal probe→visible time: **31.93 ms** cold and **17.42 ms** warm reuse (display stage **4.16 ms**). **Layer 2** is the user-perceived release-to-pixel path and includes Windows' own native-menu initialization. Standard cold is **536.39 ms**, while bare Windows already needs **518.32 ms** (**410.36 ms** with third-party COM blocked); Arem adds about **18.07 ms** (**2.35 ms** without third-party COM). Warm reuse matches native and beats Nilesoft by **48.20 ms**. We do **not** claim cold end-to-end `< 150 ms`. `native_renderer` defaults to `off`; `trial_local_files` is opt-in. After 30 consecutive popups, resident private memory peaks at **5.027 MiB**. Full methodology, limits and raw samples: [performance report](docs/performance.md) (Chinese) and [Wave 1 baseline](docs/baselines/wave1-cedb8a7/).
+
+D-01 recorded **239/240** valid samples: 15/15 standard cold, 30/30 warm reuse, and 14/15 no-third-party-COM cold. Every slow sample remains in the raw CSV. Tests never modify `HKLM`; third-party COM was blocked temporarily under `HKCU` and restored.
+
+Explorer deltas in the table are A-02 **first-open** values; the same baseline's 30-open cumulative deltas are Arem `+14,452 KiB`, native `+13,068 KiB`, and Nilesoft `+22,896 KiB`.
+
+## UI and architecture
+
 <p align="center">
-  A customizable Windows 11 context menu and visual editor built with Rust and GPUI
+  <img src="docs/images/arem-popup-preview.png" width="760" alt="Arem Acrylic popup with a floating expanded submenu">
 </p>
+
+<p align="center"><sub>Acrylic popup + floating expanded submenu: quick actions, groups, icons and keyboard navigation keep the native feel.</sub></p>
+
 <p align="center">
-  <a href="README.md">简体中文</a> · English · <a href="LICENSE">MIT License</a>
+  <img src="docs/images/architecture-split.svg" width="880" alt="Arem three-binary architecture">
 </p>
 
-Arem lets you arrange File Explorer commands around your workflow. Put “Open in Terminal” at the top, move rarely used commands into a submenu, or show a tool only for certain file types. Edit rules in **Arem Studio**, try them in the live preview, and save to apply.
+- **`arem-runtime.exe`** — zero-graphics resident tray, IPC, settings and rules, taskbar menu, and the Win32 native-menu bridge.
+- **`arem-app.exe`** — GPUI Studio, live preview, Menu Inspector, and the on-demand `--compat-server` compatibility renderer.
+- **`arem_hook.dll`** — the Rust Shell extension inside Explorer, handling `HMENU` capture and lazy submenu loading.
 
-Arem targets **Windows 11 x64**. [Download the portable release](https://github.com/xmtlzzz/Arem/releases/latest) or read the [installation and update guide](docs/PORTABLE.md). You can try the preview before enabling Explorer integration.
+## Safe, reversible, auditable
 
-The 0.2.2 development build adds **Menu apps**. Filter and toggle native entries for files, backgrounds and the Windows New submenu. Save to apply. Only Arem visibility changes. The manager reads registrations on demand and never disables Explorer extensions.
+- **Current user only** — registration, classic-menu state and virtual-folder associations live in `HKCU`. Arem never edits `HKLM`, uninstalls or disables other context-menu extensions.
+- **Bypass any time** — hold `Win` or `Ctrl + Shift` while right-clicking, or change `escape_key` to `shift`, `alt` or `none`.
+- **Fail open** — if Arem is stopped, disabled, unreachable, or three popups fail in a row, Explorer gets its native menu back; Arem retries after 30 seconds.
+- **Clean removal** — unregister the Hook, disable startup, restart Explorer, quit the tray, then delete the files or run `Update-Arem.ps1 -InstallDir <folder> -Uninstall`. Arem restores the classic-menu setting only when it enabled it, has a valid backup, and the value is unchanged.
 
-For an experimental build with fewer image decoders, run `./scripts/package-lean.ps1 -Offline -Test` with dependencies cached. See the [build notes and local measurements](docs/phase-27-31-review.md) (Chinese). The standard Windows build remains available via `./scripts/package-windows.ps1`.
+## Scope and design boundaries
 
-Run `./scripts/measure-cold-start.ps1 -Profile dist -Offline` to compare serial and parallel font lookup in fresh processes. This measures time to a hidden popup. For visible Explorer menus, run `arem-app.exe --menu-timings` before the tray process recycles. See [measurement details](docs/cold-start.md) (Chinese).
+- Arem uses **its own TOML format**. The rule design is inspired by Nilesoft Shell, but **`.nss` scripts cannot be imported directly**. System Integration reports overlapping registrations and changes neither side.
+- The Win32 native renderer is an **optional experiment**, limited to a single local `.txt`, a single local folder, and the taskbar. Everything else is handed to `--compat-server` automatically.
+- The update script never checks on a schedule and contacts the official Releases only when you run it.
 
-Version 0.2.1 defers the second window until a submenu opens and supports [virtual Shell folders](docs/virtual-folders.md). The optional Folder handler is off by default. In PowerShell, `$run = ./scripts/test-background.ps1 -Detached` runs checks in a hidden process. Inspect `$run.Output` and `$run.Diagnostics` for log paths. The graphics tests require a Windows graphics device and use hidden windows without sending desktop input.
+## Quick start
 
-Version 0.2 adds [local icon packs](docs/icon-packs.md), [native command identification](docs/native-identities.md), [expression functions](docs/expressions.md) and [file tools](docs/file-tools.md). Run `arem-app.exe --runtime` for the tray service and `arem-app.exe --edit` for a separate editor that requests a reload on save. Use the regular Studio window for live inspection.
+1. Download the **`v0.2.2` portable ZIP** from [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.2) and extract it to a permanent folder. Keep `arem-app.exe`, `arem-runtime.exe` and `arem_hook.dll` together.
+2. Launch `arem-app.exe`, preview layouts, themes and commands in Studio, then save.
+3. Open **System Integration** → **Enable Classic Menu** → **Register Hook** → **Enable Arem**, finish file operations, then **Restart Explorer**.
 
-## Quick Create
-
-In **Custom Menu → Quick Templates**, select **Quick Create** and save. Right-click a folder or desktop background to create date, timestamp or GUID folders and TXT, Markdown, JSON, XML or HTML files. Edit each entry to customize its name using `{date}`, `{time}` and `{guid}`. File contents are literal UTF-8 text. Collisions get numbered names. Previewing these actions never writes to disk.
-
-## Copy tools, Go to and Folder menu
-
-Add these optional presets in **Custom Menu → Quick Templates** and save. Existing configurations keep their layout.
-
-- **Copy tools** offers paths, unique containing folders, file URIs and Markdown links for selections. On a folder background it offers the current folder and its parent.
-- **Go to** adds nine shell locations and four Windows Settings shortcuts. Each entry can be edited or removed.
-- **Folder menu** indexes up to three levels on a fixed local drive in the background. Each menu shows up to 32 child folders and an action to open the current folder. Use **Refresh folder preview** to request an update.
-
-See the [comparison and test results](docs/phase-11-13-review.md), [core benchmarks](docs/bench.md) and [portable update and rollback guide](docs/PORTABLE.md).
-
-## Scenes, checks and recovery
-
-- **Custom Menu** can group secondary commands by scene. Auto uses file extensions. Shift restores the ungrouped layout unless a native bypass takes precedence. Scenes default to off. [Scene behavior](docs/scenes.md)
-- **Native rules** can check for duplicates, conflicts, overrides and missing local programs. Capture a menu first to check matches in that sample.
-- **System integration** includes undo, redo, a draft summary, recovery, export and timing percentiles. Three consecutive presentation failures temporarily return Explorer menus to Windows. Arem retries after 30 seconds. [Behavior and measurements](docs/phase-15-17-review.md)
-
-## File tools and expressions
-
-Choose **Custom Menu → Quick Templates → File Tools** for extension changes, batch filename prefixes and selection inversion. Both rename operations show a preview before committing. Inversion requires the updated Explorer extension and a live source view. See [file tools and rollback limits](docs/file-tools.md).
-
-Use file size, attributes, timestamps and conditional functions in rules or labels. For example, `has_ext('txt') && defined(sel.size) && sel.size < 1024` checks the first selected item for a TXT file smaller than 1 KiB. See [expression reference](docs/expressions.md).
-
-Long menus choose the fewest columns that fit the work area, with wheel and edge scrolling as a fallback. Tray startup defers popup creation until first use. See [measurements and comparison](docs/phase-14-review.md).
-
-## Menu Inspector
-
-With Explorer integration enabled, choose **Menu Inspector → Capture next menu**. Within 60 seconds, right-click a file, folder or background in Explorer. Expand any submenus you need and dismiss the menu. Select a captured command to review its original path and matching rules. Drag it onto a sibling in the same section to place it before that item. The original stays on the left. The preview shows the draft without running commands.
-
-Paths and menu contents stay in the Studio window until you clear the snapshot or close Studio. Saving a rule persists its match criteria, which can include personal information in titles. In **Native Menu Rules**, turn on compact mode to hide duplicates of available quick actions. Search still finds these commands. New presets enable this option while existing configurations keep their previous layout.
-
-Choose **Native Menu Rules → Group third-party commands by category** to add five editable rules for archives, editors, transfers and cloud, security and developer tools. Review the preview and save to apply. Use `find` to match changing titles, for example `find = ['Compress to "*.zip"', '!*private*']`. System Integration reports overlapping Arem and Nilesoft Shell registrations. It does not change either extension.
-
-### Conditional rules
-
-Native and custom entries share selection, extension, Shift and expression filters. Choose **Same extension (multiple)** (`selection = "same_extension"`) for two or more files with a matching nonempty suffix. The extension list applies to every path. Try the two Rust files in the matching preview, then switch to the mixed selection to compare.
-
-In a native rule, use `operation = { type = "place_after", title = "Open with" }` or `place_before` to position a command relative to a unique, enabled sibling in the same section. Always use the original title. To add dividers use `operation = { type = "add_separator", position = "both" }`. Other positions are `before` and `after`. Leading, trailing and duplicate separators are removed.
-
-## Menu modules
-
-In **System Integration → Menu modules**, choose **Create batch copy example**. Select the multiple selection preview to see the [new submenu](examples/batch-copy.toml), then save to apply. It copies names, stems, full paths or forward-slash paths, one per line. The included example uses Chinese labels you can edit in the file.
-
-Place trusted TOML files in `%APPDATA%\Arem\imports` and add them by filename. Each file can provide `[[items]]` with children and `[[native_rules]]`. Arem appends them after the main rules in declaration order. Refresh modules after external edits. Saving or exporting the main configuration preserves references only. Copy the imports directory when moving your configuration.
-
-```toml
-[[imports]]
-file = "batch-copy.toml"
-enabled = true
-```
-
-Run `arem-app.exe --check-config <config.toml>` to parse the file and its enabled modules without connecting to the running app. Exit codes are 0 for success, 1 for a load error and 2 for incorrect usage. This check does not execute commands or validate installed applications.
-
-## Features
-
-- Match built-in and third-party commands by title, verb, and original parent menu. Hide, rename, regroup, reorder, or change their icons.
-- Filter custom actions by file type, extension, or selection count. Launch programs, copy text, open URLs, or run scripts.
-- Type to search across submenus. Use the quick action bar for cut, copy, paste, rename, delete, and properties.
-- Fit long menus to the monitor’s work area. When the list still overflows, use the wheel, hover over the top or bottom edge, or press Page Up or Page Down. The menu keeps the scrollbar hidden.
-- Preview themes, opacity, fonts, and spacing in Studio. The interface supports English and Simplified Chinese.
-
-## Build and preview
-
-Install Git, Rust via rustup with the MSVC toolchain, and Visual Studio Build Tools with the **Desktop development with C++** workload and Windows SDK. The [toolchain file](rust-toolchain.toml) pins Rust 1.100.1.
+Build from source (Rust 1.100.1, pinned by [`rust-toolchain.toml`](rust-toolchain.toml)):
 
 ```powershell
-git clone https://github.com/xmtlzzz/Arem.git
-Set-Location Arem
+git clone https://github.com/xmtlzzz/Arem.git; cd Arem
 cargo build --locked --workspace
 .\target\debug\arem-app.exe --preview-popup
 ```
 
-The preview uses a sample file and leaves the Shell extension unregistered on a fresh installation. Omit `--preview-popup` to open Studio or use `--daemon` for tray-only mode. If Arem is already running, the existing instance handles Studio and preview requests.
+For installation, bypass, removal and taskbar details, read the [getting-started guide](docs/getting-started.md) (Chinese). For updates, rollback and startup, see the [portable guide](docs/PORTABLE.md) (Chinese).
 
-After dismissing a menu, run `.\target\debug\arem-app.exe --menu-timings | Out-String` in PowerShell to read [menu timings](docs/phase-18-review.md) from the resident app without opening Studio. The output includes the last display and median and P95 times over up to 128 valid samples.
+### What's in the box
 
-## Enable File Explorer integration
+| File | Role |
+| --- | --- |
+| `arem-runtime.exe` | Resident tray, IPC, rules and taskbar menu; no GPUI / Direct3D. |
+| `arem-app.exe` | Studio, live preview, Menu Inspector, and on-demand compatibility rendering. |
+| `arem_hook.dll` | Shell extension inside Explorer; captures native menus and lazy submenus. |
 
-> **Finish file operations before restarting Explorer.** The taskbar briefly disappears and folder windows may close.
+### Before upgrading
 
-1. Keep `arem-app.exe` and `arem_hook.dll` from the same build together in a permanent folder. Start Arem Studio from that folder.
-2. Open **System Integration** and check that Studio found the DLL and the named pipe is listening.
-3. Select **Enable Classic Menu** if classic mode is off, then **Register Hook**. Check that **Enable Arem** is on.
-4. Once file operations have finished, select **Restart Explorer** and right-click a file.
+- Save the Studio draft and back up the whole `%APPDATA%\Arem` folder (including `imports` and `icons`).
+- Unregister the Hook in the old build, restart Explorer after file operations, then quit the tray.
+- Use the bundled `Update-Arem.ps1` or extract the full new package; **replace all three binaries together**, never mix builds.
+- Reopen Studio, check the preview, and register the Hook again if needed. Program files never overwrite your config or icon packs.
 
-**Bypass once.** Hold `Win` or `Ctrl + Shift` while right-clicking. Other installed menu extensions may still apply. Explorer also falls back to its existing menu when Arem is disabled or unavailable.
+### Keyboard essentials
 
-**Remove integration.** Before moving or deleting the DLL, select **Unregister Hook**, restart Explorer when safe, then quit Arem from the tray. Registration affects the current user only. Arem restores the previous classic menu setting only when it enabled classic mode, has a valid backup, and the value is unchanged.
+- `↑` / `↓` to move, `Home` / `End` for the ends, `Page Up` / `Page Down` to page.
+- In multiple columns, `←` / `→` switch columns; `→` expands a submenu first. `Esc` steps back or closes.
+- Type to search across submenus. Hold `Ctrl + Shift` or `Win` while right-clicking to bypass Arem.
 
-## Optional taskbar menu
+## Documentation
 
-Open **System Integration → Empty taskbar space**, select **Ctrl + right-click** or **Right-click**, and save. The default is **Off**. Pause briefly over a blank part of the Windows 11 taskbar before clicking. Hold **Ctrl + Shift** to use the original menu. Buttons and the notification area are excluded. Arem passes through clicks when it cannot verify the hit, including on some auto-hidden taskbars.
+| Area | Guides |
+| --- | --- |
+| **Getting started** | [Quick start](docs/getting-started.md) (Chinese) · [Portable install, update and rollback](docs/PORTABLE.md) (Chinese) |
+| **Configuration & rules** | [Configuration and rules](docs/configuration-and-rules.md) (Chinese) · [Menu apps](docs/menu-apps.md) (Chinese) · [Expressions](docs/expressions.md) (Chinese) |
+| **Appearance & productivity** | [Icon packs](docs/icon-packs.md) (Chinese) · [File tools](docs/file-tools.md) (Chinese) · [Menu scenes](docs/scenes.md) (Chinese) · [Virtual folders](docs/virtual-folders.md) (Chinese) |
+| **Performance & development** | [Performance report](docs/performance.md) (Chinese) · [Development, testing and packaging](docs/development.md) (Chinese) |
 
-The resident application handles this menu independently of the Explorer DLL. Add a top-level custom command with the **Taskbar** target and select the taskbar preview in Studio. Ordinary file rules and file quick actions stay out of this menu. Pause or quit Arem to disable it.
+## Contributing
 
-The **Windows** submenu includes desktop toggle, minimize all, undo minimize all, cascade and two tiling options. Arranging windows can affect multiple monitors. Undo minimize all does not undo tiling.
-
-Run `./scripts/package-windows.ps1` in PowerShell on Windows x64 to build and verify a portable ZIP and SHA-256 file in `target/dist`. See the [portable guide](docs/PORTABLE.md) for updates and rollback.
-
-## Example rules
-
-Studio writes settings to `%APPDATA%\Arem\config.toml`. Save pending edits before editing the file and use **Reload Settings** afterward. Review any shared configuration before loading it because rules can launch programs and run scripts.
-
-The first rule copies `report` when you select `report.pdf`. The second hides Visual Studio Code only under “Open with”.
-
-```toml
-[[items]]
-id = "copy-file-stem"
-title = "Copy name without extension"
-position = "top"
-condition = { targets = ["file"], selection = "single" }
-action = { type = "copy_text", template = "@sel.stem" }
-
-[[native_rules]]
-id = "hide-vscode-under-open-with"
-title = "Visual Studio Code"
-parent_path = ["verb:openwith"]
-operation = { type = "hide" }
-```
-
-Use a unique `id` for every rule. Remove the corresponding empty `items = []` or `native_rules = []` declaration before adding the first entry. Omit `parent_path` to match at any depth or set it to `[]` to target the root menu. See the [built-in presets](crates/arem-core/src/presets.rs) for more examples.
-
-Use `sel.is_unc` to require all selected paths to be UNC, or `sel.has_unc` for any UNC path. On a folder background these check the current folder. The `@sel.root` template returns the drive or share root of the first path or current folder. Mapped drives use drive-letter semantics.
-
-## Architecture and scope
-
-[arem-hook](crates/arem-hook) reads the native menu in Explorer. [arem-app](crates/arem-app) runs the GPUI menu and Studio in a separate process. [arem-core](crates/arem-core) resolves rules and command arguments. [arem-win](crates/arem-win) provides named pipes, registry access, icons, and window positioning.
-
-Native submenus load on demand by default. Older components and certain custom quick actions require a full menu capture. Arem supports files, directories, drives, folder and desktop backgrounds, and optional empty taskbar space. The rule design takes inspiration from Nilesoft Shell. Arem uses its own TOML format and cannot import NSS scripts directly.
-
-```powershell
-cargo fmt --all --check
-cargo test --locked --workspace
-cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
-```
+Issues and pull requests are welcome. Read the [development guide](docs/development.md) (Chinese) first, then run `cargo fmt --all`, `cargo test --locked --workspace` and strict Clippy. For menu-behaviour changes, include a real right-click scenario or a Menu Inspector snapshot in the description.
 
 ## License
 
