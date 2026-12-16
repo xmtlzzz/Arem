@@ -3,6 +3,7 @@ mod diagnostics;
 mod inspector;
 mod items_tab;
 mod native_tab;
+mod renderer_guide;
 #[cfg(test)]
 mod scroll_tests;
 mod search;
@@ -280,6 +281,7 @@ pub(crate) struct StudioView {
     theme_controls: ThemeControls,
     item_advanced: bool,
     item_browsing: bool,
+    renderer_guide: renderer_guide::RendererGuide,
     item_list_scroll: ScrollHandle,
     child_list_scroll: ScrollHandle,
     native_list_scroll: ScrollHandle,
@@ -300,6 +302,7 @@ impl StudioView {
         let locale = data.draft.core.behavior.locale;
         let generation = data.generation;
         let preview_revision = data.revision;
+        let guide = renderer_guide::RendererGuide::detect(data.config_load_failed);
         let model = MenuModel::new(&data.draft, &sample_context(PreviewContext::File, locale));
         let view = cx.weak_entity();
         let preview = cx.new(|cx| {
@@ -387,6 +390,7 @@ impl StudioView {
             theme_controls: ThemeControls::default(),
             item_advanced: false,
             item_browsing: false,
+            renderer_guide: guide,
             item_list_scroll: ScrollHandle::new(),
             child_list_scroll: ScrollHandle::new(),
             native_list_scroll: ScrollHandle::new(),
@@ -427,6 +431,20 @@ impl StudioView {
     fn draft_is_dirty(&self, cx: &App) -> bool {
         let data = self.state.read(cx);
         data.draft != data.applied
+    }
+
+    fn save_config(&mut self, cx: &mut Context<Self>) {
+        self.state.update(cx, AppState::save);
+        let saved = self
+            .state
+            .read(cx)
+            .status
+            .as_ref()
+            .is_some_and(|status| matches!(status.title, Text::Saved | Text::BackupFailed));
+        if saved {
+            self.renderer_guide.dismiss();
+        }
+        cx.notify();
     }
 
     fn toggle_locale(&mut self, cx: &mut Context<Self>) {
@@ -725,7 +743,7 @@ impl StudioView {
                 .small()
                 .icon(IconName::Save)
                 .label(Text::SaveConfig.get(locale))
-                .on_click(cx.listener(|this, _, _, cx| this.state.update(cx, AppState::save)));
+                .on_click(cx.listener(|this, _, _, cx| this.save_config(cx)));
             if dirty {
                 btn.primary()
             } else {
@@ -1341,7 +1359,7 @@ impl Render for StudioView {
                 } else if event.keystroke.modifiers.control
                     && event.keystroke.key.eq_ignore_ascii_case("s")
                 {
-                    studio.state.update(cx, AppState::save);
+                    studio.save_config(cx);
                     cx.stop_propagation();
                 } else if event.keystroke.key == "escape" && !studio.search_query.is_empty() {
                     studio.clear_search(window, cx);
@@ -1414,6 +1432,13 @@ impl Render for StudioView {
                                                             .text_color(palette.muted)
                                                             .child(subtitle.get(locale)),
                                                     ),
+                                            )
+                                            .when(
+                                                self.tab == Tab::Items
+                                                    && self.renderer_guide.visible(),
+                                                |content| {
+                                                    content.child(self.renderer_guide_card(cx))
+                                                },
                                             )
                                             .child(content),
                                     ),

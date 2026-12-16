@@ -168,6 +168,7 @@ pub enum UpdateError {
     ChecksumMismatch { expected: String, actual: String },
     InvalidPeHeader(String),
     NoInstaller,
+    InvalidSignature,
     Crypto(String),
     Io(String),
     Launch(String),
@@ -192,6 +193,7 @@ impl UpdateError {
                 format!("SHA-256 不匹配（期望 {expected}，实际 {actual}）。")
             }
             Self::InvalidPeHeader(detail) => format!("安装包 PE 头无效：{detail}"),
+            Self::InvalidSignature => "更新签名缺失或与内置公钥不匹配，已停止安装。".to_owned(),
             Self::NoInstaller => "此版本未提供 Windows 安装包。".to_owned(),
             Self::Crypto(detail) => format!("SHA-256 校验失败：{detail}"),
             Self::Io(detail) => format!("文件操作失败：{detail}"),
@@ -214,6 +216,9 @@ impl UpdateError {
                 format!("SHA-256 mismatch (expected {expected}, got {actual}).")
             }
             Self::InvalidPeHeader(detail) => format!("Invalid installer PE header: {detail}"),
+            Self::InvalidSignature => {
+                "Missing or invalid release signature. Installation stopped.".to_owned()
+            }
             Self::NoInstaller => "This release does not provide a Windows installer.".to_owned(),
             Self::Crypto(detail) => format!("SHA-256 verification failed: {detail}"),
             Self::Io(detail) => format!("File operation failed: {detail}"),
@@ -430,6 +435,24 @@ pub fn download_and_verify(update: &AvailableUpdate) -> Result<PreparedUpdate, U
     let checksum_text = std::str::from_utf8(&checksum_bytes)
         .map_err(|err| UpdateError::InvalidChecksum(err.to_string()))?;
     let expected = parse_checksum_file(checksum_text, &installer.name)?;
+    // Derive the signed asset's canonical name from the parsed release version.
+    let name = installer_name(update.version);
+    let signature = https_get(
+        &format!(
+            "{RELEASES_PAGE_URL}/download/v{}/{name}.sha256.sig",
+            update.version
+        ),
+        "ECDSA signature",
+        64,
+        None,
+    )
+    .map_err(|err| match err {
+        UpdateError::HttpStatus(404) | UpdateError::ResponseTooLarge { .. } => {
+            UpdateError::InvalidSignature
+        }
+        other => other,
+    })?;
+    verify_signature(&expected, &name, &signature)?;
 
     if let Some(api_digest) = installer.api_digest
         && api_digest != expected
@@ -501,7 +524,82 @@ fn download_installer(
     })
 }
 
+/// P-256 signature over a canonical SHA-256 line (lowercase, two spaces,
+/// exact versioned filename, no BOM or newline). Never trust a downloaded key.
+fn verify_signature(digest: &[u8; 32], name: &str, signature: &[u8]) -> Result<(), UpdateError> {
+    use windows::Win32::Security::Cryptography::{
+        BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALG_HANDLE, BCRYPT_FLAGS, BCRYPT_KEY_HANDLE,
+        BCryptDestroyKey, BCryptImportKeyPair, BCryptVerifySignature,
+    };
+    const KEY: &[u8; 72] = include_bytes!("../../../assets/update-p256.pub");
+    if signature.len() != 64 {
+        return Err(UpdateError::InvalidSignature);
+    }
+    let mut hash = Sha256Hasher::new()?;
+    hash.update(format!("{}  {name}", hex(digest)).as_bytes())?;
+    let hash = hash.finish()?;
+    let mut key = BCRYPT_KEY_HANDLE(ptr::null_mut());
+    // SAFETY: CNG reads the fixed-size public blob and writes one owned handle.
+    let imported = unsafe {
+        BCryptImportKeyPair(
+            BCRYPT_ECDSA_P256_ALG_HANDLE,
+            None,
+            BCRYPT_ECCPUBLIC_BLOB,
+            &mut key,
+            KEY,
+            0,
+        )
+    };
+    check_bcrypt(imported, "BCryptImportKeyPair")?;
+    // SAFETY: Both byte slices outlive verification. The successfully imported
+    // handle is released exactly once, including on signature rejection.
+    let status = unsafe {
+        let result = BCryptVerifySignature(key, None, &hash, signature, BCRYPT_FLAGS(0));
+        let _ = BCryptDestroyKey(key);
+        result
+    };
+    if status.0 != 0 {
+        return Err(UpdateError::InvalidSignature);
+    }
+    Ok(())
+}
+
+fn checked_installer(prepared: &PreparedUpdate) -> Result<File, UpdateError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(&prepared.path)
+        .map_err(io_error)?;
+    if file.metadata().map_err(io_error)?.len() > MAX_INSTALLER_BYTES {
+        return Err(UpdateError::ResponseTooLarge {
+            what: "installer",
+            limit: MAX_INSTALLER_BYTES,
+        });
+    }
+    let mut hasher = Sha256Hasher::new()?;
+    let mut buffer = [0u8; 32 * 1024];
+    loop {
+        let n = file.read(&mut buffer).map_err(io_error)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n])?;
+    }
+    let actual = hasher.finish()?;
+    if actual != prepared.sha256 {
+        return Err(UpdateError::ChecksumMismatch {
+            expected: hex(&prepared.sha256),
+            actual: hex(&actual),
+        });
+    }
+    Ok(file)
+}
+
 pub fn launch_installer(prepared: &PreparedUpdate, mode: InstallMode) -> Result<(), UpdateError> {
+    // Deny writes/deletion through process creation, including the UI handoff.
+    let _verified = checked_installer(prepared)?;
     tracing::info!(
         version = %prepared.version,
         sha256 = %hex(&prepared.sha256),
@@ -1470,6 +1568,41 @@ mod tests {
     #[test]
     fn current_version_is_the_workspace_version() {
         assert_eq!(current_version(), Version::new(0, 2, 3));
+    }
+
+    #[test]
+    fn signature_binds_the_digest_and_exact_asset_name() {
+        let sig = include_bytes!("../../../assets/update-test.sig");
+        let name = "Arem-signature-test.bin";
+        let mut hasher = Sha256Hasher::new().unwrap();
+        hasher.update(b"abc").unwrap();
+        let digest = hasher.finish().unwrap();
+        verify_signature(&digest, name, sig).unwrap();
+        assert!(verify_signature(&digest, "Arem-9.9.9-windows-x64-setup.exe", sig).is_err());
+        assert!(verify_signature(&[0; 32], name, sig).is_err());
+        assert!(verify_signature(&digest, name, &sig[..63]).is_err());
+        let mut changed = *sig;
+        changed[7] ^= 1;
+        assert!(verify_signature(&digest, name, &changed).is_err());
+    }
+
+    #[test]
+    fn recheck_prevents_replacement_between_download_and_launch() {
+        let path = std::env::temp_dir().join(format!("arem-launch-{}.bin", std::process::id()));
+        fs::write(&path, b"abc").unwrap();
+        let mut hash = Sha256Hasher::new().unwrap();
+        hash.update(b"abc").unwrap();
+        let prepared = PreparedUpdate {
+            version: current_version(),
+            path,
+            sha256: hash.finish().unwrap(),
+        };
+        let locked = checked_installer(&prepared).unwrap();
+        assert!(fs::write(&prepared.path, b"bad").is_err());
+        drop(locked);
+        fs::write(&prepared.path, b"bad").unwrap();
+        assert!(checked_installer(&prepared).is_err());
+        fs::remove_file(prepared.path).unwrap();
     }
 
     #[test]

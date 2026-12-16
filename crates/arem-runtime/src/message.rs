@@ -480,7 +480,7 @@ translations! {
 
     // Manual Studio updater
     SoftwareUpdates => ("软件更新", "Software Updates"),
-    SoftwareUpdatesDesc => ("仅在你点击「检查更新」时联网访问 GitHub Releases；安装包在本地校验 SHA-256 后静默同步升级。", "Contacts GitHub Releases only when you click Check for updates. The installer is verified locally with SHA-256 before an in-place upgrade."),
+    SoftwareUpdatesDesc => ("仅在你点击「检查更新」时联网访问 GitHub Releases；安装前使用内置公钥验证发布签名，并核对 SHA-256。", "Contacts GitHub Releases only when you click Check for updates. Arem checks the release signature with its built-in public key and verifies SHA-256 before installation."),
     CurrentVersion => ("当前版本", "Current version"),
     UpdateNotChecked => ("尚未检查更新。", "Not checked yet."),
     CheckForUpdates => ("检查更新", "Check for updates"),

@@ -103,6 +103,8 @@ Explorer deltas in the table are A-02 **first-open** values; the same baseline's
 
 > The v0.2.3 installer, executables and DLL are unsigned. [Check the installer or ZIP against its SHA-256 file](https://xmtlzzz.github.io/Arem/?lang=en#verify) before running it. A checksum from the same release checks file integrity but cannot independently confirm the publisher.
 
+On the development branch, Studio and the portable updater verify a signature over the versioned filename and digest before installing an online update. Missing or invalid signatures stop the update. This check does not apply retroactively to v0.2.3 or provide Windows Authenticode signing. See the [release signing guide](docs/release-signing.md).
+
 1. Download **`Arem-0.2.3-windows-x64-setup.exe` (recommended)** from [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) and run it. The wizard registers the context-menu Hook, enables the classic menu, and configures sign-in startup by default. It installs per user under `%LOCALAPPDATA%\Programs\Arem` without a UAC prompt.
    Portable users can download `Arem-0.2.3-windows-x64.zip`, extract it to a permanent folder, and keep `arem-app.exe`, `arem-runtime.exe` and `arem_hook.dll` together.
 2. Launch Arem Studio, preview layouts, themes and commands, then save.

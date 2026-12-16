@@ -9,9 +9,8 @@ on:
       - 'scripts/build_site.py'
       - 'scripts/test_build_site.py'
       - '.github/workflows/pages.yml'
-  workflow_run:
-    workflows: [Release]
-    types: [completed]
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
@@ -25,7 +24,8 @@ concurrency:
 
 jobs:
   deploy:
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    # Draft creation must not deploy the site. Only a published stable release does.
+    if: github.event_name != 'release' || (github.event.release.draft != true && github.event.release.prerelease != true)
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -34,7 +34,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || 'main' }}
           persist-credentials: false
       - name: Check site and verify both public downloads
         run: |

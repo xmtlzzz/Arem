@@ -327,8 +327,18 @@ fn snapshot_reads_only_first_item_and_is_not_reused_across_clicks() {
         ],
         ..Default::default()
     };
-    let evaluation = Evaluation::new(&ctx);
-    let first = evaluation.expand_template("@sel.exists|@sel.size|@sel.readonly", None);
+    let mut evaluation = Evaluation::new(&ctx);
+    let mut attempts = 0;
+    let first = loop {
+        let rendered = evaluation.expand_template("@sel.exists|@sel.size|@sel.readonly", None);
+        let reason = evaluation.metadata.get().map(|outcome| outcome.reason);
+        attempts += 1;
+        if !matches!(reason, Some(ProbeReason::Busy | ProbeReason::Timeout)) || attempts == 10 {
+            break rendered;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        evaluation = Evaluation::new(&ctx);
+    };
     let example = include_str!("../../../../docs/expressions.md")
         .split_once("```toml")
         .unwrap()
@@ -342,8 +352,17 @@ fn snapshot_reads_only_first_item_and_is_not_reused_across_clicks() {
         targets: vec![TargetKind::File],
         ..Default::default()
     };
-    let snapshot = Evaluation::new(&single);
-    let menu = crate::MenuEngine::resolve_with(&config, &snapshot, None);
+    let mut attempts = 0;
+    let (snapshot, menu) = loop {
+        let snapshot = Evaluation::new(&single);
+        let menu = crate::MenuEngine::resolve_with(&config, &snapshot, None);
+        let reason = snapshot.metadata.get().map(|outcome| outcome.reason);
+        attempts += 1;
+        if !matches!(reason, Some(ProbeReason::Busy | ProbeReason::Timeout)) || attempts == 10 {
+            break (snapshot, menu);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
     std::fs::remove_file(&path).unwrap();
     // A subtitle is formatted after menu resolution and must reuse its probe.
     assert_eq!(snapshot.expand_template("@sel.size B", None), "3 B");

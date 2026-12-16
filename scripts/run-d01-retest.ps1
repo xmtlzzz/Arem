@@ -10,6 +10,10 @@
     - Alternating comparison against Windows Native classic menu and Nilesoft Shell 1.9.18.
     - Never drops or hides slow/failed samples. Always restores HKCU registry, Blocked key,
       %APPDATA%\Arem\config.toml, and the user's original tray in finally.
+    - -StandardOnly runs only steps 2 (standard cold) and 4 (standard warm) for all three
+      products, with native_renderer="enabled", no COM blocking, and a compact samples JSON.
+      It refuses to start while Arem is running, stops only the runtime it launched, and
+      never kills Explorer, restarts the desktop shell, or closes other windows/processes.
 #>
 [CmdletBinding()]
 param(
@@ -21,12 +25,22 @@ param(
     [int] $WarmCount = 30,
     [int] $ControlColdCount = 15,
     [int] $ControlWarmCount = 15,
-    [string] $RunId = ''
+    [string] $RunId = '',
+    [switch] $StandardOnly
 )
 
 $ErrorActionPreference = 'Stop'
 if (Get-Process -Name 'LogonUI' -ErrorAction SilentlyContinue) {
     throw "Windows lock screen (LogonUI) is active. Unlock the desktop before running live D-01 benchmarks."
+}
+$script:standardOnly = [bool]$StandardOnly
+$script:startedRuntimePids = [System.Collections.Generic.List[int]]::new()
+if ($script:standardOnly) {
+    $runningArem = @(Get-Process -Name 'arem-app','arem-runtime' -ErrorAction SilentlyContinue)
+    if ($runningArem.Count -gt 0) {
+        $detail = ($runningArem | ForEach-Object { "$($_.ProcessName)(PID $($_.Id))" }) -join ', '
+        throw "-StandardOnly refuses to run while Arem is already running ($detail). Exit Arem first."
+    }
 }
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $distPath = (Resolve-Path -LiteralPath $DistDir).Path
@@ -41,6 +55,10 @@ foreach ($req in @($runtimeExe, $appExe, $hookDll, $minimalBase)) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) { throw "Missing required file: $req" }
 }
 $hasNilesoft = Test-Path -LiteralPath $nilesoftDll -PathType Leaf
+if ($script:standardOnly -and -not $hasNilesoft) {
+    throw "-StandardOnly needs Nilesoft Shell at $nilesoftDll to measure all three products."
+}
+$script:rendererMode = if ($script:standardOnly) { 'enabled' } else { 'trial_local_files' }
 
 if (-not $RunId) { $RunId = 'd01-retest-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') }
 $outAbs = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $repoRoot $OutDir }
@@ -58,19 +76,27 @@ if ($a02Source -match '(?s)\$nativeCs = @"\r?\n(.*?)\r?\n"@') {
     throw "Could not extract A02Native helper from run-a02-baseline.ps1"
 }
 [A02Native]::InitDpi()
+if (-not ('AremBench.TestFocus' -as [type])) {
+    Add-Type -Name TestFocus -Namespace AremBench -MemberDefinition '[DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr hWnd, bool fAltTab);
+[DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr hwnd,IntPtr after,int x,int y,int w,int h,uint flags);
+[DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h, int attr, out int v,int cb);'
+}
 
 $desktopShellPid = [A02Native]::GetDesktopShellPid()
 if ($desktopShellPid -eq 0) { throw "Could not identify desktop shell Explorer PID." }
 
-$benchDir = Join-Path ([IO.Path]::GetTempPath()) 'arem-d01-bench'
-$benchTitle = 'arem-d01-bench'
-New-Item -ItemType Directory -Path $benchDir -Force | Out-Null
+$runTempSuffix = [Guid]::NewGuid().ToString('N').Substring(0, 12)
+$benchDir = Join-Path ([IO.Path]::GetTempPath()) "arem-d01-bench-$runTempSuffix"
+$benchTitle = "arem-d01-bench-$runTempSuffix"
+New-Item -ItemType Directory -Path $benchDir | Out-Null
 [IO.File]::WriteAllText((Join-Path $benchDir 'sample.txt'), "Arem Wave 5 D-01 deterministic local TXT sample.`r`n", [Text.UTF8Encoding]::new($false))
 
-$backupDir = Join-Path ([IO.Path]::GetTempPath()) ("arem-d01-backup-$RunId")
-New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
+$backupDir = Join-Path ([IO.Path]::GetTempPath()) "arem-d01-backup-$RunId-$runTempSuffix"
+New-Item -ItemType Directory -Path $backupDir | Out-Null
 
 $configPath = Join-Path $env:APPDATA 'Arem\config.toml'
+$configDir = Split-Path -Parent $configPath
+$hadConfigDir = Test-Path -LiteralPath $configDir -PathType Container
 $configBackup = Join-Path $backupDir 'config.toml.bak'
 $hadConfig = Test-Path -LiteralPath $configPath -PathType Leaf
 if ($hadConfig) { Copy-Item -LiteralPath $configPath -Destination $configBackup -Force }
@@ -193,11 +219,105 @@ function Restore-RegistryFromBackup([string] $Dir) {
     [A02Native]::NotifyAssocChanged()
 }
 
+function Backup-StandardOnlyRegistry([string] $Dir) {
+    $keys = [ordered]@{
+        classic_clsid                = 'HKCU\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'
+        arem_clsid                   = 'HKCU\Software\Classes\CLSID\{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}'
+        nilesoft_clsid               = 'HKCU\Software\Classes\CLSID\{BAE3934B-8A6A-4BFB-81BD-3FC599A1BAF1}'
+        handlers_star                = 'HKCU\Software\Classes\*\shellex\ContextMenuHandlers'
+        handlers_directory           = 'HKCU\Software\Classes\Directory\shellex\ContextMenuHandlers'
+        handlers_directory_background = 'HKCU\Software\Classes\Directory\Background\shellex\ContextMenuHandlers'
+        handlers_drive               = 'HKCU\Software\Classes\Drive\shellex\ContextMenuHandlers'
+        handlers_desktopbackground   = 'HKCU\Software\Classes\DesktopBackground\shellex\ContextMenuHandlers'
+        handlers_folder              = 'HKCU\Software\Classes\Folder\shellex\ContextMenuHandlers'
+    }
+    $manifest = @()
+    foreach ($name in $keys.Keys) {
+        $regKey = $keys[$name]
+        $psPath = 'HKCU:\' + $regKey.Substring(5)
+        $existed = Test-Path -LiteralPath $psPath
+        $file = "$name.reg"
+        if ($existed) {
+            $dest = Join-Path $Dir $file
+            $rp = Start-Process -FilePath 'reg.exe' -ArgumentList @('export', ('"' + $regKey + '"'), ('"' + $dest + '"'), '/y') -WindowStyle Hidden -Wait -PassThru
+            if ($rp.ExitCode -ne 0 -or -not (Test-Path -LiteralPath $dest -PathType Leaf) -or (Get-Item -LiteralPath $dest).Length -le 0) {
+                throw "Registry export failed (exit $($rp.ExitCode)) for $regKey. Aborting -StandardOnly before any registry change."
+            }
+        }
+        $manifest += [pscustomobject]@{
+            name = $name
+            key = $regKey
+            file = $file
+            existed = $existed
+            kind = if ($name -like 'handlers_*') { 'handlers' } else { 'clsid' }
+        }
+    }
+    $manifest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Dir 'backup-manifest.json') -Encoding UTF8
+    return $manifest
+}
+
+function Restore-StandardOnlyRegistry([string] $Dir, $Manifest) {
+    $entries = @($Manifest)
+    if ($entries.Count -eq 0) {
+        throw 'StandardOnly registry backup manifest is empty; refusing to delete HKCU keys.'
+    }
+    $missingFiles = @($entries | Where-Object { $_.existed -and -not (Test-Path -LiteralPath (Join-Path $Dir $_.file) -PathType Leaf) })
+    if ($missingFiles.Count -gt 0) {
+        throw ("StandardOnly backup files are missing; refusing to delete HKCU keys: " + (($missingFiles | ForEach-Object { $_.file }) -join ', '))
+    }
+    $targets = @('*', 'Directory', 'Directory\Background', 'Drive', 'DesktopBackground', 'Folder')
+    foreach ($t in $targets) {
+        Delete-HkcuSubKeyTree "Software\Classes\$t\shellex\ContextMenuHandlers\Arem"
+        Delete-HkcuSubKeyTree "Software\Classes\$t\shellex\ContextMenuHandlers\@nilesoft.shell"
+        Delete-HkcuSubKeyTree "Software\Classes\$t\shellex\ContextMenuHandlers\ @nilesoft.shell"
+    }
+    Delete-HkcuSubKeyTree 'Software\Classes\CLSID\{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}'
+    Delete-HkcuSubKeyTree 'Software\Classes\CLSID\{BAE3934B-8A6A-4BFB-81BD-3FC599A1BAF1}'
+    Delete-HkcuSubKeyTree 'Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'
+
+    $failures = [System.Collections.Generic.List[string]]::new()
+    foreach ($entry in $entries) {
+        if (-not $entry.existed) { continue }
+        $regFile = Join-Path $Dir $entry.file
+        if (-not (Test-Path -LiteralPath $regFile -PathType Leaf)) {
+            $failures.Add("missing backup $($entry.file) for $($entry.key)")
+            continue
+        }
+        $rp = Start-Process -FilePath 'reg.exe' -ArgumentList @('import', ('"' + $regFile + '"')) -WindowStyle Hidden -Wait -PassThru
+        if ($rp.ExitCode -ne 0) { $failures.Add("import failed (exit $($rp.ExitCode)) for $($entry.key)") }
+    }
+    foreach ($entry in @($entries | Where-Object { -not $_.existed -and $_.kind -eq 'handlers' })) {
+        $psPath = 'HKCU:\' + $entry.key.Substring(5)
+        if (-not (Test-Path -LiteralPath $psPath)) { continue }
+        $hasChildren = @(Get-ChildItem -LiteralPath $psPath -ErrorAction SilentlyContinue).Count -gt 0
+        $hasValues = @((Get-Item -LiteralPath $psPath).GetValueNames()).Count -gt 0
+        if (-not $hasChildren -and -not $hasValues) { Remove-Item -LiteralPath $psPath -Force }
+    }
+    [A02Native]::NotifyAssocChanged()
+    if ($failures.Count -gt 0) { throw ("Registry restore incomplete: " + ($failures -join '; ')) }
+}
+
 function Stop-AllArem {
+    if ($script:standardOnly) { throw 'Stop-AllArem is not permitted in -StandardOnly mode.' }
     foreach ($p in (Get-Process -Name 'arem-app','arem-runtime' -ErrorAction SilentlyContinue)) {
         try { $p.Kill(); $p.WaitForExit(3000) | Out-Null } catch {}
     }
     Start-Sleep -Milliseconds 140
+}
+
+function Stop-TrackedRuntime {
+    foreach ($procId in @($script:startedRuntimePids)) {
+        $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
+        if ($p -and $p.ProcessName -eq 'arem-runtime') {
+            try { $p.Kill(); $p.WaitForExit(3000) | Out-Null } catch {}
+        }
+        $script:startedRuntimePids.Remove($procId) | Out-Null
+    }
+    Start-Sleep -Milliseconds 140
+}
+
+function Stop-AremForMode {
+    if ($script:standardOnly) { Stop-TrackedRuntime } else { Stop-AllArem }
 }
 
 function Invoke-RuntimeCli([string] $Arguments) {
@@ -221,17 +341,24 @@ function Invoke-RuntimeCli([string] $Arguments) {
     }
 }
 
-function Write-TrialConfig {
+function Write-TrialConfig([string] $Renderer = 'trial_local_files') {
     $raw = Get-Content -LiteralPath $minimalBase -Raw -Encoding UTF8
     $cleaned = [regex]::Replace($raw, '(?m)^\s*native_renderer\s*=.*\r?\n?', '')
-    $patched = [regex]::Replace($cleaned, '(?m)^\[behavior\][ \t]*\r?$', "[behavior]`nnative_renderer = `"trial_local_files`"", 1)
+    $patched = [regex]::Replace($cleaned, '(?m)^\[behavior\][ \t]*\r?$', "[behavior]`nnative_renderer = `"$Renderer`"", 1)
+    if ($script:standardOnly -and $patched -notmatch '(?m)^native_renderer\s*=\s*"enabled"') {
+        throw "Failed to apply native_renderer=`"enabled`" to the StandardOnly trial config."
+    }
+    if ($script:standardOnly -and -not (Test-Path -LiteralPath $configDir -PathType Container)) {
+        New-Item -ItemType Directory -Path $configDir -Force | Out-Null
+    }
     [IO.File]::WriteAllText($configPath, $patched, [Text.UTF8Encoding]::new($false))
 }
 
 function Start-FreshRuntime {
-    Stop-AllArem
-    Write-TrialConfig
+    Stop-AremForMode
+    Write-TrialConfig $script:rendererMode
     $proc = Start-Process -FilePath $runtimeExe -ArgumentList '--runtime' -PassThru
+    if ($script:standardOnly) { $script:startedRuntimePids.Add($proc.Id) | Out-Null }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 5000) {
         $cli = Invoke-RuntimeCli '--menu-timings'
@@ -319,12 +446,60 @@ function Locate-Item([IntPtr] $Hwnd, [string[]] $Names) {
     throw "Could not locate Explorer item ($($Names -join ', '))"
 }
 
+function Assert-ForegroundTarget([IntPtr] $Hwnd, [string] $Context) {
+    if ($Hwnd -eq [IntPtr]::Zero) {
+        throw "$Context aborted: target window handle is zero."
+    }
+    $title = [A02Native]::GetTitle($Hwnd)
+    if ($title.IndexOf($benchTitle, [StringComparison]::OrdinalIgnoreCase) -lt 0) {
+        throw "$Context aborted: refusing to activate a window whose title does not match this run's isolated benchmark window."
+    }
+    if ([int][A02Native]::GetPid($Hwnd) -eq [int]$desktopShellPid) {
+        throw "$Context aborted: refusing to activate the desktop shell window."
+    }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    if (([A02Native]::GetForegroundWindow()).ToInt64() -ne $Hwnd.ToInt64()) {
+        $cloaked = 0
+        $null = [AremBench.TestFocus]::DwmGetWindowAttribute($Hwnd, 14, [ref]$cloaked, 4)
+        if ($cloaked -ne 0) {
+            throw "$Context aborted: isolated test window is cloaked (another virtual desktop)."
+        }
+        [A02Native]::ShowWindow($Hwnd, 6) | Out-Null
+        Start-Sleep -Milliseconds 90
+        [A02Native]::ShowWindow($Hwnd, 9) | Out-Null
+        [AremBench.TestFocus]::SetWindowPos($Hwnd, [IntPtr](-1), 0, 0, 0, 0, 67) | Out-Null
+        [AremBench.TestFocus]::SwitchToThisWindow($Hwnd, $true)
+        [AremBench.TestFocus]::SetWindowPos($Hwnd, [IntPtr](-2), 0, 0, 0, 0, 67) | Out-Null
+        Start-Sleep -Milliseconds 150
+        try { [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd).SetFocus() } catch {}
+    }
+    while ($sw.ElapsedMilliseconds -lt 2400) {
+        if (([A02Native]::GetForegroundWindow()).ToInt64() -eq $Hwnd.ToInt64()) { return }
+        [A02Native]::SetForegroundWindow($Hwnd) | Out-Null
+        Start-Sleep -Milliseconds 50
+    }
+    $fg = [A02Native]::GetForegroundWindow()
+    Write-Host "Window class $([A02Native]::GetClass($fg)), target $([A02Native]::GetClass($Hwnd))."
+    throw "$Context aborted: isolated test window is not in the foreground (target=$($Hwnd.ToInt64()), foreground=$($fg.ToInt64()))."
+}
+
+function Invoke-MeasureRightClick([IntPtr] $Hwnd, [int] $X, [int] $Y, [string] $Expected, [int] $TimeoutMs) {
+    if ($script:standardOnly) { Assert-ForegroundTarget $Hwnd 'Right-click measurement' }
+    $root = [A02Native]::RootAt($X, $Y)
+    if ($root.ToInt64() -ne $Hwnd.ToInt64()) {
+        throw "test item covered before right-click (target=$($Hwnd.ToInt64()), root=$($root.ToInt64()))."
+    }
+    [A02Native]::MeasureRightClick($Hwnd, $X, $Y, $Expected, $TimeoutMs)
+}
+
 function Open-IsolatedExplorer {
-    foreach ($stale in [A02Native]::FindExplorerWindows($benchTitle, $desktopShellPid)) {
-        $spid = [A02Native]::GetPid($stale)
-        [A02Native]::CloseWindowAsync($stale)
-        if ($spid -ne 0 -and $spid -ne $desktopShellPid) {
-            try { (Get-Process -Id $spid -ErrorAction SilentlyContinue).WaitForExit(1500) | Out-Null } catch {}
+    if (-not $script:standardOnly) {
+        foreach ($stale in [A02Native]::FindExplorerWindows($benchTitle, $desktopShellPid)) {
+            $spid = [A02Native]::GetPid($stale)
+            [A02Native]::CloseWindowAsync($stale)
+            if ($spid -ne 0 -and $spid -ne $desktopShellPid) {
+                try { (Get-Process -Id $spid -ErrorAction SilentlyContinue).WaitForExit(1500) | Out-Null } catch {}
+            }
         }
     }
     $beforePids = @(Get-Process -Name 'explorer' -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id)
@@ -349,29 +524,94 @@ function Open-IsolatedExplorer {
         }
         Start-Sleep -Milliseconds 60
     }
-    if ($hwnd -eq [IntPtr]::Zero -or -not $navigated) { throw "Failed to open isolated Explorer" }
-    [A02Native]::ShowWindow($hwnd, 9) | Out-Null
-    [A02Native]::MoveWindow($hwnd, 60, 60, 1400, 960, $true) | Out-Null
-    [A02Native]::SetForegroundWindow($hwnd) | Out-Null
-    Start-Sleep -Milliseconds 250
-    $pt = Locate-Item $hwnd @('sample.txt', 'sample')
-    [A02Native]::SetForegroundWindow($hwnd) | Out-Null
-    [A02Native]::SendLeftClick($pt.X, $pt.Y)
-    Start-Sleep -Milliseconds 300
-    [pscustomobject]@{ Hwnd = $hwnd; Pid = $expPid; ClickX = $pt.X; ClickY = $pt.Y }
+    if ($hwnd -eq [IntPtr]::Zero -or -not $navigated -or ([A02Native]::GetTitle($hwnd)).IndexOf($benchTitle, [StringComparison]::OrdinalIgnoreCase) -lt 0) { throw "Failed to open isolated Explorer" }
+    try {
+        [A02Native]::ShowWindow($hwnd, 9) | Out-Null
+        [A02Native]::MoveWindow($hwnd, 60, 60, 1400, 960, $true) | Out-Null
+        [A02Native]::SetForegroundWindow($hwnd) | Out-Null
+        Start-Sleep -Milliseconds 250
+        $pt = Locate-Item $hwnd @('sample.txt', 'sample')
+        [A02Native]::SetForegroundWindow($hwnd) | Out-Null
+        if ($script:standardOnly) { Assert-ForegroundTarget $hwnd 'Selecting sample.txt' }
+        $root = [A02Native]::RootAt($pt.X, $pt.Y)
+        if ($root.ToInt64() -ne $hwnd.ToInt64()) {
+            throw "test item covered before left-click (target=$($hwnd.ToInt64()), root=$($root.ToInt64()))."
+        }
+        [A02Native]::SendLeftClick($pt.X, $pt.Y)
+        Start-Sleep -Milliseconds 300
+        [pscustomobject]@{ Hwnd = $hwnd; Pid = $expPid; ClickX = $pt.X; ClickY = $pt.Y }
+    } catch {
+        if ($script:standardOnly) {
+            try { Close-IsolatedExplorer ([pscustomobject]@{ Hwnd = $hwnd; Pid = $expPid }) } catch {}
+        }
+        throw
+    }
 }
 
 function Close-IsolatedExplorer($Exp) {
     if ($null -eq $Exp) { return }
+    if ($Exp.Hwnd -eq [IntPtr]::Zero -or $Exp.Pid -eq 0 -or $Exp.Pid -eq $desktopShellPid) { return }
+    if ([int][A02Native]::GetPid($Exp.Hwnd) -ne [int]$Exp.Pid) { return }
     [A02Native]::CloseWindowAsync($Exp.Hwnd)
     Start-Sleep -Milliseconds 150
-    if ($Exp.Pid -ne 0 -and $Exp.Pid -ne $desktopShellPid) {
+    if (-not $script:standardOnly -and $Exp.Pid -ne 0 -and $Exp.Pid -ne $desktopShellPid) {
         try {
             $p = Get-Process -Id $Exp.Pid -ErrorAction SilentlyContinue
-            if ($p -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit(3000) | Out-Null }
+            if ($p -and $p.ProcessName -eq 'explorer' -and -not $p.HasExited) { $p.Kill(); $p.WaitForExit(3000) | Out-Null }
         } catch {}
     }
     Start-Sleep -Milliseconds 90
+}
+
+function Remove-SelfCreatedFile([string] $Path, [int] $RetryMs = 1500) {
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path -PathType Leaf)) { return }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            Remove-Item -LiteralPath $Path -Force -ErrorAction Stop
+            return
+        } catch {
+            if ($sw.ElapsedMilliseconds -ge $RetryMs) { throw }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
+
+function Remove-SelfCreatedEmptyDir([string] $Path, [int] $RetryMs = 3000) {
+    if (-not $Path -or -not [IO.Directory]::Exists($Path)) { return }
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        if (-not [IO.Directory]::Exists($Path)) { return }
+        $remaining = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction SilentlyContinue)
+        if ($remaining.Count -gt 0) {
+            throw "Refusing to remove non-empty directory (no recursive delete): $Path"
+        }
+        try {
+            [IO.Directory]::Delete($Path, $false)
+            return
+        } catch {
+            if ($sw.ElapsedMilliseconds -ge $RetryMs) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
+function Clear-SelfCreatedRunArtifacts {
+    # Full mode keeps registry/config backups; only StandardOnly cleans them after confirmed restore.
+    if ($script:standardOnly) {
+        Remove-SelfCreatedFile $configBackup 1500
+        if ($stdBackupDir -and [IO.Directory]::Exists($stdBackupDir)) {
+            foreach ($entry in @($stdBackupManifest)) {
+                if ($entry.file) { Remove-SelfCreatedFile (Join-Path $stdBackupDir ([string]$entry.file)) 1500 }
+            }
+            Remove-SelfCreatedFile (Join-Path $stdBackupDir 'backup-manifest.json') 1500
+            Remove-SelfCreatedEmptyDir $stdBackupDir 1500
+        }
+        Remove-SelfCreatedEmptyDir $backupDir 1500
+    }
+    # Delete only this run's sample and then wait up to 75s for Explorer to release the empty sample directory.
+    Remove-SelfCreatedFile (Join-Path $benchDir 'sample.txt') 2500
+    Remove-SelfCreatedEmptyDir $benchDir 75000
 }
 
 function Parse-Timings([string[]] $Lines) {
@@ -478,14 +718,14 @@ function Run-OneCold([string] $Group, [string] $Product, [int] $Iter, [ref] $Aud
     if ($Product -eq 'arem_runtime') {
         $rtProc = Start-FreshRuntime
     } else {
-        Stop-AllArem
+        Stop-AremForMode
     }
     $script:activeExp = Open-IsolatedExplorer
     try {
         $expectedArg = if ($Product -eq 'arem_runtime') { 'arem' } elseif ($Product -eq 'nilesoft') { 'nilesoft' } else { 'native' }
-        $obs = [A02Native]::MeasureRightClick($script:activeExp.Hwnd, $script:activeExp.ClickX, $script:activeExp.ClickY, $expectedArg, 3500)
+        $obs = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 3500
         Start-Sleep -Milliseconds 60
-        if ($obs.Valid -and (-not $AuditCaptured.Value)) {
+        if ((-not $AuditCaptured.Value) -and ($obs.Valid -or $script:standardOnly)) {
             $key = "${Group}:${Product}"
             $moduleAudits[$key] = Get-ExplorerExtensionAudit $script:activeExp.Pid
             $AuditCaptured.Value = $true
@@ -500,29 +740,43 @@ function Run-OneCold([string] $Group, [string] $Product, [int] $Iter, [ref] $Aud
     } finally {
         Close-IsolatedExplorer $script:activeExp
         $script:activeExp = $null
-        if ($Product -eq 'arem_runtime') { Stop-AllArem }
+        if ($Product -eq 'arem_runtime') { Stop-AremForMode }
     }
 }
 
+$stdBackupDir = $null
+$stdBackupManifest = @()
+$runCompleted = $false
+if ($script:standardOnly) {
+    $stdBackupDir = Join-Path $backupDir 'registry-standard-only'
+    New-Item -ItemType Directory -Path $stdBackupDir -Force | Out-Null
+    $stdBackupManifest = Backup-StandardOnlyRegistry $stdBackupDir
+    Write-Host "=== StandardOnly: strict HKCU backup verified -> $stdBackupDir ==="
+}
+
 try {
-    & (Join-Path $repoRoot 'scripts\capture-baseline-env.ps1') -BuildDir $distPath -BackupRegistryDir $backupDir | Out-Null
+    if (-not $script:standardOnly) {
+        & (Join-Path $repoRoot 'scripts\capture-baseline-env.ps1') -BuildDir $distPath -BackupRegistryDir $backupDir | Out-Null
+    }
 
     $products = if ($hasNilesoft) { @('arem_runtime', 'windows_native', 'nilesoft') } else { @('arem_runtime', 'windows_native') }
 
-    Write-Host '=== [1/5] Cold arem-runtime.exe baseline memory (5 fresh starts) ==='
-    $coldMem = @()
-    $coldGfx = @()
-    for ($i = 1; $i -le 5; $i++) {
-        $p = Start-FreshRuntime
-        $snap = Get-RuntimeSnapshot $p.Id
-        $coldMem += [double]$snap.private_kib
-        $coldGfx += $snap.graphics_modules
-        Stop-AllArem
+    if (-not $script:standardOnly) {
+        Write-Host '=== [1/5] Cold arem-runtime.exe baseline memory (5 fresh starts) ==='
+        $coldMem = @()
+        $coldGfx = @()
+        for ($i = 1; $i -le 5; $i++) {
+            $p = Start-FreshRuntime
+            $snap = Get-RuntimeSnapshot $p.Id
+            $coldMem += [double]$snap.private_kib
+            $coldGfx += $snap.graphics_modules
+            Stop-AllArem
+        }
+        $memoryAudit['cold_tray_samples_kib'] = $coldMem
+        $memoryAudit['cold_tray_p50_kib'] = Percentile @($coldMem | Sort-Object) 50
+        $memoryAudit['cold_tray_p50_mib'] = [math]::Round(($memoryAudit['cold_tray_p50_kib'] / 1024.0), 3)
+        $memoryAudit['cold_tray_gfx_modules'] = @($coldGfx | Sort-Object -Unique)
     }
-    $memoryAudit['cold_tray_samples_kib'] = $coldMem
-    $memoryAudit['cold_tray_p50_kib'] = Percentile @($coldMem | Sort-Object) 50
-    $memoryAudit['cold_tray_p50_mib'] = [math]::Round(($memoryAudit['cold_tray_p50_kib'] / 1024.0), 3)
-    $memoryAudit['cold_tray_gfx_modules'] = @($coldGfx | Sort-Object -Unique)
 
     Write-Host "=== [2/5] Standard Scenario: cold_explorer_cold_tray (n=$ColdCount x $($products.Count), alternating) ==="
     $stdAudited = @{}
@@ -538,39 +792,41 @@ try {
         Write-Host ("  Standard cold round {0}/{1} complete" -f $i, $ColdCount)
     }
 
-    Write-Host "=== [3/5] Standard Scenario: warm_explorer_recycled_tray (arem_runtime, n=$RecycledCount) ==="
-    Set-HandlerMode 'arem_runtime'
-    $script:activeExp = Open-IsolatedExplorer
-    try {
-        # Prime Explorer once so Explorer shell handlers are warm before recycled-tray loop
-        $primeRt = Start-FreshRuntime
-        $null = [A02Native]::MeasureRightClick($script:activeExp.Hwnd, $script:activeExp.ClickX, $script:activeExp.ClickY, 'arem', 3000)
-        Start-Sleep -Milliseconds 120
-        Stop-AllArem
-        for ($i = 1; $i -le $RecycledCount; $i++) {
-            $rt = Start-FreshRuntime
-            $obs = [A02Native]::MeasureRightClick($script:activeExp.Hwnd, $script:activeExp.ClickX, $script:activeExp.ClickY, 'arem', 3000)
-            Start-Sleep -Milliseconds 60
-            $timings = Parse-Timings (Invoke-RuntimeCli '--menu-timings').Lines
-            $snap = Get-RuntimeSnapshot $rt.Id
-            Record-Sample 'standard' 'warm_explorer_recycled_tray' 'arem_runtime' $i $obs $timings $snap
+    if (-not $script:standardOnly) {
+        Write-Host "=== [3/5] Standard Scenario: warm_explorer_recycled_tray (arem_runtime, n=$RecycledCount) ==="
+        Set-HandlerMode 'arem_runtime'
+        $script:activeExp = Open-IsolatedExplorer
+        try {
+            # Prime Explorer once so Explorer shell handlers are warm before recycled-tray loop
+            $primeRt = Start-FreshRuntime
+            $null = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY 'arem' 3000
+            Start-Sleep -Milliseconds 120
             Stop-AllArem
+            for ($i = 1; $i -le $RecycledCount; $i++) {
+                $rt = Start-FreshRuntime
+                $obs = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY 'arem' 3000
+                Start-Sleep -Milliseconds 60
+                $timings = Parse-Timings (Invoke-RuntimeCli '--menu-timings').Lines
+                $snap = Get-RuntimeSnapshot $rt.Id
+                Record-Sample 'standard' 'warm_explorer_recycled_tray' 'arem_runtime' $i $obs $timings $snap
+                Stop-AllArem
+            }
+        } finally {
+            Close-IsolatedExplorer $script:activeExp
+            $script:activeExp = $null
         }
-    } finally {
-        Close-IsolatedExplorer $script:activeExp
-        $script:activeExp = $null
     }
 
     Write-Host "=== [4/5] Standard Scenario: warm_reuse (n=$WarmCount x $($products.Count)) ==="
     foreach ($prod in $products) {
         Set-HandlerMode $prod
         $rt = $null
-        if ($prod -eq 'arem_runtime') { $rt = Start-FreshRuntime } else { Stop-AllArem }
+        if ($prod -eq 'arem_runtime') { $rt = Start-FreshRuntime } else { Stop-AremForMode }
         $script:activeExp = Open-IsolatedExplorer
         try {
             $expectedArg = if ($prod -eq 'arem_runtime') { 'arem' } elseif ($prod -eq 'nilesoft') { 'nilesoft' } else { 'native' }
             # 1 warm-up open (excluded from warm_reuse steady-state window)
-            $null = [A02Native]::MeasureRightClick($script:activeExp.Hwnd, $script:activeExp.ClickX, $script:activeExp.ClickY, $expectedArg, 3000)
+            $null = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 3000
             Start-Sleep -Milliseconds 100
             if ($prod -eq 'arem_runtime') {
                 $memoryAudit['after_1st_open'] = Get-RuntimeSnapshot $rt.Id
@@ -579,7 +835,7 @@ try {
                 # Park cursor briefly off-item so Explorer does not leave a hover tooltip over sampleX/sampleY
                 [A02Native]::SetCursorPos($script:activeExp.ClickX + 380, $script:activeExp.ClickY + 260) | Out-Null
                 Start-Sleep -Milliseconds 35
-                $obs = [A02Native]::MeasureRightClick($script:activeExp.Hwnd, $script:activeExp.ClickX, $script:activeExp.ClickY, $expectedArg, 2500)
+                $obs = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 2500
                 Start-Sleep -Milliseconds 55
                 $timings = $null; $snap = $null
                 if ($prod -eq 'arem_runtime') {
@@ -595,8 +851,31 @@ try {
         } finally {
             Close-IsolatedExplorer $script:activeExp
             $script:activeExp = $null
-            if ($prod -eq 'arem_runtime') { Stop-AllArem }
+            if ($prod -eq 'arem_runtime') { Stop-AremForMode }
         }
+    }
+
+    if ($script:standardOnly) {
+        $jsonPath = Join-Path $outAbs 'd01-standard-only.json'
+        $stdReport = [ordered]@{
+            run_id = $RunId
+            captured_utc = [DateTime]::UtcNow.ToString('o')
+            mode = 'standard_only'
+            native_renderer = 'enabled'
+            third_party_com_blocked = $false
+            config_base = 'docs/baselines/wave1-cedb8a7/minimal-equivalent.toml'
+            products = @($products)
+            cold_count = $ColdCount
+            warm_count = $WarmCount
+            sample_count = $samples.Count
+            samples = @($samples)
+            module_audits = $moduleAudits
+        }
+        $stdJson = $stdReport | ConvertTo-Json -Depth 10
+        [IO.File]::WriteAllText($jsonPath, $stdJson + "`n", [Text.UTF8Encoding]::new($false))
+        Write-Host "D-01 StandardOnly complete! JSON: $jsonPath (samples=$($samples.Count))"
+        $runCompleted = $true
+        return
     }
 
     Write-Host "=== [5/5] No-3rd-Party-COM Control (HKCU Shell Extensions\Blocked: cold n=$ControlColdCount, warm n=$ControlWarmCount) ==="
@@ -620,12 +899,12 @@ try {
         $script:activeExp = Open-IsolatedExplorer
         try {
             $expectedArg = if ($prod -eq 'arem_runtime') { 'arem' } elseif ($prod -eq 'nilesoft') { 'nilesoft' } else { 'native' }
-            $null = [A02Native]::MeasureRightClick($script:activeExp.Hwnd, $script:activeExp.ClickX, $script:activeExp.ClickY, $expectedArg, 3000)
+            $null = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 3000
             Start-Sleep -Milliseconds 100
             for ($i = 1; $i -le $ControlWarmCount; $i++) {
                 [A02Native]::SetCursorPos($script:activeExp.ClickX + 380, $script:activeExp.ClickY + 260) | Out-Null
                 Start-Sleep -Milliseconds 35
-                $obs = [A02Native]::MeasureRightClick($script:activeExp.Hwnd, $script:activeExp.ClickX, $script:activeExp.ClickY, $expectedArg, 2500)
+                $obs = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 2500
                 Start-Sleep -Milliseconds 55
                 $timings = $null; $snap = $null
                 if ($prod -eq 'arem_runtime') {
@@ -823,20 +1102,60 @@ try {
         (Fmt $cCtrlCold.internal_total_ms.p50), (Fmt $cCtrlCold.pixel_change_ms.p50),
         (Fmt $summaryCells['no_third_party_com|cold_explorer_cold_tray|windows_native'].pixel_change_ms.p50),
         (Fmt $summaryCells['no_third_party_com|cold_explorer_cold_tray|nilesoft'].pixel_change_ms.p50))
+    $runCompleted = $true
 } finally {
-    if ($null -ne $script:activeExp) { Close-IsolatedExplorer $script:activeExp }
-    Stop-AllArem
-    Set-ThirdPartyComBlocked $false
-    Restore-RegistryFromBackup $backupDir
-    if ($hadConfig -and (Test-Path -LiteralPath $configBackup)) {
-        Copy-Item -LiteralPath $configBackup -Destination $configPath -Force
-    }
-    foreach ($orig in $origAremProcs) {
-        if ($orig.Path -and (Test-Path -LiteralPath $orig.Path)) {
-            $arg = if ($orig.Name -eq 'arem-runtime') { '--runtime' } else { '--daemon' }
-            Start-Process -FilePath $orig.Path -ArgumentList $arg | Out-Null
-            break
+    $cleanupErrors = [System.Collections.Generic.List[string]]::new()
+    if ($null -ne $script:activeExp) {
+        if ($script:standardOnly) {
+            try { Close-IsolatedExplorer $script:activeExp } catch { $cleanupErrors.Add("close isolated Explorer: $($_.Exception.Message)") }
+        } else {
+            Close-IsolatedExplorer $script:activeExp
         }
     }
-    Write-Host 'Restored HKCU registry, Shell Extensions\Blocked, config.toml, and original tray.'
+    if ($script:standardOnly) {
+        try { Stop-AremForMode } catch { $cleanupErrors.Add("stop tracked runtime: $($_.Exception.Message)") }
+        try {
+            if ($hadConfig) {
+                if (-not (Test-Path -LiteralPath $configBackup -PathType Leaf)) {
+                    throw "config backup missing: $configBackup"
+                }
+                Copy-Item -LiteralPath $configBackup -Destination $configPath -Force
+            } else {
+                if (Test-Path -LiteralPath $configPath -PathType Leaf) { Remove-Item -LiteralPath $configPath -Force }
+                if (-not $hadConfigDir -and (Test-Path -LiteralPath $configDir -PathType Container)) {
+                    if (@(Get-ChildItem -LiteralPath $configDir -Force -ErrorAction SilentlyContinue).Count -eq 0) {
+                        Remove-Item -LiteralPath $configDir -Force
+                    }
+                }
+            }
+        } catch { $cleanupErrors.Add("restore config.toml: $($_.Exception.Message)") }
+        try { Restore-StandardOnlyRegistry $stdBackupDir $stdBackupManifest } catch { $cleanupErrors.Add("restore HKCU registry: $($_.Exception.Message)") }
+        if ($cleanupErrors.Count -gt 0) { throw ("StandardOnly cleanup incomplete: " + ($cleanupErrors -join '; ')) }
+        if ($runCompleted) {
+            try { Clear-SelfCreatedRunArtifacts } catch { $cleanupErrors.Add("remove self-created temp files: $($_.Exception.Message)") }
+            if ($cleanupErrors.Count -gt 0) { throw ("StandardOnly cleanup incomplete: " + ($cleanupErrors -join '; ')) }
+            Write-Host 'StandardOnly cleanup: tracked runtime stopped, test window closed, config.toml and HKCU registry restored, self-created temp artifacts removed.'
+        } else {
+            Write-Host 'StandardOnly cleanup: tracked runtime stopped, test window closed, config.toml and HKCU registry restored; temp backups retained because the run failed.'
+        }
+    } else {
+        Stop-AllArem
+        Set-ThirdPartyComBlocked $false
+        Restore-RegistryFromBackup $backupDir
+        if ($hadConfig -and (Test-Path -LiteralPath $configBackup)) {
+            Copy-Item -LiteralPath $configBackup -Destination $configPath -Force
+        }
+        foreach ($orig in $origAremProcs) {
+            if ($orig.Path -and (Test-Path -LiteralPath $orig.Path)) {
+                $arg = if ($orig.Name -eq 'arem-runtime') { '--runtime' } else { '--daemon' }
+                Start-Process -FilePath $orig.Path -ArgumentList $arg | Out-Null
+                break
+            }
+        }
+        if ($runCompleted) {
+            try { Clear-SelfCreatedRunArtifacts } catch { $cleanupErrors.Add("remove self-created temp files: $($_.Exception.Message)") }
+            if ($cleanupErrors.Count -gt 0) { throw ("Cleanup incomplete: " + ($cleanupErrors -join '; ')) }
+        }
+        Write-Host 'Restored HKCU registry, Shell Extensions\Blocked, config.toml, and original tray.'
+    }
 }

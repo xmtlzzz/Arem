@@ -14,6 +14,10 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Security
+try { Add-Type -AssemblyName System.Security.Cryptography.Cng -ErrorAction Stop } catch { }
+$updatePublicKeyBase64 = 'RUNTMSAAAAB2EFSjBRgguEyol3PCU9EtJv2XLeppo5pD0bJKvsqCLfMcksRMyBoGmBT00yfLyBqzU8NYq3y+MtvoHyHS7vOZ'
+$updatePublicKey = [Convert]::FromBase64String($updatePublicKeyBase64)
 $legacyFiles = @('arem-app.exe', 'arem_hook.dll', 'LICENSE', 'PORTABLE.md')
 $singleExeFiles = $legacyFiles + @('Update-Arem.ps1', 'AREM-VERSION.txt')
 $splitRuntimeFiles = $singleExeFiles + @('arem-runtime.exe')
@@ -24,6 +28,59 @@ $generations = @(
     [pscustomobject]@{ Name = 'single'; Files = $singleExeFiles }
     [pscustomobject]@{ Name = 'split'; Files = $splitRuntimeFiles }
 )
+
+function Test-UpdateSignature {
+    param(
+        [Parameter(Mandatory)] [string] $Digest,
+        [Parameter(Mandatory)] [string] $Name,
+        [Parameter(Mandatory)] [byte[]] $Signature
+    )
+    if ($Digest -cnotmatch '^[a-f0-9]{64}$' -or
+        $Name -cnotmatch '^[\x20-\x7E]+$' -or
+        $updatePublicKey.Length -ne 72 -or
+        $Signature.Length -ne 64) {
+        return $false
+    }
+    $message = [Text.Encoding]::ASCII.GetBytes("$Digest  $Name")
+    try {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = $sha.ComputeHash($message) } finally { $sha.Dispose() }
+        $pub = $null
+        $ecdsa = $null
+        try {
+            $pub = [Security.Cryptography.CngKey]::Import(
+                $updatePublicKey,
+                [Security.Cryptography.CngKeyBlobFormat]::EccPublicBlob)
+            $ecdsa = [Security.Cryptography.ECDsaCng]::new($pub)
+            return $ecdsa.VerifyHash($hash, $Signature)
+        } finally {
+            if ($ecdsa) { $ecdsa.Dispose() }
+            if ($pub) { $pub.Dispose() }
+        }
+    } catch {
+        return $false
+    }
+}
+
+function Read-PackageSignature([string] $Path) {
+    Assert-RegularFile $Path
+    $signature = [IO.File]::ReadAllBytes($Path)
+    if ($signature.Length -ne 64) { throw "Invalid signature length: $Path" }
+    return ,$signature
+}
+
+function Assert-PackageSignature([string] $Path, [string] $Digest, [string] $Name, [switch] $Required) {
+    $signaturePath = "$Path.sha256.sig"
+    if (!(Test-Path -LiteralPath $signaturePath)) {
+        if ($Required) { throw "Missing package signature: $signaturePath" }
+        return $false
+    }
+    $signature = Read-PackageSignature $signaturePath
+    if (!(Test-UpdateSignature -Digest $Digest -Name $Name -Signature $signature)) {
+        throw "Invalid package signature: $signaturePath"
+    }
+    return $true
+}
 
 function Assert-RegularFile([string] $Path) {
     $item = Get-Item -LiteralPath $Path -Force
@@ -91,21 +148,41 @@ function Read-PortableDirectory([string] $Folder) {
     }
 }
 
-function Expand-PortablePackage([string] $Archive, [string] $Folder) {
+function Expand-PortablePackage(
+    [string] $Archive,
+    [string] $Folder,
+    [string] $ExpectedVersion,
+    [string] $ExpectedHash,
+    [switch] $RequireSignature
+) {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $zip = Get-Item -LiteralPath $Archive
     $sidecar = [IO.File]::ReadAllText("$($zip.FullName).sha256").Trim()
+    if ($sidecar -cnotmatch '^([0-9A-Fa-f]{64})  (.+)$') {
+        throw 'ZIP checksum or filename mismatch'
+    }
+    $expectedDigest = $Matches[1].ToLowerInvariant()
+    if ($Matches[2] -cne $zip.Name) { throw 'ZIP checksum or filename mismatch' }
     # Keep the verified archive open without write sharing during extraction.
     $stream = [IO.File]::OpenRead($zip.FullName)
     try {
-        $digest = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash
-        if ($sidecar -ne "$digest  $($zip.Name)") { throw 'ZIP checksum or filename mismatch' }
+        $digest = (Get-FileHash -InputStream $stream -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($expectedDigest -cne $digest) { throw 'ZIP checksum or filename mismatch' }
+        if ($ExpectedHash -and $digest -cne $ExpectedHash.ToLowerInvariant()) {
+            throw 'Release digest mismatch'
+        }
+        $null = Assert-PackageSignature -Path $zip.FullName -Digest $digest -Name $zip.Name `
+            -Required:$RequireSignature
         $stream.Position = 0
         $reader = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Read)
         try {
             $entries = @($reader.Entries)
             $expected = $null
+            $checkVersion = $ExpectedVersion
+            if (!$checkVersion -and $zip.Name -cmatch '^Arem-(\d+\.\d+\.\d+)-windows-x64\.zip$') {
+                $checkVersion = $Matches[1]
+            }
             foreach ($generation in $generations) {
                 if ($entries.Count -eq $generation.Files.Count + 1) {
                     $expected = @($generation.Files) + $manifest
@@ -116,6 +193,20 @@ function Expand-PortablePackage([string] $Archive, [string] $Folder) {
             $names = @($entries | ForEach-Object { $_.FullName })
             foreach ($expectedName in $expected) {
                 if ($expectedName -cnotin $names) { throw 'Unexpected ZIP file count' }
+            }
+            if ($ExpectedVersion -and 'AREM-VERSION.txt' -cnotin $expected) {
+                throw 'Package version mismatch'
+            }
+            if ($checkVersion -and 'AREM-VERSION.txt' -cin $expected) {
+                $versionEntries = @($entries | Where-Object { $_.FullName -ceq 'AREM-VERSION.txt' })
+                if ($versionEntries.Count -ne 1 -or $versionEntries[0].Length -gt 64) {
+                    throw 'Package version mismatch'
+                }
+                $versionReader = [IO.StreamReader]::new(
+                    $versionEntries[0].Open(), [Text.Encoding]::ASCII, $true)
+                try { $packedVersion = $versionReader.ReadToEnd().Trim() }
+                finally { $versionReader.Dispose() }
+                if ($packedVersion -cne $checkVersion) { throw 'Package version mismatch' }
             }
             $seen = @{}
             foreach ($entry in $entries) {
@@ -135,6 +226,7 @@ function Expand-PortablePackage([string] $Archive, [string] $Folder) {
     if ($info.Version -ne 'legacy' -and $zip.Name -cne "Arem-$($info.Version)-windows-x64.zip") {
         throw 'Package version mismatch'
     }
+    if ($ExpectedVersion -and $info.Version -cne $ExpectedVersion) { throw 'Package version mismatch' }
     $info
 }
 
@@ -197,8 +289,25 @@ function Get-ReleaseInfo {
             $digest = $Matches[1]
         }
     }
-    [pscustomobject]@{ Version = $version; Name = $name; Url = $url; Hash = $digest }
+    $signatureAssets = @($release.assets | Where-Object { $_.name -ceq "$name.sha256.sig" })
+    if ($signatureAssets.Count -gt 1) { throw 'Unexpected release signature assets' }
+    $signatureUrl = $null
+    if ($signatureAssets.Count -eq 1 -and
+        $signatureAssets[0].browser_download_url -ceq "$url.sha256.sig") {
+        $signatureUrl = "$url.sha256.sig"
+    }
+    [pscustomobject]@{
+        Version = $version
+        Name = $name
+        Url = $url
+        Hash = $digest
+        SignatureUrl = $signatureUrl
+    }
 }
+
+# Tests dot-source this file to exercise the signature helpers without running
+# an update. Normal invocations never use a dot-source invocation name.
+if ($MyInvocation.InvocationName -eq '.') { return }
 
 if ($Install) {
     $dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InstallDir).TrimEnd('\')
@@ -244,6 +353,7 @@ try {
         if ($CheckOnly -or !$available) {
             return [pscustomobject]@{ From = $current.Version; To = $release.Version; Available = $available }
         }
+        if (!$release.SignatureUrl) { throw 'Missing release signature' }
     }
     $null = New-Item -ItemType Directory -Path $stage
     try {
@@ -264,14 +374,15 @@ try {
             if ($Latest) {
                 $Package = Join-Path $stage $release.Name
                 try {
-                    foreach ($suffix in @('', '.sha256')) {
+                    foreach ($suffix in @('', '.sha256', '.sha256.sig')) {
                         Invoke-WebRequest -UseBasicParsing -Uri ($release.Url + $suffix) -OutFile "$Package$suffix" -TimeoutSec 90
                     }
-                    if ((Get-FileHash -LiteralPath $Package).Hash -ne $release.Hash) { throw 'Release digest mismatch' }
-                    $next = Expand-PortablePackage $Package $stage
+                    $next = Expand-PortablePackage -Archive $Package -Folder $stage `
+                        -ExpectedVersion $release.Version -ExpectedHash $release.Hash -RequireSignature
                 } finally {
                     [IO.File]::Delete($Package)
                     [IO.File]::Delete("$Package.sha256")
+                    [IO.File]::Delete("$Package.sha256.sig")
                 }
             } else {
                 $next = Expand-PortablePackage $Package $stage

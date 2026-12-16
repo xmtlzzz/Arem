@@ -196,6 +196,7 @@ fn health_tile(
 
 impl StudioView {
     pub(super) fn system_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let readiness = self.renderer_readiness(cx);
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
         let data = self.state.read(cx);
@@ -488,17 +489,30 @@ impl StudioView {
             t(Text::MenuRenderer),
             Some(t(Text::MenuRendererDesc).into()),
             vec![
-                setting_block(segmented_control(
-                    "native-renderer",
-                    &renderer_options(locale),
-                    menu_renderer,
-                    |studio, mode, _, cx| {
-                        studio.edit(cx, |settings| {
-                            settings.core.behavior.native_renderer = mode;
-                        });
-                    },
-                    cx,
-                ))
+                setting_block(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(segmented_control(
+                            "native-renderer",
+                            &renderer_options(locale),
+                            menu_renderer,
+                            |studio, mode, _, cx| {
+                                studio.edit(cx, |settings| {
+                                    settings.core.behavior.native_renderer = mode;
+                                });
+                            },
+                            cx,
+                        ))
+                        .child(super::renderer_guide::readiness_panel(
+                            readiness,
+                            menu_renderer,
+                            self.preview_context,
+                            locale,
+                            cx,
+                        )),
+                )
                 .into_any_element(),
             ],
             cx,

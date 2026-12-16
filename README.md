@@ -103,6 +103,8 @@ D-01 共 **239/240** 个有效样本：标准冷态 15/15、热复用 30/30，�
 
 > v0.2.3 的安装器、EXE 和 DLL 均未签名。运行前请[核对安装包或 ZIP 的 SHA-256](https://xmtlzzz.github.io/Arem/?lang=zh#verify)。同一发布页的校验值只能检查文件完整性，无法独立确认发布者身份。
 
+开发分支的 Studio 和便携脚本在联网升级时会用内置公钥验证带版本的包名和摘要。缺少有效签名时会停止安装。此检查不追溯到已发布的 v0.2.3，也不提供 Windows Authenticode 证书。详见[发布签名流程](docs/release-signing.md)。
+
 1. 从 [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) 下载 **`Arem-0.2.3-windows-x64-setup.exe`（推荐）** 并运行。向导默认注册右键菜单 Hook、启用经典菜单并设置登录启动；安装目录位于 `%LOCALAPPDATA%\Programs\Arem`，纯当前用户、不弹 UAC。
    便携用户可下载 `Arem-0.2.3-windows-x64.zip`，解压到固定目录并保持 `arem-app.exe`、`arem-runtime.exe`、`arem_hook.dll` 同目录。
 2. 启动 Arem Studio，在 Studio 里预览布局、主题和命令，满意后保存。

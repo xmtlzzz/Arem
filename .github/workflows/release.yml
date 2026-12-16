@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing tag to publish (for example v0.2.3)'
+        description: 'Existing tag to build as a draft (for example v1.2.3)'
         required: true
         type: string
 
@@ -14,7 +14,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref_name }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -34,8 +34,8 @@ jobs:
           RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           $tag = $env:RELEASE_TAG
-          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') {
-            throw "Release tag must look like v0.2.3, got '$tag'"
+          if ($tag -cnotmatch '^v(\d+\.\d+\.\d+)$') {
+            throw "Release tag must look like vX.Y.Z, got '$tag'"
           }
           $tagVersion = $Matches[1]
           $cargo = Get-Content -LiteralPath Cargo.toml -Raw
@@ -50,6 +50,21 @@ jobs:
           "AREM_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           "AREM_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Output "Releasing Arem $version from $tag"
+
+      - name: Refuse existing release or draft
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = $env:AREM_TAG
+          $repo = $env:GITHUB_REPOSITORY
+          $tags = @(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[].tag_name')
+          if ($LASTEXITCODE -ne 0) { throw "Could not query releases for $repo" }
+          if ($tags -ccontains $tag) {
+            throw "A release or draft for $tag already exists. Refusing to modify it; this workflow only creates a new draft."
+          }
+          Write-Output "No existing release or draft for $tag."
 
       - name: Check workspace
         shell: pwsh
@@ -120,13 +135,15 @@ jobs:
           }
           Write-Output "Verified $setup and $portable"
 
-      - name: Publish GitHub release
+      - name: Create draft release for local signing
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          $ErrorActionPreference = 'Stop'
           $version = $env:AREM_VERSION
           $tag = $env:AREM_TAG
+          $repo = $env:GITHUB_REPOSITORY
           $setup = "target/installer/Arem-$version-windows-x64-setup.exe"
           $portable = "target/dist/Arem-$version-windows-x64.zip"
           $assets = @(
@@ -135,41 +152,65 @@ jobs:
             $portable,
             "$portable.sha256"
           )
+
+          # Recheck before creation: never edit, delete, or replace an existing release or draft.
+          $tags = @(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[].tag_name')
+          if ($LASTEXITCODE -ne 0) { throw "Could not query releases for $repo" }
+          if ($tags -ccontains $tag) {
+            throw "A release or draft for $tag appeared during the build. Refusing to modify it."
+          }
+
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) {
+            throw 'Could not determine the release commit'
+          }
+          $commit = $commit.Trim()
+          if ($commit -notmatch '^[0-9a-f]{40}$') {
+            throw 'Could not determine the release commit'
+          }
+          $runUrl = "$env:GITHUB_SERVER_URL/$repo/actions/runs/$env:GITHUB_RUN_ID"
+          $generatedNotes = gh api --method POST "repos/$repo/releases/generate-notes" `
+            -f "tag_name=$tag" --jq '.body'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not generate release notes from the release history' }
+          $generatedNotes = ($generatedNotes -join "`n").Trim()
+          if ([string]::IsNullOrWhiteSpace($generatedNotes)) {
+            throw 'GitHub generated empty release notes'
+          }
+
           $notes = @'
-          ## Arem __VERSION__
+          ## Arem __VERSION__ · Windows 11 x64
 
-          **Windows 11 x64 · 推荐使用安装包 / Installer recommended**
+          ### 更新 / Changes
+          __GENERATED__
 
-          ### 中文
-          - 新增单文件 x64 安装包：纯当前用户安装、无需 UAC，支持覆盖升级与完整卸载。
-          - Studio「系统集成」新增手动检查更新与一键自动同步升级：仅手动点击时通过 HTTPS 访问 GitHub Releases，本地校验 SHA-256 与 PE 头后自动原地静默升级并重启新版 Studio（零后台轮询、未保存草稿保护）。
-          - 安装包内置简体中文与英文向导，自动复用 `arem-runtime.exe` 的 `--stop-resident`、`--register-hook`、`--unregister-hook`、`--enable-classic-menu` 与 `--restart-explorer` 维护命令。
-          - Studio「系统集成」新增菜单渲染器三档开关：GPUI（默认）、Win32 试用、Win32 原生；Win32 原生覆盖全部本地文件系统场景，透明主题、图标包、虚拟目录、UNC 与读屏仍自动回退 GPUI。
-          - 修复 Windows 11 上第三方 Shell 扩展双注册导致的灰显重复占位项。
-          - 便携 ZIP 继续提供，供 `Update-Arem.ps1 -Latest` 与便携用户使用。
+          ### 下载与验证 / Downloads and verification
+          - `Arem-__VERSION__-windows-x64-setup.exe` — 推荐安装包 / Recommended installer
+          - `Arem-__VERSION__-windows-x64.zip` — 便携版 / Portable package
 
-          ### English
-          - New single-file x64 installer: per-user, no UAC, with in-place upgrades and a complete uninstall path.
-          - Studio System Integration adds manual check-for-updates and one-click in-place sync: contacts GitHub Releases over HTTPS only when clicked, verifies SHA-256 and PE headers locally, protects unsaved drafts, and relaunches the updated Studio automatically (zero background polling).
-          - Bilingual Simplified Chinese / English wizard, built on the new `arem-runtime.exe` maintenance commands (`--stop-resident`, `--register-hook`, `--unregister-hook`, `--enable-classic-menu`, `--restart-explorer`).
-          - Studio adds a three-way menu renderer switch: GPUI (default), Win32 trial, and Win32 native. Win32 native covers every local filesystem scene and still falls back to GPUI for transparent themes, icon packs, virtual folders, UNC paths, and screen readers.
-          - Removes grey duplicate placeholder rows caused by dual Windows 11 shell registrations.
-          - The portable ZIP remains available for `Update-Arem.ps1 -Latest` and portable installs.
+          每个包附带 SHA-256 校验文件和 ECDSA P-256 签名。支持验签的 Studio 和便携脚本在联网升级时会自动验证对应签名。旧版客户端需要手动核验。更新签名与 Windows Authenticode 相互独立。
 
-          ### Assets
-          - `Arem-__VERSION__-windows-x64-setup.exe` (+ `.sha256`) — recommended download
-          - `Arem-__VERSION__-windows-x64.zip` (+ `.sha256`) — portable package
+          Each package includes a SHA-256 checksum and an ECDSA P-256 signature. Signature-aware versions of Studio and the portable updater verify online updates automatically. Users of older versions should verify downloads manually. Update signatures are separate from Windows Authenticode.
+
+          [签名验证说明 / Signing guide](https://github.com/__REPO__/blob/__TAG__/docs/release-signing.md) · [GitHub Actions](__RUN_URL__) · `__TAG__` · `__COMMIT__`
           '@
           $notes = $notes.Replace('__VERSION__', $version)
-          Set-Content -LiteralPath release-notes.md -Value $notes -Encoding utf8
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -eq 0) {
-            gh release upload $tag $assets --clobber
-            if ($LASTEXITCODE) { throw 'GitHub release asset upload failed' }
-            gh release edit $tag --title "Arem $version" --notes-file release-notes.md
-            if ($LASTEXITCODE) { throw 'GitHub release metadata update failed' }
-          } else {
-            gh release create $tag $assets --title "Arem $version" --notes-file release-notes.md
-            if ($LASTEXITCODE) { throw 'GitHub release creation failed' }
+          $notes = $notes.Replace('__TAG__', $tag)
+          $notes = $notes.Replace('__COMMIT__', $commit)
+          $notes = $notes.Replace('__RUN_URL__', $runUrl)
+          $notes = $notes.Replace('__REPO__', $repo)
+          $notes = $notes.Replace('__GENERATED__', $generatedNotes)
+          $notesPath = Join-Path $env:RUNNER_TEMP "release-notes-$version.md"
+          Set-Content -LiteralPath $notesPath -Value $notes -Encoding utf8NoBOM
+
+          gh release create $tag $assets --repo $repo --verify-tag --draft `
+            --title "Arem $version" --notes-file $notesPath
+          if ($LASTEXITCODE -ne 0) { throw 'GitHub draft release creation failed' }
+
+          $createdJson = gh release view $tag --repo $repo --json isDraft,isPrerelease,url
+          if ($LASTEXITCODE -ne 0) { throw "Could not verify draft $tag" }
+          $created = ($createdJson -join "`n") | ConvertFrom-Json
+          if (-not $created.isDraft -or $created.isPrerelease) {
+            throw "Release $tag was not created as a draft"
           }
-          Remove-Item -LiteralPath release-notes.md -Force
+          Write-Output "Created draft release: $($created.url)"
+          Write-Output 'Download, sign, and publish it manually after verification.'

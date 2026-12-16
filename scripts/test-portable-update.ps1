@@ -2,6 +2,9 @@
 # Synthetic PE headers only. No Arem binaries, settings, or Explorer integration needed.
 $ErrorActionPreference = 'Stop'
 $updater = Join-Path $PSScriptRoot 'Update-Arem.ps1'
+$signer = Join-Path $PSScriptRoot 'sign-release.ps1'
+$sampleSignature = Join-Path (Split-Path $PSScriptRoot -Parent) 'assets\update-test.sig'
+$publicKeyAsset = Join-Path (Split-Path $PSScriptRoot -Parent) 'assets\update-p256.pub'
 $root = Join-Path ([IO.Path]::GetTempPath()) ("Arem update " + [guid]::NewGuid().ToString('N'))
 $installPath = Join-Path $root 'My portable app'
 $source = Join-Path $root 'Package files'
@@ -33,6 +36,15 @@ function Assert-Rejected($Pattern) {
     throw "Expected rejection: $Pattern"
 }
 
+function Assert-Throws([scriptblock] $Action, [string] $Pattern) {
+    try { & $Action | Out-Null }
+    catch {
+        if ($_.Exception.Message -notmatch $Pattern) { throw }
+        return
+    }
+    throw "Expected rejection: $Pattern"
+}
+
 function Assert-Installation($Expected) {
     $actual = (Get-FileHash -LiteralPath (Join-Path $installPath 'SHA256SUMS.txt')).Hash
     if ($actual -ne $Expected) { throw 'Wrong installed manifest' }
@@ -45,6 +57,38 @@ Add-Type -AssemblyName System.IO.Compression.FileSystem
 $null = New-Item -ItemType Directory -Path $root
 try {
     $null = New-Item -ItemType Directory -Path $installPath, $source
+    & {
+        # Load the helper functions without starting the updater.
+        . $updater -InstallDir $installPath -Package (Join-Path $root 'not-used.zip')
+        $assetPublicKey = [IO.File]::ReadAllBytes($publicKeyAsset)
+        if ($assetPublicKey.Length -ne 72 -or $updatePublicKey.Length -ne 72 -or
+            $updatePublicKeyBase64 -cne [Convert]::ToBase64String($assetPublicKey) -or
+            [Convert]::ToBase64String($updatePublicKey) -cne [Convert]::ToBase64String($assetPublicKey)) {
+            throw 'Update public key does not match assets/update-p256.pub'
+        }
+        $abc = Join-Path $root 'abc.bin'
+        [IO.File]::WriteAllBytes($abc, [Text.Encoding]::ASCII.GetBytes('abc'))
+        $abcHash = (Get-FileHash -LiteralPath $abc -Algorithm SHA256).Hash.ToLowerInvariant()
+        $sample = [IO.File]::ReadAllBytes($sampleSignature)
+        if ($sample.Length -ne 64) { throw 'Unexpected test signature length' }
+        if (!(Test-UpdateSignature -Digest $abcHash -Name 'Arem-signature-test.bin' -Signature $sample)) {
+            throw 'Rejected the valid release signature sample'
+        }
+        if (Test-UpdateSignature -Digest $abcHash -Name 'Arem-9.9.9-windows-x64.zip' -Signature $sample) {
+            throw 'Accepted a signature for another filename'
+        }
+        if (Test-UpdateSignature -Digest ('0' * 64) -Name 'Arem-signature-test.bin' -Signature $sample) {
+            throw 'Accepted a signature for another digest'
+        }
+        if (Test-UpdateSignature -Digest $abcHash -Name 'Arem-signature-test.bin' -Signature $sample[0..62]) {
+            throw 'Accepted a truncated signature'
+        }
+        $changed = [byte[]]$sample.Clone()
+        $changed[7] = [byte]($changed[7] -bxor 1)
+        if (Test-UpdateSignature -Digest $abcHash -Name 'Arem-signature-test.bin' -Signature $changed) {
+            throw 'Accepted a tampered signature'
+        }
+    }
     [IO.File]::WriteAllText((Join-Path $installPath 'local notes.txt'), 'user data')
     foreach ($folder in @($installPath, $source)) {
         foreach ($file in $legacy) {
@@ -82,6 +126,14 @@ try {
     Write-TestManifest $source $payload
     $new = (Get-FileHash -LiteralPath (Join-Path $source 'SHA256SUMS.txt')).Hash
     Write-TestPackage
+    # A local package is allowed to be unsigned, but an accompanying signature
+    # is never ignored.
+    [IO.File]::WriteAllBytes("$archive.sha256.sig", (New-Object byte[] 64))
+    Assert-Rejected 'Invalid package signature'
+    [IO.File]::WriteAllBytes("$archive.sha256.sig", (New-Object byte[] 63))
+    Assert-Rejected 'Invalid signature length'
+    [IO.File]::Delete("$archive.sha256.sig")
+    Assert-Installation $old
     # Creating the fixture loads ZIP assemblies in this process. Verify in
     # a clean Windows PowerShell session too, before any other ZIP calls.
     $winPS = Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe'
@@ -112,6 +164,8 @@ try {
         $name = [IO.Path]::GetFileName($archive)
         $url = "https://github.com/xmtlzzz/Arem/releases/download/v2.0.0/$name"
         $expected = (Get-FileHash -LiteralPath $archive).Hash.ToLowerInvariant()
+        $sigName = "$name.sha256.sig"
+        $sigUrl = "$url.sha256.sig"
         function Invoke-RestMethod {
             @{ tag_name = 'v2.0.0'; assets = @(
                 @{ name = $name; browser_download_url = $url; digest = "sha256:$expected" }
@@ -120,16 +174,32 @@ try {
         }
         function Invoke-WebRequest {
             param([switch] $UseBasicParsing, $Uri, $OutFile, $TimeoutSec)
-            [IO.File]::Copy((Join-Path $root ([IO.Path]::GetFileName($Uri))), $OutFile)
+            throw 'Unexpected download'
         }
         $latest = & $updater -InstallDir $installPath -Latest -CheckOnly
         if (!$latest.Available -or $latest.To -ne '2.0.0') { throw 'Update detection failed' }
-        $null = & $updater -InstallDir $installPath -Latest -VerifyOnly
+        Assert-Throws { & $updater -InstallDir $installPath -Latest -VerifyOnly } 'Missing release signature'
+        Assert-Installation $old
+
+        [IO.File]::WriteAllBytes((Join-Path $root $sigName), (New-Object byte[] 64))
+        function Invoke-RestMethod {
+            @{ tag_name = 'v2.0.0'; assets = @(
+                @{ name = $name; browser_download_url = $url; digest = "sha256:$expected" }
+                @{ name = "$name.sha256"; browser_download_url = "$url.sha256" }
+                @{ name = $sigName; browser_download_url = $sigUrl }
+            ) }
+        }
+        function Invoke-WebRequest {
+            param([switch] $UseBasicParsing, $Uri, $OutFile, $TimeoutSec)
+            [IO.File]::Copy((Join-Path $root ([IO.Path]::GetFileName($Uri))), $OutFile)
+        }
+        Assert-Throws { & $updater -InstallDir $installPath -Latest -VerifyOnly } 'Invalid package signature'
+        Assert-Installation $old
+
         $expected = '0' * 64
-        try {
-            $null = & $updater -InstallDir $installPath -Latest
-            throw 'Accepted wrong digest'
-        } catch { if ($_.Exception.Message -notmatch 'Release digest mismatch') { throw } }
+        Assert-Throws { & $updater -InstallDir $installPath -Latest } 'Release digest mismatch'
+        Assert-Installation $old
+        [IO.File]::Delete((Join-Path $root $sigName))
     }
     Assert-Installation $old
     $handle = [IO.File]::OpenRead((Join-Path $installPath 'arem_hook.dll'))
@@ -283,10 +353,38 @@ try {
 
     Add-Content -LiteralPath (Join-Path $installPath 'arem_hook.dll') -Value 'changed' -Encoding ascii
     Assert-Rejected 'SHA256 mismatch'
+
+    # VERIFY-ONLY MUST never need or open the private key.
+    $releaseDir = Join-Path $root 'Release assets'
+    $releaseSource = Join-Path $root 'Release source'
+    $null = New-Item -ItemType Directory -Path $releaseDir, $releaseSource
+    Set-Content -LiteralPath (Join-Path $releaseSource 'AREM-VERSION.txt') -Value '9.9.9' -Encoding ascii
+    $releaseZip = Join-Path $releaseDir 'Arem-9.9.9-windows-x64.zip'
+    [IO.Compression.ZipFile]::CreateFromDirectory($releaseSource, $releaseZip)
+    $releaseSetup = Join-Path $releaseDir 'Arem-9.9.9-windows-x64-setup.exe'
+    [IO.File]::WriteAllBytes($releaseSetup, [byte[]](1..16))
+    foreach ($path in @($releaseZip, $releaseSetup)) {
+        $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        Set-Content -LiteralPath "$path.sha256" -Value "$hash  $([IO.Path]::GetFileName($path))" -Encoding ascii
+    }
+    Assert-Throws { & $signer -Directory $releaseDir -Version '9.9.9' -VerifyOnly } 'Missing signature'
+    if (Get-ChildItem -LiteralPath $releaseDir -Filter '*.sig') {
+        throw 'Verify-only generated a signature'
+    }
+    $zipSignature = "$releaseZip.sha256.sig"
+    $setupSignature = "$releaseSetup.sha256.sig"
+    [IO.File]::WriteAllBytes($zipSignature, (New-Object byte[] 64))
+    [IO.File]::WriteAllBytes($setupSignature, (New-Object byte[] 64))
+    $before = (Get-FileHash -LiteralPath $zipSignature).Hash
+    Assert-Throws { & $signer -Directory $releaseDir -Version '9.9.9' -VerifyOnly } 'Invalid signature'
+    if ((Get-FileHash -LiteralPath $zipSignature).Hash -ne $before) {
+        throw 'Verify-only changed an existing signature'
+    }
+
     if (Get-ChildItem -LiteralPath $root | Where-Object Name -Match '\.staging-|\.update\.lock$') {
         throw 'Temporary files left behind'
     }
-    Write-Output 'Portable verification, rejection, upgrade, rollback, and restore passed.'
+    Write-Output 'Portable verification, signing checks, upgrade, rollback, and restore passed.'
 } finally {
     $resolved = (Resolve-Path -LiteralPath $root).Path
     if ($resolved -eq $root -and [IO.Path]::GetFileName($resolved) -match '^Arem update [0-9a-f]{32}$') {
