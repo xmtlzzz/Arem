@@ -5,6 +5,7 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use arem_core::{IconSourceKind, MenuIconData, MenuIconRef};
 
@@ -80,7 +81,8 @@ impl ResolvedIconSource {
     /// Plans the ordered resolution attempts for `icon`, highest priority first.
     ///
     /// `custom_file_valid` must be the outcome of [`custom_icon_file_is_usable`] for a
-    /// [`MenuIconRef::is_file_path`] key. Unused trailing attempts are [`Self::None`].
+    /// [`MenuIconRef::is_file_path`] key, or `false` when the caller already attempted that
+    /// source. Unused trailing attempts are [`Self::None`].
     pub fn plan(icon: &MenuIconRef, custom_file_valid: bool) -> [Self; RESOLVED_ICON_ATTEMPTS] {
         let key = icon
             .key
@@ -112,23 +114,51 @@ impl ResolvedIconSource {
     }
 }
 
+/// Metadata captured when a custom icon file was last accepted.
+///
+/// Length plus last-write time is cheap to re-read and catches truncation, replacement, and
+/// edits; deletion is caught by the failed metadata query itself.
+#[derive(Clone, Copy)]
+struct CustomFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl CustomFileStamp {
+    fn matches(self, other: Self) -> bool {
+        self.len == other.len && self.modified == other.modified
+    }
+}
+
+/// Upper bound on how long a validated custom icon file is trusted before its metadata is read
+/// again. Kept well under one second so edits and deletions surface on the next redraw.
+const CUSTOM_ICON_FILE_RECHECK_TTL: Duration = Duration::from_millis(500);
+
+/// Reads the metadata stamp for a custom icon file, with the same rejections as
+/// [`custom_icon_file_is_usable`].
+fn custom_icon_file_stamp(path: &str) -> Option<CustomFileStamp> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let metadata = std::fs::metadata(Path::new(trimmed)).ok()?;
+    let len = metadata.len();
+    if !metadata.is_file() || len == 0 || len > CUSTOM_ICON_FILE_MAX_BYTES {
+        return None;
+    }
+    Some(CustomFileStamp {
+        len,
+        modified: metadata.modified().ok(),
+    })
+}
+
 /// Bounded, side-effect-free check of a custom icon file path before any Win32 extraction.
 ///
 /// Rejects empty paths, directories, zero-byte files, unreadable paths, and files larger than
 /// [`CUSTOM_ICON_FILE_MAX_BYTES`] immediately, so a missing or hostile path never reaches the
 /// Shell/disk icon extractor.
 pub fn custom_icon_file_is_usable(path: &str) -> bool {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let path = Path::new(trimmed);
-    match std::fs::metadata(path) {
-        Ok(metadata) => {
-            metadata.is_file() && metadata.len() > 0 && metadata.len() <= CUSTOM_ICON_FILE_MAX_BYTES
-        }
-        Err(_) => false,
-    }
+    custom_icon_file_stamp(path).is_some()
 }
 
 /// Pure provenance classifier for a resolved native/file icon.
@@ -773,14 +803,14 @@ fn sd_rect_outline(
 
 /// Entry cap for decoded `native` RGBA icons in the bounded shared cache.
 pub const SHARED_NATIVE_DECODED_CAP: usize = 128;
-/// Entry cap for Shell/disk-extracted `launch_program` icons in the bounded shared cache.
+/// Entry cap for Shell/disk-extracted program and custom-file icons in the bounded shared cache.
 pub const SHARED_PROGRAM_EXTRACTED_CAP: usize = 64;
 /// Entry cap for rasterized semantic glyphs in the bounded shared cache.
 pub const SHARED_GLYPH_CAP: usize = 128;
 
 /// RGBA payload budget for decoded native icons.
 pub const SHARED_NATIVE_DECODED_BYTES: usize = 384 * 1024;
-/// RGBA payload budget for extracted program icons.
+/// RGBA payload budget for extracted program and custom-file icons.
 pub const SHARED_PROGRAM_EXTRACTED_BYTES: usize = 192 * 1024;
 /// RGBA payload budget for rasterized glyphs.
 pub const SHARED_GLYPH_BYTES: usize = 128 * 1024;
@@ -826,6 +856,52 @@ impl CacheFootprint for Option<Arc<DecodedRgba>> {
     }
 }
 
+/// A Shell/disk extraction result, plus the last metadata validation for a custom icon file.
+struct ExtractedIcon {
+    decoded: Option<Arc<DecodedRgba>>,
+    custom_file: Option<CustomFileValidation>,
+}
+
+/// Last successful metadata validation of a custom icon file.
+#[derive(Clone, Copy)]
+struct CustomFileValidation {
+    stamp: CustomFileStamp,
+    checked_at: Instant,
+}
+
+impl ExtractedIcon {
+    /// Serves warm pixels without touching the disk while the validation TTL is fresh.
+    fn fresh_custom_file(&self, now: Instant) -> Option<Arc<DecodedRgba>> {
+        let validation = self.custom_file?;
+        if now.saturating_duration_since(validation.checked_at) < CUSTOM_ICON_FILE_RECHECK_TTL {
+            self.decoded.clone()
+        } else {
+            None
+        }
+    }
+
+    /// Refreshes the TTL when `stamp` still matches the cached pixels; otherwise asks the
+    /// caller to extract again.
+    fn revalidated_custom_file(
+        &mut self,
+        stamp: CustomFileStamp,
+        now: Instant,
+    ) -> Option<Arc<DecodedRgba>> {
+        if !self.custom_file?.stamp.matches(stamp) {
+            return None;
+        }
+        let decoded = self.decoded.clone()?;
+        self.custom_file.as_mut()?.checked_at = now;
+        Some(decoded)
+    }
+}
+
+impl CacheFootprint for ExtractedIcon {
+    fn footprint_bytes(&self) -> usize {
+        self.decoded.as_ref().map_or(0, |icon| icon.rgba.len())
+    }
+}
+
 /// Insertion-ordered map with hard entry-count and byte caps and deterministic FIFO eviction.
 ///
 /// Hits deliberately do not reorder entries: recency tracking would either allocate on every
@@ -856,6 +932,19 @@ where
 
     fn get(&self, key: &K) -> Option<&V> {
         self.entries.get(key)
+    }
+
+    fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.entries.get_mut(key)
+    }
+
+    fn remove(&mut self, key: &K) -> Option<V> {
+        let value = self.entries.remove(key)?;
+        self.bytes = self.bytes.saturating_sub(value.footprint_bytes());
+        if let Some(position) = self.order.iter().position(|entry| entry == key) {
+            self.order.remove(position);
+        }
+        Some(value)
     }
 
     fn insert(&mut self, key: K, value: V) {
@@ -904,7 +993,7 @@ where
 /// Three bounded buckets of pure CPU pixel artifacts (no GDI/USER/kernel handles).
 struct IconCacheStore {
     native_decoded: BoundedCache<(u32, u32, u32, u64), Option<Arc<DecodedRgba>>>,
-    program_extracted: BoundedCache<(u64, u32), Option<Arc<DecodedRgba>>>,
+    program_extracted: BoundedCache<(u64, u32, bool), ExtractedIcon>,
     glyphs: BoundedCache<(SemanticGlyph, u32, Color), Arc<DecodedRgba>>,
 }
 
@@ -962,18 +1051,31 @@ fn native_key(data: &MenuIconData) -> (u32, u32, u32, u64) {
     )
 }
 
-fn program_key(program: &str, size: u32) -> (u64, u32) {
+fn extracted_key(source: &str, size: u32, custom_file: bool) -> (u64, u32, bool) {
     // Preserve the case-insensitive identity of the previous session cache without
-    // allocating a lowercase `String` on every warm lookup.
+    // allocating a lowercase `String` on every warm lookup. The tag keeps a program's
+    // long-lived negative result from ever standing in for a custom icon at the same path.
     let mut hasher = DefaultHasher::new();
-    for byte in program.bytes() {
+    for byte in source.bytes() {
         hasher.write_u8(byte.to_ascii_lowercase());
     }
-    (hasher.finish(), if size <= 16 { 16 } else { 32 })
+    (
+        hasher.finish(),
+        if size <= 16 { 16 } else { 32 },
+        custom_file,
+    )
 }
 
-/// Thread-safe, bounded cache for decoded native icons, extracted program icons, and
-/// rasterized semantic glyphs.
+fn program_key(program: &str, size: u32) -> (u64, u32, bool) {
+    extracted_key(program, size, false)
+}
+
+fn custom_file_key(path: &str, size: u32) -> (u64, u32, bool) {
+    extracted_key(path, size, true)
+}
+
+/// Thread-safe, bounded cache for decoded native icons, extracted program/custom-file icons,
+/// and rasterized semantic glyphs.
 ///
 /// Values are reference-counted CPU pixel buffers only, so caching never holds a GDI, USER,
 /// or kernel handle. The process-wide instance returned by [`shared_icon_cache`] backs every
@@ -1008,11 +1110,12 @@ impl SharedIconCache {
     /// validated custom icon file -> `native` RGBA -> `launch_program` executable icon ->
     /// semantic procedural glyph -> fallback.
     ///
-    /// A `key` pointing at a custom icon file is validated with
-    /// [`custom_icon_file_is_usable`] first; when the file is missing, unreadable, oversized,
-    /// or its Shell extraction fails, resolution falls back to the original Explorer `native`
-    /// bitmap and then to the inferred launch program, so the original icon is preserved and
-    /// an icon slot is never filled with a synthesized black box.
+    /// A `key` pointing at a custom icon file is validated and extracted first, with metadata
+    /// rechecked at most once per the custom-file TTL. When the file is missing,
+    /// unreadable, oversized, or its Shell extraction fails, resolution falls back to the
+    /// original Explorer `native` bitmap and then to the inferred launch program, so the
+    /// original icon is preserved and an icon slot is never filled with a synthesized black
+    /// box.
     pub fn resolve(
         &self,
         icon: &MenuIconRef,
@@ -1026,18 +1129,26 @@ impl SharedIconCache {
             .map(str::trim)
             .filter(|key| !key.is_empty());
         let custom_path = key.filter(|key| MenuIconRef::is_file_path(key));
-        let custom_file_valid = custom_path.is_some_and(custom_icon_file_is_usable);
         let program = icon
             .launch_program
             .as_deref()
             .map(str::trim)
             .filter(|program| !program.is_empty());
 
-        for source in ResolvedIconSource::plan(icon, custom_file_valid) {
+        // Try the highest-priority source first. `custom_file` re-reads metadata only once
+        // per TTL, so warm popup redraws never stat the file again.
+        if let Some(path) = custom_path
+            && let Some(decoded) = self.custom_file(path, size)
+        {
+            return Some(decoded);
+        }
+
+        // The custom file was absent, changed to an unusable file, or failed extraction and
+        // must fall back without masking the Explorer bitmap. Plan with `false` so the
+        // already-attempted custom source is skipped exactly once.
+        for source in ResolvedIconSource::plan(icon, false) {
             let decoded = match source {
-                ResolvedIconSource::CustomFile => {
-                    custom_path.and_then(|path| self.custom_file(path, size))
-                }
+                ResolvedIconSource::CustomFile | ResolvedIconSource::None => None,
                 ResolvedIconSource::Native => {
                     icon.native.as_ref().and_then(|native| self.native(native))
                 }
@@ -1045,7 +1156,6 @@ impl SharedIconCache {
                     program.and_then(|program| self.program(program, size))
                 }
                 ResolvedIconSource::SemanticGlyph(glyph) => Some(self.glyph(glyph, size, tint)),
-                ResolvedIconSource::None => None,
             };
             if let Some(decoded) = decoded {
                 return Some(decoded);
@@ -1088,35 +1198,109 @@ impl SharedIconCache {
         {
             let store = self.lock();
             if let Some(cached) = store.program_extracted.get(&key) {
-                return cached.clone();
+                return cached.decoded.clone();
             }
         }
         // Shell/disk extraction is the expensive path; never hold the cache lock across it.
         let decoded = crate::icon::extract_path_icon_rgba(program, key.1)
             .and_then(|data| DecodedRgba::from_menu_icon(&data))
             .map(Arc::new);
-        self.lock().program_extracted.insert(key, decoded.clone());
+        self.lock().program_extracted.insert(
+            key,
+            ExtractedIcon {
+                decoded: decoded.clone(),
+                custom_file: None,
+            },
+        );
         decoded
     }
 
     /// Extracts a validated custom icon file through the existing Win32 Shell/disk extractor.
     ///
-    /// Only successful decodes are cached: a transient extraction failure must not poison the
-    /// path for the rest of the process lifetime.
+    /// Successful pixels are retained with a metadata stamp and revalidated after
+    /// [`CUSTOM_ICON_FILE_RECHECK_TTL`]. Failures are never cached, so a transient extraction
+    /// error or a file replaced later is retried instead of poisoning the path.
     fn custom_file(&self, path: &str, size: u32) -> Option<Arc<DecodedRgba>> {
-        let key = program_key(path, size);
+        self.custom_file_at_with(
+            path,
+            size,
+            Instant::now(),
+            crate::icon::extract_path_icon_rgba,
+        )
+    }
+
+    fn custom_file_at_with<F>(
+        &self,
+        path: &str,
+        size: u32,
+        now: Instant,
+        extract: F,
+    ) -> Option<Arc<DecodedRgba>>
+    where
+        F: Fn(&str, u32) -> Option<MenuIconData>,
+    {
+        let path = path.trim();
+        let key = custom_file_key(path, size);
+
         {
             let store = self.lock();
-            if let Some(cached) = store.program_extracted.get(&key) {
-                return cached.clone();
+            if let Some(decoded) = store
+                .program_extracted
+                .get(&key)
+                .and_then(|entry| entry.fresh_custom_file(now))
+            {
+                return Some(decoded);
             }
         }
-        let decoded = crate::icon::extract_path_icon_rgba(path.trim(), size)
+
+        // TTL expired or no successful extraction yet: re-read metadata outside the lock.
+        // Negative results are not cached, so a later redraw can retry.
+        let Some(stamp) = custom_icon_file_stamp(path) else {
+            self.lock().program_extracted.remove(&key);
+            return None;
+        };
+
+        // Another handle may have revalidated the same file while this one was reading
+        // metadata; refresh its TTL instead of extracting duplicate pixels.
+        {
+            let mut store = self.lock();
+            if let Some(decoded) = store
+                .program_extracted
+                .get_mut(&key)
+                .and_then(|entry| entry.revalidated_custom_file(stamp, now))
+            {
+                return Some(decoded);
+            }
+        }
+
+        // Shell/disk extraction is the expensive path; never hold the cache lock across it.
+        let Some(decoded) = extract(path, key.1)
             .and_then(|data| DecodedRgba::from_menu_icon(&data))
-            .map(Arc::new)?;
-        self.lock()
-            .program_extracted
-            .insert(key, Some(Arc::clone(&decoded)));
+            .map(Arc::new)
+        else {
+            // Drop pixels from a previous version of the file. Keep a concurrently inserted
+            // success for the same content so this failure does not evict it.
+            let mut store = self.lock();
+            if store.program_extracted.get(&key).is_none_or(|entry| {
+                entry
+                    .custom_file
+                    .is_none_or(|validation| !validation.stamp.matches(stamp))
+            }) {
+                store.program_extracted.remove(&key);
+            }
+            return None;
+        };
+
+        self.lock().program_extracted.insert(
+            key,
+            ExtractedIcon {
+                decoded: Some(Arc::clone(&decoded)),
+                custom_file: Some(CustomFileValidation {
+                    stamp,
+                    checked_at: now,
+                }),
+            },
+        );
         Some(decoded)
     }
 
@@ -1190,5 +1374,219 @@ impl NativeIconCache {
 
     pub fn glyph(&mut self, glyph: SemanticGlyph, size: u32, color: Color) -> Arc<DecodedRgba> {
         self.cache.glyph(glyph, size, color)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant, SystemTime};
+
+    fn probe_menu_icon(tag: u8) -> MenuIconData {
+        MenuIconData::from_rgba(2, 2, &[tag; 16]).expect("2x2 probe icon")
+    }
+
+    struct TempIconFile {
+        dir: PathBuf,
+        path: PathBuf,
+    }
+
+    impl TempIconFile {
+        fn new(label: &str, bytes: &[u8]) -> Self {
+            let unique = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock after the Unix epoch")
+                .as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "arem-native-icon-{}-{label}-{unique}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).expect("create temporary icon directory");
+            let path = dir.join("icon.png");
+            std::fs::write(&path, bytes).expect("write temporary icon");
+            Self { dir, path }
+        }
+
+        fn path(&self) -> &str {
+            self.path.to_str().expect("UTF-8 temporary path")
+        }
+
+        fn write(&self, bytes: &[u8]) {
+            std::fs::write(&self.path, bytes).expect("rewrite temporary icon");
+        }
+
+        fn remove(&self) {
+            std::fs::remove_file(&self.path).expect("remove temporary icon");
+        }
+    }
+
+    impl Drop for TempIconFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn custom_file_recheck_ttl_stays_within_one_second() {
+        assert!(CUSTOM_ICON_FILE_RECHECK_TTL <= Duration::from_secs(1));
+    }
+
+    #[test]
+    fn custom_file_validation_serves_warm_pixels_then_rechecks_metadata_after_ttl() {
+        let file = TempIconFile::new("ttl", b"first");
+        let cache = SharedIconCache::new();
+        let start = Instant::now();
+        let extractions = Cell::new(0u32);
+        let extract = |path: &str, _size: u32| -> Option<MenuIconData> {
+            extractions.set(extractions.get() + 1);
+            let tag = std::fs::read(path).ok()?.first().copied()?;
+            Some(probe_menu_icon(tag))
+        };
+
+        let first = cache
+            .custom_file_at_with(file.path(), 16, start, extract)
+            .expect("first extraction");
+        assert_eq!(first.rgba[0], b'f');
+        assert_eq!(extractions.get(), 1);
+
+        // A rewrite inside the TTL is deliberately invisible: no metadata read or extraction.
+        file.write(b"second");
+        let warm_at = start + Duration::from_millis(100);
+        let warm = cache
+            .custom_file_at_with(file.path(), 16, warm_at, extract)
+            .expect("warm pixels");
+        assert_eq!(warm.rgba[0], b'f');
+        assert_eq!(extractions.get(), 1, "warm redraws must not touch the disk");
+        assert!(
+            Arc::ptr_eq(&first, &warm),
+            "warm redraws must reuse the cached pixels"
+        );
+
+        // At the TTL boundary the length changed, so the pixels are extracted again.
+        let recheck_at = start + CUSTOM_ICON_FILE_RECHECK_TTL;
+        let refreshed = cache
+            .custom_file_at_with(file.path(), 16, recheck_at, extract)
+            .expect("revalidated pixels");
+        assert_eq!(refreshed.rgba[0], b's');
+        assert_eq!(extractions.get(), 2);
+
+        // A successful revalidation restarts the TTL window.
+        let still_warm_at = recheck_at + Duration::from_millis(100);
+        let still_warm = cache
+            .custom_file_at_with(file.path(), 16, still_warm_at, extract)
+            .expect("refreshed TTL");
+        assert_eq!(still_warm.rgba[0], b's');
+        assert_eq!(extractions.get(), 2);
+        assert!(
+            Arc::ptr_eq(&refreshed, &still_warm),
+            "a metadata revalidation must refresh the cached pixels, not replace them"
+        );
+
+        // Deletion is picked up after the TTL, drops the stale pixels, and falls through.
+        file.remove();
+        let deleted_at = recheck_at + CUSTOM_ICON_FILE_RECHECK_TTL;
+        assert!(
+            cache
+                .custom_file_at_with(file.path(), 16, deleted_at, extract)
+                .is_none()
+        );
+        assert_eq!(extractions.get(), 2);
+    }
+
+    #[test]
+    fn custom_file_extraction_failure_retries_and_ignores_program_negative_cache() {
+        let file = TempIconFile::new("retry", b"retry");
+        let cache = SharedIconCache::new();
+        let now = Instant::now();
+        let path = file.path();
+
+        // `program()` keeps negative entries until eviction; the same path and size must not
+        // make the custom file appear permanently broken.
+        cache.lock().program_extracted.insert(
+            program_key(path, 16),
+            ExtractedIcon {
+                decoded: None,
+                custom_file: None,
+            },
+        );
+
+        let extractions = Cell::new(0u32);
+        let extract = |_: &str, _: u32| -> Option<MenuIconData> {
+            extractions.set(extractions.get() + 1);
+            (extractions.get() > 1).then(|| probe_menu_icon(0x2A))
+        };
+
+        let failed = cache.custom_file_at_with(path, 16, now, extract);
+        assert!(
+            failed.is_none(),
+            "a first extraction failure must fall through to the native source"
+        );
+        assert_eq!(extractions.get(), 1);
+        assert_eq!(
+            cache.stats().program_extracted,
+            1,
+            "the failed custom attempt must not be cached"
+        );
+
+        let retried = cache
+            .custom_file_at_with(path, 16, now, extract)
+            .expect("the next redraw must retry extraction");
+        assert_eq!(retried.rgba[0], 0x2A);
+        assert_eq!(extractions.get(), 2);
+
+        // Success is cached for warm redraws.
+        assert!(cache.custom_file_at_with(path, 16, now, extract).is_some());
+        assert_eq!(extractions.get(), 2);
+        assert_eq!(cache.stats().program_extracted, 2);
+    }
+
+    #[test]
+    fn deleted_custom_file_after_ttl_falls_back_to_native_icon() {
+        let file = TempIconFile::new("deleted", b"stale");
+        let cache = SharedIconCache::new();
+        let now = Instant::now();
+
+        let initial = |_: &str, _: u32| -> Option<MenuIconData> { Some(probe_menu_icon(9)) };
+        let stale = cache
+            .custom_file_at_with(file.path(), 16, now, initial)
+            .expect("initial custom icon");
+        assert_eq!(stale.rgba[0], 9);
+
+        file.remove();
+        let must_not_extract = |_: &str, _: u32| -> Option<MenuIconData> {
+            panic!("a deleted custom file must not be extracted")
+        };
+        let deleted = cache.custom_file_at_with(
+            file.path(),
+            16,
+            now + CUSTOM_ICON_FILE_RECHECK_TTL,
+            must_not_extract,
+        );
+        assert!(deleted.is_none());
+        assert_eq!(
+            cache.stats().program_extracted,
+            0,
+            "deleted custom pixels and their stamp must be evicted"
+        );
+
+        let native_pixels = [0x30u8, 0xB0, 0xFF, 0xFF].repeat(4);
+        let native = MenuIconData::from_rgba(2, 2, &native_pixels).expect("native probe icon");
+        let resolved = cache
+            .resolve(
+                &MenuIconRef {
+                    key: Some(file.path().to_owned()),
+                    native: Some(native),
+                    launch_program: None,
+                },
+                None,
+                16,
+                Color::rgb(240, 240, 240),
+            )
+            .expect("native fallback after custom deletion");
+
+        assert_eq!(resolved.rgba, native_pixels);
+        assert_eq!(cache.stats().program_extracted, 0);
     }
 }

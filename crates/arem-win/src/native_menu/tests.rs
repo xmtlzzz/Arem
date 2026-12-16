@@ -1013,6 +1013,29 @@ fn thousand_open_close_cycles_leak_zero_gdi_and_user_handles() {
 
 #[test]
 fn warm_popup_host_reuses_hwnd_and_skips_redundant_appearance() {
+    // These counters are process-wide. Even tests unrelated to native menus
+    // can open a handle between samples when libtest runs them in parallel.
+    const CHILD: &str = "AREM_TEST_WARM_HOST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let name = concat!(
+            module_path!(),
+            "::warm_popup_host_reuses_hwnd_and_skips_redundant_appearance"
+        );
+        let (_, name) = name.split_once("::").unwrap();
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name, "--test-threads=1"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            result.status.success() && stdout.contains("1 passed"),
+            "isolated handle check failed: {stdout}\n{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        return;
+    }
+
     let _handle_guard = HANDLE_STRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let view = synthetic_rows_view(6, Some(3));
     let dark = ThemeConfig::from_preset(ThemePreset::DarkFluent);
