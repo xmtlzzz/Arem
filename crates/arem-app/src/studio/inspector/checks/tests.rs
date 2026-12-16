@@ -289,7 +289,12 @@ fn launch_probe_skips_devices_templates_relative_and_unc_names() {
         assert!(!literal_program(name), "{name}");
     }
     assert!(literal_program(r"C:\Program Files\工具\app.exe"));
-    let current = std::env::current_exe().unwrap();
+    // A redirected Desktop can put the entire checkout under a junction.
+    // Use the physical drive path for the positive probe; the production
+    // checker deliberately refuses both reparse points and device paths.
+    let current = std::env::current_exe().unwrap().canonicalize().unwrap();
+    let path = current.to_str().unwrap();
+    let current = std::path::Path::new(path.strip_prefix(r"\\?\").unwrap_or(path));
     assert!(!missing_program(current.to_str().unwrap()));
     let missing = current.with_file_name("arem-check-not-installed-test-f71fc2.exe");
     let action = ItemAction::Launch {

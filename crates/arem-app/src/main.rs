@@ -650,14 +650,13 @@ fn show_native_trial(
         return show_gpui(request_id, context, sample, bridge, stopping, load);
     }
 
-    let build_start = Instant::now();
-    let native = native_bridge::NativeMenuBridge::new(
+    let context = Arc::new(context);
+    let mut native = native_bridge::NativeMenuBridge::new(
         request_id,
-        settings.as_ref().clone(),
-        context.clone(),
+        Arc::clone(&settings),
+        Arc::clone(&context),
         None,
     );
-    let build_end = Instant::now();
     if native.is_empty() {
         diagnostics::record_native_fallback(
             native_bridge::NativeTrialFallbackReason::EmptyMenu.code(),
@@ -675,11 +674,9 @@ fn show_native_trial(
 
     let (reply, receiver) = PopupReply::new(request_id);
     match native_bridge::run_native_trial_popup(
-        &native,
+        &mut native,
         &context,
         settings.as_ref(),
-        build_start,
-        build_end,
         reply,
         receiver,
         stopping,

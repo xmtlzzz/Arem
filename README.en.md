@@ -16,7 +16,9 @@
 
 Arem turns the Windows 11 context menu into a workspace you can compose: pin **Open in Terminal** to the top, tuck rarely used shell commands into a submenu, or show a tool only for the file types you care about. No `.nss` file to hand-write — arrange it in Studio, preview it live, and save.
 
-New installs use **GPUI** by default. To reduce resident memory, select **Win32 native** in Studio → System integration → Menu renderer and save. In v0.2.2 the standalone tray process used **1.98 MiB** of private memory at idle. Opening Studio or falling back for compatibility starts a separate GPUI process.
+The published v0.2.3 release defaults to **GPUI**. To reduce resident memory, select **Win32 native** in Studio → System integration → Menu renderer and save. In v0.2.2 the standalone tray process used **1.98 MiB** of private memory at idle. Opening Studio or falling back for compatibility starts a separate GPUI process.
+
+> **Development builds (main)** select Win32 native when no configuration file exists. Existing configurations retain their renderer. Older files without `native_renderer` still use GPUI. Deleting the configuration restores the new default on the next load.
 
 ## Why Arem?
 

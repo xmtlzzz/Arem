@@ -43,7 +43,7 @@ pub trait RuntimeHost: Send + Sync {
     #[allow(clippy::too_many_arguments)]
     fn native_popup(
         &self,
-        bridge: &NativeMenuBridge,
+        bridge: &mut NativeMenuBridge,
         context: &MenuContext,
         settings: &Settings,
         reply: PopupReply,
@@ -59,7 +59,6 @@ pub trait RuntimeHost: Send + Sync {
 }
 
 struct RuntimeState {
-    settings: Settings,
     enabled: bool,
     policy: MenuPolicy,
     generation: u64,
@@ -97,10 +96,9 @@ impl RuntimeService {
         scanner: FolderScanner,
     ) -> Self {
         let enabled = settings.core.enabled;
-        let policy = MenuPolicy::new(&settings, 1);
+        let policy = MenuPolicy::from_shared(Arc::new(settings), 1);
         Self {
             state: Arc::new(Mutex::new(RuntimeState {
-                settings,
                 enabled,
                 policy,
                 generation: 1,
@@ -121,7 +119,11 @@ impl RuntimeService {
     pub fn start(&self) {
         let (settings, enabled, generation) = {
             let state = self.lock();
-            (state.settings.clone(), state.enabled, state.generation)
+            (
+                Arc::clone(&state.policy.settings),
+                state.enabled,
+                state.generation,
+            )
         };
         self.host.apply_settings(&settings, enabled);
         self.spawn_folder_scan(generation);
@@ -204,12 +206,12 @@ impl RuntimeService {
             let mut state = self.lock();
             let mut settings = loaded;
             // Keep the previous index until the new background scan completes.
-            settings.folders = state.settings.folders.clone();
+            settings.folders = Arc::clone(&state.policy.settings.folders);
             state.generation = state.generation.wrapping_add(1).max(1);
             let generation = state.generation;
-            state.settings = settings.clone();
+            let settings = Arc::new(settings);
             state.enabled = settings.core.enabled;
-            state.policy = MenuPolicy::new(&settings, generation);
+            state.policy = MenuPolicy::from_shared(Arc::clone(&settings), generation);
             (settings, state.enabled, generation)
         };
         self.host.apply_settings(&settings, enabled);
@@ -221,7 +223,7 @@ impl RuntimeService {
     }
 
     pub fn settings(&self) -> Settings {
-        self.lock().settings.clone()
+        self.lock().policy.settings.as_ref().clone()
     }
 
     pub fn enabled(&self) -> bool {
@@ -277,7 +279,7 @@ impl RuntimeService {
             let mut state = self.lock();
             state.enabled = !state.enabled;
             state.policy.enabled = state.enabled;
-            (state.settings.clone(), state.enabled)
+            (Arc::clone(&state.policy.settings), state.enabled)
         };
         // Reapply the full snapshot so the tray check mark and taskbar listener
         // follow the pause/resume state immediately.
@@ -300,7 +302,7 @@ impl RuntimeService {
                     diagnostics::cooling_down().then_some(diagnostics::COOLDOWN_REASON)
                 }),
                 Arc::clone(&state.policy.settings),
-                state.settings.core.behavior.native_renderer,
+                state.policy.settings.core.behavior.native_renderer,
             )
         };
         if let Some(reason) = fallback {
@@ -338,10 +340,11 @@ impl RuntimeService {
             armed,
         ) {
             Ok(()) => {
-                let bridge = NativeMenuBridge::new(
+                let context = Arc::new(context);
+                let mut bridge = NativeMenuBridge::new(
                     request_id,
-                    settings.as_ref().clone(),
-                    context.clone(),
+                    Arc::clone(&settings),
+                    Arc::clone(&context),
                     armed.then(|| self.inspector.hook()),
                 );
                 if bridge.is_empty() {
@@ -368,7 +371,7 @@ impl RuntimeService {
                 }
                 let (reply, receiver) = PopupReply::with_timeout(request_id, remaining);
                 match self.host.native_popup(
-                    &bridge,
+                    &mut bridge,
                     &context,
                     settings.as_ref(),
                     reply,
@@ -475,14 +478,14 @@ impl RuntimeService {
     /// Taskbar menus prefer Win32 and only use the compatibility server when the
     /// theme/accessibility gate rejects the native renderer.
     pub fn show_taskbar(&self, context: &MenuContext) {
-        let (settings, enabled) = {
+        let settings = {
             let state = self.lock();
-            (state.settings.clone(), state.enabled)
+            if !state.enabled || state.policy.fallback(context).is_some() {
+                return;
+            }
+            Arc::clone(&state.policy.settings)
         };
-        if !enabled || self.stopping.load(Ordering::Acquire) || diagnostics::cooling_down() {
-            return;
-        }
-        if self.lock().policy.fallback(context).is_some() {
+        if self.stopping.load(Ordering::Acquire) || diagnostics::cooling_down() {
             return;
         }
         let request_id = self.next_taskbar_id.fetch_add(1, Ordering::Relaxed);
@@ -493,15 +496,15 @@ impl RuntimeService {
             if armed {
                 self.inspector.record_if_armed(context);
             }
-            let bridge = NativeMenuBridge::new(
+            let mut bridge = NativeMenuBridge::new(
                 request_id,
-                settings.clone(),
+                Arc::clone(&settings),
                 context.clone(),
                 armed.then(|| self.inspector.hook()),
             );
             let (reply, receiver) = PopupReply::with_timeout(request_id, FIRST_SHOW);
             match self.host.native_popup(
-                &bridge,
+                &mut bridge,
                 context,
                 &settings,
                 reply,
@@ -558,7 +561,7 @@ impl RuntimeService {
     }
 
     fn spawn_folder_scan(&self, generation: u64) {
-        let settings = self.settings();
+        let settings = Arc::clone(&self.lock().policy.settings);
         let state = Arc::clone(&self.state);
         let scanner = Arc::clone(&self.scanner);
         let spawned = std::thread::Builder::new()
@@ -569,10 +572,10 @@ impl RuntimeService {
                 if state.generation != generation {
                     return;
                 }
-                state.settings.folders = Arc::new(index);
-                let settings = state.settings.clone();
-                let generation = state.generation;
-                state.policy = MenuPolicy::new(&settings, generation);
+                // Folder contents do not change filtering or icon policy. Keep
+                // in-flight menus on their snapshot and preserve tray pauses.
+                drop(settings);
+                Arc::make_mut(&mut state.policy.settings).folders = Arc::new(index);
             });
         if let Err(error) = spawned {
             tracing::warn!(%error, "Could not start the folder index refresh");
@@ -667,7 +670,7 @@ mod tests {
 
         fn native_popup(
             &self,
-            bridge: &NativeMenuBridge,
+            bridge: &mut NativeMenuBridge,
             context: &MenuContext,
             _settings: &Settings,
             reply: PopupReply,
@@ -778,6 +781,28 @@ mod tests {
             Arc::new(|_| folders::Index::default()),
         );
         (service, counts)
+    }
+
+    #[test]
+    fn folder_refresh_keeps_pause_and_existing_menu_snapshot() {
+        let (service, _) = service(trial_settings(), Arc::new(dismiss));
+        let before = Arc::clone(&service.lock().policy.settings);
+        service.toggle_enabled();
+        service.start();
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let state = service.lock();
+            if !Arc::ptr_eq(&before.folders, &state.policy.settings.folders) {
+                assert!(!state.enabled);
+                assert!(!state.policy.enabled);
+                assert_eq!(before.core, state.policy.settings.core);
+                break;
+            }
+            drop(state);
+            assert!(Instant::now() < deadline, "folder index was not published");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 
     #[test]

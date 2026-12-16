@@ -180,6 +180,14 @@ impl Settings {
         }
     }
 
+    /// Explicit new-document defaults for first launch and Studio's reset command.
+    /// Deserialization and error recovery keep the conservative GPUI default.
+    pub fn new_config(locale: UiLocale) -> Self {
+        let mut settings = Self::preset(locale);
+        settings.core.behavior.native_renderer = arem_core::NativeRendererMode::Enabled;
+        settings
+    }
+
     pub fn load() -> Result<Self, RuntimeMessage> {
         Self::read_file(&default_config_path(), true)
     }
@@ -190,7 +198,8 @@ impl Settings {
                 Self::from_toml_in(&text, path.parent().unwrap_or(std::path::Path::new(".")))
             }
             Err(err) if allow_missing && err.kind() == io::ErrorKind::NotFound => {
-                Ok(Self::default())
+                // Older versions omitted native_renderer when saving GPUI.
+                Ok(Self::new_config(UiLocale::ZhCn))
             }
             Err(err) => Err(err.to_string().into()),
         }
@@ -323,6 +332,47 @@ fn validate_rules(core: &AremConfig) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_install_uses_native_but_existing_files_keep_their_mode() {
+        use arem_core::NativeRendererMode::{Enabled, Off, TrialLocalFiles};
+        let dir = std::env::temp_dir().join(format!("arem-first-run-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        assert!(Settings::read_file(&path, false).is_err());
+        let mut fresh = Settings::read_file(&path, true).unwrap();
+        assert!(!path.exists());
+        assert_eq!(fresh, Settings::new_config(UiLocale::ZhCn));
+        assert_eq!(
+            Settings::new_config(UiLocale::EnUs)
+                .core
+                .behavior
+                .native_renderer,
+            Enabled
+        );
+        assert_eq!(fresh.core.behavior.native_renderer, Enabled);
+        for mode in [Enabled, TrialLocalFiles, Off] {
+            fresh.core.behavior.native_renderer = mode;
+            fs::write(&path, fresh.to_toml().unwrap()).unwrap();
+            let loaded = Settings::read_file(&path, true).unwrap();
+            assert_eq!(loaded.core.behavior.native_renderer, mode);
+        }
+        for text in ["", "[behavior]\n", "[behavior]\nnative_renderer = \"off\""] {
+            fs::write(&path, text).unwrap();
+            assert_eq!(
+                Settings::read_file(&path, true)
+                    .unwrap()
+                    .core
+                    .behavior
+                    .native_renderer,
+                Off
+            );
+        }
+        fs::write(&path, "[behavior").unwrap();
+        assert!(Settings::read_file(&path, true).is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn preset_uses_app_icons_and_loading_preserves_explicit_icons() {

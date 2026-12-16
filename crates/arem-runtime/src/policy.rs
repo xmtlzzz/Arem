@@ -20,10 +20,13 @@ pub struct MenuPolicy {
 
 impl MenuPolicy {
     pub fn new(settings: &Settings, generation: u64) -> Self {
+        Self::from_shared(Arc::new(settings.clone()), generation)
+    }
+
+    pub(crate) fn from_shared(settings: Arc<Settings>, generation: u64) -> Self {
         let icon_pack_active = !settings.appearance.icon_pack.trim().is_empty();
         Self {
             enabled: settings.core.enabled,
-            settings: Arc::new(settings.clone()),
             behavior: settings.core.behavior.clone(),
             // A non-standard quick action may depend on a nested command before
             // any branch has been opened. In that case send the complete tree.
@@ -41,6 +44,7 @@ impl MenuPolicy {
                         _ => true,
                     }),
             icon_skip: IconSkipManifest::build(&settings.core, generation, icon_pack_active, false),
+            settings,
         }
     }
 

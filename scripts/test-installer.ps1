@@ -279,9 +279,18 @@ $siteI18n = Read-Utf8Text (Join-Path $root 'site\i18n.js')
 Assert-True ($siteIndex.Contains($installerName)) "site\index.html: missing $installerName"
 Assert-True ($siteIndex.Contains($portableName)) "site\index.html: missing $portableName"
 Assert-True ($siteIndex.Contains("releases/tag/v$version")) "site\index.html: release tag is not v$version"
-Assert-True ($siteIndex.Contains("<span class=`"brand-version`">$version</span>")) `
+Assert-True ($siteIndex.Contains("<span data-current class=`"brand-version`">$version</span>")) `
     "site\index.html: brand version is not $version"
-Assert-True ($siteI18n.Contains("v$version")) "site\i18n.js: version is not v$version"
+# Both dictionaries now take the release number from the brand at runtime.
+foreach ($key in 'hero.eyebrow', 'hero.download', 'hero.portable', 'cta.title') {
+    $pattern = '(?m)^\s*"' + [regex]::Escape($key) + '": [^\r\n]*v\{version\}'
+    Assert-True ([regex]::Matches($siteI18n, $pattern).Count -eq 2) `
+        "site\i18n.js: $key must use the current version in both languages"
+}
+$siteApp = Read-Utf8Text (Join-Path $root 'site\app.js')
+Assert-True ($siteApp.Contains('$(".brand-version").textContent.trim()') -and
+             $siteApp.Contains('value.replace("{version}", VERSION)')) `
+    "site\app.js: release labels must use the brand version"
 
 $gettingStarted = Read-Utf8Text (Join-Path $root 'docs\getting-started.md')
 Assert-True ($gettingStarted.Contains($installerName)) `

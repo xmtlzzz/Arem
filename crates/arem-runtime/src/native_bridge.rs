@@ -46,7 +46,7 @@ impl crate::inspector::RuntimeInspectorSlot {
 }
 
 struct BridgeState {
-    context: MenuContext,
+    context: Arc<MenuContext>,
     resolved: ResolvedMenu,
     inspection_dirty: bool,
 }
@@ -348,6 +348,8 @@ pub struct NativeMenuBridge {
     dispatch_guard: NativeDispatchGuard,
     inspector: Option<InspectorHook>,
     initial_view: MenuView,
+    build_start: Instant,
+    build_end: Instant,
 }
 
 impl NativeMenuBridge {
@@ -355,10 +357,13 @@ impl NativeMenuBridge {
     /// same shell resolution pipeline as GPUI's `MenuModel::from_shell`.
     pub fn new(
         request_id: u64,
-        settings: Settings,
-        context: MenuContext,
+        settings: impl Into<Arc<Settings>>,
+        context: impl Into<Arc<MenuContext>>,
         inspector: Option<InspectorHook>,
     ) -> Self {
+        let build_start = Instant::now();
+        let settings = settings.into();
+        let context = context.into();
         let initial_resolved = resolve_shell_menu(&settings, &context);
         let initial_view = MenuView::from_resolved(&initial_resolved);
         let state = Arc::new(Mutex::new(BridgeState {
@@ -372,12 +377,17 @@ impl NativeMenuBridge {
         let resolver_inspector = inspector.clone();
         let session = NativeBranchSession::new(move |deferred_index, raw_items| {
             let mut guard = resolver_state.lock().unwrap_or_else(|err| err.into_inner());
-            let Some(slot) = guard.context.native_items.get_mut(deferred_index) else {
-                return Vec::new();
-            };
-            if !slot.deferred || !slot.enabled {
+            if !guard
+                .context
+                .native_items
+                .get(deferred_index)
+                .is_some_and(|slot| slot.deferred && slot.enabled)
+            {
                 return Vec::new();
             }
+            // The original request remains available for GPUI fallback. Copy
+            // the tree only if a deferred branch actually changes it.
+            let slot = &mut Arc::make_mut(&mut guard.context).native_items[deferred_index];
             // Keep `slot.deferred = true` and root placement untouched so `MenuEngine::resolve`
             // preserves original `parent_path` and `NativeItemRule` (`Rename`/`MoveToSubmenu`)
             // semantics identically to GPUI's `Branches::merge`.
@@ -402,6 +412,8 @@ impl NativeMenuBridge {
             dispatch_guard: NativeDispatchGuard::new(),
             inspector,
             initial_view,
+            build_start,
+            build_end: Instant::now(),
         }
     }
 
@@ -441,6 +453,7 @@ impl NativeMenuBridge {
             .lock()
             .unwrap_or_else(|err| err.into_inner())
             .context
+            .as_ref()
             .clone()
     }
 
@@ -568,11 +581,9 @@ impl Drop for NativeMenuBridge {
 /// initialization failure, and post-show terminal paths without real windows.
 #[allow(clippy::too_many_arguments)]
 pub fn run_native_trial_popup(
-    bridge: &NativeMenuBridge,
+    bridge: &mut NativeMenuBridge,
     context: &MenuContext,
     settings: &Settings,
-    build_start: Instant,
-    build_end: Instant,
     reply: PopupReply,
     receiver: mpsc::Receiver<IpcResponse>,
     stopping: &AtomicBool,
@@ -582,7 +593,9 @@ pub fn run_native_trial_popup(
     let ticket = Arc::clone(&reply.ticket);
     let cancel_handle = NativePopupCancelHandle::new();
     let session = bridge.session();
-    let view = bridge.initial_view().clone();
+    // One bridge serves one popup. The command bindings remain in BridgeState,
+    // so the popup thread can own the view without cloning rows and icons.
+    let view = std::mem::take(&mut bridge.initial_view);
     let theme = settings.core.theme.clone();
     let cursor = (context.cursor_x, context.cursor_y);
     let palette_overrides = NativePaletteOverrides {
@@ -663,8 +676,8 @@ pub fn run_native_trial_popup(
             outcome,
             shown_at: Some(shown_at),
             build: Some(BuildTime {
-                start: build_start,
-                end: build_end,
+                start: bridge.build_start,
+                end: bridge.build_end,
                 cold,
             }),
         };
@@ -1216,6 +1229,23 @@ mod tests {
     }
 
     #[test]
+    fn fresh_config_uses_native_with_default_theme_and_keeps_fallbacks() {
+        let path = std::env::temp_dir().join(format!("arem-missing-{}.toml", std::process::id()));
+        let settings = Settings::read_file(&path, true).unwrap();
+        let mut ctx = local_txt_context();
+        ctx.paths[0] = r"C:\Source\lib.rs".into();
+        let check =
+            |reader| evaluate_native_trial_eligibility(&settings, &ctx, false, reader, false);
+        assert_eq!(check(false), Ok(()));
+        assert_eq!(check(true), Err(NativeTrialFallbackReason::ScreenReader));
+        ctx.paths[0] = r"\\server\share\lib.rs".into();
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &ctx, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedScene)
+        );
+    }
+
+    #[test]
     fn enabled_mode_covers_every_local_scene() {
         let settings = enabled_settings();
         let eligible = |context: &MenuContext| {
@@ -1493,7 +1523,17 @@ mod tests {
         });
 
         // 1. Lazily expand deferred submenu and activate a native command inside it.
-        let bridge = NativeMenuBridge::new(1001, settings.clone(), ctx.clone(), None);
+        let original = Arc::new(ctx.clone());
+        let shared = Arc::new(settings.clone());
+        let before = Instant::now();
+        let bridge = NativeMenuBridge::new(1001, Arc::clone(&shared), Arc::clone(&original), None);
+        assert!(before <= bridge.build_start && bridge.build_start <= bridge.build_end);
+        assert!(bridge.build_end <= Instant::now());
+        assert!(Arc::ptr_eq(
+            &bridge.state.lock().unwrap().context,
+            &original
+        ));
+        assert_eq!(Arc::strong_count(&shared), 2);
         let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
         let mut state = NativeMenuState::new(
             bridge.initial_view().clone(),
@@ -1550,6 +1590,11 @@ mod tests {
             ),
             DeliverOutcome::Applied
         );
+        assert!(original.native_items[deferred_idx].children.is_empty());
+        assert!(!Arc::ptr_eq(
+            &bridge.state.lock().unwrap().context,
+            &original
+        ));
         let updates = session.take_ready_updates();
         assert_eq!(updates.len(), 1);
         assert!(state.apply_deferred_branch(

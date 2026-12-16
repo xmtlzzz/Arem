@@ -615,7 +615,7 @@ impl RuntimeHost for RuntimeHostImpl {
 
     fn native_popup(
         &self,
-        bridge: &NativeMenuBridge,
+        bridge: &mut NativeMenuBridge,
         context: &MenuContext,
         settings: &Settings,
         reply: PopupReply,
@@ -623,14 +623,10 @@ impl RuntimeHost for RuntimeHostImpl {
         stopping: &AtomicBool,
         load: &mut BranchLoader<'_>,
     ) -> NativeTrialRun {
-        let build_start = Instant::now();
-        let build_end = Instant::now();
         native_bridge::run_native_trial_popup(
             bridge,
             context,
             settings,
-            build_start,
-            build_end,
             reply,
             receiver,
             stopping,
