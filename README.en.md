@@ -16,15 +16,15 @@
 
 Arem turns the Windows 11 context menu into a workspace you can compose: pin **Open in Terminal** to the top, tuck rarely used shell commands into a submenu, or show a tool only for the file types you care about. No `.nss` file to hand-write — arrange it in Studio, preview it live, and save.
 
-It is also **lightweight**: the resident `arem-runtime.exe` links against neither GPUI nor Direct3D and uses only **1.98 MiB** of private memory when cold. The GPUI process starts on demand — for Studio or for scenes the native renderer cannot handle.
+New installs use **GPUI** by default. To reduce resident memory, select **Win32 native** in Studio → System integration → Menu renderer and save. In v0.2.2 the standalone tray process used **1.98 MiB** of private memory at idle. Opening Studio or falling back for compatibility starts a separate GPUI process.
 
 ## Why Arem?
 
 | What you get | Why it matters |
 | --- | --- |
 | **Visual GPUI Studio + live preview** | No hand-written `.nss` configuration. Compose menus, themes and layouts with instant feedback; Menu Inspector captures a real context menu and explains every **hit, shadowed rule, and miss**. |
-| **Zero-graphics resident process (`1.98 MiB`) + on-demand GPUI** | The three-binary split keeps `arem-runtime.exe` free of Direct3D and GPUI. `arem-app.exe` starts only for Studio or complex compatibility scenes — about **97.9%** less private memory than a GPUI-resident process at its first popup (~96.58 MiB, archived decimal basis). |
-| **Native-class speed, ahead of Nilesoft** | Win32 `WarmPopupHost` repaints in **4.16 ms** at the display stage; deferred submenus load on demand without pre-scanning third-party extensions. Standard warm reuse is **162.47 ms**, ahead of native (**163.29 ms**) and Nilesoft (**210.67 ms**). |
+| **Optional lightweight tray** | In Win32 mode, `arem-runtime.exe` runs without Direct3D or GPUI. The v0.2.1 GPUI process used **94.31 MiB** of private memory after the first popup. Idle and first-popup samples measure different states and cannot establish a percentage saving. |
+| **On-demand submenus** | On warm reuse in v0.2.2 Win32, the internal display stage took **4.16 ms**. Median mouse-up to pixel change was **162.47 ms** in the standard scenario, compared with **163.29 ms** for Windows and **210.67 ms** for Nilesoft on the same machine. |
 | **Non-invasive and reversible in seconds** | Registry writes stay under the current user's `HKCU`; Arem never touches `HKLM` or disables third-party extensions. Bypass keys, paused takeover, a stopped process, or a missing DLL fall straight back to the Windows menu. A corrupt config is rejected on hot reload and degrades to defaults on cold start. |
 | **A complete, extensible rule engine** | Conditional expressions with read-only file predicates (zero SMB blocking on UNC), Menu apps, local icon packs, split TOML modules (conflict preview + one-click undo), virtual folders, and an empty-taskbar menu. |
 
@@ -98,6 +98,8 @@ Explorer deltas in the table are A-02 **first-open** values; the same baseline's
 - **Manual updates in Studio** — **System Integration → Software Updates → Check for updates** is the only path that contacts GitHub Releases. The download is verified locally with SHA-256 and a PE check; installed builds upgrade silently in place and reopen Studio, while portable builds open the standard setup wizard. No background polling.
 
 ## Quick start
+
+> The v0.2.3 installer, executables and DLL are unsigned. [Check the installer or ZIP against its SHA-256 file](https://xmtlzzz.github.io/Arem/?lang=en#verify) before running it. A checksum from the same release checks file integrity but cannot independently confirm the publisher.
 
 1. Download **`Arem-0.2.3-windows-x64-setup.exe` (recommended)** from [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) and run it. The wizard registers the context-menu Hook, enables the classic menu, and configures sign-in startup by default. It installs per user under `%LOCALAPPDATA%\Programs\Arem` without a UAC prompt.
    Portable users can download `Arem-0.2.3-windows-x64.zip`, extract it to a permanent folder, and keep `arem-app.exe`, `arem-runtime.exe` and `arem_hook.dll` together.

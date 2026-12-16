@@ -5,7 +5,13 @@ on:
     branches: [main]
     paths:
       - 'site/**'
+      - 'Cargo.toml'
+      - 'scripts/build_site.py'
+      - 'scripts/test_build_site.py'
       - '.github/workflows/pages.yml'
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
   workflow_dispatch:
 
 permissions:
@@ -19,6 +25,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
@@ -26,12 +33,21 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: main
+          persist-credentials: false
+      - name: Check site and verify both public downloads
+        run: |
+          node --check site/i18n.js
+          node --check site/app.js
+          python3 -m unittest discover -s scripts -p 'test_build_site.py'
+          python3 scripts/build_site.py --verify-release
       - name: Setup Pages
         uses: actions/configure-pages@v5
       - name: Upload site artifact
         uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: target/pages
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

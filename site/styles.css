@@ -3217,7 +3217,7 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
 }
 
 .memory-route .icon { width: 12px; height: 12px; color: var(--ink-3); }
-.memory-old { text-decoration: line-through; opacity: 0.7; }
+.memory-old { color: var(--ink-2); }
 .memory-old em,
 .memory-route strong em { font-style: normal; font-family: var(--font); font-size: 0.9em; }
 .memory-route strong { color: var(--accent-text); font-size: 0.64rem; }
@@ -4743,12 +4743,61 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
 
 @media (max-width: 390px) {
   .mast-download { display: none; }
-  .menu-wrap { left: 6px; right: 6px; }
   .taskbar-app--folder { display: none; }
   .bar-row { grid-template-columns: minmax(76px, 1fr) minmax(48px, 1.45fr) 53px; }
   .bar-label { font-size: 0.47rem; }
   .bar-read { font-size: 0.44rem; }
   .footer-links { grid-template-columns: 1fr; }
+}
+
+picture { display: contents; }
+
+.download-trust {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  min-height: 40px;
+  color: var(--accent-text);
+  font-size: 0.85rem;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+#verify { scroll-margin-top: 90px; }
+#verify pre {
+  padding: 12px;
+  margin-block: 12px;
+  background: var(--surface-2);
+  border-radius: 8px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 768px) {
+  .target-pill, .segment, .bypass-toggle, .file-row, .menu-item, .quick-action {
+    min-height: 40px;
+    font-size: 13px;
+  }
+  .quick-action { flex: 1; }
+  .demo-target-dock { flex-wrap: wrap; }
+  .lang-button, .mast-actions .download-button, .theme-button, .nav-toggle {
+    min-height: 40px;
+    min-width: 40px;
+  }
+  .mast-actions .download-button { padding-inline: 9px; }
+  .shortcut-strip, .hero-eyebrow, .bench-disclosure, .bench-spec, .focus-note,
+  .group-meta, .sample-badge, .sample-badge span:last-child, .footer-bottom,
+  .memory-label, .memory-route, .memory-route strong, .memory-route em,
+  .hero-meta, .stat-sub, .stat-label, .stage-helper, .delta-pill, .bench-legend,
+  .cta-fineprint, .segment-title, .segment-sub, .renderer-copy > span,
+  .renderer-copy strong, .menu-foot, .chrome-title, .capture-caption, .faq-answer,
+  .bar-read, .bar-label, .bar-unit, .scenario-picker .control-label {
+    font-size: 12px;
+    color: var(--ink-2);
+  }
+  .bar-row { grid-template-columns: minmax(90px, 1.3fr) minmax(32px, 1fr) 74px; gap: 4px; }
+  .bar-label > span:not(.bar-version) { white-space: normal; }
+  .bar-version { display: none; }
 }
 
 /* Motion preferences ----------------------------------------------------- */

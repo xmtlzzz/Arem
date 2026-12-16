@@ -118,11 +118,14 @@
   /* i18n                                                                   */
   /* ---------------------------------------------------------------------- */
 
+  const VERSION = $(".brand-version").textContent.trim();
+
   function t(key, vars) {
     const dictionary = DATA[state.lang] || DATA.en;
     let value = dictionary[key];
     if (value == null) value = DATA.en[key];
     if (value == null) return key;
+    value = value.replace("{version}", VERSION);
     if (vars) {
       Object.keys(vars).forEach(function (name) {
         value = value.split("{" + name + "}").join(String(vars[name]));
@@ -441,6 +444,9 @@
 
   function initNavigation() {
     initScrollSpy();
+    const verify = $("#verify");
+    if (location.hash === "#verify") verify.open = true;
+    $(".download-trust").addEventListener("click", () => { verify.open = true; });
     const toggle = $("[data-nav-toggle]");
     if (toggle) toggle.addEventListener("click", function (event) {
       event.stopPropagation();
@@ -488,7 +494,11 @@
   function renderStudioImage() {
     const studio = $("[data-studio-image]");
     if (studio) {
-      studio.src = state.lang === "zh" ? "./assets/arem-studio-zh.png" : "./assets/arem-studio-en.png";
+      const base = "./assets/arem-studio-" + state.lang;
+      if (studio.getAttribute("src") !== base + ".png") {
+        studio.previousElementSibling.srcset = base + "-720.webp 720w, " + base + ".webp 2082w";
+        studio.src = base + ".png";
+      }
       studio.setAttribute("alt", t("studio.image.alt"));
     }
     const capture = $("[data-capture-image]");
@@ -973,7 +983,7 @@
       '<div class="arem-menu" role="menu" aria-label="' + escapeHtml(t("demo.menu.aria")) + '">' +
       '<div class="menu-head">' +
       '<div class="menu-context">' + icon(target.icon) + "<span>" + escapeHtml(target.path) + "</span></div>" +
-      '<span class="menu-brand">Arem 0.2.2</span>' +
+      '<span class="menu-brand">Arem ' + escapeHtml(VERSION) + '</span>' +
       "</div>" +
       '<div class="quick-bar" role="group" aria-label="' + escapeHtml(t("demo.quick.aria")) + '">' + quickBar + "</div>" +
       '<div class="menu-search-row">' + icon("search") +
@@ -1421,12 +1431,24 @@
       selectTarget(target.getAttribute("data-target"));
     });
 
-    selectTarget(state.demo.target);
-    setScene(state.demo.scene, false);
-    state.demo.open = true;
-    renderDemoMenu();
+    updateTargetVisuals();
+    updateSceneVisuals();
     updateBypassVisuals();
     updateRendererPill();
+
+    // Bind controls immediately. Build the initial menu once near the viewport.
+    if (!("IntersectionObserver" in window)) {
+      renderDemoMenu();
+      return;
+    }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (!entry.isIntersecting) return;
+      observer.disconnect();
+      if (state.demo.open && !$("[data-menu-layer]", stage).childElementCount) {
+        renderDemoMenu();
+      }
+    }, { rootMargin: "240px" });
+    observer.observe(stage);
   }
 
   /* ---------------------------------------------------------------------- */
@@ -1817,14 +1839,6 @@
 
     if (state.accent) applyAccentState(state.accent, false);
     setStudioCallout(0);
-    updateRendererPill();
-    updateTargetVisuals();
-    updateSceneVisuals();
-    updateBypassVisuals();
-    updateDemoAriaLabels();
-    updateCopyLabels();
-    updateReplayButton();
-    applyStaticTranslations();
   }
 
   function boot() {

@@ -4,15 +4,24 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Arem — A fast, visual context menu for Windows 11</title>
-  <meta name="description" content="Arem is a lightweight, visual context menu for Windows 11 built with Rust and GPUI. 1.98 MiB zero-GPU resident runtime, native-class speed, zero HKLM edits.">
+  <meta name="description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. GPUI is the default, with an optional Win32 mode.">
   <meta name="theme-color" content="#0a0b0d">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Arem — A fast, visual context menu for Windows 11">
-  <meta property="og:description" content="A Rust + GPUI visual Studio and a 1.98 MiB zero-GPU Win32 runtime. Native-class speed, zero HKLM edits.">
-  <meta property="og:image" content="./assets/arem-icon-256.png">
-  <meta name="twitter:card" content="summary">
+  <meta property="og:description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. GPUI is the default, with an optional Win32 mode.">
+  <link rel="canonical" href="https://xmtlzzz.github.io/Arem/">
+  <link rel="alternate" hreflang="zh-CN" href="https://xmtlzzz.github.io/Arem/?lang=zh">
+  <link rel="alternate" hreflang="en" href="https://xmtlzzz.github.io/Arem/?lang=en">
+  <link rel="alternate" hreflang="x-default" href="https://xmtlzzz.github.io/Arem/">
+  <meta property="og:url" content="https://xmtlzzz.github.io/Arem/">
+  <meta property="og:image" content="https://xmtlzzz.github.io/Arem/assets/share.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Arem context menu with a Copy Path submenu on Windows 11">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="https://xmtlzzz.github.io/Arem/assets/share.png">
   <meta name="twitter:title" content="Arem — A fast, visual context menu for Windows 11">
-  <meta name="twitter:description" content="A Rust + GPUI visual Studio and a 1.98 MiB zero-GPU Win32 runtime. Native-class speed, zero HKLM edits.">
+  <meta name="twitter:description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. GPUI is the default, with an optional Win32 mode.">
   <link rel="icon" href="./assets/arem-icon-256.png" type="image/png">
   <script>
     (function () {
@@ -100,7 +109,7 @@
       <a class="brand" href="#top" aria-label="Arem home">
         <img src="./assets/arem-icon-256.png" width="26" height="26" alt="">
         <span class="brand-name">Arem</span>
-        <span class="brand-version">0.2.3</span>
+        <span data-current class="brand-version">0.2.3</span>
       </a>
       <nav class="mast-nav" id="mast-nav" data-mast-nav aria-label="Primary navigation" data-i18n-aria-label="a11y.nav">
         <a href="#demo" data-nav="demo" data-i18n="nav.demo">Demo</a>
@@ -123,7 +132,7 @@
         <button class="lang-button" type="button" data-lang-toggle aria-label="Switch language" data-i18n-aria-label="a11y.lang">
           <span data-lang-choice="zh">中文</span><span class="lang-divider">/</span><span data-lang-choice="en">EN</span>
         </button>
-        <a class="download-button download-button--compact dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64-setup.exe" data-i18n="nav.download">Download</a>
+        <a data-current class="download-button download-button--compact dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64-setup.exe" data-i18n="nav.download">Download</a>
         <button class="icon-button nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="mast-nav" aria-label="Open navigation" data-i18n-aria-label="a11y.menu">
           <svg class="icon nav-toggle-open" aria-hidden="true"><use href="#i-menu"></use></svg>
           <svg class="icon nav-toggle-close" aria-hidden="true"><use href="#i-close"></use></svg>
@@ -138,7 +147,7 @@
       <div class="hero-copy">
         <p class="eyebrow hero-eyebrow">
           <span class="live-dot" aria-hidden="true"></span>
-          <span data-i18n="hero.eyebrow">Windows 11 · Rust + GPUI · v0.2.3</span>
+          <span data-current data-i18n="hero.eyebrow">Windows 11 · Rust + GPUI · v0.2.3</span>
         </p>
         <h1 data-i18n="hero.title">A fast, visual context menu for Windows 11</h1>
         <div class="shortcut-strip">
@@ -146,32 +155,33 @@
           <span class="shortcut-dot" aria-hidden="true"></span>
           <span class="shortcut-part shortcut-part--bypass" data-i18n-html="hero.shortcut.bypass">Hold <kbd>Ctrl</kbd> <kbd>Shift</kbd> + Right-Click to bypass anytime</span>
         </div>
-        <p class="hero-lead" data-i18n-html="hero.lead">A Rust + GPUI visual Studio paired with a <strong>1.98 MiB</strong> zero-GPU Win32 resident runtime — native-class speed, zero <code>HKLM</code> edits.</p>
+        <p class="hero-lead" data-i18n-html="hero.lead">Pin frequent commands, hide clutter and preview changes before saving. Switch back to the Windows menu anytime.</p>
         <div class="hero-actions">
-          <a class="download-button dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64-setup.exe">
+          <a data-current class="download-button dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64-setup.exe">
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-            <span data-i18n="hero.download">Download Installer v0.2.3</span>
+            <span data-current data-i18n="hero.download">Download Installer v0.2.3</span>
           </a>
-          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64.zip">
-            <span data-i18n="hero.portable">Download Portable v0.2.3</span>
+          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64.zip">
+            <span data-current data-i18n="hero.portable">Download Portable ZIP v0.2.3</span>
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
           </a>
-          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3">
+          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3">
             <span data-i18n="hero.secondary">Checksums &amp; Release Notes</span>
             <svg class="icon" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg>
           </a>
         </div>
         <p class="hero-meta">
-          <span class="hero-meta-strong">v0.2.3</span>
+          <span data-current class="hero-meta-strong">v0.2.3</span>
           <span data-i18n="hero.meta.sep" class="hero-meta-sep">·</span>
           <span>Windows 11 x64</span>
           <span aria-hidden="true">·</span>
-          <span data-i18n="hero.meta.zip">Installer + portable ZIP</span>
+          <span data-i18n="hero.meta.zip">Installer + ZIP</span>
           <span aria-hidden="true">·</span>
-          <span data-i18n="hero.meta.ram">1.98 MiB Idle RAM</span>
+          <span data-i18n="hero.meta.ram">GPUI by default · Win32 optional</span>
           <span aria-hidden="true">·</span>
           <span data-i18n="hero.meta.license">MIT License</span>
         </p>
+        <a class="download-trust" href="#verify"><span data-unsigned="0.2.3" data-i18n="trust.badge">Unsigned ·</span><span data-i18n="hero.trust">Verify your download</span></a>
       </div>
     </section>
 
@@ -285,7 +295,7 @@
                 <span class="renderer-status" aria-hidden="true"></span>
                 <span class="renderer-copy">
                   <strong data-renderer-name>arem-runtime.exe</strong>
-                  <span data-renderer-detail>Win32 · 0 GPU DLLs · 4.16 ms</span>
+                  <span data-renderer-detail>Optional Win32 · Local menu</span>
                 </span>
               </div>
 
@@ -339,11 +349,14 @@
           <figure class="studio-frame">
             <div class="studio-chrome">
               <span class="chrome-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span class="chrome-title">arem-app.exe · Arem Studio 0.2.3</span>
+              <span data-current class="chrome-title">arem-app.exe · Arem Studio 0.2.3</span>
               <span class="chrome-meta" data-i18n="stage.studio.capture">Real Studio capture</span>
             </div>
             <div class="studio-image-wrap">
-              <img data-studio-image src="./assets/arem-studio-en.png" width="2082" height="1291" loading="lazy" alt="Arem Studio visual editor with menu structure and live preview" data-i18n-alt="studio.image.alt">
+              <picture>
+                <source type="image/webp" sizes="(max-width: 768px) 96vw, 960px" srcset="./assets/arem-studio-en-720.webp 720w, ./assets/arem-studio-en.webp 2082w">
+                <img data-studio-image src="./assets/arem-studio-en.png" width="2082" height="1291" loading="lazy" alt="Arem Studio visual editor with menu structure and live preview" data-i18n-alt="studio.image.alt">
+              </picture>
               <span class="studio-focus-box" data-studio-focus aria-hidden="true"></span>
               <button class="studio-callout studio-callout--1" type="button" data-callout="0" aria-label="Show callout 1: Menu structure and scenes" data-i18n-aria-label="studio.callout1.aria">
                 <span class="callout-index">1</span><span class="callout-text" data-i18n="studio.callout1">Menu structure</span>
@@ -373,11 +386,14 @@
           </div>
           <figure class="capture-frame">
             <div class="capture-glow" aria-hidden="true"></div>
-            <img data-capture-image src="./assets/arem-popup-preview.png" width="1100" height="1080" loading="lazy" alt="Real Arem acrylic context menu with a floating submenu on Windows 11" data-i18n-alt="capture.image.alt">
+            <picture>
+              <source type="image/webp" sizes="(max-width: 768px) 96vw, 620px" srcset="./assets/arem-popup-preview-720.webp 720w, ./assets/arem-popup-preview.webp 1100w">
+              <img data-capture-image src="./assets/arem-popup-preview.png" width="1100" height="1080" loading="lazy" alt="Real Arem acrylic context menu with a floating submenu on Windows 11" data-i18n-alt="capture.image.alt">
+            </picture>
           </figure>
           <div class="capture-caption">
             <span class="capture-mark" aria-hidden="true"><svg class="icon"><use href="#i-sparkle"></use></svg></span>
-            <p><strong data-i18n="capture.caption.strong">Acrylic, Fluent spacing, real shell verbs.</strong> <span data-i18n="capture.caption.text">Quick-action bar, grouped commands, floating submenus and keyboard navigation, rendered by the Win32 path with zero GPU DLLs.</span></p>
+            <p><strong data-i18n="capture.caption.strong">Acrylic, Fluent spacing, real shell verbs.</strong> <span data-i18n="capture.caption.text">Quick actions, grouped commands, floating submenus and keyboard navigation.</span></p>
           </div>
         </div>
 
@@ -404,35 +420,35 @@
     <section class="stat-band site-wrap" aria-label="Arem key metrics" data-i18n-aria-label="stats.aria">
       <div class="stat">
         <div class="stat-value"><span>1.98</span><span class="stat-unit">MiB</span></div>
-        <div class="stat-label" data-i18n="stats.ram.label">Cold idle tray RAM</div>
-        <div class="stat-sub" data-i18n="stats.ram.sub">0 GPU DLLs · −97.9% vs GPUI</div>
+        <div class="stat-label" data-i18n="stats.ram.label">Win32 tray at idle</div>
+        <div class="stat-sub" data-i18n="stats.ram.sub">Optional · v0.2.2 private memory</div>
       </div>
       <div class="stat">
         <div class="stat-value"><span>4.16</span><span class="stat-unit">ms</span></div>
-        <div class="stat-label" data-i18n="stats.display.label">Warm Win32 display</div>
-        <div class="stat-sub" data-i18n="stats.display.sub">17.42 ms Layer 1 P50</div>
+        <div class="stat-label" data-i18n="stats.display.label">Warm Win32 display stage</div>
+        <div class="stat-sub" data-i18n="stats.display.sub">v0.2.2 · Layer 1 P50 of 17.42 ms total</div>
       </div>
       <div class="stat">
-        <div class="stat-value"><span>-189</span><span class="stat-unit">ms</span></div>
-        <div class="stat-label" data-i18n="stats.nilesoft.label">Faster than Nilesoft 1.9.18</div>
-        <div class="stat-sub" data-i18n="stats.nilesoft.sub">Standard cold P50</div>
+        <div class="stat-value"><span>162.47</span><span class="stat-unit">ms</span></div>
+        <div class="stat-label" data-i18n="stats.nilesoft.label">Warm end to end</div>
+        <div class="stat-sub" data-i18n="stats.nilesoft.sub">v0.2.2 · Mouse-up to pixel P50</div>
       </div>
       <div class="stat">
         <div class="stat-value"><span>20</span><span class="stat-unit">/ 20</span></div>
         <div class="stat-label" data-i18n="stats.compat.label">Live desktop compatibility</div>
-        <div class="stat-sub" data-i18n="stats.compat.sub">6 fallback drills passed · 52 s</div>
+        <div class="stat-sub" data-i18n="stats.compat.sub">v0.2.2 · 6 fallback drills passed</div>
       </div>
     </section>
 
     <section class="intro site-wrap" aria-label="Why Arem" data-i18n-aria-label="intro.aria">
-      <p class="intro-statement" data-i18n-html="intro.statement">Hand-written <code>.nss</code> scripts and heavy resident graphics runtimes should not be the price of a better context menu. Arem keeps the resident path at <strong>1.98 MiB</strong> of zero-GPU Win32, and wakes a GPUI Studio only when you need visual editing or compatibility rendering.</p>
+      <p class="intro-statement" data-i18n-html="intro.statement">Wondering where a command came from? The <strong>Menu Inspector</strong> shows the original item and the rules that matched. Pin it, group it or hide it.</p>
     </section>
 
     <section class="section site-wrap" id="speed">
       <header class="section-head">
         <p class="eyebrow" data-i18n="speed.eyebrow">#speed / measured, not vibes</p>
         <h2 data-i18n="speed.title">Fast enough to forget it is there.</h2>
-        <p class="section-lead" data-i18n-html="speed.lead">Layer 2 is the honest path: mouse-up to screen-pixel change. Arem matches native on warm reuse and stays close to Windows on cold — while beating Nilesoft by <strong>189.3 ms</strong>.</p>
+        <p class="section-lead" data-i18n-html="speed.lead">Measured with <strong>Arem v0.2.2 in optional Win32 mode</strong>. Layer 2 runs from mouse-up to a visible pixel change. In the standard scenario Arem took 18.07 ms longer than Windows cold and finished within 0.82 ms on warm reuse.</p>
       </header>
 
       <div class="bench-toolbar">
@@ -620,15 +636,15 @@
       <header class="section-head">
         <p class="eyebrow" data-i18n="architecture.eyebrow">#architecture / lean by construction</p>
         <h2 data-i18n="architecture.title">Three binaries. One quiet system.</h2>
-        <p class="section-lead" data-i18n="architecture.lead">A tiny Win32 resident handles the everyday right-click. GPUI, the visual Studio and compatibility rendering only appear when asked.</p>
+        <p class="section-lead" data-i18n="architecture.lead">New installs use GPUI by default. To try the lighter path shown here, go to Studio → System integration → Menu renderer, select Win32 and save.</p>
       </header>
 
       <div class="bento">
         <article class="cell bento-card bento-card--architecture">
           <header class="card-head">
             <span class="card-index">01 · <span data-i18n="architecture.card1.kicker">Split runtime</span></span>
-            <h3 data-i18n="architecture.card1.title">Zero-graphics resident + on-demand GPUI</h3>
-            <p data-i18n="architecture.card1.subtitle">Explorer hook → 1.98 MiB tray → Studio. Each process has one job.</p>
+            <h3 data-i18n="architecture.card1.title">Optional Win32 tray mode</h3>
+            <p data-i18n="architecture.card1.subtitle">The tray handles eligible local menus. GPUI opens for Studio and compatibility rendering.</p>
           </header>
           <div class="arch-flow" role="img" aria-label="arem_hook.dll to arem-runtime.exe to arem-app.exe" data-i18n-aria-label="architecture.flow.aria">
             <div class="arch-node arch-node--hook">
@@ -638,7 +654,7 @@
             <span class="arch-arrow" aria-hidden="true"><svg class="icon"><use href="#i-arrow-right"></use></svg><em data-i18n="architecture.flow.ipc">IPC</em></span>
             <div class="arch-node arch-node--runtime">
               <span class="arch-icon"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg></span>
-              <div><strong>arem-runtime.exe</strong><span>1.98 MiB · 0 GPU DLLs</span></div>
+              <div><strong>arem-runtime.exe</strong><span>v0.2.2 · 1.98 MiB · 0 GPU DLLs</span></div>
             </div>
             <span class="arch-arrow" aria-hidden="true"><svg class="icon"><use href="#i-arrow-right"></use></svg><em data-i18n="architecture.flow.onDemand">on demand</em></span>
             <div class="arch-node arch-node--app">
@@ -648,11 +664,11 @@
           </div>
           <div class="memory-strip">
             <div class="memory-copy">
-              <span class="memory-label" data-i18n="architecture.memory.label">Resident private memory</span>
+              <span class="memory-label" data-i18n="architecture.memory.label">Historical private memory · GPUI first popup and Win32 idle</span>
               <div class="memory-route">
-                <span class="memory-old">96.58 MiB <em>GPUI</em></span>
+                <span class="memory-old">94.31 MiB <em>GPUI v0.2.1</em></span>
                 <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
-                <strong>1.98 MiB <em data-i18n="architecture.memory.idle">idle</em></strong>
+                <strong>Win32 v0.2.2 · 1.98 MiB <em data-i18n="architecture.memory.idle">idle</em></strong>
                 <span class="memory-peak">/ 5.03 MiB <em data-i18n="architecture.memory.peak">30× warm peak</em></span>
               </div>
             </div>
@@ -690,7 +706,7 @@
             </div>
           </div>
           <div class="mini-menu" data-mini-menu data-density="standard" aria-label="Accent and density preview menu" data-i18n-aria-label="architecture.miniMenu.aria">
-            <div class="mini-menu-head"><span class="mini-menu-dot"></span><span>arem-runtime.exe</span><span class="mini-menu-ms">4.16 ms</span></div>
+            <div class="mini-menu-head"><span class="mini-menu-dot"></span><span>arem-runtime.exe</span><span class="mini-menu-ms">Win32</span></div>
             <div class="mini-menu-row"><svg class="icon" aria-hidden="true"><use href="#i-folder"></use></svg><span data-i18n="menu.open">Open</span><span class="mini-menu-tag" data-i18n="menu.tag.native">Native</span></div>
             <div class="mini-menu-row is-accent"><svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg><span data-i18n="menu.openTerminal">Open in Terminal</span><span class="mini-menu-chevron" aria-hidden="true"><svg class="icon"><use href="#i-chevron-right"></use></svg></span></div>
             <div class="mini-menu-row"><svg class="icon" aria-hidden="true"><use href="#i-copy"></use></svg><span data-i18n="menu.copyPath">Copy Path</span><span class="mini-menu-chevron" aria-hidden="true"><svg class="icon"><use href="#i-chevron-right"></use></svg></span></div>
@@ -765,7 +781,7 @@
       <header class="section-head">
         <p class="eyebrow" data-i18n="compare.eyebrow">#compare / no hand-waving</p>
         <h2 data-i18n="compare.title">What changes, concretely.</h2>
-        <p class="section-lead" data-i18n="compare.lead">Arem 0.2.2 against Windows 11 Native and Nilesoft Shell 1.9.18. Ten rows, three inline demo jumps, zero invented numbers.</p>
+        <p class="section-lead" data-i18n="compare.lead">Performance measurements compare Arem v0.2.2 in Win32 mode, Windows 11 and Nilesoft Shell 1.9.18 on the same PC.</p>
       </header>
 
       <div class="compare-grid">
@@ -960,9 +976,9 @@
             </div>
             <span class="mit-badge">MIT</span>
           </div>
-          <p class="repo-summary" data-i18n="oss.summary">Rust + GPUI Studio, a Win32 native popup path and a rules engine designed to be inspected. Five crates, no background network calls, 416 automated tests and 20/20 live desktop compatibility.</p>
+          <p class="repo-summary" data-i18n="oss.summary">Five Rust crates and manual update checks. Review the test workflows, desktop compatibility results and raw samples.</p>
           <div class="repo-chips">
-            <span>Rust 1.100.1</span><span>GPUI</span><span>Win32</span><span>MIT</span><span data-i18n="oss.chip.crates">5 crates</span><span data-i18n="oss.chip.tests">416 tests</span>
+            <span>Rust 1.100.1</span><span>GPUI</span><span>Win32</span><span>MIT</span><span data-i18n="oss.chip.crates">5 crates</span><span data-i18n="oss.chip.tests">Windows CI</span>
           </div>
           <div class="repo-links">
             <a href="https://github.com/xmtlzzz/Arem" target="_blank" rel="noopener noreferrer"><svg class="icon" aria-hidden="true"><use href="#i-github"></use></svg><span data-i18n="oss.link.github">GitHub repository</span><svg class="icon link-arrow" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg></a>
@@ -1001,13 +1017,23 @@
         <p class="section-lead" data-i18n="faq.lead">Safety, speed and the boundaries of the current build — answered without footnotes hidden in a marketing deck.</p>
       </header>
       <div class="faq-list">
+        <details class="faq-item" id="verify">
+          <summary><span data-i18n="trust.title">How do I verify a download?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer">
+            <p data-unsigned="0.2.3" data-i18n="trust.unsigned">The installer, executables and DLL in this release are unsigned.</p>
+            <div data-i18n-html="trust.body"><p>Download from GitHub Releases along with the matching <code>.sha256</code> file. Run the appropriate PowerShell command in your download folder. Stop if the result differs from the first field of the checksum file.</p></div>
+            <pre><code data-current>Get-FileHash .\Arem-0.2.3-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Arem-0.2.3-windows-x64.zip -Algorithm SHA256</code></pre>
+            <p data-i18n="trust.limit">A checksum from the same release checks file integrity. It cannot independently verify the publisher.</p>
+          </div>
+        </details>
         <details class="faq-item">
           <summary><span data-i18n="faq.q1">Does Arem modify HKLM or disable other shell extensions?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
           <div class="faq-answer" data-i18n-html="faq.a1"><p>No. Registration, the classic-menu toggle and virtual-folder associations are written under <code>HKCU</code> only. Arem never edits <code>HKLM</code> and never disables third-party extensions. While benchmarking third-party COM, the test harness temporarily blocks entries under <code>HKCU</code> and restores them afterwards.</p></div>
         </details>
         <details class="faq-item">
-          <summary><span data-i18n="faq.q2">Why is <code>native_renderer = "off"</code> the default?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
-          <div class="faq-answer" data-i18n-html="faq.a2"><p>The Win32 renderer is intentionally scoped. It currently covers one local <code>.txt</code>, one local folder and the taskbar; other shapes fall back to the on-demand GPUI compatibility server. Keeping it off by default makes the safe path explicit. Power users can opt in with <code>native_renderer</code> and <code>trial_local_files</code>.</p></div>
+          <summary><span data-i18n="faq.q2">How do I switch between GPUI and Win32?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer" data-i18n-html="faq.a2"><p>Open Studio → System integration → Menu renderer and save your choice. The default <code>off</code> uses GPUI. Win32 trial covers a single local TXT file or folder. Win32 native <code>enabled</code> also supports other local files, drives, folder and desktop backgrounds, and local multi-selection. Virtual folders, UNC paths, unsupported transparency, icon packs and screen readers fall back to GPUI. The taskbar has separate eligibility rules.</p></div>
         </details>
         <details class="faq-item">
           <summary><span data-i18n="faq.q3">Why is cold end-to-end 536 ms when native is 518 ms?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
@@ -1023,7 +1049,7 @@
         </details>
         <details class="faq-item">
           <summary><span data-i18n="faq.q6">Why ship three binaries instead of one EXE?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
-          <div class="faq-answer" data-i18n-html="faq.a6"><p>Because the resident path and the visual path have different costs. <code>arem-runtime.exe</code> stays at 1.98 MiB with zero GPU DLLs; <code>arem_hook.dll</code> is the in-process Explorer bridge; <code>arem-app.exe</code> carries GPUI and only starts for Studio or compatibility rendering. You trade one extra file for a tray that does not carry a graphics stack all day.</p></div>
+          <div class="faq-answer" data-i18n-html="faq.a6"><p><code>arem_hook.dll</code> connects to Explorer. By default <code>arem-app.exe</code> provides both menus and Studio. With Win32 enabled, <code>arem-runtime.exe</code> runs in the tray and starts GPUI for editing and compatibility. The 1.98 MiB figure is the idle tray process alone in v0.2.2.</p></div>
         </details>
       </div>
     </section>
@@ -1033,23 +1059,23 @@
         <div class="cta-halo" aria-hidden="true"></div>
         <img class="cta-icon" src="./assets/arem-icon-256.png" width="72" height="72" alt="">
         <p class="eyebrow" data-i18n="cta.eyebrow">Ready when you are</p>
-        <h2 data-i18n="cta.title">Download Arem v0.2.3</h2>
+        <h2 data-current data-i18n="cta.title">Download Arem v0.2.3</h2>
         <p class="cta-lead" data-i18n="cta.lead">The recommended per-user installer needs no UAC. Prefer a portable build? The ZIP keeps the same three binaries together.</p>
         <div class="cta-actions">
-          <a class="download-button download-button--large dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64-setup.exe">
+          <a data-current class="download-button download-button--large dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64-setup.exe">
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
             <span data-i18n="cta.download">Download Windows Installer</span>
           </a>
-          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64.zip">
+          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.3/Arem-0.2.3-windows-x64.zip">
             <span data-i18n="cta.portable">Download Portable ZIP</span>
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
           </a>
-          <a class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3">
+          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3">
             <span data-i18n="cta.secondary">Releases &amp; SHA-256</span>
             <svg class="icon" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg>
           </a>
         </div>
-        <p class="cta-fineprint" data-i18n-html="cta.fineprint">SHA-256 in the <code>.sha256</code> files · Windows 11 x64 · MIT</p>
+        <p class="cta-fineprint" data-i18n-html="cta.fineprint">Check the matching <code>.sha256</code> file after download</p>
       </div>
     </section>
   </main>
