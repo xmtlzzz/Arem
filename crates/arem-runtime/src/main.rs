@@ -635,6 +635,10 @@ impl RuntimeHost for RuntimeHostImpl {
         )
     }
 
+    fn prewarm_native_popup(&self) {
+        arem_win::native_menu::window::prewarm_popup_host();
+    }
+
     fn execute_custom(&self, pending: PendingCustomAction) {
         let _ = std::thread::Builder::new()
             .name("arem-runtime-command".into())
@@ -656,8 +660,8 @@ impl RuntimeHost for RuntimeHostImpl {
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
         *self.tray.lock().unwrap_or_else(|error| error.into_inner()) = None;
-        // The reusable native popup host owns a hidden window and a worker thread once the
-        // first interactive menu has been shown; tear both down so the process exits clean.
+        // The reusable native popup host owns a hidden window and a worker thread once
+        // prewarmed or shown; tear both down so the process exits clean.
         arem_win::native_menu::shutdown_warm_popup_host();
     }
 }

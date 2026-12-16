@@ -767,25 +767,20 @@ fn paint_rows_pixels(
     } else {
         0.0
     };
-    let ranges: Vec<(usize, std::ops::Range<usize>)> = if layout.columns.is_empty() {
-        vec![(0, 0..items.len())]
-    } else {
-        layout.columns.iter().cloned().enumerate().collect()
-    };
-
-    for (col_idx, range) in ranges {
+    for (col_idx, range) in layout.column_ranges(items) {
         let col_rect = rect_to_px(layout.column_rect(col_idx), scale);
         let scroll = if layout.columns.is_empty() {
             state.scroll_offset()
         } else {
             0.0
         };
-        let bounds = layout.row_device_bounds(items, range, layout.content_rect.y, scroll, dpi);
-
-        for (idx, top, bottom) in bounds {
-            if bottom <= content_clip.1 || top >= content_clip.3 {
-                continue;
-            }
+        for (idx, top, bottom) in layout.clipped_row_device_bounds_iter(
+            items,
+            range,
+            scroll,
+            dpi,
+            (content_clip.1, content_clip.3),
+        ) {
             let item = &items[idx];
             match item {
                 MenuViewItem::Separator => {
@@ -1023,25 +1018,20 @@ fn paint_rows_text(
     let text_left_pad = scale_px(8.0 + palette.icon_size + 10.0, dpi);
     let action_right_pad = scale_px(10.0, dpi);
     let submenu_right_pad = scale_px(24.0, dpi);
-    let ranges: Vec<(usize, std::ops::Range<usize>)> = if layout.columns.is_empty() {
-        vec![(0, 0..items.len())]
-    } else {
-        layout.columns.iter().cloned().enumerate().collect()
-    };
-
-    for (col_idx, range) in ranges {
+    for (col_idx, range) in layout.column_ranges(items) {
         let col_rect = rect_to_px(layout.column_rect(col_idx), scale);
         let scroll = if layout.columns.is_empty() {
             state.scroll_offset()
         } else {
             0.0
         };
-        let bounds = layout.row_device_bounds(items, range, layout.content_rect.y, scroll, dpi);
-
-        for (idx, top, bottom) in bounds {
-            if bottom <= content_px.1 || top >= content_px.3 {
-                continue;
-            }
+        for (idx, top, bottom) in layout.clipped_row_device_bounds_iter(
+            items,
+            range,
+            scroll,
+            dpi,
+            (content_px.1, content_px.3),
+        ) {
             match &items[idx] {
                 MenuViewItem::Separator => {}
                 MenuViewItem::Action(row) => {
@@ -1130,30 +1120,57 @@ fn paint_rows_text(
     }
 }
 
+const STACK_UTF16_CAPACITY: usize = 256;
+
+/// Runs `f` with the full UTF-16 encoding of `text`, using a fixed stack buffer for short
+/// strings and falling back to a complete heap buffer (never truncated) for longer strings.
+fn with_utf16<R>(text: &str, f: impl FnOnce(&mut [u16]) -> R) -> R {
+    let mut stack = [0u16; STACK_UTF16_CAPACITY];
+    let mut len = 0usize;
+    let mut units = text.encode_utf16();
+    let mut overflow = None;
+    for unit in units.by_ref() {
+        if len == STACK_UTF16_CAPACITY {
+            overflow = Some(unit);
+            break;
+        }
+        stack[len] = unit;
+        len += 1;
+    }
+    if let Some(unit) = overflow {
+        let mut heap = Vec::with_capacity(text.len());
+        heap.extend_from_slice(&stack[..len]);
+        heap.push(unit);
+        heap.extend(units);
+        return f(&mut heap);
+    }
+    f(&mut stack[..len])
+}
+
 fn draw_text_line(dc: HDC, text: &str, mut rect: RECT, color: Color, align_right: bool) {
     if rect.right <= rect.left || rect.bottom <= rect.top || text.is_empty() {
         return;
     }
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
     let mut flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
     flags |= if align_right { DT_RIGHT } else { DT_LEFT };
-    unsafe {
+    with_utf16(text, |wide| unsafe {
         SetTextColor(dc, color.to_colorref());
-        let _ = DrawTextW(dc, &mut wide, &mut rect, flags);
-    }
+        let _ = DrawTextW(dc, wide, &mut rect, flags);
+    });
 }
 
 fn measure_text_px(dc: HDC, text: &str) -> i32 {
     if text.is_empty() {
         return 0;
     }
-    let wide: Vec<u16> = text.encode_utf16().collect();
     let mut size = SIZE::default();
-    if unsafe { GetTextExtentPoint32W(dc, &wide, &mut size) }.as_bool() {
-        size.cx.max(0)
-    } else {
-        0
-    }
+    with_utf16(text, |wide| unsafe {
+        if GetTextExtentPoint32W(dc, wide, &mut size).as_bool() {
+            size.cx.max(0)
+        } else {
+            0
+        }
+    })
 }
 
 fn rect_to_px(rect: RectF, scale: f32) -> (i32, i32, i32, i32) {
@@ -1367,6 +1384,44 @@ fn fill_rounded_rect(
                     ((u16::from(color.r) * a + u16::from(pixels[idx + 2]) * inv + 127) / 255) as u8;
                 pixels[idx + 3] = 255;
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn utf16_temp_slice_matches_full_encoding_for_short_and_long_text() {
+        let capacity = STACK_UTF16_CAPACITY;
+        let mut surrogate_exact = "a".repeat(capacity - 2);
+        surrogate_exact.push('😀');
+        let mut surrogate_crossing = "a".repeat(capacity - 1);
+        surrogate_crossing.push('😀');
+        let cases = [
+            String::new(),
+            "a".to_owned(),
+            "菜单 🙂".to_owned(),
+            "a".repeat(capacity - 1),
+            "a".repeat(capacity),
+            "a".repeat(capacity + 1),
+            surrogate_exact,
+            surrogate_crossing,
+            "😀".repeat(capacity / 2),
+            "😀".repeat(capacity / 2 + 1),
+            "中文菜单项测试".repeat(capacity),
+            "长中文🙂emoji😀混合".repeat(capacity / 4),
+        ];
+        for text in cases {
+            let expected: Vec<u16> = text.encode_utf16().collect();
+            let actual = with_utf16(&text, |units| units.to_vec());
+            assert_eq!(actual, expected, "utf16 mismatch for {} bytes", text.len());
+            assert_eq!(
+                String::from_utf16(&actual).expect("well-formed utf16"),
+                text,
+                "text must not be truncated or corrupted"
+            );
         }
     }
 }

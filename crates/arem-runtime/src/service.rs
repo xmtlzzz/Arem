@@ -9,7 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
-use arem_core::{BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuContext, UiLocale};
+use arem_core::{
+    BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuContext, NativeRendererMode, UiLocale,
+};
 use arem_win::TrayEvent;
 use arem_win::pipe::BranchLoader;
 
@@ -51,6 +53,8 @@ pub trait RuntimeHost: Send + Sync {
         stopping: &AtomicBool,
         load: &mut BranchLoader<'_>,
     ) -> NativeTrialRun;
+    /// Starts the reusable Win32 popup host ahead of the first context menu.
+    fn prewarm_native_popup(&self);
     fn execute_custom(&self, pending: PendingCustomAction);
     /// Applies a validated settings snapshot to the tray, taskbar listener and
     /// language/enablement state. Never called for a failed reload.
@@ -63,6 +67,7 @@ struct RuntimeState {
     policy: MenuPolicy,
     generation: u64,
     capture: Option<RuntimeInspectorCapture>,
+    prewarm_attempted: bool,
 }
 
 /// Shared resident dispatch state. Cloning shares the same live settings and
@@ -103,6 +108,7 @@ impl RuntimeService {
                 policy,
                 generation: 1,
                 capture: None,
+                prewarm_attempted: false,
             })),
             host,
             inspector: RuntimeInspectorSlot::new(),
@@ -137,7 +143,7 @@ impl RuntimeService {
                     rows: diagnostics::summary(locale),
                 }
             }
-            IpcRequest::Ping { .. } => self.ping(),
+            IpcRequest::Ping { popup } => self.ping(popup),
             IpcRequest::OpenStudio => {
                 self.host.launch_studio();
                 IpcResponse::Ack
@@ -242,8 +248,8 @@ impl RuntimeService {
         self.exit_requested.load(Ordering::Acquire)
     }
 
-    fn ping(&self) -> IpcResponse {
-        let state = self.lock();
+    fn ping(&self, popup: Option<arem_core::ipc::PopupProbe>) -> IpcResponse {
+        let mut state = self.lock();
         let armed = self.inspector.is_armed();
         let enabled =
             state.enabled && !self.stopping.load(Ordering::Acquire) && !diagnostics::cooling_down();
@@ -251,12 +257,35 @@ impl RuntimeService {
         let icon_skip = (enabled && !armed)
             .then(|| state.policy.icon_skip.clone())
             .flatten();
-        IpcResponse::Pong {
+        let response = IpcResponse::Pong {
             version: env!("CARGO_PKG_VERSION").into(),
             enabled,
             lazy_submenus: state.policy.lazy_submenus,
             icon_skip,
+        };
+        let prewarm_settings = if let Some(probe) = popup
+            && enabled
+            && !armed
+            && !state.prewarm_attempted
+            && state.policy.settings.core.behavior.native_renderer == NativeRendererMode::Enabled
+            && state.policy.fallback(&popup_probe_context(probe)).is_none()
+        {
+            state.prewarm_attempted = true;
+            Some(Arc::clone(&state.policy.settings))
+        } else {
+            None
+        };
+        drop(state);
+        // The first eligible probe owns the one-shot attempt; repeated probes
+        // skip the system eligibility query and host call entirely.
+        if let Some(settings) = prewarm_settings
+            && !self.stopping.load(Ordering::Acquire)
+            && popup_prewarm_config_eligible(&settings, false)
+            && !self.stopping.load(Ordering::Acquire)
+        {
+            self.host.prewarm_native_popup();
         }
+        response
     }
 
     fn arm_inspector(&self) {
@@ -587,12 +616,35 @@ impl RuntimeService {
     }
 }
 
+fn popup_probe_context(probe: arem_core::ipc::PopupProbe) -> MenuContext {
+    MenuContext {
+        window_class: probe.window_class,
+        source_process: "explorer.exe".into(),
+        shift_down: probe.shift_down,
+        ctrl_down: probe.ctrl_down,
+        alt_down: probe.alt_down,
+        win_down: probe.win_down,
+        ..Default::default()
+    }
+}
+
+#[cfg(not(test))]
+fn popup_prewarm_config_eligible(settings: &Settings, inspector_armed: bool) -> bool {
+    native_bridge::native_trial_config_eligible(settings, inspector_armed)
+}
+
+#[cfg(test)]
+fn popup_prewarm_config_eligible(settings: &Settings, inspector_armed: bool) -> bool {
+    // Unit tests must not depend on the machine's accessibility settings.
+    native_bridge::native_trial_config_eligible_with(settings, inspector_armed, false, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use arem_core::{IpcResponse, NativeMenuItem, NativeRendererMode, TargetKind};
+    use arem_core::{EscapeKey, IpcResponse, NativeMenuItem, NativeRendererMode, TargetKind};
     use arem_win::native_menu::{ExpandDispatch, NativePopupOutcome};
     use arem_win::pipe::{BranchLoader, PipeServer};
 
@@ -616,6 +668,7 @@ mod tests {
         custom: AtomicUsize,
         applied: AtomicUsize,
         shutdown: AtomicUsize,
+        prewarm: AtomicUsize,
     }
 
     struct FakeHost {
@@ -680,6 +733,10 @@ mod tests {
         ) -> NativeTrialRun {
             self.counts.native.fetch_add(1, Ordering::Relaxed);
             (self.native)(bridge, context, reply, receiver)
+        }
+
+        fn prewarm_native_popup(&self) {
+            self.counts.prewarm.fetch_add(1, Ordering::Relaxed);
         }
 
         fn execute_custom(&self, _pending: PendingCustomAction) {
@@ -752,6 +809,12 @@ mod tests {
         settings
     }
 
+    fn enabled_settings() -> Settings {
+        let mut settings = Settings::default();
+        settings.core.behavior.native_renderer = NativeRendererMode::Enabled;
+        settings
+    }
+
     fn txt_context() -> MenuContext {
         let mut context = MenuContext::sample_file();
         context.paths = vec![r"C:\Users\Alex\Projects\Arem Studio\notes.txt".into()];
@@ -781,6 +844,121 @@ mod tests {
             Arc::new(|_| folders::Index::default()),
         );
         (service, counts)
+    }
+
+    #[test]
+    fn popup_ping_prewarms_the_native_host_once() {
+        let (service, counts) = service(enabled_settings(), Arc::new(dismiss));
+        let mut loader = |_| vec![];
+        for _ in 0..2 {
+            assert!(matches!(
+                service.handle(IpcRequest::Ping { popup: None }, &mut loader),
+                IpcResponse::Pong { enabled: true, .. }
+            ));
+        }
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+
+        for _ in 0..3 {
+            assert!(matches!(
+                service.handle(
+                    IpcRequest::Ping {
+                        popup: Some(Default::default()),
+                    },
+                    &mut loader,
+                ),
+                IpcResponse::Pong { enabled: true, .. }
+            ));
+        }
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn popup_ping_does_not_prewarm_when_unavailable() {
+        let mut off = enabled_settings();
+        off.core.behavior.native_renderer = NativeRendererMode::Off;
+        let mut trial = enabled_settings();
+        trial.core.behavior.native_renderer = NativeRendererMode::TrialLocalFiles;
+        let mut disabled = enabled_settings();
+        disabled.core.enabled = false;
+        let mut unsupported = enabled_settings();
+        unsupported.appearance.icon_pack = "Ocean".into();
+        for settings in [off, trial, disabled, unsupported] {
+            let (service, counts) = service(settings, Arc::new(dismiss));
+            let mut loader = |_| vec![];
+            let _ = service.handle(
+                IpcRequest::Ping {
+                    popup: Some(Default::default()),
+                },
+                &mut loader,
+            );
+            assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+        }
+
+        let (armed, counts) = service(enabled_settings(), Arc::new(dismiss));
+        let mut loader = |_| vec![];
+        assert_eq!(
+            armed.handle(IpcRequest::ArmInspector, &mut loader),
+            IpcResponse::Ack
+        );
+        let _ = armed.handle(
+            IpcRequest::Ping {
+                popup: Some(Default::default()),
+            },
+            &mut loader,
+        );
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+
+        let (stopped, counts) = service(enabled_settings(), Arc::new(dismiss));
+        stopped.shutdown();
+        let _ = stopped.handle(
+            IpcRequest::Ping {
+                popup: Some(Default::default()),
+            },
+            &mut loader,
+        );
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn bypass_or_excluded_popup_does_not_consume_prewarm() {
+        let mut settings = enabled_settings();
+        settings.core.behavior.escape_key = EscapeKey::Win;
+        settings
+            .core
+            .behavior
+            .excluded_window_classes
+            .push("WorkerW".into());
+        let (service, counts) = service(settings, Arc::new(dismiss));
+        let mut loader = |_| vec![];
+        let excluded = IpcRequest::Ping {
+            popup: Some(arem_core::ipc::PopupProbe {
+                window_class: "WorkerW".into(),
+                ..Default::default()
+            }),
+        };
+        let bypass = IpcRequest::Ping {
+            popup: Some(arem_core::ipc::PopupProbe {
+                win_down: true,
+                ..Default::default()
+            }),
+        };
+        for request in [excluded, bypass] {
+            assert!(matches!(
+                service.handle(request, &mut loader),
+                IpcResponse::Pong { enabled: true, .. }
+            ));
+            assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+        }
+        assert!(matches!(
+            service.handle(
+                IpcRequest::Ping {
+                    popup: Some(Default::default()),
+                },
+                &mut loader,
+            ),
+            IpcResponse::Pong { enabled: true, .. }
+        ));
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
     }
 
     #[test]

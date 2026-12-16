@@ -876,6 +876,9 @@ fn submenu_stack_deferred_generation_and_disabled_cancel_safety() {
 
 #[test]
 fn offscreen_rendering_leaks_zero_gdi_objects_across_200_cycles() {
+    if !enter_isolated_handle_test("offscreen_rendering_leaks_zero_gdi_objects_across_200_cycles") {
+        return;
+    }
     let view = sample_rich_view();
     let themes = [
         NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::DarkFluent)),
@@ -929,8 +932,45 @@ fn offscreen_rendering_leaks_zero_gdi_objects_across_200_cycles() {
 
 static HANDLE_STRESS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+const ISOLATED_HANDLE_TEST_CHILD: &str = "AREM_TEST_ISOLATED_HANDLE_CHILD";
+
+/// Runs one handle-counting test in a fresh single-test process because
+/// `GetGuiResources` and `GetProcessHandleCount` report process-wide state.
+/// Returns `true` in the child so the test body runs, and `false` in the parent
+/// after verifying that the child executed exactly this test and passed.
+fn enter_isolated_handle_test(test_name: &str) -> bool {
+    let path = module_path!();
+    let (_, module_path) = path
+        .split_once("::")
+        .expect("test module path includes crate name");
+    let full_name = format!("{module_path}::{test_name}");
+    if std::env::var_os(ISOLATED_HANDLE_TEST_CHILD)
+        .is_some_and(|value| value.to_str() == Some(full_name.as_str()))
+    {
+        return true;
+    }
+    let result = std::process::Command::new(
+        std::env::current_exe().expect("resolve current test executable"),
+    )
+    .args(["--exact", full_name.as_str(), "--test-threads=1"])
+    .env(ISOLATED_HANDLE_TEST_CHILD, full_name.as_str())
+    .output()
+    .expect("spawn isolated handle test subprocess");
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let stderr = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        result.status.success() && stdout.contains("test result: ok. 1 passed;"),
+        "isolated test {full_name} failed (status={}):\n{stdout}\n{stderr}",
+        result.status
+    );
+    false
+}
+
 #[test]
 fn thousand_open_close_cycles_leak_zero_gdi_and_user_handles() {
+    if !enter_isolated_handle_test("thousand_open_close_cycles_leak_zero_gdi_and_user_handles") {
+        return;
+    }
     let _handle_guard = HANDLE_STRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let view = synthetic_rows_view(6, Some(3));
     let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
@@ -943,9 +983,6 @@ fn thousand_open_close_cycles_leak_zero_gdi_and_user_handles() {
             .expect("query process handle count");
         (gdi, user, handles)
     };
-    // Other unit tests in this binary may briefly allocate GDI/USER objects while
-    // this long stress loop runs. Take the quietest of several observations so a
-    // concurrent renderer cannot masquerade as a leak in our own lifecycle.
     let stable_sample = || {
         let mut best = sample();
         for _ in 0..8 {
@@ -1013,26 +1050,7 @@ fn thousand_open_close_cycles_leak_zero_gdi_and_user_handles() {
 
 #[test]
 fn warm_popup_host_reuses_hwnd_and_skips_redundant_appearance() {
-    // These counters are process-wide. Even tests unrelated to native menus
-    // can open a handle between samples when libtest runs them in parallel.
-    const CHILD: &str = "AREM_TEST_WARM_HOST_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let name = concat!(
-            module_path!(),
-            "::warm_popup_host_reuses_hwnd_and_skips_redundant_appearance"
-        );
-        let (_, name) = name.split_once("::").unwrap();
-        let result = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", name, "--test-threads=1"])
-            .env(CHILD, "1")
-            .output()
-            .unwrap();
-        let stdout = String::from_utf8_lossy(&result.stdout);
-        assert!(
-            result.status.success() && stdout.contains("1 passed"),
-            "isolated handle check failed: {stdout}\n{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
+    if !enter_isolated_handle_test("warm_popup_host_reuses_hwnd_and_skips_redundant_appearance") {
         return;
     }
 

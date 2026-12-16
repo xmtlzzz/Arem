@@ -1553,9 +1553,13 @@ struct WarmHostHandle {
 
 /// Lazily spawned single-thread owner of the reusable hidden popup window.
 ///
-/// Nothing is allocated or spawned until the first interactive popup: the cold idle tray
-/// process therefore keeps its original handle count and footprint.
+/// Nothing is allocated or spawned until the first interactive popup or an explicit
+/// [`prewarm_popup_host`] hint: the cold idle tray process therefore keeps its original
+/// handle count and footprint.
 static WARM_POPUP_HOST: Mutex<Option<WarmHostHandle>> = Mutex::new(None);
+/// Set under `WARM_POPUP_HOST` by [`shutdown_warm_popup_host`] so a racing
+/// prewarm cannot start a new host after teardown.
+static WARM_POPUP_HOST_CLOSED: AtomicBool = AtomicBool::new(false);
 
 /// Reusable hidden popup `HWND` plus its renderer, owned by the warm host thread.
 ///
@@ -1689,18 +1693,31 @@ impl Drop for WarmPopupHost {
     }
 }
 
+/// Starts the warm host thread ahead of the first interactive popup so its
+/// hidden window can be created while Explorer collects menu rows.
+pub fn prewarm_popup_host() {
+    let _ = warm_popup_host_sender_with(true);
+}
+
 /// Returns the warm host sender, spawning `"arem-native-popup-host"` on first use.
 fn warm_popup_host_sender() -> Option<mpsc::Sender<WarmCommand>> {
+    warm_popup_host_sender_with(false)
+}
+
+fn warm_popup_host_sender_with(prewarm: bool) -> Option<mpsc::Sender<WarmCommand>> {
     let mut slot = WARM_POPUP_HOST
         .lock()
         .unwrap_or_else(|error| error.into_inner());
+    if prewarm && WARM_POPUP_HOST_CLOSED.load(Ordering::Acquire) {
+        return None;
+    }
     if let Some(handle) = slot.as_ref() {
         return Some(handle.sender.clone());
     }
     let (sender, receiver) = mpsc::channel();
     let join = std::thread::Builder::new()
         .name("arem-native-popup-host".into())
-        .spawn(move || run_warm_popup_host(receiver))
+        .spawn(move || run_warm_popup_host(receiver, prewarm))
         .ok()?;
     *slot = Some(WarmHostHandle {
         sender: sender.clone(),
@@ -1709,9 +1726,12 @@ fn warm_popup_host_sender() -> Option<mpsc::Sender<WarmCommand>> {
     Some(sender)
 }
 
-fn run_warm_popup_host(receiver: mpsc::Receiver<WarmCommand>) {
+fn run_warm_popup_host(receiver: mpsc::Receiver<WarmCommand>, prewarm: bool) {
     enable_per_monitor_dpi_v2();
     let mut host = WarmPopupHost::new();
+    if prewarm && let Err(error) = host.ensure_window() {
+        tracing::debug!(%error, "Could not precreate the warm native popup window");
+    }
     while let Ok(command) = receiver.recv() {
         match command {
             WarmCommand::Open { request, reply } => {
@@ -1729,10 +1749,13 @@ fn run_warm_popup_host(receiver: mpsc::Receiver<WarmCommand>) {
 ///
 /// Safe to call multiple times and from runtimes that never opened an interactive popup.
 pub fn shutdown_warm_popup_host() {
-    let handle = WARM_POPUP_HOST
-        .lock()
-        .unwrap_or_else(|error| error.into_inner())
-        .take();
+    let handle = {
+        let mut slot = WARM_POPUP_HOST
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        WARM_POPUP_HOST_CLOSED.store(true, Ordering::Release);
+        slot.take()
+    };
     let Some(WarmHostHandle { sender, join }) = handle else {
         return;
     };

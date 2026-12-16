@@ -421,6 +421,19 @@ impl NativeMenuLayout {
         )
     }
 
+    /// Allocation-free `(column_index, item_range)` pairs for single- and multi-column layouts.
+    ///
+    /// Empty `columns` represents one column spanning every item.
+    pub(super) fn column_ranges<'a>(
+        &'a self,
+        items: &'a [MenuViewItem],
+    ) -> impl Iterator<Item = (usize, Range<usize>)> + use<'a> {
+        let single = self.columns.is_empty().then_some((0, 0..items.len()));
+        single
+            .into_iter()
+            .chain(self.columns.iter().cloned().enumerate())
+    }
+
     /// Logical Y coordinate of item `index` relative to the top of its column.
     pub fn item_y(&self, items: &[MenuViewItem], index: usize) -> f32 {
         let start = self
@@ -446,6 +459,43 @@ impl NativeMenuLayout {
         })
     }
 
+    /// Allocation-free cumulative device-pixel `[top, bottom)` row bounds.
+    pub(super) fn row_device_bounds_iter<'a>(
+        &self,
+        items: &'a [MenuViewItem],
+        range: Range<usize>,
+        origin_y_logical: f32,
+        scroll_offset: f32,
+        dpi: u32,
+    ) -> impl Iterator<Item = (usize, i32, i32)> + use<'a> {
+        let scale = dpi_scale(dpi);
+        let base_logical = origin_y_logical - scroll_offset;
+        let row = self.row;
+        let row_gap = self.row_gap;
+        let mut y = 0.0_f32;
+        range.map(move |index| {
+            let top = ((base_logical + y) * scale).round() as i32;
+            y += item_advance(&items[index], row, row_gap);
+            let bottom = ((base_logical + y) * scale).round() as i32;
+            (index, top, bottom)
+        })
+    }
+
+    /// Allocation-free clipped row bounds for one column range within device-pixel `clip`
+    /// `(top, bottom)`. Rows above the clip are skipped and iteration stops at its bottom.
+    pub(super) fn clipped_row_device_bounds_iter<'a>(
+        &self,
+        items: &'a [MenuViewItem],
+        range: Range<usize>,
+        scroll_offset: f32,
+        dpi: u32,
+        clip: (i32, i32),
+    ) -> impl Iterator<Item = (usize, i32, i32)> + use<'a> {
+        self.row_device_bounds_iter(items, range, self.content_rect.y, scroll_offset, dpi)
+            .take_while(move |&(_, top, _)| top < clip.1)
+            .filter(move |&(_, _, bottom)| bottom > clip.0)
+    }
+
     /// Cumulative device-pixel `[top, bottom)` boundaries for a contiguous slice of items.
     pub fn row_device_bounds(
         &self,
@@ -455,17 +505,8 @@ impl NativeMenuLayout {
         scroll_offset: f32,
         dpi: u32,
     ) -> Vec<(usize, i32, i32)> {
-        let scale = dpi_scale(dpi);
-        let base_logical = origin_y_logical - scroll_offset;
-        let mut y = 0.0_f32;
-        let mut out = Vec::with_capacity(range.len());
-        for index in range {
-            let top = ((base_logical + y) * scale).round() as i32;
-            y += self.row_advance(&items[index]);
-            let bottom = ((base_logical + y) * scale).round() as i32;
-            out.push((index, top, bottom));
-        }
-        out
+        self.row_device_bounds_iter(items, range, origin_y_logical, scroll_offset, dpi)
+            .collect()
     }
 
     /// Logical rectangle of quick-action button `index` out of `total` buttons.
@@ -645,5 +686,135 @@ fn balance_columns(
             end = split + 1;
         }
         remaining -= measure_items(&items[start..columns[i].start], row, row_gap);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arem_core::{MenuActionRow, MenuCommandRef, MenuIconRef, ThemeConfig, ThemePreset};
+
+    fn items(count: usize) -> Vec<MenuViewItem> {
+        (0..count)
+            .map(|_| {
+                MenuViewItem::Action(MenuActionRow {
+                    id: String::new(),
+                    title: "菜单项".into(),
+                    icon: MenuIconRef::default(),
+                    enabled: true,
+                    checked: false,
+                    binding_index: None,
+                    command: MenuCommandRef::Custom {
+                        rule_id: String::new(),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    fn layout(items: &[MenuViewItem], work: Option<(f32, f32)>, columns: bool) -> NativeMenuLayout {
+        let palette =
+            NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::DarkFluent));
+        let spec = LayoutSpec {
+            quick_count: 0,
+            show_search_bar: false,
+            show_breadcrumb: false,
+            search_enabled: false,
+            allow_multi_column: columns,
+            work_logical: work,
+        };
+        NativeMenuLayout::compute(items, &palette, spec)
+    }
+
+    #[test]
+    fn row_bounds_preserve_cumulative_dpi_and_collect_compatibility() {
+        let items = items(9);
+        let layout = layout(&items, None, false);
+        let (origin, scroll) = (layout.content_rect.y, 14.25);
+        for dpi in [96u32, 120, 144, 175, 192, 240] {
+            let scale = dpi_scale(dpi);
+            let (mut y, mut expected) = (0.0_f32, Vec::new());
+            for (index, item) in items.iter().enumerate() {
+                let top = (((origin - scroll) + y) * scale).round() as i32;
+                y += layout.row_advance(item);
+                expected.push((index, top, (((origin - scroll) + y) * scale).round() as i32));
+            }
+            let range = 0..items.len();
+            assert_eq!(
+                layout.row_device_bounds(&items, range.clone(), origin, scroll, dpi),
+                expected
+            );
+            let clipped: Vec<_> = layout
+                .clipped_row_device_bounds_iter(&items, range, scroll, dpi, (i32::MIN, i32::MAX))
+                .collect();
+            assert_eq!(clipped, expected, "dpi={dpi}");
+        }
+    }
+
+    #[test]
+    fn clipped_row_bounds_skip_above_and_stop_per_column() {
+        let items = items(24);
+        let single = layout(&items, Some((600.0, 180.0)), false);
+        assert!(single.is_scrollable());
+        assert_eq!(
+            single.column_ranges(&items).collect::<Vec<_>>(),
+            vec![(0, 0..items.len())]
+        );
+        let (dpi, scroll) = (144u32, 100.0);
+        let scale = dpi_scale(dpi);
+        let clip_top = (single.content_rect.y * scale).round() as i32;
+        let clip_bottom = (single.content_rect.bottom() * scale).round() as i32;
+        let full: Vec<_> = single
+            .row_device_bounds_iter(&items, 0..items.len(), single.content_rect.y, scroll, dpi)
+            .collect();
+        let first = full.iter().position(|b| b.2 > clip_top).unwrap();
+        let end = full.iter().position(|b| b.1 >= clip_bottom).unwrap();
+        let clipped: Vec<_> = single
+            .clipped_row_device_bounds_iter(
+                &items,
+                0..items.len(),
+                scroll,
+                dpi,
+                (clip_top, clip_bottom),
+            )
+            .collect();
+        assert_eq!(clipped.as_slice(), &full[first..end]);
+        assert!(first > 0 && end < full.len());
+        let boundary: Vec<_> = single
+            .clipped_row_device_bounds_iter(
+                &items,
+                0..items.len(),
+                scroll,
+                dpi,
+                (full[3].2, full[5].1),
+            )
+            .collect();
+        assert_eq!(boundary.as_slice(), &full[4..5]);
+
+        let multi = layout(&items, Some((2000.0, 160.0)), true);
+        let first_rows: Vec<_> = multi
+            .columns
+            .iter()
+            .map(|range| {
+                multi.row_device_bounds(&items, range.clone(), multi.content_rect.y, 0.0, dpi)[0]
+            })
+            .collect();
+        assert!(first_rows.len() >= 2);
+        let clip = (
+            (multi.content_rect.y * scale).round() as i32,
+            first_rows[0].2,
+        );
+        let mut visible = Vec::new();
+        for (col_idx, range) in multi.column_ranges(&items) {
+            for bound in multi.clipped_row_device_bounds_iter(&items, range, 0.0, dpi, clip) {
+                visible.push((col_idx, bound));
+            }
+        }
+        let expected: Vec<_> = first_rows
+            .iter()
+            .enumerate()
+            .map(|(i, &b)| (i, b))
+            .collect();
+        assert_eq!(visible, expected);
     }
 }
