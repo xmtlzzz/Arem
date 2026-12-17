@@ -372,3 +372,23 @@ Run `d02-compat-20261214-121005`，提交 `b93f960`，UTC `2026-12-14T12:10:46Z`
 ### 9.3 复现边界
 
 归档脚本面向隔离 Explorer 与 HKCU 临时屏蔽设计；复现前应备份注册表、固定 DPI/显示器与鼠标坐标，并确认不会终止桌面 Shell。无 COM 对照必须只改 HKCU `Shell Extensions\Blocked`，不得改 HKLM。任何一次补测、删样本或换构建都会破坏与本文的 239/240 口径可比性。
+
+### 9.4 独立测量文件、文件夹和目录空白处
+
+这组测量使用单独的输出目录，与上面的归档基线分开统计。先退出 Arem，准备包含应用、运行时和 DLL 的同一份构建。测试会占用前台鼠标，临时切换当前用户的菜单注册与配置，结束时恢复。运行期间请勿切换窗口或编辑配置。确认日志显示恢复成功后再启动 Arem。
+
+在仓库根目录运行。每次指定一个场景，分别使用 `File`、`Folder` 和 `Background`，同时更换输出目录。
+
+```powershell
+./scripts/run-d01-retest.ps1 -StandardOnly -AremOnly -Scene File -DistDir target/dist -OutDir target/d01-file -ColdCount 10 -WarmCount 5
+```
+
+`-AremOnly` 仅测 Arem，保留第三方扩展，不需要安装 Nilesoft。它与双版本对照参数 `-BaselineDistDir` 互斥。冷开会重新启动测试用的 Explorer 和托盘进程，热开会在一次预热后复用窗口。空白处使用空目录，无法确认点击位置时会中止。
+
+用 Python 3.10 或更高版本运行[离线汇总脚本](../scripts/summarize-d01.py)，可同时传入多份 JSON。脚本按场景、产品、构建标签和冷暖状态合并样本。不同版本缺少构建标签时请分开汇总。旧数据缺少场景字段时按文件处理。
+
+```powershell
+python scripts/summarize-d01.py target/d01-file/d01-standard-only.json
+```
+
+首帧从抬起鼠标右键开始，直到首次观测到菜单像素变化。占比按每条有效样本的 `shell_query_to_probe_ms / pixel_change_ms` 计算后取中位数。该区间从 Arem 收到 `QueryContextMenu` 到开始探测服务，可能包括 Explorer 继续构建菜单、其他扩展执行和系统调度。仅凭这项计时无法归因到具体扩展。缺失数据用 `-` 表示，覆盖数可用于判断样本是否足够。

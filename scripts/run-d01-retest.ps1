@@ -14,6 +14,9 @@
       products, with native_renderer="enabled", no COM blocking, and a compact samples JSON.
       It refuses to start while Arem is running, stops only the runtime it launched, and
       never kills Explorer, restarts the desktop shell, or closes other windows/processes.
+    - -StandardOnly also accepts -Scene File|Folder|Background (default File; explicit -Scene
+      requires -StandardOnly) and -AremOnly (arem_runtime cold/warm only; requires
+      -StandardOnly and cannot be combined with -BaselineDistDir).
     - Optional runtime --menu-timings line "AremShellPhasesUs 123 456 789 1011" (microseconds)
       populates shell_selection_ms / shell_setup_ms / shell_wait_query_ms / shell_query_to_probe_ms
       and click_to_shell_init_ms (release -> this extension's Initialize estimate) per sample.
@@ -32,10 +35,22 @@ param(
     [int] $ControlWarmCount = 15,
     [string] $RunId = '',
     [string] $BaselineDistDir = '',
+    [ValidateSet('File', 'Folder', 'Background')]
+    [string] $Scene = 'File',
+    [switch] $AremOnly,
     [switch] $StandardOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSBoundParameters.ContainsKey('Scene') -and -not $StandardOnly) {
+    throw '-Scene is only valid together with -StandardOnly.'
+}
+if ($AremOnly -and -not $StandardOnly) {
+    throw '-AremOnly is only valid together with -StandardOnly.'
+}
+if ($AremOnly -and $PSBoundParameters.ContainsKey('BaselineDistDir')) {
+    throw '-AremOnly cannot be combined with -BaselineDistDir.'
+}
 if ($PSBoundParameters.ContainsKey('BaselineDistDir') -and -not $StandardOnly) {
     throw '-BaselineDistDir is only valid together with -StandardOnly.'
 }
@@ -43,6 +58,8 @@ if (Get-Process -Name 'LogonUI' -ErrorAction SilentlyContinue) {
     throw "Windows lock screen (LogonUI) is active. Unlock the desktop before running live D-01 benchmarks."
 }
 $script:standardOnly = [bool]$StandardOnly
+$script:aremOnly = [bool]$AremOnly
+$script:scene = if ($Scene -ieq 'Folder') { 'Folder' } elseif ($Scene -ieq 'Background') { 'Background' } else { 'File' }
 $script:compareMode = [bool]($script:standardOnly -and $PSBoundParameters.ContainsKey('BaselineDistDir'))
 if ($script:compareMode -and [string]::IsNullOrWhiteSpace($BaselineDistDir)) {
     throw '-BaselineDistDir must be a non-empty directory path when used with -StandardOnly.'
@@ -86,7 +103,7 @@ foreach ($req in $requiredFiles) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) { throw "Missing required file: $req" }
 }
 $hasNilesoft = Test-Path -LiteralPath $nilesoftDll -PathType Leaf
-if ($script:standardOnly -and -not $script:compareMode -and -not $hasNilesoft) {
+if ($script:standardOnly -and -not $script:compareMode -and -not $script:aremOnly -and -not $hasNilesoft) {
     throw "-StandardOnly needs Nilesoft Shell at $nilesoftDll to measure all three products."
 }
 $script:rendererMode = if ($script:standardOnly) { 'enabled' } else { 'trial_local_files' }
@@ -119,6 +136,7 @@ Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
+Add-Type -AssemblyName WindowsBase
 
 $a02Source = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\run-a02-baseline.ps1') -Raw
 if ($a02Source -match '(?s)\$nativeCs = @"\r?\n(.*?)\r?\n"@') {
@@ -147,7 +165,12 @@ $runTempSuffix = [Guid]::NewGuid().ToString('N').Substring(0, 12)
 $benchDir = Join-Path ([IO.Path]::GetTempPath()) "arem-d01-bench-$runTempSuffix"
 $benchTitle = "arem-d01-bench-$runTempSuffix"
 New-Item -ItemType Directory -Path $benchDir | Out-Null
-[IO.File]::WriteAllText((Join-Path $benchDir 'sample.txt'), "Arem Wave 5 D-01 deterministic local TXT sample.`r`n", [Text.UTF8Encoding]::new($false))
+$benchFolder = if ($script:scene -eq 'Folder') { Join-Path $benchDir 'AremBenchFolder' } else { $null }
+if ($script:scene -eq 'File') {
+    [IO.File]::WriteAllText((Join-Path $benchDir 'sample.txt'), "Arem Wave 5 D-01 deterministic local TXT sample.`r`n", [Text.UTF8Encoding]::new($false))
+} elseif ($script:scene -eq 'Folder') {
+    New-Item -ItemType Directory -Path $benchFolder | Out-Null
+}
 
 $backupDir = Join-Path ([IO.Path]::GetTempPath()) "arem-d01-backup-$RunId-$runTempSuffix"
 New-Item -ItemType Directory -Path $backupDir | Out-Null
@@ -539,6 +562,72 @@ function Locate-Item([IntPtr] $Hwnd, [string[]] $Names) {
     throw "Could not locate Explorer item ($($Names -join ', '))"
 }
 
+function Find-BackgroundBlankPoint([IntPtr] $Hwnd, [int] $ExpectedPid) {
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    $unsafeTypeNames = @(
+        'ControlType.ListItem', 'ControlType.DataItem', 'ControlType.TreeItem',
+        'ControlType.ScrollBar', 'ControlType.Thumb'
+    )
+    while ($sw.ElapsedMilliseconds -lt 6000) {
+        try {
+            $rootEl = [System.Windows.Automation.AutomationElement]::FromHandle($Hwnd)
+            $rootOk = $false
+            if ($rootEl) {
+                $rootOk = ([int64]$rootEl.Current.NativeWindowHandle -eq $Hwnd.ToInt64())
+                if ($rootOk -and $ExpectedPid -gt 0 -and [int]$rootEl.Current.ProcessId -ne $ExpectedPid) { $rootOk = $false }
+            }
+            if ($rootOk) {
+                $idCond = [System.Windows.Automation.PropertyCondition]::new(
+                    [System.Windows.Automation.AutomationElement]::AutomationIdProperty, 'ItemsView')
+                $classCond = [System.Windows.Automation.PropertyCondition]::new(
+                    [System.Windows.Automation.AutomationElement]::ClassNameProperty, 'UIItemsView')
+                $listCond = [System.Windows.Automation.OrCondition]::new($idCond, $classCond)
+                $itemCond = [System.Windows.Automation.PropertyCondition]::new(
+                    [System.Windows.Automation.AutomationElement]::ControlTypeProperty,
+                    [System.Windows.Automation.ControlType]::ListItem)
+                $lists = $rootEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $listCond)
+                $fractions = @(
+                    @(0.35, 0.5), @(0.4, 0.5), @(0.5, 0.5), @(0.35, 0.4),
+                    @(0.35, 0.6), @(0.45, 0.4), @(0.45, 0.6), @(0.25, 0.5),
+                    @(0.5, 0.4), @(0.5, 0.6)
+                )
+                for ($li = 0; $li -lt $lists.Count; $li++) {
+                    try {
+                        $listEl = $lists.Item($li)
+                        $lr = $listEl.Current.BoundingRectangle
+                        if ($listEl.Current.IsOffscreen -or $lr.IsEmpty -or $lr.Width -lt 80 -or $lr.Height -lt 80) { continue }
+                        if ([int]$listEl.Current.ProcessId -ne [int]$rootEl.Current.ProcessId) { continue }
+                        if ($listEl.FindAll([System.Windows.Automation.TreeScope]::Descendants, $itemCond).Count -gt 0) { continue }
+                        foreach ($frac in $fractions) {
+                            $x = [int][math]::Round($lr.Left + $lr.Width * [double]$frac[0])
+                            $y = [int][math]::Round($lr.Top + $lr.Height * [double]$frac[1])
+                            if ($x -lt ($lr.Left + 6) -or $x -gt ($lr.Right - 6) -or $y -lt ($lr.Top + 6) -or $y -gt ($lr.Bottom - 6)) { continue }
+                            if ([A02Native]::RootAt($x, $y).ToInt64() -ne $Hwnd.ToInt64()) { continue }
+                            $hit = [System.Windows.Automation.AutomationElement]::FromPoint([System.Windows.Point]::new([double]$x, [double]$y))
+                            if (-not $hit) { continue }
+                            if ([int]$hit.Current.ProcessId -ne [int]$rootEl.Current.ProcessId -or $hit.Current.IsOffscreen) { continue }
+                            $cur = $hit
+                            $insideView = $false
+                            $unsafe = $false
+                            for ($depth = 0; $depth -lt 40 -and $null -ne $cur; $depth++) {
+                                $ct = $cur.Current.ControlType
+                                if ($unsafeTypeNames -contains $ct.ProgrammaticName) { $unsafe = $true; break }
+                                if ([int]$cur.Current.ProcessId -ne [int]$rootEl.Current.ProcessId) { $unsafe = $true; break }
+                                if ([System.Windows.Automation.Automation]::Compare($cur, $listEl)) { $insideView = $true; break }
+                                $cur = [System.Windows.Automation.TreeWalker]::ControlViewWalker.GetParent($cur)
+                            }
+                            if ($unsafe -or -not $insideView) { continue }
+                            return [pscustomobject]@{ X = $x; Y = $y }
+                        }
+                    } catch {}
+                }
+            }
+        } catch {}
+        Start-Sleep -Milliseconds 100
+    }
+    throw 'Could not locate and verify a safe blank ItemsView point in the empty benchmark folder; refusing blind click.'
+}
+
 function Assert-ForegroundTarget([IntPtr] $Hwnd, [string] $Context) {
     if ($Hwnd -eq [IntPtr]::Zero) {
         throw "$Context aborted: target window handle is zero."
@@ -623,15 +712,25 @@ function Open-IsolatedExplorer {
         [A02Native]::MoveWindow($hwnd, 60, 60, 1400, 960, $true) | Out-Null
         [A02Native]::SetForegroundWindow($hwnd) | Out-Null
         Start-Sleep -Milliseconds 250
-        $pt = Locate-Item $hwnd @('sample.txt', 'sample')
+        $pt = if ($script:scene -eq 'Background') {
+            Assert-ForegroundTarget $hwnd 'Locating empty ItemsView'
+            Find-BackgroundBlankPoint $hwnd $expPid
+        } elseif ($script:scene -eq 'Folder') {
+            Locate-Item $hwnd @('AremBenchFolder')
+        } else {
+            Locate-Item $hwnd @('sample.txt', 'sample')
+        }
         [A02Native]::SetForegroundWindow($hwnd) | Out-Null
-        if ($script:standardOnly) { Assert-ForegroundTarget $hwnd 'Selecting sample.txt' }
+        $selectContext = if ($script:scene -eq 'Background') { 'Checking background point' } elseif ($script:scene -eq 'Folder') { 'Selecting AremBenchFolder' } else { 'Selecting sample.txt' }
+        if ($script:standardOnly) { Assert-ForegroundTarget $hwnd $selectContext }
         $root = [A02Native]::RootAt($pt.X, $pt.Y)
         if ($root.ToInt64() -ne $hwnd.ToInt64()) {
             throw "test item covered before left-click (target=$($hwnd.ToInt64()), root=$($root.ToInt64()))."
         }
-        [A02Native]::SendLeftClick($pt.X, $pt.Y)
-        Start-Sleep -Milliseconds 300
+        if ($script:scene -ne 'Background') {
+            [A02Native]::SendLeftClick($pt.X, $pt.Y)
+            Start-Sleep -Milliseconds 300
+        }
         [pscustomobject]@{ Hwnd = $hwnd; Pid = $expPid; ClickX = $pt.X; ClickY = $pt.Y }
     } catch {
         if ($script:standardOnly) {
@@ -703,7 +802,11 @@ function Clear-SelfCreatedRunArtifacts {
         Remove-SelfCreatedEmptyDir $backupDir 1500
     }
     # Delete only this run's sample and then wait up to 75s for Explorer to release the empty sample directory.
-    Remove-SelfCreatedFile (Join-Path $benchDir 'sample.txt') 2500
+    if ($script:scene -eq 'File') {
+        Remove-SelfCreatedFile (Join-Path $benchDir 'sample.txt') 2500
+    } elseif ($script:scene -eq 'Folder' -and $benchFolder) {
+        Remove-SelfCreatedEmptyDir $benchFolder 75000
+    }
     Remove-SelfCreatedEmptyDir $benchDir 75000
 }
 
@@ -853,6 +956,7 @@ function Record-Sample(
         group             = $Group
         state             = $State
         product           = $Product
+        scene             = $script:scene
         iteration         = $Iter
         build_label       = if ($script:compareMode) { $script:activeBuildLabel } else { $null }
         valid             = $valid
@@ -940,7 +1044,7 @@ try {
         & (Join-Path $repoRoot 'scripts\capture-baseline-env.ps1') -BuildDir $distPath -BackupRegistryDir $backupDir | Out-Null
     }
 
-    $products = if ($script:compareMode) { @('baseline', 'candidate') } elseif ($hasNilesoft) { @('arem_runtime', 'windows_native', 'nilesoft') } else { @('arem_runtime', 'windows_native') }
+    [string[]] $products = if ($script:aremOnly) { @('arem_runtime') } elseif ($script:compareMode) { @('baseline', 'candidate') } elseif ($hasNilesoft) { @('arem_runtime', 'windows_native', 'nilesoft') } else { @('arem_runtime', 'windows_native') }
 
     if (-not $script:standardOnly) {
         Write-Host '=== [1/5] Cold arem-runtime.exe baseline memory (5 fresh starts) ==='
@@ -1108,6 +1212,7 @@ try {
             run_id = $RunId
             captured_utc = [DateTime]::UtcNow.ToString('o')
             mode = 'standard_only'
+            scene = $script:scene
             native_renderer = 'enabled'
             third_party_com_blocked = $false
             config_base = 'docs/baselines/wave1-cedb8a7/minimal-equivalent.toml'
@@ -1242,6 +1347,7 @@ try {
         run_id = $RunId
         git_commit = $gitSha
         captured_utc = [DateTime]::UtcNow.ToString('o')
+        scene = $script:scene
         architecture_decision = 'Option A (3-binary split accepted by user: arem-runtime.exe + arem-app.exe + arem_hook.dll)'
         blocked_third_party_com_clsids = $thirdPartyComClsids
         module_audits = $moduleAudits

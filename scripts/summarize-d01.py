@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Summarize one or more D01 StandardOnly JSON files as Markdown.
+
+Usage:
+    python scripts/summarize-d01.py D01.json [D01.json ...]
+
+Reads inputs offline and read-only, writing Markdown to stdout. Only the
+scene, product, build_label, and state fields are displayed as labels,
+along with counts and timing summaries. Missing or invalid values are shown
+as "-"; measured zeros are kept as zeros.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import re
+import sys
+from dataclasses import dataclass, field
+from typing import Any, NoReturn
+
+DEFAULT_SCENE = "File"
+MISSING = "-"
+REDACTED = "[redacted]"
+SAFE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,63}\Z")
+MEDIAN_FIELDS = (
+    "click_to_shell_init_ms",
+    "shell_selection_ms",
+    "shell_setup_ms",
+    "shell_wait_query_ms",
+    "shell_query_to_probe_ms",
+    "internal_total_ms",
+)
+
+GroupKey = tuple[str, str, str, str]
+
+
+@dataclass
+class Bucket:
+    total: int = 0
+    valid: int = 0
+    pixel: list[float] = field(default_factory=list)
+    medians: dict[str, list[float]] = field(
+        default_factory=lambda: {name: [] for name in MEDIAN_FIELDS}
+    )
+    ratios: list[float] = field(default_factory=list)
+
+
+def fail(message: str) -> NoReturn:
+    print(f"error: {message}", file=sys.stderr)
+    raise SystemExit(2)
+
+
+def clean_number(value: Any) -> float | None:
+    """Return a finite non-negative float, or None for invalid/missing values."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, ValueError):
+        return None
+    if not math.isfinite(number) or number < 0:
+        return None
+    return 0.0 if number == 0 else number
+
+
+def safe_label(value: Any, missing: str) -> str:
+    if value is None:
+        return missing
+    if not isinstance(value, str):
+        return REDACTED
+    text = " ".join(value.split())
+    if not text:
+        return missing
+    if not SAFE_LABEL.fullmatch(text):
+        return REDACTED
+    return text
+
+
+def group_key(sample: Any) -> GroupKey:
+    if not isinstance(sample, dict):
+        return (DEFAULT_SCENE, MISSING, MISSING, MISSING)
+    return (
+        safe_label(sample.get("scene"), DEFAULT_SCENE),
+        safe_label(sample.get("product"), MISSING),
+        safe_label(sample.get("build_label"), MISSING),
+        safe_label(sample.get("state"), MISSING),
+    )
+
+
+def load_samples(source: str, index: int) -> list[Any]:
+    try:
+        if source == "-":
+            payload = json.load(sys.stdin)
+        else:
+            with open(source, "r", encoding="utf-8-sig") as handle:
+                payload = json.load(handle)
+    except OSError:
+        fail(f"input {index}: cannot read file")
+    except UnicodeError:
+        fail(f"input {index}: input is not valid UTF-8")
+    except json.JSONDecodeError as exc:
+        fail(f"input {index}: invalid JSON at line {exc.lineno}, column {exc.colno}")
+    if not isinstance(payload, dict) or not isinstance(payload.get("samples"), list):
+        fail(f"input {index}: expected a JSON object with a 'samples' array")
+    return payload["samples"]
+
+
+def add_sample(bucket: Bucket, sample: Any) -> None:
+    bucket.total += 1
+    if not isinstance(sample, dict) or sample.get("valid") is not True:
+        return
+    bucket.valid += 1
+
+    pixel = clean_number(sample.get("pixel_change_ms"))
+    if pixel is not None:
+        bucket.pixel.append(pixel)
+
+    for name in MEDIAN_FIELDS:
+        value = clean_number(sample.get(name))
+        if value is not None:
+            bucket.medians[name].append(value)
+
+    query = clean_number(sample.get("shell_query_to_probe_ms"))
+    if pixel is not None and query is not None and pixel > 0 and query <= pixel:
+        bucket.ratios.append(query / pixel)
+
+
+def median(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    if len(ordered) % 2:
+        return ordered[middle]
+    low = ordered[middle - 1]
+    high = ordered[middle]
+    return low + (high - low) / 2.0
+
+
+def nearest_rank_p95(values: list[float]) -> float | None:
+    if not values:
+        return None
+    ordered = sorted(values)
+    rank = (95 * len(ordered) + 99) // 100
+    return ordered[rank - 1]
+
+
+def fmt_ms(value: float | None) -> str:
+    return MISSING if value is None else f"{value:.3f}"
+
+
+def fmt_ratio(value: float | None) -> str:
+    return MISSING if value is None else f"{value * 100:.2f}%"
+
+
+def render(buckets: dict[GroupKey, Bucket], input_count: int) -> None:
+    total = sum(bucket.total for bucket in buckets.values())
+    valid = sum(bucket.valid for bucket in buckets.values())
+    headers = [
+        "scene",
+        "product",
+        "build_label",
+        "state",
+        "valid/total",
+        "pixel_change_ms P50",
+        "pixel_change_ms P95 (nearest-rank)",
+        "click_to_shell_init_ms median",
+        "shell_selection_ms median",
+        "shell_setup_ms median",
+        "shell_wait_query_ms median",
+        "shell_query_to_probe_ms median",
+        "internal_total_ms median",
+        "query_to_probe/pixel median (%)",
+        "ratio coverage (pairs/valid)",
+    ]
+    align = ["---"] * 4 + ["---:"] * (len(headers) - 4)
+
+    print("# D01 StandardOnly summary")
+    print()
+    print(f"- Inputs: {input_count}")
+    print(f"- Samples: {valid} valid / {total} total")
+    print(f"- Groups: {len(buckets)}")
+    print()
+    print(
+        "Timings are in ms. `query_to_probe/pixel` is the per-sample "
+        "`shell_query_to_probe_ms / pixel_change_ms` ratio. "
+        "`-` means missing or invalid; measured zeros are kept."
+    )
+    print()
+    print("| " + " | ".join(headers) + " |")
+    print("| " + " | ".join(align) + " |")
+    for key in sorted(buckets):
+        bucket = buckets[key]
+        medians = [fmt_ms(median(bucket.medians[name])) for name in MEDIAN_FIELDS]
+        cells = [
+            *key,
+            f"{bucket.valid}/{bucket.total}",
+            fmt_ms(median(bucket.pixel)),
+            fmt_ms(nearest_rank_p95(bucket.pixel)),
+            *medians,
+            fmt_ratio(median(bucket.ratios)),
+            f"{len(bucket.ratios)}/{bucket.valid}",
+        ]
+        print("| " + " | ".join(cells) + " |")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="summarize-d01.py",
+        description=(
+            "Summarize one or more D01 StandardOnly JSON captures as Markdown "
+            "(offline, read-only)."
+        ),
+        epilog="Example: python scripts/summarize-d01.py run1.json run2.json",
+    )
+    parser.add_argument(
+        "inputs",
+        nargs="+",
+        metavar="JSON",
+        help="D01 StandardOnly JSON file(s); use - to read from stdin",
+    )
+    args = parser.parse_args(argv)
+
+    buckets: dict[GroupKey, Bucket] = {}
+    for index, source in enumerate(args.inputs, start=1):
+        samples = load_samples(source, index)
+        for sample in samples:
+            key = group_key(sample)
+            add_sample(buckets.setdefault(key, Bucket()), sample)
+
+    render(buckets, len(args.inputs))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
