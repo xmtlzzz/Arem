@@ -21,6 +21,16 @@ use super::layout::{RectF, dpi_scale, scale_px};
 use super::state::{ActiveSelection, NativeMenuState, column_divider_x};
 use super::theme::{Color, NativeMenuPalette};
 
+/// Retained offscreen drawing DIBs strictly larger than 1 MiB are released when the warm host
+/// stays idle after hiding.
+pub(super) const LARGE_SURFACE_BYTES: usize = 1024 * 1024;
+
+fn surface_byte_len(width: i32, height: i32) -> Option<usize> {
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    width.checked_mul(height)?.checked_mul(4)
+}
+
 /// RAII guard restoring the previously selected GDI object before leaving scope.
 struct SelectedGdiObject {
     dc: HDC,
@@ -92,6 +102,7 @@ impl Drop for OwnedFont {
 pub struct OffscreenSurface {
     width: i32,
     height: i32,
+    byte_len: usize,
     dc: HDC,
     bitmap: HBITMAP,
     previous_bitmap: HGDIOBJ,
@@ -105,6 +116,13 @@ impl OffscreenSurface {
                 "surface dimensions must be positive",
             ));
         }
+        let Some((byte_len, image_size)) = surface_byte_len(width, height)
+            .and_then(|len| u32::try_from(len).ok().map(|size| (len, size)))
+        else {
+            return Err(WinError::InvalidInput(
+                "surface dimensions overflow DIB byte size",
+            ));
+        };
         let dc = unsafe { CreateCompatibleDC(None) };
         if dc.is_invalid() {
             return Err(WinError::Unavailable("CreateCompatibleDC failed"));
@@ -118,7 +136,7 @@ impl OffscreenSurface {
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
-                biSizeImage: (width * height * 4) as u32,
+                biSizeImage: image_size,
                 ..Default::default()
             },
             ..Default::default()
@@ -167,6 +185,7 @@ impl OffscreenSurface {
         Ok(Self {
             width,
             height,
+            byte_len,
             dc,
             bitmap,
             previous_bitmap,
@@ -182,6 +201,11 @@ impl OffscreenSurface {
         self.height
     }
 
+    /// Total byte size of the top-down 32-bit BGRA pixel buffer.
+    pub(super) fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
     pub fn dc(&self) -> HDC {
         self.dc
     }
@@ -190,10 +214,7 @@ impl OffscreenSurface {
     pub fn pixels(&self) -> &[u8] {
         unsafe {
             let _ = GdiFlush();
-            std::slice::from_raw_parts(
-                self.bits.as_ptr(),
-                (self.width as usize) * (self.height as usize) * 4,
-            )
+            std::slice::from_raw_parts(self.bits.as_ptr(), self.byte_len)
         }
     }
 
@@ -201,10 +222,7 @@ impl OffscreenSurface {
     pub fn pixels_mut(&mut self) -> &mut [u8] {
         unsafe {
             let _ = GdiFlush();
-            std::slice::from_raw_parts_mut(
-                self.bits.as_ptr(),
-                (self.width as usize) * (self.height as usize) * 4,
-            )
+            std::slice::from_raw_parts_mut(self.bits.as_ptr(), self.byte_len)
         }
     }
 
@@ -303,6 +321,12 @@ impl NativeMenuRenderer {
 
     pub fn icon_cache_mut(&mut self) -> &mut NativeIconCache {
         &mut self.icons
+    }
+
+    /// Drops only the retained drawing DIB; cleanup runs through `OffscreenSurface::drop` and
+    /// cached fonts, icons, and the hidden window stay warm.
+    pub(super) fn discard_surface(&mut self) {
+        self.surface = None;
     }
 
     /// Renders the complete menu frame into the internal offscreen `DIBSection` at `dpi`.

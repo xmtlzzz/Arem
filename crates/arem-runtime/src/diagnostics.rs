@@ -28,6 +28,7 @@ static HISTORY: Mutex<History> = Mutex::new(History {
     native_fallbacks: 0,
     last_native_fallback: None,
     native_fallback_reasons: BTreeMap::new(),
+    last_probe_start_unix_us: None,
     recovery: Recovery {
         failures: 0,
         until: None,
@@ -106,6 +107,7 @@ struct History {
     native_fallbacks: u64,
     last_native_fallback: Option<&'static str>,
     native_fallback_reasons: BTreeMap<&'static str, u64>,
+    last_probe_start_unix_us: Option<u64>,
 }
 
 /// Which renderer produced a displayed menu. Never contains paths or titles.
@@ -218,6 +220,9 @@ impl History {
             self.fallback = reason;
         }
         if visible.is_some() {
+            // Every visible display invalidates the previous probe timestamp,
+            // even if this display lacks a capture or valid delivery.
+            self.last_probe_start_unix_us = None;
             match request.renderer {
                 RendererKind::Gpui => {
                     self.gpui_displays = self.gpui_displays.saturating_add(1);
@@ -246,6 +251,14 @@ impl History {
             .saturating_add(data.total_us)
             .saturating_add(delivery)
             .saturating_add(ui_us);
+        // sent_unix_us is taken after capture ends, while probe_us and total_us
+        // are monotonic durations; subtracting them approximates probe start.
+        // It omits gaps between ping/capture/send and clock-source grain or
+        // truncation (so it can be slightly late), and wall-clock adjustments
+        // still affect it. Underflow or a missing timestamp must not reuse an
+        // older sample's value.
+        self.last_probe_start_unix_us =
+            estimate_probe_start_unix_us(data.sent_unix_us, data.probe_us, data.total_us);
         self.samples.push_back(Sample {
             values: [
                 Some(data.probe_us),
@@ -279,8 +292,32 @@ impl History {
     }
 }
 
-pub fn summary(locale: UiLocale) -> Vec<String> {
+fn estimate_probe_start_unix_us(sent_unix_us: u64, probe_us: u64, total_us: u64) -> Option<u64> {
+    sent_unix_us
+        .checked_sub(probe_us)
+        .and_then(|us| us.checked_sub(total_us))
+        .filter(|us| *us != 0)
+}
+
+fn format_probe_start_row(unix_us: u64) -> String {
+    format!("AremProbeStartUs {unix_us}")
+}
+
+fn summary_with(locale: UiLocale, include_probe_start: bool) -> Vec<String> {
     let history = HISTORY.lock().unwrap_or_else(PoisonError::into_inner);
+    render_summary(&history, locale, include_probe_start)
+}
+
+pub fn summary(locale: UiLocale) -> Vec<String> {
+    summary_with(locale, false)
+}
+
+/// IPC `--menu-timings` view; keeps the probe timestamp out of Studio.
+pub(crate) fn ipc_summary(locale: UiLocale) -> Vec<String> {
+    summary_with(locale, true)
+}
+
+fn render_summary(history: &History, locale: UiLocale, include_probe_start: bool) -> Vec<String> {
     let zh = locale == UiLocale::ZhCn;
     let mut rows = Vec::new();
     if let Some(parts) = STARTUP.get() {
@@ -410,6 +447,9 @@ pub fn summary(locale: UiLocale) -> Vec<String> {
             p50 as f64 / 1000.0,
             p95 as f64 / 1000.0
         ));
+    }
+    if include_probe_start && let Some(unix_us) = history.last_probe_start_unix_us {
+        rows.push(format_probe_start_row(unix_us));
     }
     rows
 }
@@ -659,6 +699,122 @@ mod tests {
         };
         assert!(format_icon_summary(false, observed, 15.0, 2.3).contains("would_skip 3"));
         assert!(format_icon_summary(true, observed, 15.0, 2.3).contains("可跳过内置 3"));
+    }
+
+    #[test]
+    fn probe_start_estimate_uses_checked_subtraction_and_rejects_invalid_values() {
+        assert_eq!(
+            estimate_probe_start_unix_us(1_700_000_000_000_000, 120, 300),
+            Some(1_699_999_999_999_580)
+        );
+        assert_eq!(estimate_probe_start_unix_us(0, 0, 0), None);
+        assert_eq!(estimate_probe_start_unix_us(100, 101, 0), None);
+        assert_eq!(estimate_probe_start_unix_us(100, 99, 2), None);
+        assert_eq!(estimate_probe_start_unix_us(100, 50, 50), None);
+        assert_eq!(
+            estimate_probe_start_unix_us(u64::MAX, 0, 1),
+            Some(u64::MAX - 1)
+        );
+    }
+
+    #[test]
+    fn latest_probe_start_clears_on_every_visible_display_without_valid_delivery() {
+        let mut history = History::default();
+        let now = Instant::now();
+        let show = |capture: Option<MenuCaptureStats>, delivery_us: Option<u64>| Request {
+            received: now,
+            capture,
+            delivery_us,
+            build: None,
+            renderer: RendererKind::Gpui,
+        };
+        let visible = Some(now + Duration::from_micros(50));
+        let response = IpcResponse::Dismissed { request_id: 1 };
+        let valid = MenuCaptureStats {
+            sent_unix_us: 1_700_000_000_000_000,
+            probe_us: 120,
+            total_us: 300,
+            ..Default::default()
+        };
+
+        history.record(show(Some(valid), Some(10)), visible, &response);
+        assert_eq!(
+            history.last_probe_start_unix_us,
+            Some(1_699_999_999_999_580)
+        );
+        assert_eq!(
+            format_probe_start_row(history.last_probe_start_unix_us.unwrap()),
+            "AremProbeStartUs 1699999999999580"
+        );
+
+        history.record(show(None, None), visible, &response);
+        assert_eq!(history.last_probe_start_unix_us, None);
+
+        history.record(show(Some(valid), Some(10)), visible, &response);
+        assert_eq!(
+            history.last_probe_start_unix_us,
+            Some(1_699_999_999_999_580)
+        );
+        history.record(show(Some(valid), None), visible, &response);
+        assert_eq!(history.last_probe_start_unix_us, None);
+
+        history.record(show(Some(valid), Some(10)), visible, &response);
+        history.record(
+            show(
+                Some(MenuCaptureStats {
+                    sent_unix_us: 100,
+                    probe_us: 99,
+                    total_us: 2,
+                    ..Default::default()
+                }),
+                Some(10),
+            ),
+            visible,
+            &response,
+        );
+        assert_eq!(history.last_probe_start_unix_us, None);
+        assert!(
+            !render_summary(&history, UiLocale::EnUs, true)
+                .iter()
+                .any(|row| row.starts_with("AremProbeStartUs "))
+        );
+    }
+
+    #[test]
+    fn only_ipc_summary_appends_probe_start_row() {
+        let mut history = History::default();
+        let now = Instant::now();
+        history.record(
+            Request {
+                received: now,
+                capture: Some(MenuCaptureStats {
+                    sent_unix_us: 1_700_000_000_000_000,
+                    probe_us: 120,
+                    total_us: 300,
+                    ..Default::default()
+                }),
+                delivery_us: Some(10),
+                build: None,
+                renderer: RendererKind::Gpui,
+            },
+            Some(now + Duration::from_micros(50)),
+            &IpcResponse::Dismissed { request_id: 1 },
+        );
+        for locale in [UiLocale::EnUs, UiLocale::ZhCn] {
+            let studio = render_summary(&history, locale, false);
+            assert!(
+                !studio
+                    .iter()
+                    .any(|row| row.starts_with("AremProbeStartUs "))
+            );
+            let ipc = render_summary(&history, locale, true);
+            assert_eq!(ipc.len(), studio.len() + 1);
+            assert_eq!(&ipc[..studio.len()], &studio[..]);
+            assert_eq!(
+                ipc.last().map(String::as_str),
+                Some("AremProbeStartUs 1699999999999580")
+            );
+        }
     }
 
     #[test]

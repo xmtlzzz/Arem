@@ -10,6 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use arem_core::{IconSourceKind, MenuIconData, MenuIconRef};
 
 use super::theme::Color;
+use crate::icon::{ExtractedIconRgba, extract_path_icon_raw_rgba};
 
 /// Largest edge accepted for a decoded native/file icon bitmap.
 ///
@@ -31,13 +32,7 @@ pub struct DecodedRgba {
 }
 
 impl DecodedRgba {
-    /// Decodes a `MenuIconData` payload, rejecting zero-sized, oversized, or mismatched buffers.
-    ///
-    /// A rejected payload never reaches the compositor, so a corrupt Explorer/Shell bitmap can
-    /// never be blitted as an opaque black rectangle on a dark menu surface.
-    pub fn from_menu_icon(data: &MenuIconData) -> Option<Self> {
-        let width = data.width;
-        let height = data.height;
+    fn expected_len(width: u32, height: u32) -> Option<usize> {
         if width == 0
             || height == 0
             || width > MAX_DECODED_ICON_DIMENSION
@@ -45,10 +40,34 @@ impl DecodedRgba {
         {
             return None;
         }
-        let expected = (width as usize)
+        (width as usize)
             .checked_mul(height as usize)?
-            .checked_mul(4)?;
+            .checked_mul(4)
+    }
+
+    /// Decodes a `MenuIconData` payload, rejecting zero-sized, oversized, or mismatched buffers.
+    ///
+    /// A rejected payload never reaches the compositor, so a corrupt Explorer/Shell bitmap can
+    /// never be blitted as an opaque black rectangle on a dark menu surface.
+    pub fn from_menu_icon(data: &MenuIconData) -> Option<Self> {
+        let width = data.width;
+        let height = data.height;
+        let expected = Self::expected_len(width, height)?;
         let rgba = data.decode_rgba()?;
+        (rgba.len() == expected).then_some(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+
+    fn from_extracted(icon: ExtractedIconRgba) -> Option<Self> {
+        let ExtractedIconRgba {
+            width,
+            height,
+            rgba,
+        } = icon;
+        let expected = Self::expected_len(width, height)?;
         (rgba.len() == expected).then_some(Self {
             width,
             height,
@@ -1202,8 +1221,8 @@ impl SharedIconCache {
             }
         }
         // Shell/disk extraction is the expensive path; never hold the cache lock across it.
-        let decoded = crate::icon::extract_path_icon_rgba(program, key.1)
-            .and_then(|data| DecodedRgba::from_menu_icon(&data))
+        let decoded = extract_path_icon_raw_rgba(program, key.1)
+            .and_then(DecodedRgba::from_extracted)
             .map(Arc::new);
         self.lock().program_extracted.insert(
             key,
@@ -1221,12 +1240,7 @@ impl SharedIconCache {
     /// [`CUSTOM_ICON_FILE_RECHECK_TTL`]. Failures are never cached, so a transient extraction
     /// error or a file replaced later is retried instead of poisoning the path.
     fn custom_file(&self, path: &str, size: u32) -> Option<Arc<DecodedRgba>> {
-        self.custom_file_at_with(
-            path,
-            size,
-            Instant::now(),
-            crate::icon::extract_path_icon_rgba,
-        )
+        self.custom_file_at_with(path, size, Instant::now(), extract_path_icon_raw_rgba)
     }
 
     fn custom_file_at_with<F>(
@@ -1237,7 +1251,7 @@ impl SharedIconCache {
         extract: F,
     ) -> Option<Arc<DecodedRgba>>
     where
-        F: Fn(&str, u32) -> Option<MenuIconData>,
+        F: Fn(&str, u32) -> Option<ExtractedIconRgba>,
     {
         let path = path.trim();
         let key = custom_file_key(path, size);
@@ -1275,7 +1289,7 @@ impl SharedIconCache {
 
         // Shell/disk extraction is the expensive path; never hold the cache lock across it.
         let Some(decoded) = extract(path, key.1)
-            .and_then(|data| DecodedRgba::from_menu_icon(&data))
+            .and_then(DecodedRgba::from_extracted)
             .map(Arc::new)
         else {
             // Drop pixels from a previous version of the file. Keep a concurrently inserted
@@ -1384,8 +1398,12 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant, SystemTime};
 
-    fn probe_menu_icon(tag: u8) -> MenuIconData {
-        MenuIconData::from_rgba(2, 2, &[tag; 16]).expect("2x2 probe icon")
+    fn probe_icon(tag: u8) -> ExtractedIconRgba {
+        ExtractedIconRgba {
+            width: 2,
+            height: 2,
+            rgba: vec![tag; 16],
+        }
     }
 
     struct TempIconFile {
@@ -1439,10 +1457,10 @@ mod tests {
         let cache = SharedIconCache::new();
         let start = Instant::now();
         let extractions = Cell::new(0u32);
-        let extract = |path: &str, _size: u32| -> Option<MenuIconData> {
+        let extract = |path: &str, _size: u32| -> Option<ExtractedIconRgba> {
             extractions.set(extractions.get() + 1);
             let tag = std::fs::read(path).ok()?.first().copied()?;
-            Some(probe_menu_icon(tag))
+            Some(probe_icon(tag))
         };
 
         let first = cache
@@ -1513,9 +1531,9 @@ mod tests {
         );
 
         let extractions = Cell::new(0u32);
-        let extract = |_: &str, _: u32| -> Option<MenuIconData> {
+        let extract = |_: &str, _: u32| -> Option<ExtractedIconRgba> {
             extractions.set(extractions.get() + 1);
-            (extractions.get() > 1).then(|| probe_menu_icon(0x2A))
+            (extractions.get() > 1).then(|| probe_icon(0x2A))
         };
 
         let failed = cache.custom_file_at_with(path, 16, now, extract);
@@ -1548,14 +1566,14 @@ mod tests {
         let cache = SharedIconCache::new();
         let now = Instant::now();
 
-        let initial = |_: &str, _: u32| -> Option<MenuIconData> { Some(probe_menu_icon(9)) };
+        let initial = |_: &str, _: u32| -> Option<ExtractedIconRgba> { Some(probe_icon(9)) };
         let stale = cache
             .custom_file_at_with(file.path(), 16, now, initial)
             .expect("initial custom icon");
         assert_eq!(stale.rgba[0], 9);
 
         file.remove();
-        let must_not_extract = |_: &str, _: u32| -> Option<MenuIconData> {
+        let must_not_extract = |_: &str, _: u32| -> Option<ExtractedIconRgba> {
             panic!("a deleted custom file must not be extracted")
         };
         let deleted = cache.custom_file_at_with(
@@ -1588,5 +1606,50 @@ mod tests {
 
         assert_eq!(resolved.rgba, native_pixels);
         assert_eq!(cache.stats().program_extracted, 0);
+    }
+
+    #[test]
+    fn decoded_rgba_raw_path_matches_menu_icon_and_rejects_invalid_buffers() {
+        let rgba: Vec<u8> = (0..16).collect();
+        let decoded = DecodedRgba::from_extracted(ExtractedIconRgba {
+            width: 2,
+            height: 2,
+            rgba: rgba.clone(),
+        })
+        .expect("valid raw icon");
+        assert_eq!((decoded.width, decoded.height), (2, 2));
+        assert_eq!(decoded.rgba, rgba);
+
+        let menu = MenuIconData::from_rgba(2, 2, &rgba).expect("valid menu icon");
+        let from_menu = DecodedRgba::from_menu_icon(&menu).expect("valid menu decode");
+        assert_eq!(decoded, from_menu);
+
+        let transparent = vec![0u8; 16];
+        let decoded = DecodedRgba::from_extracted(ExtractedIconRgba {
+            width: 2,
+            height: 2,
+            rgba: transparent,
+        })
+        .expect("valid transparent icon");
+        assert!(decoded.rgba.iter().all(|&byte| byte == 0));
+
+        for (width, height, len) in [
+            (0, 2, 0),
+            (2, 0, 0),
+            (MAX_DECODED_ICON_DIMENSION + 1, 1, 0),
+            (1, MAX_DECODED_ICON_DIMENSION + 1, 0),
+            (2, 2, 15),
+            (2, 2, 17),
+        ] {
+            assert!(
+                DecodedRgba::from_extracted(ExtractedIconRgba {
+                    width,
+                    height,
+                    rgba: vec![0; len],
+                })
+                .is_none(),
+                "{width}x{height} with {len} bytes must be rejected"
+            );
+        }
     }
 }

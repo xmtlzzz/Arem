@@ -43,7 +43,7 @@ use crate::window::{
 };
 
 use super::layout::{dpi_scale, scale_px};
-use super::render::{NativeMenuRenderer, OffscreenSurface};
+use super::render::{LARGE_SURFACE_BYTES, NativeMenuRenderer, OffscreenSurface};
 use super::session::{
     ExpandDispatch, FocusRestorer, NativeBranchSession, NativeDispatchGuard, NativePopupOutcome,
     Win32FocusRestorer, finalize_popup_outcome,
@@ -65,6 +65,8 @@ pub const MIN_HOVER_EXPAND_DELAY_MS: u32 = 0;
 pub const MAX_HOVER_EXPAND_DELAY_MS: u32 = 600;
 const WATCH_TIMER_ID: usize = 3;
 const WATCH_INTERVAL_MS: u32 = 16;
+/// Idle grace period before the warm host releases a retained drawing DIB larger than 1 MiB.
+const LARGE_SURFACE_IDLE_TIMEOUT: Duration = Duration::from_secs(2);
 const FOCUS_DISMISS_GRACE: Duration = Duration::from_millis(80);
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const GCS_COMPSTR: u32 = 0x0008;
@@ -1603,6 +1605,32 @@ impl WarmPopupHost {
         &self.renderer
     }
 
+    fn retains_large_surface(&self) -> bool {
+        self.renderer
+            .surface()
+            .is_some_and(|surface| surface.byte_len() > LARGE_SURFACE_BYTES)
+    }
+
+    fn wait_for_command(
+        &mut self,
+        receiver: &mpsc::Receiver<WarmCommand>,
+        idle_timeout: Duration,
+    ) -> Result<WarmCommand, mpsc::RecvTimeoutError> {
+        if !self.retains_large_surface() {
+            return receiver
+                .recv()
+                .map_err(|_| mpsc::RecvTimeoutError::Disconnected);
+        }
+        match receiver.recv_timeout(idle_timeout) {
+            Ok(command) => Ok(command),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                self.renderer.discard_surface();
+                Err(mpsc::RecvTimeoutError::Timeout)
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => Err(mpsc::RecvTimeoutError::Disconnected),
+        }
+    }
+
     pub(super) fn open(
         &mut self,
         request: WarmOpenRequest,
@@ -1732,7 +1760,13 @@ fn run_warm_popup_host(receiver: mpsc::Receiver<WarmCommand>, prewarm: bool) {
     if prewarm && let Err(error) = host.ensure_window() {
         tracing::debug!(%error, "Could not precreate the warm native popup window");
     }
-    while let Ok(command) = receiver.recv() {
+    loop {
+        let command = match host.wait_for_command(&receiver, LARGE_SURFACE_IDLE_TIMEOUT) {
+            Ok(command) => command,
+            // Timeout already released the oversized DIB; the next iteration blocks in `recv()`.
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
         match command {
             WarmCommand::Open { request, reply } => {
                 let result = host.open(*request);
@@ -1941,4 +1975,143 @@ fn cursor_inside_window(hwnd: HWND) -> bool {
         && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
         && (rect.left..rect.right).contains(&pt.x)
         && (rect.top..rect.bottom).contains(&pt.y)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use arem_core::{MenuActionRow, MenuCommandRef, MenuIconRef, MenuViewItem};
+
+    fn test_view(rows: usize) -> MenuView {
+        let items = (0..rows)
+            .map(|i| {
+                MenuViewItem::Action(MenuActionRow {
+                    id: format!("r{i}"),
+                    title: format!("Row {i}"),
+                    icon: MenuIconRef::default(),
+                    enabled: true,
+                    checked: false,
+                    binding_index: None,
+                    command: MenuCommandRef::Custom {
+                        rule_id: format!("r{i}"),
+                    },
+                })
+            })
+            .collect();
+        MenuView {
+            quick_actions: Vec::new(),
+            items,
+            search_enabled: false,
+            actions: Vec::new(),
+        }
+    }
+
+    fn test_state(rows: usize) -> NativeMenuState {
+        let palette =
+            NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::DarkFluent));
+        NativeMenuState::new(test_view(rows), palette, Some((960.0, 520.0)))
+    }
+
+    fn rendered_host(rows: usize, dpi: u32) -> WarmPopupHost {
+        let mut host = WarmPopupHost::new();
+        host.renderer
+            .render(&test_state(rows), dpi)
+            .expect("render test menu");
+        host
+    }
+
+    fn open_request() -> WarmOpenRequest {
+        WarmOpenRequest {
+            view: test_view(4),
+            theme: ThemeConfig::from_preset(ThemePreset::DarkFluent),
+            cursor: (0, 0),
+            options: NativePopupOptions::default(),
+            origin_hwnd: 0,
+        }
+    }
+
+    #[test]
+    fn threshold_and_small_surface_are_not_timed_or_discarded() {
+        assert!(matches!(
+            OffscreenSurface::new(0, 1),
+            Err(WinError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            OffscreenSurface::new(i32::MAX, i32::MAX),
+            Err(WinError::InvalidInput(_))
+        ));
+        assert_eq!(
+            OffscreenSurface::new(512, 512).expect("1 MiB").byte_len(),
+            LARGE_SURFACE_BYTES
+        );
+        assert!(
+            OffscreenSurface::new(512, 513)
+                .expect("over 1 MiB")
+                .byte_len()
+                > LARGE_SURFACE_BYTES
+        );
+        let mut small = rendered_host(4, 96);
+        assert!(!small.retains_large_surface());
+        let dc = small.renderer.surface().expect("small").dc();
+        let (tx, rx) = mpsc::channel();
+        tx.send(WarmCommand::Shutdown).expect("queue shutdown");
+        assert!(matches!(
+            small.wait_for_command(&rx, Duration::ZERO),
+            Ok(WarmCommand::Shutdown)
+        ));
+        assert_eq!(small.renderer.surface().expect("small").dc(), dc);
+    }
+
+    #[test]
+    fn idle_timeout_releases_large_surface_and_rebuilds_on_next_render() {
+        let mut host = rendered_host(20, 192);
+        assert!(host.retains_large_surface());
+        let (tx, rx) = mpsc::channel::<WarmCommand>();
+        assert!(matches!(
+            host.wait_for_command(&rx, Duration::ZERO),
+            Err(mpsc::RecvTimeoutError::Timeout)
+        ));
+        assert!(host.renderer.surface().is_none());
+        assert!(!host.retains_large_surface());
+        let rebuilt = host
+            .renderer
+            .render(&test_state(20), 192)
+            .expect("rebuild surface");
+        assert!(rebuilt.byte_len() > LARGE_SURFACE_BYTES);
+        drop(tx);
+    }
+
+    #[test]
+    fn queued_opens_reuse_surface_and_shutdown_or_disconnect_exit_immediately() {
+        let mut host = rendered_host(20, 192);
+        let surface = host.renderer.surface().expect("large surface");
+        let (dc, bytes) = (surface.dc(), surface.byte_len());
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..2 {
+            let (reply, _reply_rx) = mpsc::channel();
+            tx.send(WarmCommand::Open {
+                request: Box::new(open_request()),
+                reply,
+            })
+            .expect("queue open");
+        }
+        for _ in 0..2 {
+            assert!(matches!(
+                host.wait_for_command(&rx, LARGE_SURFACE_IDLE_TIMEOUT),
+                Ok(WarmCommand::Open { .. })
+            ));
+        }
+        let reused = host.renderer.surface().expect("reused surface");
+        assert_eq!((reused.dc(), reused.byte_len()), (dc, bytes));
+        tx.send(WarmCommand::Shutdown).expect("queue shutdown");
+        assert!(matches!(
+            host.wait_for_command(&rx, LARGE_SURFACE_IDLE_TIMEOUT),
+            Ok(WarmCommand::Shutdown)
+        ));
+        drop(tx);
+        assert!(matches!(
+            host.wait_for_command(&rx, LARGE_SURFACE_IDLE_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
 }

@@ -39,7 +39,24 @@ const MAX_SHELL_ICON_DIMENSION: i32 = 256;
 const MAX_PATH_UNITS: usize = 32_768;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
 
+/// Straight RGBA8 pixels extracted from a Shell/disk icon without base64 conversion.
+pub(crate) struct ExtractedIconRgba {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) rgba: Vec<u8>,
+}
+
+impl ExtractedIconRgba {
+    fn into_menu_icon(self) -> Option<MenuIconData> {
+        MenuIconData::from_rgba(self.width, self.height, &self.rgba)
+    }
+}
+
 pub fn extract_path_icon_rgba(path: &str, size: u32) -> Option<MenuIconData> {
+    extract_path_icon_raw_rgba(path, size)?.into_menu_icon()
+}
+
+pub(crate) fn extract_path_icon_raw_rgba(path: &str, size: u32) -> Option<ExtractedIconRgba> {
     let input = wide(path).ok()?;
     let path = Path::new(path);
     let exists = path.exists();
@@ -159,7 +176,7 @@ fn read_app_exec_link(path: &[u16]) -> Option<(String, String)> {
     parse_app_exec_link(buffer.get(..returned as usize)?)
 }
 
-fn apps_folder_icon_rgba(aumid: &str, size: u32) -> Option<MenuIconData> {
+fn apps_folder_icon_rgba(aumid: &str, size: u32) -> Option<ExtractedIconRgba> {
     let path = wide(format!(r"shell:AppsFolder\{aumid}")).ok()?;
     let factory = unsafe {
         SHCreateItemFromParsingName::<_, _, IShellItemImageFactory>(PCWSTR(path.as_ptr()), None)
@@ -176,7 +193,7 @@ fn apps_folder_icon_rgba(aumid: &str, size: u32) -> Option<MenuIconData> {
                 .ok()?,
         )
     };
-    unsafe { hbitmap_to_rgba(*bitmap) }
+    unsafe { hbitmap_to_raw_rgba(*bitmap) }
 }
 
 fn batch_executable(path: &[u16]) -> Option<Vec<u16>> {
@@ -242,7 +259,7 @@ fn shell_icon(path: &[u16], flags: SHGFI_FLAGS) -> Option<Owned<HICON>> {
     (result != 0 && !icon.is_invalid()).then_some(icon)
 }
 
-fn icon_to_rgba(icon: HICON) -> Option<MenuIconData> {
+fn icon_to_rgba(icon: HICON) -> Option<ExtractedIconRgba> {
     let mut info = ICONINFO::default();
     unsafe { GetIconInfo(icon, &mut info) }.ok()?;
     // GetIconInfo returns owned copies. Owned calls DeleteObject on each bitmap.
@@ -284,6 +301,11 @@ fn icon_to_rgba(icon: HICON) -> Option<MenuIconData> {
 /// # Safety
 /// The caller must keep a valid `hbmp` live and prevent concurrent drawing or DC selection changes.
 pub unsafe fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<MenuIconData> {
+    // SAFETY: forwards the caller's documented handle liveness and ownership contract.
+    unsafe { hbitmap_to_raw_rgba(hbmp) }.and_then(ExtractedIconRgba::into_menu_icon)
+}
+
+unsafe fn hbitmap_to_raw_rgba(hbmp: HBITMAP) -> Option<ExtractedIconRgba> {
     // GDI can sign-extend a valid handle. Compare the stock values as unsigned.
     if hbmp.is_invalid()
         || hbmp == HBMMENU_CALLBACK
@@ -507,11 +529,23 @@ fn unpremultiply_menu_pixels(pixels: &mut [u8]) {
     }
 }
 
-fn encode_rgba(width: i32, height: i32, mut pixels: Vec<u8>) -> Option<MenuIconData> {
+fn encode_rgba(width: i32, height: i32, mut pixels: Vec<u8>) -> Option<ExtractedIconRgba> {
+    let width = u32::try_from(width).ok().filter(|&width| width > 0)?;
+    let height = u32::try_from(height).ok().filter(|&height| height > 0)?;
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if pixels.len() != expected {
+        return None;
+    }
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
-    MenuIconData::from_rgba(width as u32, height as u32, &pixels)
+    Some(ExtractedIconRgba {
+        width,
+        height,
+        rgba: pixels,
+    })
 }
 
 #[cfg(test)]
@@ -553,6 +587,22 @@ mod tests {
         let pixels = icon.decode_rgba().unwrap();
         assert_eq!(pixels.len(), (icon.width * icon.height * 4) as usize);
         assert!(has_alpha(&pixels));
+    }
+
+    #[test]
+    fn raw_extraction_matches_menu_icon_payload_in_rgba_byte_order() {
+        let raw = extract_path_icon_raw_rgba("notepad.exe", 16).expect("Notepad raw icon");
+        let icon = extract_path_icon_rgba("notepad.exe", 16).expect("Notepad menu icon");
+        assert_eq!((icon.width, icon.height), (raw.width, raw.height));
+        assert_eq!(raw.rgba.len(), (raw.width * raw.height * 4) as usize);
+        assert!(has_alpha(&raw.rgba));
+        assert_eq!(icon.decode_rgba().unwrap(), raw.rgba);
+    }
+
+    #[test]
+    fn rejects_invalid_paths_before_shell_extraction() {
+        assert!(extract_path_icon_raw_rgba("", 16).is_none());
+        assert!(extract_path_icon_raw_rgba("bad\0path.exe", 16).is_none());
     }
 
     #[test]
@@ -675,7 +725,10 @@ mod tests {
         assert_eq!(icon.decode_rgba().unwrap(), expected.as_flattened());
 
         apply_legacy_bitmap_alpha(&mut copied, 16);
-        assert_eq!(encode_rgba(16, 16, copied), Some(icon));
+        assert_eq!(
+            encode_rgba(16, 16, copied).and_then(ExtractedIconRgba::into_menu_icon),
+            Some(icon)
+        );
     }
 
     #[test]
@@ -727,9 +780,11 @@ mod tests {
         };
         let icon = icon_to_rgba(*icon).unwrap();
         assert_eq!((icon.width, icon.height), (16, 16));
+        let expected = [96u8, 64, 32, 128].repeat(16 * 16);
+        assert_eq!(icon.rgba, expected);
         assert_eq!(
-            icon.decode_rgba().unwrap(),
-            [96, 64, 32, 128].repeat(16 * 16)
+            icon.into_menu_icon().unwrap().decode_rgba().unwrap(),
+            expected
         );
     }
 
@@ -747,7 +802,75 @@ mod tests {
             ..Default::default()
         };
         let icon = unsafe { Owned::new(CreateIconIndirect(&info).unwrap()) };
-        let pixels = icon_to_rgba(*icon).unwrap().decode_rgba().unwrap();
+        let pixels = icon_to_rgba(*icon).unwrap().rgba;
         assert_eq!(&pixels[..8], &[56, 34, 12, 0, 56, 34, 12, 255]);
+    }
+
+    #[test]
+    fn encode_rgba_preserves_alpha_and_rejects_invalid_buffers() {
+        let bgra: [u8; 16] = [10, 20, 30, 0, 1, 2, 3, 128, 4, 5, 6, 255, 7, 8, 9, 64];
+        let expected: [u8; 16] = [30, 20, 10, 0, 3, 2, 1, 128, 6, 5, 4, 255, 9, 8, 7, 64];
+        let raw = encode_rgba(2, 2, bgra.to_vec()).expect("valid BGRA buffer");
+        assert_eq!((raw.width, raw.height), (2, 2));
+        assert_eq!(raw.rgba.as_slice(), expected.as_slice());
+        let icon = raw.into_menu_icon().expect("valid menu icon");
+        assert_eq!((icon.width, icon.height), (2, 2));
+        assert_eq!(icon.decode_rgba().unwrap().as_slice(), expected.as_slice());
+
+        assert!(encode_rgba(0, 2, vec![]).is_none());
+        assert!(encode_rgba(2, 2, vec![0; 15]).is_none());
+        assert!(encode_rgba(-2, 2, vec![0; 16]).is_none());
+    }
+
+    #[test]
+    fn rejects_icons_and_menu_bitmaps_beyond_their_dimension_limits() {
+        assert!(dimensions_fit(256, 256, MAX_SHELL_ICON_DIMENSION));
+        assert!(!dimensions_fit(257, 1, MAX_SHELL_ICON_DIMENSION));
+        assert!(!dimensions_fit(1, 257, MAX_SHELL_ICON_DIMENSION));
+        assert!(dimensions_fit(128, 128, MAX_MENU_BITMAP_DIMENSION));
+        assert!(!dimensions_fit(129, 1, MAX_MENU_BITMAP_DIMENSION));
+        assert!(!dimensions_fit(1, 129, MAX_MENU_BITMAP_DIMENSION));
+
+        let mut bits = null_mut();
+        let oversized_bitmap = unsafe {
+            Owned::new(
+                CreateDIBSection(
+                    None,
+                    &bgra_bitmap_info(129, 1),
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    None,
+                    0,
+                )
+                .unwrap(),
+            )
+        };
+        assert!(unsafe { hbitmap_to_rgba(*oversized_bitmap) }.is_none());
+
+        let mut bits = null_mut();
+        let color = unsafe {
+            Owned::new(
+                CreateDIBSection(
+                    None,
+                    &bgra_bitmap_info(257, 1),
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    None,
+                    0,
+                )
+                .unwrap(),
+            )
+        };
+        let mask_bits = [0u8; 34];
+        let mask =
+            unsafe { Owned::new(CreateBitmap(257, 1, 1, 1, Some(mask_bits.as_ptr().cast()))) };
+        let info = ICONINFO {
+            fIcon: BOOL(1),
+            hbmColor: *color,
+            hbmMask: *mask,
+            ..Default::default()
+        };
+        let oversized_icon = unsafe { Owned::new(CreateIconIndirect(&info).unwrap()) };
+        assert!(icon_to_rgba(*oversized_icon).is_none());
     }
 }

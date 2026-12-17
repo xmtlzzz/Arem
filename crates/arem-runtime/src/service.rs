@@ -140,7 +140,7 @@ impl RuntimeService {
             IpcRequest::MenuTimings => {
                 let locale = self.lock().policy.behavior.locale;
                 IpcResponse::MenuTimings {
-                    rows: diagnostics::summary(locale),
+                    rows: diagnostics::ipc_summary(locale),
                 }
             }
             IpcRequest::Ping { popup } => self.ping(popup),

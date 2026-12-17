@@ -280,11 +280,27 @@ public static class A02Native {
         return matched;
     }
 
+    [DllImport("kernel32.dll")]
+    private static extern void GetSystemTimePreciseAsFileTime(out long fileTime);
+
+    private static long ClickUpUtcUnixUs() {
+        try {
+            long fileTime;
+            GetSystemTimePreciseAsFileTime(out fileTime);
+            const long UnixEpochFileTime = 116444736000000000L;
+            if (fileTime <= UnixEpochFileTime) return 0;
+            return (fileTime - UnixEpochFileTime) / 10L;
+        } catch {
+            return 0;
+        }
+    }
+
     public class SampleObservation {
         public bool Valid;
         public string InvalidReason;
         public double WindowHitMs;
         public double PixelChangeMs;
+        public long ClickUpUnixUs;
         public uint PopupPid;
         public string PopupClass;
         public string PopupTitle;
@@ -296,9 +312,13 @@ public static class A02Native {
             InvalidReason = "",
             WindowHitMs = -1,
             PixelChangeMs = -1,
+            ClickUpUnixUs = 0,
             PopupClass = "",
             PopupTitle = ""
         };
+        // Prime the timestamp helper outside the release-to-display timing path
+        // so first-call JIT does not distort ClickUpUnixUs.
+        ClickUpUtcUnixUs();
         uint ownerPid = GetPid(owner);
         int sampleX = clickX + 126;
         int sampleY = clickY + 72;
@@ -331,6 +351,7 @@ public static class A02Native {
         up[0].u.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
         SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
         var sw = Stopwatch.StartNew();
+        res.ClickUpUnixUs = ClickUpUtcUnixUs();
 
         IntPtr popup = IntPtr.Zero;
         uint popupPid = 0;

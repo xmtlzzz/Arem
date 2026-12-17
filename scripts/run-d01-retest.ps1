@@ -26,14 +26,25 @@ param(
     [int] $ControlColdCount = 15,
     [int] $ControlWarmCount = 15,
     [string] $RunId = '',
+    [string] $BaselineDistDir = '',
     [switch] $StandardOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if ($PSBoundParameters.ContainsKey('BaselineDistDir') -and -not $StandardOnly) {
+    throw '-BaselineDistDir is only valid together with -StandardOnly.'
+}
 if (Get-Process -Name 'LogonUI' -ErrorAction SilentlyContinue) {
     throw "Windows lock screen (LogonUI) is active. Unlock the desktop before running live D-01 benchmarks."
 }
 $script:standardOnly = [bool]$StandardOnly
+$script:compareMode = [bool]($script:standardOnly -and $PSBoundParameters.ContainsKey('BaselineDistDir'))
+if ($script:compareMode -and [string]::IsNullOrWhiteSpace($BaselineDistDir)) {
+    throw '-BaselineDistDir must be a non-empty directory path when used with -StandardOnly.'
+}
+$script:activeBuild = $null
+$script:activeBuildLabel = $null
+$script:activeHookSha256 = $null
 $script:startedRuntimePids = [System.Collections.Generic.List[int]]::new()
 if ($script:standardOnly) {
     $runningArem = @(Get-Process -Name 'arem-app','arem-runtime' -ErrorAction SilentlyContinue)
@@ -44,6 +55,19 @@ if ($script:standardOnly) {
 }
 $repoRoot = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $distPath = (Resolve-Path -LiteralPath $DistDir).Path
+$baselineDistPath = $null
+$baselineRuntimeExe = $null
+$baselineAppExe = $null
+$baselineHookDll = $null
+if ($script:compareMode) {
+    if (-not (Test-Path -LiteralPath $BaselineDistDir -PathType Container)) {
+        throw "Missing baseline dist directory: $BaselineDistDir"
+    }
+    $baselineDistPath = (Resolve-Path -LiteralPath $BaselineDistDir).Path
+    $baselineRuntimeExe = Join-Path $baselineDistPath 'arem-runtime.exe'
+    $baselineAppExe = Join-Path $baselineDistPath 'arem-app.exe'
+    $baselineHookDll = Join-Path $baselineDistPath 'arem_hook.dll'
+}
 $leanPath = if (Test-Path -LiteralPath $LeanDir) { (Resolve-Path -LiteralPath $LeanDir).Path } else { $null }
 $runtimeExe = Join-Path $distPath 'arem-runtime.exe'
 $appExe = Join-Path $distPath 'arem-app.exe'
@@ -51,14 +75,36 @@ $hookDll = Join-Path $distPath 'arem_hook.dll'
 $minimalBase = Join-Path $repoRoot 'docs\baselines\wave1-cedb8a7\minimal-equivalent.toml'
 $nilesoftDll = Join-Path $env:ProgramFiles 'Nilesoft Shell\shell.dll'
 
-foreach ($req in @($runtimeExe, $appExe, $hookDll, $minimalBase)) {
+$requiredFiles = @($runtimeExe, $appExe, $hookDll, $minimalBase)
+if ($script:compareMode) { $requiredFiles += @($baselineRuntimeExe, $baselineAppExe, $baselineHookDll) }
+foreach ($req in $requiredFiles) {
     if (-not (Test-Path -LiteralPath $req -PathType Leaf)) { throw "Missing required file: $req" }
 }
 $hasNilesoft = Test-Path -LiteralPath $nilesoftDll -PathType Leaf
-if ($script:standardOnly -and -not $hasNilesoft) {
+if ($script:standardOnly -and -not $script:compareMode -and -not $hasNilesoft) {
     throw "-StandardOnly needs Nilesoft Shell at $nilesoftDll to measure all three products."
 }
 $script:rendererMode = if ($script:standardOnly) { 'enabled' } else { 'trial_local_files' }
+
+$builds = [ordered]@{}
+if ($script:compareMode) {
+    $buildSpecs = @(
+        @{ Label = 'baseline'; Dist = $baselineDistPath; Runtime = $baselineRuntimeExe; App = $baselineAppExe; Hook = $baselineHookDll },
+        @{ Label = 'candidate'; Dist = $distPath; Runtime = $runtimeExe; App = $appExe; Hook = $hookDll }
+    )
+    foreach ($spec in $buildSpecs) {
+        $builds[$spec.Label] = [pscustomobject]@{
+            label = $spec.Label
+            dist_dir = $spec.Dist
+            runtime_exe = $spec.Runtime
+            app_exe = $spec.App
+            hook_dll = $spec.Hook
+            runtime_sha256 = (Get-FileHash -LiteralPath $spec.Runtime -Algorithm SHA256).Hash.ToLowerInvariant()
+            app_sha256 = (Get-FileHash -LiteralPath $spec.App -Algorithm SHA256).Hash.ToLowerInvariant()
+            hook_sha256 = (Get-FileHash -LiteralPath $spec.Hook -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+    }
+}
 
 if (-not $RunId) { $RunId = 'd01-retest-' + [DateTime]::UtcNow.ToString('yyyyMMdd-HHmmss') }
 $outAbs = if ([IO.Path]::IsPathRooted($OutDir)) { $OutDir } else { Join-Path $repoRoot $OutDir }
@@ -71,7 +117,14 @@ Add-Type -AssemblyName UIAutomationTypes
 
 $a02Source = Get-Content -LiteralPath (Join-Path $repoRoot 'scripts\run-a02-baseline.ps1') -Raw
 if ($a02Source -match '(?s)\$nativeCs = @"\r?\n(.*?)\r?\n"@') {
-    try { Add-Type -TypeDefinition $Matches[1] -ErrorAction SilentlyContinue } catch {}
+    $nativeCs = $Matches[1]
+    if ($nativeCs -notmatch '(?m)^\s*public\s+long\s+ClickUpUnixUs\s*;') {
+        throw 'A02Native SampleObservation is missing the ClickUpUnixUs field.'
+    }
+    Add-Type -TypeDefinition $nativeCs -ErrorAction Stop
+    $observationType = [A02Native].GetNestedType('SampleObservation')
+    $clickUpField = if ($observationType) { $observationType.GetField('ClickUpUnixUs') } else { $null }
+    if (-not $clickUpField) { throw 'A02Native SampleObservation.ClickUpUnixUs field was not compiled.' }
 } else {
     throw "Could not extract A02Native helper from run-a02-baseline.ps1"
 }
@@ -194,6 +247,21 @@ function Set-HandlerMode([ValidateSet('windows_native', 'arem_runtime', 'nilesof
     }
     [A02Native]::NotifyAssocChanged()
     Start-Sleep -Milliseconds 120
+}
+
+function Set-ActiveBuild($Build) {
+    if (-not $Build) { throw 'Missing comparison build descriptor.' }
+    foreach ($req in @($Build.runtime_exe, $Build.app_exe, $Build.hook_dll)) {
+        if (-not (Test-Path -LiteralPath $req -PathType Leaf)) {
+            throw "Missing required file for $($Build.label) build: $req"
+        }
+    }
+    $script:runtimeExe = $Build.runtime_exe
+    $script:appExe = $Build.app_exe
+    $script:hookDll = $Build.hook_dll
+    $script:activeBuild = $Build
+    $script:activeBuildLabel = $Build.label
+    $script:activeHookSha256 = $Build.hook_sha256
 }
 
 function Restore-RegistryFromBackup([string] $Dir) {
@@ -418,6 +486,26 @@ function Get-ExplorerExtensionAudit([int] $PidValue) {
     }
 }
 
+function Test-ExplorerHookMatch([int] $PidValue, [string] $ExpectedPath, [string] $ExpectedSha256) {
+    $audit = Get-ExplorerExtensionAudit $PidValue
+    $hooks = @($audit.hook_modules | Where-Object { $_.name -ieq 'arem_hook.dll' })
+    if ($hooks.Count -eq 0) {
+        return [pscustomobject]@{ Ok = $false; Reason = 'hook_not_loaded'; Modules = @() }
+    }
+    $expectedFull = if ($ExpectedPath) { [IO.Path]::GetFullPath($ExpectedPath) } else { '' }
+    foreach ($h in $hooks) {
+        $actualFull = ''
+        if ($h.path) { try { $actualFull = [IO.Path]::GetFullPath([string]$h.path) } catch {} }
+        if ($actualFull -and $expectedFull -and $actualFull -ieq $expectedFull) {
+            return [pscustomobject]@{ Ok = $true; Reason = ''; Modules = $hooks }
+        }
+        if ($ExpectedSha256 -and $h.sha256 -and ([string]$h.sha256 -ieq $ExpectedSha256)) {
+            return [pscustomobject]@{ Ok = $true; Reason = ''; Modules = $hooks }
+        }
+    }
+    return [pscustomobject]@{ Ok = $false; Reason = 'hook_mismatch'; Modules = $hooks }
+}
+
 function Locate-Item([IntPtr] $Hwnd, [string[]] $Names) {
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 6000) {
@@ -617,20 +705,42 @@ function Clear-SelfCreatedRunArtifacts {
 function Parse-Timings([string[]] $Lines) {
     $r = [ordered]@{
         capture_ms = $null; queue_ms = $null; model_ms = $null; display_ms = $null; internal_total_ms = $null
+        probe_ms = $null; icons_ms = $null; delivery_ms = $null; receipt_to_visible_ms = $null; initialization_ms = $null
+        probe_start_unix_us = $null
         native_displays = 0; gpui_displays = 0; native_fallbacks = 0
     }
+    $stagePatterns = [ordered]@{
+        probe_ms = '^(?:服务探测|Service probe)\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+        capture_ms = '^(?:菜单采集（含图标）|Capture including icons)\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+        icons_ms = '^(?:其中图标耗时|Of which icons)\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+        delivery_ms = '^(?:请求传输（估算）|Request delivery \(estimated\))\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+        receipt_to_visible_ms = '^(?:收到请求至窗口可见|Receipt to visible window)\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+        initialization_ms = '^(?:采集中的系统与扩展初始化|Shell and extension initialization within capture)\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+        queue_ms = '^(?:请求排队与配置准备|Queue and settings preparation)\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+        model_ms = '^(?:规则解析与菜单构建|Rules and menu model)\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+        display_ms = '^(?:构建完成至窗口可见|Model ready to visible window)\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+        internal_total_ms = '^(?:探测至窗口可见（估算）|Probe to visible window \(estimated\))\s+([0-9.]+)\s+/\s+([0-9.]+)\s+\(n=(\d+)\)'
+    }
     foreach ($line in $Lines) {
-        if ($line -match '上次显示（毫秒）· 采集\s+([0-9.]+)\s+· 排队\s+([0-9.—]+)\s+· 构建\s+([0-9.—]+)\s+· 显示\s+([0-9.—]+)\s+· 总计约\s+([0-9.]+)') {
+        if ($line -match '^(?:上次显示（毫秒）· 采集|Last display \(ms\) · capture)\s+([0-9.]+)\s*·\s*(?:排队|queue)\s+([0-9.—]+)\s*·\s*(?:构建|model)\s+([0-9.—]+)\s*·\s*(?:显示|display)\s+([0-9.—]+)\s*·\s*(?:总计约|estimated total)\s+([0-9.]+)') {
             $r.capture_ms = [double]$Matches[1]
             if ($Matches[2] -ne '—') { $r.queue_ms = [double]$Matches[2] }
             if ($Matches[3] -ne '—') { $r.model_ms = [double]$Matches[3] }
             if ($Matches[4] -ne '—') { $r.display_ms = [double]$Matches[4] }
             $r.internal_total_ms = [double]$Matches[5]
         }
-        if ($line -match '渲染器统计 · Win32 原生\s+(\d+)\s+次 · GPUI\s+(\d+)\s+次 · 展示前回退\s+(\d+)\s+次') {
+        if ($line -match '^(?:渲染器统计 · Win32 原生|Renderer usage · Win32 native)\s+(\d+)(?:\s*次)?\s*·\s*GPUI\s+(\d+)(?:\s*次)?\s*·\s*(?:展示前回退|pre-display fallbacks)\s+(\d+)') {
             $r.native_displays = [int]$Matches[1]
             $r.gpui_displays = [int]$Matches[2]
             $r.native_fallbacks = [int]$Matches[3]
+        }
+        if ($line -match '^\s*AremProbeStartUs\s+(\d+)\s*$') {
+            $r.probe_start_unix_us = [long]$Matches[1]
+        }
+        foreach ($field in $stagePatterns.Keys) {
+            if ($line -match $stagePatterns[$field]) {
+                if ([int]$Matches[3] -eq 1) { $r[$field] = [double]$Matches[1] }
+            }
         }
     }
     return $r
@@ -671,6 +781,7 @@ function Inspect-Zip([string] $Folder) {
 $samples = [System.Collections.Generic.List[object]]::new()
 $moduleAudits = [ordered]@{}
 $memoryAudit = [ordered]@{}
+$warmIdleSnapshots = [ordered]@{}
 $activeExp = $null
 
 function Record-Sample(
@@ -693,12 +804,20 @@ function Record-Sample(
         state             = $State
         product           = $Product
         iteration         = $Iter
+        build_label       = if ($script:compareMode) { $script:activeBuildLabel } else { $null }
         valid             = $valid
         invalid_reason    = $reason
         popup_class       = [string]$Obs.PopupClass
         window_hit_ms     = if ($Obs.WindowHitMs -ge 0) { [math]::Round($Obs.WindowHitMs, 2) } else { $null }
         pixel_change_ms   = if ($Obs.PixelChangeMs -ge 0) { [math]::Round($Obs.PixelChangeMs, 2) } else { $null }
+        click_up_unix_us  = if ($Obs.ClickUpUnixUs -gt 0) { [long]$Obs.ClickUpUnixUs } else { $null }
+        probe_start_unix_us = if ($Timings) { $Timings.probe_start_unix_us } else { $null }
+        probe_ms          = if ($Timings) { $Timings.probe_ms } else { $null }
         capture_ms        = if ($Timings) { $Timings.capture_ms } else { $null }
+        icons_ms          = if ($Timings) { $Timings.icons_ms } else { $null }
+        delivery_ms       = if ($Timings) { $Timings.delivery_ms } else { $null }
+        receipt_to_visible_ms = if ($Timings) { $Timings.receipt_to_visible_ms } else { $null }
+        initialization_ms = if ($Timings) { $Timings.initialization_ms } else { $null }
         queue_ms          = if ($Timings) { $Timings.queue_ms } else { $null }
         model_ms          = if ($Timings) { $Timings.model_ms } else { $null }
         display_ms        = if ($Timings) { $Timings.display_ms } else { $null }
@@ -725,8 +844,15 @@ function Run-OneCold([string] $Group, [string] $Product, [int] $Iter, [ref] $Aud
         $expectedArg = if ($Product -eq 'arem_runtime') { 'arem' } elseif ($Product -eq 'nilesoft') { 'nilesoft' } else { 'native' }
         $obs = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 3500
         Start-Sleep -Milliseconds 60
+        if ($script:compareMode) {
+            $hookMatch = Test-ExplorerHookMatch $script:activeExp.Pid $script:activeBuild.hook_dll $script:activeHookSha256
+            if (-not $hookMatch.Ok) {
+                $obs.Valid = $false
+                $obs.InvalidReason = $hookMatch.Reason
+            }
+        }
         if ((-not $AuditCaptured.Value) -and ($obs.Valid -or $script:standardOnly)) {
-            $key = "${Group}:${Product}"
+            $key = if ($script:compareMode) { "${Group}:${Product}:$($script:activeBuildLabel)" } else { "${Group}:${Product}" }
             $moduleAudits[$key] = Get-ExplorerExtensionAudit $script:activeExp.Pid
             $AuditCaptured.Value = $true
         }
@@ -759,7 +885,7 @@ try {
         & (Join-Path $repoRoot 'scripts\capture-baseline-env.ps1') -BuildDir $distPath -BackupRegistryDir $backupDir | Out-Null
     }
 
-    $products = if ($hasNilesoft) { @('arem_runtime', 'windows_native', 'nilesoft') } else { @('arem_runtime', 'windows_native') }
+    $products = if ($script:compareMode) { @('baseline', 'candidate') } elseif ($hasNilesoft) { @('arem_runtime', 'windows_native', 'nilesoft') } else { @('arem_runtime', 'windows_native') }
 
     if (-not $script:standardOnly) {
         Write-Host '=== [1/5] Cold arem-runtime.exe baseline memory (5 fresh starts) ==='
@@ -780,16 +906,30 @@ try {
 
     Write-Host "=== [2/5] Standard Scenario: cold_explorer_cold_tray (n=$ColdCount x $($products.Count), alternating) ==="
     $stdAudited = @{}
-    foreach ($pr in $products) { $stdAudited[$pr] = $false }
-    for ($i = 1; $i -le $ColdCount; $i++) {
-        $offset = ($i - 1) % $products.Count
-        for ($k = 0; $k -lt $products.Count; $k++) {
-            $prod = $products[($offset + $k) % $products.Count]
-            $flag = [ref]$stdAudited[$prod]
-            Run-OneCold 'standard' $prod $i $flag
-            $stdAudited[$prod] = $flag.Value
+    if ($script:compareMode) {
+        foreach ($label in $products) { $stdAudited[$label] = $false }
+        for ($i = 1; $i -le $ColdCount; $i++) {
+            $order = if (($i % 2) -eq 1) { @('baseline', 'candidate') } else { @('candidate', 'baseline') }
+            foreach ($label in $order) {
+                Set-ActiveBuild ($builds[$label])
+                $flag = [ref]$stdAudited[$label]
+                Run-OneCold 'standard' 'arem_runtime' $i $flag
+                $stdAudited[$label] = $flag.Value
+            }
+            Write-Host ("  Standard comparison cold round {0}/{1} complete ({2})" -f $i, $ColdCount, ($order -join ' -> '))
         }
-        Write-Host ("  Standard cold round {0}/{1} complete" -f $i, $ColdCount)
+    } else {
+        foreach ($pr in $products) { $stdAudited[$pr] = $false }
+        for ($i = 1; $i -le $ColdCount; $i++) {
+            $offset = ($i - 1) % $products.Count
+            for ($k = 0; $k -lt $products.Count; $k++) {
+                $prod = $products[($offset + $k) % $products.Count]
+                $flag = [ref]$stdAudited[$prod]
+                Run-OneCold 'standard' $prod $i $flag
+                $stdAudited[$prod] = $flag.Value
+            }
+            Write-Host ("  Standard cold round {0}/{1} complete" -f $i, $ColdCount)
+        }
     }
 
     if (-not $script:standardOnly) {
@@ -818,44 +958,96 @@ try {
     }
 
     Write-Host "=== [4/5] Standard Scenario: warm_reuse (n=$WarmCount x $($products.Count)) ==="
-    foreach ($prod in $products) {
-        Set-HandlerMode $prod
-        $rt = $null
-        if ($prod -eq 'arem_runtime') { $rt = Start-FreshRuntime } else { Stop-AremForMode }
-        $script:activeExp = Open-IsolatedExplorer
-        try {
-            $expectedArg = if ($prod -eq 'arem_runtime') { 'arem' } elseif ($prod -eq 'nilesoft') { 'nilesoft' } else { 'native' }
-            # 1 warm-up open (excluded from warm_reuse steady-state window)
-            $null = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 3000
-            Start-Sleep -Milliseconds 100
-            if ($prod -eq 'arem_runtime') {
-                $memoryAudit['after_1st_open'] = Get-RuntimeSnapshot $rt.Id
-            }
-            for ($i = 1; $i -le $WarmCount; $i++) {
-                # Park cursor briefly off-item so Explorer does not leave a hover tooltip over sampleX/sampleY
-                [A02Native]::SetCursorPos($script:activeExp.ClickX + 380, $script:activeExp.ClickY + 260) | Out-Null
-                Start-Sleep -Milliseconds 35
-                $obs = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 2500
-                Start-Sleep -Milliseconds 55
-                $timings = $null; $snap = $null
-                if ($prod -eq 'arem_runtime') {
+    if ($script:compareMode) {
+        foreach ($label in $products) {
+            Set-ActiveBuild ($builds[$label])
+            Set-HandlerMode 'arem_runtime'
+            $rt = Start-FreshRuntime
+            $script:activeExp = Open-IsolatedExplorer
+            try {
+                $null = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY 'arem' 3000
+                Start-Sleep -Milliseconds 100
+                for ($i = 1; $i -le $WarmCount; $i++) {
+                    [A02Native]::SetCursorPos($script:activeExp.ClickX + 380, $script:activeExp.ClickY + 260) | Out-Null
+                    Start-Sleep -Milliseconds 35
+                    $obs = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY 'arem' 2500
+                    Start-Sleep -Milliseconds 55
                     $timings = Parse-Timings (Invoke-RuntimeCli '--menu-timings').Lines
                     $snap = Get-RuntimeSnapshot $rt.Id
+                    Record-Sample 'standard' 'warm_reuse' 'arem_runtime' $i $obs $timings $snap
                 }
-                Record-Sample 'standard' 'warm_reuse' $prod $i $obs $timings $snap
+                $beforeIdle = Get-RuntimeSnapshot $rt.Id
+                Start-Sleep -Milliseconds 2500
+                $afterIdle = Get-RuntimeSnapshot $rt.Id
+                $warmIdleSnapshots[$label] = [ordered]@{
+                    build_label = $label
+                    pid = $rt.Id
+                    before_idle = $beforeIdle
+                    after_idle = $afterIdle
+                }
+                Write-Host "  Standard comparison warm_reuse $label complete ($WarmCount samples)"
+            } finally {
+                Close-IsolatedExplorer $script:activeExp
+                $script:activeExp = $null
+                Stop-AremForMode
             }
-            if ($prod -eq 'arem_runtime') {
-                $memoryAudit['after_warm_30'] = Get-RuntimeSnapshot $rt.Id
+        }
+    } else {
+        foreach ($prod in $products) {
+            Set-HandlerMode $prod
+            $rt = $null
+            if ($prod -eq 'arem_runtime') { $rt = Start-FreshRuntime } else { Stop-AremForMode }
+            $script:activeExp = Open-IsolatedExplorer
+            try {
+                $expectedArg = if ($prod -eq 'arem_runtime') { 'arem' } elseif ($prod -eq 'nilesoft') { 'nilesoft' } else { 'native' }
+                # 1 warm-up open (excluded from warm_reuse steady-state window)
+                $null = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 3000
+                Start-Sleep -Milliseconds 100
+                if ($prod -eq 'arem_runtime') {
+                    $memoryAudit['after_1st_open'] = Get-RuntimeSnapshot $rt.Id
+                }
+                for ($i = 1; $i -le $WarmCount; $i++) {
+                    # Park cursor briefly off-item so Explorer does not leave a hover tooltip over sampleX/sampleY
+                    [A02Native]::SetCursorPos($script:activeExp.ClickX + 380, $script:activeExp.ClickY + 260) | Out-Null
+                    Start-Sleep -Milliseconds 35
+                    $obs = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 2500
+                    Start-Sleep -Milliseconds 55
+                    $timings = $null; $snap = $null
+                    if ($prod -eq 'arem_runtime') {
+                        $timings = Parse-Timings (Invoke-RuntimeCli '--menu-timings').Lines
+                        $snap = Get-RuntimeSnapshot $rt.Id
+                    }
+                    Record-Sample 'standard' 'warm_reuse' $prod $i $obs $timings $snap
+                }
+                if ($prod -eq 'arem_runtime') {
+                    $memoryAudit['after_warm_30'] = Get-RuntimeSnapshot $rt.Id
+                }
+                Write-Host "  Standard warm_reuse $prod complete ($WarmCount samples)"
+            } finally {
+                Close-IsolatedExplorer $script:activeExp
+                $script:activeExp = $null
+                if ($prod -eq 'arem_runtime') { Stop-AremForMode }
             }
-            Write-Host "  Standard warm_reuse $prod complete ($WarmCount samples)"
-        } finally {
-            Close-IsolatedExplorer $script:activeExp
-            $script:activeExp = $null
-            if ($prod -eq 'arem_runtime') { Stop-AremForMode }
         }
     }
 
     if ($script:standardOnly) {
+        $buildReport = [ordered]@{}
+        if ($script:compareMode) {
+            foreach ($label in @('baseline', 'candidate')) {
+                $b = $builds[$label]
+                $buildReport[$label] = [ordered]@{
+                    label = $b.label
+                    dist_dir = $b.dist_dir
+                    runtime_exe = $b.runtime_exe
+                    runtime_exe_sha256 = $b.runtime_sha256
+                    app_exe = $b.app_exe
+                    app_exe_sha256 = $b.app_sha256
+                    hook_dll = $b.hook_dll
+                    hook_dll_sha256 = $b.hook_sha256
+                }
+            }
+        }
         $jsonPath = Join-Path $outAbs 'd01-standard-only.json'
         $stdReport = [ordered]@{
             run_id = $RunId
@@ -870,6 +1062,11 @@ try {
             sample_count = $samples.Count
             samples = @($samples)
             module_audits = $moduleAudits
+        }
+        if ($script:compareMode) {
+            $stdReport['comparison'] = $true
+            $stdReport['builds'] = $buildReport
+            $stdReport['warm_idle_snapshots'] = $warmIdleSnapshots
         }
         $stdJson = $stdReport | ConvertTo-Json -Depth 10
         [IO.File]::WriteAllText($jsonPath, $stdJson + "`n", [Text.UTF8Encoding]::new($false))
