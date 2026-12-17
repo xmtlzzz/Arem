@@ -29,6 +29,7 @@ static HISTORY: Mutex<History> = Mutex::new(History {
     last_native_fallback: None,
     native_fallback_reasons: BTreeMap::new(),
     last_probe_start_unix_us: None,
+    last_shell_phases_us: None,
     recovery: Recovery {
         failures: 0,
         until: None,
@@ -108,6 +109,7 @@ struct History {
     last_native_fallback: Option<&'static str>,
     native_fallback_reasons: BTreeMap<&'static str, u64>,
     last_probe_start_unix_us: Option<u64>,
+    last_shell_phases_us: Option<[u64; 4]>,
 }
 
 /// Which renderer produced a displayed menu. Never contains paths or titles.
@@ -223,6 +225,7 @@ impl History {
             // Every visible display invalidates the previous probe timestamp,
             // even if this display lacks a capture or valid delivery.
             self.last_probe_start_unix_us = None;
+            self.last_shell_phases_us = None;
             match request.renderer {
                 RendererKind::Gpui => {
                     self.gpui_displays = self.gpui_displays.saturating_add(1);
@@ -233,6 +236,9 @@ impl History {
             }
         }
         let Some(data) = request.capture else { return };
+        if visible.is_some() {
+            self.last_shell_phases_us = data.shell_phases_us;
+        }
         self.nilesoft = Some(data.nilesoft_loaded);
         self.submenus = data.initialized_submenus;
         if let Some(icon_stats) = data.icon_stats {
@@ -301,6 +307,13 @@ fn estimate_probe_start_unix_us(sent_unix_us: u64, probe_us: u64, total_us: u64)
 
 fn format_probe_start_row(unix_us: u64) -> String {
     format!("AremProbeStartUs {unix_us}")
+}
+
+fn format_shell_phases_row(phases: [u64; 4]) -> String {
+    format!(
+        "AremShellPhasesUs {} {} {} {}",
+        phases[0], phases[1], phases[2], phases[3]
+    )
 }
 
 fn summary_with(locale: UiLocale, include_probe_start: bool) -> Vec<String> {
@@ -379,6 +392,9 @@ fn render_summary(history: &History, locale: UiLocale, include_probe_start: bool
         rows.push(format_icon_summary(zh, icons, kib, ms));
     }
     rows.extend(history.renderer_rows(zh));
+    if include_probe_start && let Some(phases) = history.last_shell_phases_us {
+        rows.push(format_shell_phases_row(phases));
+    }
     if history.samples.is_empty() {
         rows.push(if zh { "使用新版组件在文件夹里打开右键菜单，关闭后点刷新查看耗时。" } else { "Open and close a folder menu with the updated extension, then refresh to see timings." }.into());
         return rows;
@@ -815,6 +831,66 @@ mod tests {
                 Some("AremProbeStartUs 1699999999999580")
             );
         }
+    }
+
+    #[test]
+    fn shell_phases_row_is_ipc_only_decimal_and_clears_stale_samples() {
+        let mut history = History::default();
+        let now = Instant::now();
+        let visible = Some(now + Duration::from_micros(50));
+        let response = IpcResponse::Dismissed { request_id: 1 };
+        let request = |phases| Request {
+            received: now,
+            capture: Some(MenuCaptureStats {
+                shell_phases_us: phases,
+                ..Default::default()
+            }),
+            delivery_us: Some(10),
+            build: None,
+            renderer: RendererKind::Gpui,
+        };
+        history.record(request(Some([11, 22, 33, 44])), visible, &response);
+        let ipc = render_summary(&history, UiLocale::EnUs, true);
+        let shell_rows: Vec<_> = ipc
+            .iter()
+            .filter(|row| row.starts_with("AremShellPhasesUs "))
+            .collect();
+        assert_eq!(shell_rows.len(), 1);
+        assert_eq!(shell_rows[0].as_str(), "AremShellPhasesUs 11 22 33 44");
+        assert!(!ipc.iter().any(|row| row.contains('\n')));
+        for locale in [UiLocale::EnUs, UiLocale::ZhCn] {
+            let studio = render_summary(&history, locale, false);
+            assert!(
+                !studio
+                    .iter()
+                    .any(|row| row.starts_with("AremShellPhasesUs "))
+            );
+        }
+
+        history.record(request(None), visible, &response);
+        assert!(
+            !render_summary(&history, UiLocale::EnUs, true)
+                .iter()
+                .any(|row| row.starts_with("AremShellPhasesUs "))
+        );
+
+        history.record(request(Some([5, 6, 7, 8])), visible, &response);
+        history.record(
+            Request {
+                received: now,
+                capture: None,
+                delivery_us: None,
+                build: None,
+                renderer: RendererKind::Gpui,
+            },
+            visible,
+            &response,
+        );
+        assert!(
+            !render_summary(&history, UiLocale::EnUs, true)
+                .iter()
+                .any(|row| row.starts_with("AremShellPhasesUs "))
+        );
     }
 
     #[test]

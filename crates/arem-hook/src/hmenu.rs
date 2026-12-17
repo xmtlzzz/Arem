@@ -7,6 +7,7 @@ use arem_core::context::{
     IconCaptureStats, MenuCaptureStats, infer_verb, native_display_title, native_title_key,
 };
 use arem_core::{IconSkipManifest, IconSkipMode, MenuIconData, NativeMenuItem};
+use arem_win::icon::MenuBitmapReader;
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection, DIB_RGB_COLORS,
@@ -115,7 +116,10 @@ impl CaptureBudget {
         }
         let menu = row.submenu;
         self.parents.push(row);
-        let items = capture_level(menu, self.owner, 1, self, &mut None);
+        let items = {
+            let mut scratch = MenuCaptureScratch::default();
+            capture_level(menu, self.owner, 1, self, &mut scratch)
+        };
         let valid = self.parents.pop().is_some_and(|row| row.still_valid());
         if valid { items } else { Vec::new() }
     }
@@ -177,7 +181,10 @@ pub unsafe fn capture_timed_with_policy(
         initialize_popup(hmenu, hwnd_owner, 0);
         budget.initialization_time += init.elapsed();
     }
-    let items = capture_level(hmenu, hwnd_owner, 0, &mut budget, &mut None);
+    let items = {
+        let mut scratch = MenuCaptureScratch::default();
+        capture_level(hmenu, hwnd_owner, 0, &mut budget, &mut scratch)
+    };
     let stats = MenuCaptureStats {
         total_us: started.elapsed().as_micros() as u64,
         icons_us: budget.icon_time.as_micros() as u64,
@@ -263,7 +270,7 @@ fn capture_level(
     owner: HWND,
     depth: usize,
     budget: &mut CaptureBudget,
-    canvas: &mut Option<MenuIconCanvas>,
+    scratch: &mut MenuCaptureScratch,
 ) -> Vec<NativeMenuItem> {
     let count = unsafe { GetMenuItemCount(Some(menu)) };
     let root_uniqueness = (depth == 0
@@ -318,7 +325,7 @@ fn capture_level(
             root_uniqueness.as_ref(),
         );
         let started = Instant::now();
-        let icon_rgba = capture_item_icon(menu, owner, &info, budget, canvas, skip_decision);
+        let icon_rgba = capture_item_icon(menu, owner, &info, budget, scratch, skip_decision);
         budget.icon_time += started.elapsed();
         let enabled = info.fState.0 & (MFS_DISABLED | MFS_GRAYED).0 == 0;
         let row = MenuRow {
@@ -342,7 +349,7 @@ fn capture_level(
                 budget.initialization_time += init.elapsed();
             }
             budget.parents.push(row);
-            children = capture_level(submenu, owner, depth + 1, budget, canvas);
+            children = capture_level(submenu, owner, depth + 1, budget, scratch);
             budget.parents.pop();
         } else if submenu.is_invalid() && enabled {
             budget.commands.push((row, budget.parents.clone()));
@@ -400,7 +407,7 @@ fn capture_item_icon(
     owner: HWND,
     info: &MENUITEMINFOW,
     budget: &mut CaptureBudget,
-    canvas: &mut Option<MenuIconCanvas>,
+    scratch: &mut MenuCaptureScratch,
     skip_decision: SkipDecision,
 ) -> Option<MenuIconData> {
     let checkmark = if info.fState.contains(MFS_CHECKED) {
@@ -452,7 +459,7 @@ fn capture_item_icon(
         }
         budget.icons -= 1;
         attempted = true;
-        if let Some(icon) = unsafe { arem_win::hbitmap_to_rgba(bitmap) } {
+        if let Some(icon) = unsafe { scratch.bitmaps.hbitmap_to_rgba(bitmap) } {
             budget.icon_stats.converted += 1;
             budget.icon_stats.image_bytes = budget
                 .icon_stats
@@ -479,7 +486,7 @@ fn capture_item_icon(
         return None;
     }
     budget.icons -= 1;
-    let icon = capture_drawn_icon(menu, owner, info, canvas);
+    let icon = capture_drawn_icon(menu, owner, info, scratch);
     if let Some(icon) = icon {
         budget.icon_stats.converted += 1;
         budget.icon_stats.image_bytes = budget
@@ -598,11 +605,19 @@ impl MenuIconCanvas {
     }
 }
 
+// One short-lived scratch per capture_level traversal, shared with recursive
+// levels, owns the lazy screen DC and reusable owner-draw surface.
+#[derive(Default)]
+struct MenuCaptureScratch {
+    bitmaps: MenuBitmapReader,
+    canvas: Option<MenuIconCanvas>,
+}
+
 fn capture_drawn_icon(
     menu: HMENU,
     owner: HWND,
     info: &MENUITEMINFOW,
-    scratch: &mut Option<MenuIconCanvas>,
+    scratch: &mut MenuCaptureScratch,
 ) -> Option<MenuIconData> {
     let mut measure = MeasureItemStruct {
         control_type: ODT_MENU,
@@ -648,7 +663,7 @@ fn capture_drawn_icon(
         (measure.item_width.clamp(160, 280) as i32, height)
     };
     // Drop a mismatched or failed surface, including after a failed RestoreDC.
-    let mut canvas = match scratch.take() {
+    let mut canvas = match scratch.canvas.take() {
         Some(canvas) if (canvas.width, canvas.height) == (width, height) => canvas,
         _ => MenuIconCanvas::new(width, height)?,
     };
@@ -689,7 +704,7 @@ fn capture_drawn_icon(
             *pixel = drawn_pixel_to_rgba(*pixel, None);
         }
     }
-    *scratch = Some(canvas);
+    scratch.canvas = Some(canvas);
     if !bitmap_callback {
         return row_icon(pixels, columns, height as usize);
     }
@@ -1431,7 +1446,7 @@ mod tests {
     fn reuses_only_clean_matching_owner_draw_surfaces() {
         let owner = MenuOwner::new(w!("AremMenuCanvasTestWindow"));
         let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
-        let capture = |id, scratch: &mut Option<MenuIconCanvas>| {
+        let capture = |id, scratch: &mut MenuCaptureScratch| {
             let info = MENUITEMINFOW {
                 wID: id,
                 fType: MFT_OWNERDRAW,
@@ -1440,17 +1455,17 @@ mod tests {
             };
             capture_drawn_icon(menu.0, owner.hwnd, &info, scratch)
         };
-        let mut scratch = None;
+        let mut scratch = MenuCaptureScratch::default();
         let first = capture(105, &mut scratch).unwrap();
-        let dc = scratch.as_ref().unwrap().dc.handle;
+        let dc = scratch.canvas.as_ref().unwrap().dc.handle;
         assert!(capture(107, &mut scratch).is_none(), "stale pixels");
-        assert_eq!(scratch.as_ref().unwrap().dc.handle, dc);
+        assert_eq!(scratch.canvas.as_ref().unwrap().dc.handle, dc);
         assert_eq!(capture(105, &mut scratch).unwrap(), first);
         assert!(capture(108, &mut scratch).is_none());
-        assert!(scratch.is_none(), "kept a DC after RestoreDC failed");
+        assert!(scratch.canvas.is_none(), "kept a DC after RestoreDC failed");
         assert_eq!(capture(105, &mut scratch).unwrap(), first);
         assert_eq!(capture(102, &mut scratch).unwrap().width, 32);
-        let canvas = scratch.as_ref().unwrap();
+        let canvas = scratch.canvas.as_ref().unwrap();
         assert_eq!((canvas.width, canvas.height), (280, 32));
     }
 

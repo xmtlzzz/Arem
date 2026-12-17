@@ -25,6 +25,24 @@ pub(crate) struct CapturedShellContext {
     pub virtual_context: Option<VirtualContext>,
     pub targets: Vec<TargetKind>,
     pub captured_at: Instant,
+    pub initialize_started_at: Option<Instant>,
+    pub capture_finished_at: Option<Instant>,
+    pub initialize_finished_at: Option<Instant>,
+    pub query_at: Option<Instant>,
+}
+
+impl CapturedShellContext {
+    pub(crate) fn shell_phases_us(&self, probe: Instant) -> Option<[u64; 4]> {
+        let micros = |start: Instant, end: Instant| -> Option<u64> {
+            u64::try_from(end.checked_duration_since(start)?.as_micros()).ok()
+        };
+        Some([
+            micros(self.initialize_started_at?, self.capture_finished_at?)?,
+            micros(self.capture_finished_at?, self.initialize_finished_at?)?,
+            micros(self.initialize_finished_at?, self.query_at?)?,
+            micros(self.query_at?, probe)?,
+        ])
+    }
 }
 
 struct LastShellContext {
@@ -50,7 +68,19 @@ pub(crate) fn save_shell_context(extension_id: usize, snapshot: Option<CapturedS
     });
 }
 
+pub(crate) fn mark_shell_context_initialized(extension_id: usize, at: Instant) {
+    let _ = LAST_SHELL_CONTEXT.try_with(|last| {
+        if let Ok(mut last) = last.try_borrow_mut()
+            && let Some(last) = last.as_mut()
+            && last.extension_id == extension_id
+        {
+            last.snapshot.initialize_finished_at = Some(at);
+        }
+    });
+}
+
 pub(crate) fn bind_shell_menu(extension_id: usize, menu: HMENU, extended_verbs: bool) {
+    let queried_at = Instant::now();
     let _ = LAST_SHELL_CONTEXT.try_with(|last| {
         if let Ok(mut last) = last.try_borrow_mut()
             && let Some(last) = last.as_mut()
@@ -58,6 +88,7 @@ pub(crate) fn bind_shell_menu(extension_id: usize, menu: HMENU, extended_verbs: 
         {
             last.menu = menu;
             last.snapshot.extended_verbs = !menu.is_invalid() && extended_verbs;
+            last.snapshot.query_at = (!menu.is_invalid()).then_some(queried_at);
         }
     });
 }
@@ -135,7 +166,74 @@ mod tests {
             targets: vec![TargetKind::File],
             virtual_context: None,
             captured_at,
+            initialize_started_at: None,
+            capture_finished_at: None,
+            initialize_finished_at: None,
+            query_at: None,
         }
+    }
+
+    #[test]
+    fn shell_phases_are_four_ordered_segments_and_require_complete_query() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_micros(10);
+        let t2 = t0 + Duration::from_micros(30);
+        let t3 = t0 + Duration::from_micros(60);
+        let t4 = t0 + Duration::from_micros(100);
+        let mut context = snapshot(t1);
+        context.initialize_started_at = Some(t0);
+        context.capture_finished_at = Some(t1);
+        assert_eq!(context.shell_phases_us(t4), None);
+        context.initialize_finished_at = Some(t2);
+        assert_eq!(context.shell_phases_us(t4), None);
+        context.query_at = Some(t3);
+        assert_eq!(context.shell_phases_us(t4), Some([10, 20, 30, 40]));
+        assert_eq!(context.shell_phases_us(t2), None);
+        context.query_at = Some(t1);
+        assert_eq!(context.shell_phases_us(t4), None);
+        context.query_at = Some(t3);
+        context.initialize_finished_at = Some(t0);
+        assert_eq!(context.shell_phases_us(t4), None);
+    }
+
+    #[test]
+    fn query_time_is_recorded_only_for_the_bound_extension_and_survives_until_take() {
+        let now = Instant::now();
+        let start = now - Duration::from_micros(50);
+        let captured_at = now - Duration::from_micros(30);
+        let initialized_at = now - Duration::from_micros(10);
+        let timed = || {
+            let mut context = snapshot(captured_at);
+            context.initialize_started_at = Some(start);
+            context.capture_finished_at = Some(captured_at);
+            context
+        };
+        let menu = HMENU(std::ptr::without_provenance_mut(1));
+        save_shell_context(3, Some(timed()));
+        mark_shell_context_initialized(4, initialized_at);
+        assert!(
+            take_fresh_shell_context(MAX_AGE)
+                .unwrap()
+                .initialize_finished_at
+                .is_none()
+        );
+
+        save_shell_context(3, Some(timed()));
+        mark_shell_context_initialized(3, initialized_at);
+        bind_shell_menu(4, menu, true);
+        let taken = take_fresh_shell_context(MAX_AGE).unwrap();
+        assert_eq!(taken.initialize_finished_at, Some(initialized_at));
+        assert!(taken.query_at.is_none());
+
+        save_shell_context(3, Some(timed()));
+        mark_shell_context_initialized(3, initialized_at);
+        bind_shell_menu(3, menu, true);
+        assert!(matches_shell_menu(menu));
+        let probe = Instant::now();
+        let taken = take_fresh_shell_context(MAX_AGE).unwrap();
+        assert!(taken.query_at.is_some_and(|query| query <= probe));
+        let phases = taken.shell_phases_us(probe).unwrap();
+        assert_eq!((phases[0], phases[1]), (20, 20));
     }
 
     #[test]

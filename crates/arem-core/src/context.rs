@@ -196,6 +196,12 @@ pub struct MenuCaptureStats {
     /// Synchronous WM_INITMENUPOPUP calls, included in total_us.
     /// Older extensions did not measure this separately.
     pub initialization_us: Option<u64>,
+    /// Four consecutive, non-overlapping Explorer shell phases in microseconds:
+    /// Initialize start to capture finish, capture finish to Initialize finish,
+    /// Initialize finish to QueryContextMenu, and QueryContextMenu to probe start.
+    /// Older extensions omit this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell_phases_us: Option<[u64; 4]>,
     pub icons_us: u64,
     /// Aggregate icon extraction counters. Older extensions omit this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -749,6 +755,25 @@ mod tests {
         );
         let old: super::MenuCaptureStats = serde_json::from_str(r#"{"total_us":7}"#).unwrap();
         assert_eq!(old.initialization_us, None);
+        assert_eq!(old.shell_phases_us, None);
+    }
+
+    #[test]
+    fn shell_phases_are_optional_and_omit_none_from_legacy_serialization() {
+        let stats = MenuCaptureStats {
+            shell_phases_us: Some([11, 22, 33, 44]),
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&stats).unwrap();
+        assert!(json.contains(r#""shell_phases_us":[11,22,33,44]"#));
+        assert_eq!(
+            serde_json::from_str::<MenuCaptureStats>(&json).unwrap(),
+            stats
+        );
+        let legacy = serde_json::to_string(&MenuCaptureStats::default()).unwrap();
+        assert!(!legacy.contains("shell_phases_us"));
+        let old: MenuCaptureStats = serde_json::from_str(r#"{"total_us":7}"#).unwrap();
+        assert_eq!(old.shell_phases_us, None);
     }
 
     #[test]

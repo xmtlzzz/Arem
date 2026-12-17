@@ -628,6 +628,7 @@ fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Opti
     let request_id = next_request_id();
     capture.explorer_view = source_view(owner, x, y);
     capture.probe_us = probe_us;
+    capture.shell_phases_us = snapshot.shell_phases_us(probe);
     capture.nilesoft_loaded = nilesoft_loaded();
     capture.sent_unix_us = SystemTime::now()
         .duration_since(UNIX_EPOCH)

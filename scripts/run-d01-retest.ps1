@@ -14,6 +14,11 @@
       products, with native_renderer="enabled", no COM blocking, and a compact samples JSON.
       It refuses to start while Arem is running, stops only the runtime it launched, and
       never kills Explorer, restarts the desktop shell, or closes other windows/processes.
+    - Optional runtime --menu-timings line "AremShellPhasesUs 123 456 789 1011" (microseconds)
+      populates shell_selection_ms / shell_setup_ms / shell_wait_query_ms / shell_query_to_probe_ms
+      and click_to_shell_init_ms (release -> this extension's Initialize estimate) per sample.
+      Missing, malformed, or overflowing phase data yields null fields; click_to_shell_init_ms is
+      also null when unestimable, negative, or not from the same round.
 #>
 [CmdletBinding()]
 param(
@@ -706,6 +711,8 @@ function Parse-Timings([string[]] $Lines) {
     $r = [ordered]@{
         capture_ms = $null; queue_ms = $null; model_ms = $null; display_ms = $null; internal_total_ms = $null
         probe_ms = $null; icons_ms = $null; delivery_ms = $null; receipt_to_visible_ms = $null; initialization_ms = $null
+        shell_selection_ms = $null; shell_setup_ms = $null; shell_wait_query_ms = $null; shell_query_to_probe_ms = $null
+        shell_phases_total_us = $null
         probe_start_unix_us = $null
         native_displays = 0; gpui_displays = 0; native_fallbacks = 0
     }
@@ -734,8 +741,35 @@ function Parse-Timings([string[]] $Lines) {
             $r.gpui_displays = [int]$Matches[2]
             $r.native_fallbacks = [int]$Matches[3]
         }
-        if ($line -match '^\s*AremProbeStartUs\s+(\d+)\s*$') {
-            $r.probe_start_unix_us = [long]$Matches[1]
+        if ($line -match '^\s*AremProbeStartUs(?:\s|$)') {
+            $r.probe_start_unix_us = $null
+            if ($line -match '^\s*AremProbeStartUs\s+([0-9]+)\s*$') {
+                [long]$probeStartUs = 0
+                if ([long]::TryParse($Matches[1], [ref]$probeStartUs)) { $r.probe_start_unix_us = $probeStartUs }
+            }
+        }
+        if ($line -match '^\s*AremShellPhasesUs(?:\s|$)') {
+            $r.shell_selection_ms = $null
+            $r.shell_setup_ms = $null
+            $r.shell_wait_query_ms = $null
+            $r.shell_query_to_probe_ms = $null
+            $r.shell_phases_total_us = $null
+            if ($line -match '^\s*AremShellPhasesUs\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s*$') {
+                $phaseUs = [long[]]@(0, 0, 0, 0)
+                $phaseOk = $true
+                for ($phaseIndex = 0; $phaseIndex -lt 4; $phaseIndex++) {
+                    [long]$phaseValue = 0
+                    if (-not [long]::TryParse($Matches[$phaseIndex + 1], [ref]$phaseValue)) { $phaseOk = $false; break }
+                    $phaseUs[$phaseIndex] = $phaseValue
+                }
+                if ($phaseOk) {
+                    $r.shell_selection_ms = [math]::Round($phaseUs[0] / 1000.0, 3)
+                    $r.shell_setup_ms = [math]::Round($phaseUs[1] / 1000.0, 3)
+                    $r.shell_wait_query_ms = [math]::Round($phaseUs[2] / 1000.0, 3)
+                    $r.shell_query_to_probe_ms = [math]::Round($phaseUs[3] / 1000.0, 3)
+                    $r.shell_phases_total_us = [decimal]$phaseUs[0] + [decimal]$phaseUs[1] + [decimal]$phaseUs[2] + [decimal]$phaseUs[3]
+                }
+            }
         }
         foreach ($field in $stagePatterns.Keys) {
             if ($line -match $stagePatterns[$field]) {
@@ -744,6 +778,22 @@ function Parse-Timings([string[]] $Lines) {
         }
     }
     return $r
+}
+
+function Get-ClickToShellInitMs($Obs, $Timings) {
+    if ($null -eq $Obs -or -not [bool]$Obs.Valid -or $null -eq $Timings) { return $null }
+    $clickUp = $Obs.ClickUpUnixUs
+    $probeStart = $Timings.probe_start_unix_us
+    $phaseTotal = $Timings.shell_phases_total_us
+    $pixelChange = $Obs.PixelChangeMs
+    if ($null -eq $clickUp -or $null -eq $probeStart -or $null -eq $phaseTotal -or $null -eq $pixelChange) { return $null }
+    if ($clickUp -le 0 -or $probeStart -le 0 -or $clickUp -gt $probeStart) { return $null }
+    if ($pixelChange -lt 0) { return $null }
+    [decimal]$firstPixelUs = [decimal]$clickUp + ([decimal]$pixelChange * 1000.0)
+    if ([decimal]$probeStart -gt $firstPixelUs + 1000.0) { return $null }
+    [decimal]$clickToInitUs = [decimal]$probeStart - [decimal]$clickUp - [decimal]$phaseTotal
+    if ($clickToInitUs -lt 0) { return $null }
+    [math]::Round([double]($clickToInitUs / 1000.0), 3)
 }
 
 function Percentile([double[]] $Sorted, [int] $P) {
@@ -812,6 +862,11 @@ function Record-Sample(
         pixel_change_ms   = if ($Obs.PixelChangeMs -ge 0) { [math]::Round($Obs.PixelChangeMs, 2) } else { $null }
         click_up_unix_us  = if ($Obs.ClickUpUnixUs -gt 0) { [long]$Obs.ClickUpUnixUs } else { $null }
         probe_start_unix_us = if ($Timings) { $Timings.probe_start_unix_us } else { $null }
+        shell_selection_ms = if ($Timings) { $Timings.shell_selection_ms } else { $null }
+        shell_setup_ms    = if ($Timings) { $Timings.shell_setup_ms } else { $null }
+        shell_wait_query_ms = if ($Timings) { $Timings.shell_wait_query_ms } else { $null }
+        shell_query_to_probe_ms = if ($Timings) { $Timings.shell_query_to_probe_ms } else { $null }
+        click_to_shell_init_ms = Get-ClickToShellInitMs $Obs $Timings
         probe_ms          = if ($Timings) { $Timings.probe_ms } else { $null }
         capture_ms        = if ($Timings) { $Timings.capture_ms } else { $null }
         icons_ms          = if ($Timings) { $Timings.icons_ms } else { $null }

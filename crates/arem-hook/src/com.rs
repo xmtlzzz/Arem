@@ -39,7 +39,7 @@ use crate::catch_ffi;
 use crate::detour::ensure_hooks_installed;
 use crate::state::{
     CapturedShellContext, DLL_REF_COUNT, MAX_PATH_UNITS, bind_shell_menu, is_explorer_process,
-    save_shell_context,
+    mark_shell_context_initialized, save_shell_context,
 };
 
 static NEXT_EXTENSION_ID: AtomicUsize = AtomicUsize::new(1);
@@ -78,13 +78,18 @@ impl IShellExtInit_Impl for ShellExtension_Impl {
         data: Ref<IDataObject>,
         _key: HKEY,
     ) -> Result<()> {
+        let initialize_started_at = Instant::now();
         catch_ffi(|| {
             if is_explorer_process() {
                 save_shell_context(self.id, None);
-                if let Some(snapshot) = unsafe { capture_shell_context(pidl_folder, data.as_ref()) }
+                if let Some(mut snapshot) =
+                    unsafe { capture_shell_context(pidl_folder, data.as_ref()) }
                 {
+                    snapshot.initialize_started_at = Some(initialize_started_at);
+                    snapshot.capture_finished_at = Some(Instant::now());
                     save_shell_context(self.id, Some(snapshot));
                     ensure_hooks_installed();
+                    mark_shell_context_initialized(self.id, Instant::now());
                 }
             }
         })
@@ -391,6 +396,10 @@ unsafe fn capture_shell_context(
         virtual_context: None,
         targets,
         captured_at: Instant::now(),
+        initialize_started_at: None,
+        capture_finished_at: None,
+        initialize_finished_at: None,
+        query_at: None,
     })
 }
 
@@ -449,6 +458,10 @@ fn virtual_snapshot(id: VirtualFolder, count: u32) -> CapturedShellContext {
         targets: vec![TargetKind::Virtual],
         virtual_context: Some(VirtualContext { id, count }),
         captured_at: Instant::now(),
+        initialize_started_at: None,
+        capture_finished_at: None,
+        initialize_finished_at: None,
+        query_at: None,
     }
 }
 

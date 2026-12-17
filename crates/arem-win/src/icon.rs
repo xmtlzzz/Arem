@@ -1,9 +1,11 @@
 //! Win32 icon and menu bitmap extraction to straight RGBA8.
 
 use std::ffi::OsString;
+use std::marker::PhantomData;
 use std::os::windows::ffi::OsStringExt;
 use std::path::Path;
 use std::ptr::NonNull;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use arem_core::MenuIconData;
@@ -305,29 +307,67 @@ pub unsafe fn hbitmap_to_rgba(hbmp: HBITMAP) -> Option<MenuIconData> {
     unsafe { hbitmap_to_raw_rgba(hbmp) }.and_then(ExtractedIconRgba::into_menu_icon)
 }
 
+/// Reuses one lazily acquired screen DC for menu item bitmaps within one traversal.
+///
+/// Keep this reader on the menu's owning thread for a single `capture_level` traversal and drop
+/// it when that traversal finishes. It retains neither bitmap handles nor converted icons.
+#[derive(Default)]
+pub struct MenuBitmapReader {
+    dc: Option<ScreenDc>,
+    _thread: PhantomData<Rc<()>>,
+}
+
+impl MenuBitmapReader {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Converts a Win32 menu item `HBITMAP` to straight RGBA8 `MenuIconData`.
+    ///
+    /// # Safety
+    /// The caller must keep a valid `hbmp` live and prevent concurrent drawing or DC selection changes.
+    pub unsafe fn hbitmap_to_rgba(&mut self, hbmp: HBITMAP) -> Option<MenuIconData> {
+        // SAFETY: forwards the caller's documented handle liveness and ownership contract.
+        unsafe { self.hbitmap_to_raw_rgba(hbmp) }.and_then(ExtractedIconRgba::into_menu_icon)
+    }
+
+    unsafe fn hbitmap_to_raw_rgba(&mut self, hbmp: HBITMAP) -> Option<ExtractedIconRgba> {
+        // GDI can sign-extend a valid handle. Compare the stock values as unsigned.
+        if hbmp.is_invalid()
+            || hbmp == HBMMENU_CALLBACK
+            || (1..=HBMMENU_POPUP_MINIMIZE.0 as usize).contains(&(hbmp.0 as usize))
+        {
+            return None;
+        }
+        let bitmap = bitmap_info(hbmp)?;
+        let (width, height) = (bitmap.bmWidth, bitmap.bmHeight.unsigned_abs() as i32);
+        if !dimensions_fit(width, height, MAX_MENU_BITMAP_DIMENSION) {
+            return None;
+        }
+        let dc = self.screen_dc()?.0;
+        let mut bgra = read_bgra(dc, hbmp, width, height)
+            .filter(|pixels| pixels.iter().any(|&byte| byte != 0))
+            .or_else(|| blit_to_bgra(dc, hbmp, width, height))?;
+        if bitmap.bmBitsPixel == 32 && has_alpha(&bgra) {
+            unpremultiply_menu_pixels(&mut bgra);
+        } else {
+            apply_legacy_bitmap_alpha(&mut bgra, width as usize);
+        }
+        encode_rgba(width, height, bgra)
+    }
+
+    fn screen_dc(&mut self) -> Option<&ScreenDc> {
+        if self.dc.is_none() {
+            self.dc = ScreenDc::acquire();
+        }
+        self.dc.as_ref()
+    }
+}
+
 unsafe fn hbitmap_to_raw_rgba(hbmp: HBITMAP) -> Option<ExtractedIconRgba> {
-    // GDI can sign-extend a valid handle. Compare the stock values as unsigned.
-    if hbmp.is_invalid()
-        || hbmp == HBMMENU_CALLBACK
-        || (1..=HBMMENU_POPUP_MINIMIZE.0 as usize).contains(&(hbmp.0 as usize))
-    {
-        return None;
-    }
-    let bitmap = bitmap_info(hbmp)?;
-    let (width, height) = (bitmap.bmWidth, bitmap.bmHeight.unsigned_abs() as i32);
-    if !dimensions_fit(width, height, MAX_MENU_BITMAP_DIMENSION) {
-        return None;
-    }
-    let dc = ScreenDc::acquire()?;
-    let mut bgra = read_bgra(dc.0, hbmp, width, height)
-        .filter(|pixels| pixels.iter().any(|&byte| byte != 0))
-        .or_else(|| blit_to_bgra(dc.0, hbmp, width, height))?;
-    if bitmap.bmBitsPixel == 32 && has_alpha(&bgra) {
-        unpremultiply_menu_pixels(&mut bgra);
-    } else {
-        apply_legacy_bitmap_alpha(&mut bgra, width as usize);
-    }
-    encode_rgba(width, height, bgra)
+    let mut reader = MenuBitmapReader::new();
+    // SAFETY: forwards the caller's documented handle liveness and ownership contract.
+    unsafe { reader.hbitmap_to_raw_rgba(hbmp) }
 }
 
 fn bitmap_size(bitmap: HBITMAP) -> Option<(i32, i32)> {
@@ -349,8 +389,25 @@ fn dimensions_fit(width: i32, height: i32, max: i32) -> bool {
 
 struct ScreenDc(HDC);
 
+#[cfg(test)]
+thread_local! {
+    static SCREEN_DC_ACQUIRES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_screen_dc_acquires() {
+    SCREEN_DC_ACQUIRES.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn screen_dc_acquires() -> usize {
+    SCREEN_DC_ACQUIRES.with(|count| count.get())
+}
+
 impl ScreenDc {
     fn acquire() -> Option<Self> {
+        #[cfg(test)]
+        SCREEN_DC_ACQUIRES.with(|count| count.set(count.get() + 1));
         let dc = unsafe { GetDC(None) };
         (!dc.is_invalid()).then(|| Self(dc))
     }
@@ -762,6 +819,82 @@ mod tests {
         for bitmap in [HBITMAP::default(), HBMMENU_CALLBACK, HBMMENU_SYSTEM] {
             assert!(unsafe { hbitmap_to_rgba(bitmap) }.is_none());
         }
+    }
+
+    #[test]
+    fn menu_bitmap_reader_reuses_one_screen_dc_across_a_traversal() {
+        let first = dib(&[[10, 20, 30, 255]; 16 * 16]);
+        let second = dib(&[[40, 50, 60, 255]; 16 * 16]);
+        reset_screen_dc_acquires();
+        let mut reader = MenuBitmapReader::new();
+        assert_eq!(screen_dc_acquires(), 0);
+
+        let first_icon = unsafe { reader.hbitmap_to_rgba(*first) }.unwrap();
+        assert_eq!(screen_dc_acquires(), 1);
+        let second_icon = unsafe { reader.hbitmap_to_rgba(*second) }.unwrap();
+        assert_eq!(screen_dc_acquires(), 1);
+
+        assert_eq!(
+            first_icon.decode_rgba().unwrap(),
+            [30, 20, 10, 255].repeat(16 * 16)
+        );
+        assert_eq!(
+            second_icon.decode_rgba().unwrap(),
+            [60, 50, 40, 255].repeat(16 * 16)
+        );
+    }
+
+    #[test]
+    fn menu_bitmap_reader_keeps_consecutive_bitmap_colors_distinct() {
+        let red = dib(&[[0, 0, 255, 255]; 16 * 16]);
+        let blue = dib(&[[255, 0, 0, 255]; 16 * 16]);
+        let mut reader = MenuBitmapReader::new();
+
+        let first = unsafe { reader.hbitmap_to_rgba(*red) }.unwrap();
+        let second = unsafe { reader.hbitmap_to_rgba(*blue) }.unwrap();
+        let third = unsafe { reader.hbitmap_to_rgba(*red) }.unwrap();
+
+        assert_eq!(
+            first.decode_rgba().unwrap(),
+            [255, 0, 0, 255].repeat(16 * 16)
+        );
+        assert_eq!(
+            second.decode_rgba().unwrap(),
+            [0, 0, 255, 255].repeat(16 * 16)
+        );
+        assert_eq!(third, first);
+    }
+
+    #[test]
+    fn menu_bitmap_reader_invalid_inputs_do_not_create_resources() {
+        reset_screen_dc_acquires();
+        let mut reader = MenuBitmapReader::new();
+        for bitmap in [HBITMAP::default(), HBMMENU_CALLBACK, HBMMENU_SYSTEM] {
+            assert!(unsafe { reader.hbitmap_to_rgba(bitmap) }.is_none());
+        }
+        assert!(unsafe { hbitmap_to_rgba(HBMMENU_CALLBACK) }.is_none());
+        assert_eq!(screen_dc_acquires(), 0);
+
+        let mut bits = null_mut();
+        let oversized = unsafe {
+            Owned::new(
+                CreateDIBSection(
+                    None,
+                    &bgra_bitmap_info(129, 1),
+                    DIB_RGB_COLORS,
+                    &mut bits,
+                    None,
+                    0,
+                )
+                .unwrap(),
+            )
+        };
+        assert!(unsafe { reader.hbitmap_to_rgba(*oversized) }.is_none());
+        assert_eq!(screen_dc_acquires(), 0);
+
+        let valid = dib(&[[1, 2, 3, 255]; 16 * 16]);
+        assert!(unsafe { reader.hbitmap_to_rgba(*valid) }.is_some());
+        assert_eq!(screen_dc_acquires(), 1);
     }
 
     #[test]
