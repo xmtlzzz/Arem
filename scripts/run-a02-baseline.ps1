@@ -97,6 +97,12 @@ public static class A02Native {
         public INPUTUNION u;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct FILETIME {
+        public uint dwLowDateTime;
+        public uint dwHighDateTime;
+    }
+
     public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
 
     [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
@@ -140,6 +146,8 @@ public static class A02Native {
     private const uint SRCCOPY = 0x00CC0020;
     private const uint CAPTUREBLT = 0x40000000;
     private const uint WM_CLOSE = 0x0010;
+    private const uint THREAD_QUERY_LIMITED_INFORMATION = 0x0800;
+    private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
 
     public static void InitDpi() {
         SetProcessDpiAwarenessContext(new IntPtr(-4));
@@ -282,6 +290,16 @@ public static class A02Native {
 
     [DllImport("kernel32.dll")]
     private static extern void GetSystemTimePreciseAsFileTime(out long fileTime);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr OpenThread(uint dwDesiredAccess, bool bInheritHandle, uint dwThreadId);
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr OpenProcess(uint dwDesiredAccess, bool bInheritHandle, uint dwProcessId);
+    [DllImport("kernel32.dll")]
+    private static extern bool GetThreadTimes(IntPtr hThread, out FILETIME creationTime, out FILETIME exitTime, out FILETIME kernelTime, out FILETIME userTime);
+    [DllImport("kernel32.dll")]
+    private static extern bool GetProcessTimes(IntPtr hProcess, out FILETIME creationTime, out FILETIME exitTime, out FILETIME kernelTime, out FILETIME userTime);
+    [DllImport("kernel32.dll")]
+    private static extern bool CloseHandle(IntPtr hObject);
 
     private static long ClickUpUtcUnixUs() {
         try {
@@ -295,11 +313,74 @@ public static class A02Native {
         }
     }
 
+    private static long FileTimeTicks(FILETIME ft) {
+        return ((long)ft.dwHighDateTime << 32) | (long)ft.dwLowDateTime;
+    }
+
+    private static bool TryReadThreadCpuTicks(IntPtr hThread, out long ticks) {
+        ticks = 0;
+        if (hThread == IntPtr.Zero) return false;
+        try {
+            FILETIME creation, exit, kernel, user;
+            if (!GetThreadTimes(hThread, out creation, out exit, out kernel, out user)) return false;
+            long k = FileTimeTicks(kernel);
+            long u = FileTimeTicks(user);
+            if (k < 0 || u < 0 || k > long.MaxValue - u) return false;
+            ticks = k + u;
+            return true;
+        } catch {
+            ticks = 0;
+            return false;
+        }
+    }
+
+    private static bool TryReadProcessCpuTicks(IntPtr hProcess, out long ticks) {
+        ticks = 0;
+        if (hProcess == IntPtr.Zero) return false;
+        try {
+            FILETIME creation, exit, kernel, user;
+            if (!GetProcessTimes(hProcess, out creation, out exit, out kernel, out user)) return false;
+            long k = FileTimeTicks(kernel);
+            long u = FileTimeTicks(user);
+            if (k < 0 || u < 0 || k > long.MaxValue - u) return false;
+            ticks = k + u;
+            return true;
+        } catch {
+            ticks = 0;
+            return false;
+        }
+    }
+
+    private static IntPtr OpenOwnerThreadHandle(uint threadId) {
+        if (threadId == 0) return IntPtr.Zero;
+        try {
+            return OpenThread(THREAD_QUERY_LIMITED_INFORMATION, false, threadId);
+        } catch {
+            return IntPtr.Zero;
+        }
+    }
+
+    private static IntPtr OpenOwnerProcessHandle(uint processId) {
+        if (processId == 0) return IntPtr.Zero;
+        try {
+            return OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, processId);
+        } catch {
+            return IntPtr.Zero;
+        }
+    }
+
+    private static double CpuDeltaMs(long startTicks, long endTicks) {
+        if (endTicks < startTicks) return -1;
+        return (endTicks - startTicks) / 10000.0;
+    }
+
     public class SampleObservation {
         public bool Valid;
         public string InvalidReason;
         public double WindowHitMs;
         public double PixelChangeMs;
+        public double OwnerThreadCpuMs = -1;
+        public double ExplorerCpuMs = -1;
         public long ClickUpUnixUs;
         public uint PopupPid;
         public string PopupClass;
@@ -319,7 +400,8 @@ public static class A02Native {
         // Prime the timestamp helper outside the release-to-display timing path
         // so first-call JIT does not distort ClickUpUnixUs.
         ClickUpUtcUnixUs();
-        uint ownerPid = GetPid(owner);
+        uint ownerPid;
+        uint ownerThreadId = GetWindowThreadProcessId(owner, out ownerPid);
         int sampleX = clickX + 126;
         int sampleY = clickY + 72;
 
@@ -340,94 +422,128 @@ public static class A02Native {
             return res;
         }
 
-        var down = new INPUT[1];
-        down[0].type = INPUT_MOUSE;
-        down[0].u.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
-        SendInput(1, down, Marshal.SizeOf(typeof(INPUT)));
-        Thread.Sleep(15);
-
-        var up = new INPUT[1];
-        up[0].type = INPUT_MOUSE;
-        up[0].u.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
-        SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
-        var sw = Stopwatch.StartNew();
-        res.ClickUpUnixUs = ClickUpUtcUnixUs();
-
+        IntPtr ownerThreadHandle = IntPtr.Zero;
+        IntPtr explorerProcessHandle = IntPtr.Zero;
+        long ownerThreadStartTicks = 0;
+        long explorerStartTicks = 0;
+        bool ownerThreadStartOk = false;
+        bool explorerStartOk = false;
         IntPtr popup = IntPtr.Zero;
-        uint popupPid = 0;
-        double windowMs = -1;
-        string pClass = "";
-        string pTitle = "";
-        bool detectedFallback = false;
+        try {
+            ownerThreadHandle = OpenOwnerThreadHandle(ownerThreadId);
+            explorerProcessHandle = OpenOwnerProcessHandle(ownerPid);
 
-        while (sw.ElapsedMilliseconds < timeoutMs) {
-            if (windowMs < 0) {
-                IntPtr cand = RootAt(sampleX, sampleY);
-                RECT bounds;
-                if (cand != IntPtr.Zero && cand != owner && IsWindowVisible(cand) && GetWindowRect(cand, out bounds) && (bounds.Right - bounds.Left) >= 150) {
-                    uint cp = GetPid(cand);
-                    string cc = GetClass(cand);
-                    string ct = GetTitle(cand);
-                    bool isArem = (ct == "Arem Menu");
-                    bool isExplorerMenu = (cp == ownerPid);
-                    if (isArem || isExplorerMenu) {
-                        popup = cand;
-                        popupPid = cp;
-                        pClass = cc;
-                        pTitle = ct;
-                        windowMs = sw.Elapsed.TotalMilliseconds;
-                        if (expectedProduct == "arem" && !isArem) {
-                            detectedFallback = true;
+            var down = new INPUT[1];
+            down[0].type = INPUT_MOUSE;
+            down[0].u.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
+            SendInput(1, down, Marshal.SizeOf(typeof(INPUT)));
+            Thread.Sleep(15);
+
+            var up = new INPUT[1];
+            up[0].type = INPUT_MOUSE;
+            up[0].u.mi.dwFlags = MOUSEEVENTF_RIGHTUP;
+
+            ownerThreadStartOk = TryReadThreadCpuTicks(ownerThreadHandle, out ownerThreadStartTicks);
+            explorerStartOk = TryReadProcessCpuTicks(explorerProcessHandle, out explorerStartTicks);
+
+            SendInput(1, up, Marshal.SizeOf(typeof(INPUT)));
+            var sw = Stopwatch.StartNew();
+            res.ClickUpUnixUs = ClickUpUtcUnixUs();
+
+            uint popupPid = 0;
+            double windowMs = -1;
+            string pClass = "";
+            string pTitle = "";
+            bool detectedFallback = false;
+
+            while (sw.ElapsedMilliseconds < timeoutMs) {
+                if (windowMs < 0) {
+                    IntPtr cand = RootAt(sampleX, sampleY);
+                    RECT bounds;
+                    if (cand != IntPtr.Zero && cand != owner && IsWindowVisible(cand) && GetWindowRect(cand, out bounds) && (bounds.Right - bounds.Left) >= 150) {
+                        uint cp = GetPid(cand);
+                        string cc = GetClass(cand);
+                        string ct = GetTitle(cand);
+                        bool isArem = (ct == "Arem Menu");
+                        bool isExplorerMenu = (cp == ownerPid);
+                        if (isArem || isExplorerMenu) {
+                            popup = cand;
+                            popupPid = cp;
+                            pClass = cc;
+                            pTitle = ct;
+                            windowMs = sw.Elapsed.TotalMilliseconds;
+                            if (expectedProduct == "arem" && !isArem) {
+                                detectedFallback = true;
+                            }
+                        } else {
+                            res.InvalidReason = "occluded";
+                            break;
                         }
-                    } else {
-                        res.InvalidReason = "occluded";
+                    }
+                }
+                if (windowMs >= 0) {
+                    int nowColor = ReadPixel(sampleX, sampleY);
+                    if (ColorChanged(before, nowColor) && GetPid(RootAt(sampleX, sampleY)) == popupPid) {
+                        res.WindowHitMs = windowMs;
+                        res.PixelChangeMs = sw.Elapsed.TotalMilliseconds;
+                        if (ownerThreadStartOk) {
+                            long ownerThreadEndTicks;
+                            if (TryReadThreadCpuTicks(ownerThreadHandle, out ownerThreadEndTicks)) {
+                                res.OwnerThreadCpuMs = CpuDeltaMs(ownerThreadStartTicks, ownerThreadEndTicks);
+                            }
+                        }
+                        if (explorerStartOk) {
+                            long explorerEndTicks;
+                            if (TryReadProcessCpuTicks(explorerProcessHandle, out explorerEndTicks)) {
+                                res.ExplorerCpuMs = CpuDeltaMs(explorerStartTicks, explorerEndTicks);
+                            }
+                        }
+                        res.PopupPid = popupPid;
+                        res.PopupClass = pClass;
+                        res.PopupTitle = pTitle;
+                        if (detectedFallback) {
+                            res.Valid = false;
+                            res.InvalidReason = "fallback_native";
+                        } else {
+                            res.Valid = true;
+                        }
                         break;
                     }
                 }
+                Thread.Sleep(1);
             }
-            if (windowMs >= 0) {
-                int nowColor = ReadPixel(sampleX, sampleY);
-                if (ColorChanged(before, nowColor) && GetPid(RootAt(sampleX, sampleY)) == popupPid) {
-                    res.WindowHitMs = windowMs;
-                    res.PixelChangeMs = sw.Elapsed.TotalMilliseconds;
-                    res.PopupPid = popupPid;
-                    res.PopupClass = pClass;
-                    res.PopupTitle = pTitle;
-                    if (detectedFallback) {
-                        res.Valid = false;
-                        res.InvalidReason = "fallback_native";
-                    } else {
-                        res.Valid = true;
-                    }
-                    break;
-                }
-            }
-            Thread.Sleep(1);
-        }
 
-        if (!res.Valid && string.IsNullOrEmpty(res.InvalidReason)) {
-            string ac, at;
-            RECT ab;
-            IntPtr anyPopup = FindAnyPopup(owner, ownerPid, out ac, out at, out ab);
-            if (anyPopup != IntPtr.Zero) {
-                res.PopupPid = GetPid(anyPopup);
-                res.PopupClass = ac;
-                res.PopupTitle = at;
-                if (expectedProduct == "arem" && at != "Arem Menu") {
-                    res.InvalidReason = "fallback_native";
-                } else if (sampleX < ab.Left || sampleX > ab.Right || sampleY < ab.Top || sampleY > ab.Bottom) {
-                    res.InvalidReason = "reverse_open";
+            if (!res.Valid && string.IsNullOrEmpty(res.InvalidReason)) {
+                string ac, at;
+                RECT ab;
+                IntPtr anyPopup = FindAnyPopup(owner, ownerPid, out ac, out at, out ab);
+                if (anyPopup != IntPtr.Zero) {
+                    res.PopupPid = GetPid(anyPopup);
+                    res.PopupClass = ac;
+                    res.PopupTitle = at;
+                    if (expectedProduct == "arem" && at != "Arem Menu") {
+                        res.InvalidReason = "fallback_native";
+                    } else if (sampleX < ab.Left || sampleX > ab.Right || sampleY < ab.Top || sampleY > ab.Bottom) {
+                        res.InvalidReason = "reverse_open";
+                    } else {
+                        res.InvalidReason = "no_pixel_change";
+                    }
                 } else {
-                    res.InvalidReason = "no_pixel_change";
-                }
-            } else {
-                IntPtr fg = GetForegroundWindow();
-                if (fg != owner && GetPid(fg) != ownerPid) {
-                    res.InvalidReason = "focus_changed";
-                } else {
-                    res.InvalidReason = "timeout";
+                    IntPtr fg = GetForegroundWindow();
+                    if (fg != owner && GetPid(fg) != ownerPid) {
+                        res.InvalidReason = "focus_changed";
+                    } else {
+                        res.InvalidReason = "timeout";
+                    }
                 }
             }
+        } finally {
+            try {
+                if (ownerThreadHandle != IntPtr.Zero) CloseHandle(ownerThreadHandle);
+            } catch {}
+            try {
+                if (explorerProcessHandle != IntPtr.Zero) CloseHandle(explorerProcessHandle);
+            } catch {}
         }
 
         // Dismiss popup cleanly and verify dismissal

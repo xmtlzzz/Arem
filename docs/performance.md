@@ -377,7 +377,7 @@ Run `d02-compat-20261214-121005`，提交 `b93f960`，UTC `2026-12-14T12:10:46Z`
 
 这组测量使用单独的输出目录，与上面的归档基线分开统计。先退出 Arem，准备包含应用、运行时和 DLL 的同一份构建。测试会占用前台鼠标，临时切换当前用户的菜单注册与配置，结束时恢复。运行期间请勿切换窗口或编辑配置。确认日志显示恢复成功后再启动 Arem。
 
-在仓库根目录运行。每次指定一个场景，分别使用 `File`、`Folder` 和 `Background`，同时更换输出目录。
+在仓库根目录运行。每次指定一个场景，可使用 `File`、`Folder`、`Background`、`Png`、`Zip` 和 `Exe`，同时更换输出目录。
 
 ```powershell
 ./scripts/run-d01-retest.ps1 -StandardOnly -AremOnly -Scene File -DistDir target/dist -OutDir target/d01-file -ColdCount 10 -WarmCount 5
@@ -392,3 +392,14 @@ python scripts/summarize-d01.py target/d01-file/d01-standard-only.json
 ```
 
 首帧从抬起鼠标右键开始，直到首次观测到菜单像素变化。占比按每条有效样本的 `shell_query_to_probe_ms / pixel_change_ms` 计算后取中位数。该区间从 Arem 收到 `QueryContextMenu` 到开始探测服务，可能包括 Explorer 继续构建菜单、其他扩展执行和系统调度。仅凭这项计时无法归因到具体扩展。缺失数据用 `-` 表示，覆盖数可用于判断样本是否足够。
+
+### 9.5 区分文件类型与 CPU 时间
+
+`File` 为 TXT，`Png` 使用 1×1 图像，`Zip` 包含一个文本文件，`Exe` 复制待测目录中的 `arem-runtime.exe` 作为临时样例。每轮只创建当前场景的样例。在 `-StandardOnly` 下脚本通过 UI Automation 选中项目，不调用样例的打开命令。为比较三种菜单，可在已安装 Nilesoft 的测试机上省略 `-AremOnly`，此时脚本会临时切换 Arem、Windows 经典菜单和 Nilesoft 的注册状态。三组冷开按轮次轮换顺序，热开按产品分组。
+
+每次有效观测在发出右键抬起事件前和发现首帧后各读一次 Windows 累计 CPU 时间。脚本记录两次读数的差值，单位为毫秒。读取失败不影响首帧采样，汇总会标注覆盖数。
+
+- `owner_thread_cpu_ms` 对应隔离资源管理器顶层窗口所属的线程。该线程可能与实际执行菜单扩展的线程不同。
+- `explorer_cpu_ms` 包含整个隔离资源管理器进程的所有线程。多核并行时累计值可超过首帧耗时。它不包含独立运行的 Arem 进程和其他进程的工作。
+
+这两项都覆盖整段首帧观测，不能与 `shell_query_to_probe_ms` 相减来计算阻塞时间。系统计时粒度可能使短任务显示为零。若要判断某个扩展的影响，应进一步做相同条件的对照或分析线程跟踪。

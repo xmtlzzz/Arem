@@ -14,7 +14,7 @@ def run(rows):
     data = [
         [cell.strip() for cell in line.split('|')]
         for line in out.splitlines()
-        if line.startswith(('| File |', '| Folder |'))
+        if line.startswith(('| File |', '| Folder |', '| Png |', '| Zip |', '| Exe |', '| Background |'))
     ]
     return out, data
 
@@ -44,6 +44,25 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual((data[1][6], data[1][7], data[1][12], data[1][14], data[1][15]),
                          ('40.000', '40.000', '-', '-', '0/1'))
         self.assertNotIn('PRIVATE_NOTE_LEAK', out)
+
+    def test_cpu_fields_scene_groups(self):
+        out, data = run([
+            {'scene': 'Png', 'valid': True, 'pixel_change_ms': 10,
+             'owner_thread_cpu_ms': 0, 'explorer_cpu_ms': 500},
+            {'scene': 'Png', 'valid': True, 'owner_thread_cpu_ms': -1,
+             'explorer_cpu_ms': True},
+            {'scene': 'Zip', 'valid': True, 'owner_thread_cpu_ms': 10,
+             'explorer_cpu_ms': float('nan')},
+            {'scene': 'Exe', 'valid': False, 'owner_thread_cpu_ms': 99,
+             'explorer_cpu_ms': 99},
+            {'scene': 'Exe', 'valid': True, 'owner_thread_cpu_ms': 4,
+             'explorer_cpu_ms': 6},
+        ])
+        self.assertEqual([row[1] for row in data], ['Exe', 'Png', 'Zip'])
+        self.assertEqual((data[0][5], data[0][16:20]),
+                         ('1/2', ['4.000', '1/1', '6.000', '1/1']))
+        self.assertEqual(data[1][16:20], ['0.000', '1/2', '500.000', '1/2'])
+        self.assertEqual(data[2][16:20], ['10.000', '1/1', '-', '0/1'])
 
 
 if __name__ == '__main__':

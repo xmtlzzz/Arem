@@ -14,14 +14,18 @@
       products, with native_renderer="enabled", no COM blocking, and a compact samples JSON.
       It refuses to start while Arem is running, stops only the runtime it launched, and
       never kills Explorer, restarts the desktop shell, or closes other windows/processes.
-    - -StandardOnly also accepts -Scene File|Folder|Background (default File; explicit -Scene
-      requires -StandardOnly) and -AremOnly (arem_runtime cold/warm only; requires
-      -StandardOnly and cannot be combined with -BaselineDistDir).
+    - -StandardOnly also accepts -Scene File|Folder|Background|Png|Zip|Exe (default File; explicit
+      -Scene requires -StandardOnly) and -AremOnly (arem_runtime cold/warm only; requires
+      -StandardOnly and cannot be combined with -BaselineDistDir). Png/Zip/Exe create a single
+      temporary sample: embedded valid 1x1 PNG, tiny ZIP with a plain TXT entry, or a copy of this
+      build's runtime as sample.exe that is never executed.
     - Optional runtime --menu-timings line "AremShellPhasesUs 123 456 789 1011" (microseconds)
       populates shell_selection_ms / shell_setup_ms / shell_wait_query_ms / shell_query_to_probe_ms
       and click_to_shell_init_ms (release -> this extension's Initialize estimate) per sample.
       Missing, malformed, or overflowing phase data yields null fields; click_to_shell_init_ms is
-      also null when unestimable, negative, or not from the same round.
+      also null when unestimable, negative, or not from the same round. SampleObservation
+      OwnerThreadCpuMs / ExplorerCpuMs populate owner_thread_cpu_ms / explorer_cpu_ms for valid
+      samples (0 preserved; missing, negative, or unavailable -> null).
 #>
 [CmdletBinding()]
 param(
@@ -35,7 +39,7 @@ param(
     [int] $ControlWarmCount = 15,
     [string] $RunId = '',
     [string] $BaselineDistDir = '',
-    [ValidateSet('File', 'Folder', 'Background')]
+    [ValidateSet('File', 'Folder', 'Background', 'Png', 'Zip', 'Exe')]
     [string] $Scene = 'File',
     [switch] $AremOnly,
     [switch] $StandardOnly
@@ -59,7 +63,14 @@ if (Get-Process -Name 'LogonUI' -ErrorAction SilentlyContinue) {
 }
 $script:standardOnly = [bool]$StandardOnly
 $script:aremOnly = [bool]$AremOnly
-$script:scene = if ($Scene -ieq 'Folder') { 'Folder' } elseif ($Scene -ieq 'Background') { 'Background' } else { 'File' }
+$script:scene = switch ($Scene.ToLowerInvariant()) {
+    'folder' { 'Folder' }
+    'background' { 'Background' }
+    'png' { 'Png' }
+    'zip' { 'Zip' }
+    'exe' { 'Exe' }
+    default { 'File' }
+}
 $script:compareMode = [bool]($script:standardOnly -and $PSBoundParameters.ContainsKey('BaselineDistDir'))
 if ($script:compareMode -and [string]::IsNullOrWhiteSpace($BaselineDistDir)) {
     throw '-BaselineDistDir must be a non-empty directory path when used with -StandardOnly.'
@@ -166,10 +177,38 @@ $benchDir = Join-Path ([IO.Path]::GetTempPath()) "arem-d01-bench-$runTempSuffix"
 $benchTitle = "arem-d01-bench-$runTempSuffix"
 New-Item -ItemType Directory -Path $benchDir | Out-Null
 $benchFolder = if ($script:scene -eq 'Folder') { Join-Path $benchDir 'AremBenchFolder' } else { $null }
-if ($script:scene -eq 'File') {
-    [IO.File]::WriteAllText((Join-Path $benchDir 'sample.txt'), "Arem Wave 5 D-01 deterministic local TXT sample.`r`n", [Text.UTF8Encoding]::new($false))
-} elseif ($script:scene -eq 'Folder') {
+$benchSampleName = $null
+$benchSamplePath = $null
+$benchLocatorNames = @()
+if ($script:scene -eq 'Folder') {
     New-Item -ItemType Directory -Path $benchFolder | Out-Null
+} elseif ($script:scene -ne 'Background') {
+    $benchSampleName = switch ($script:scene) {
+        'Png' { 'sample.png' }
+        'Zip' { 'sample.zip' }
+        'Exe' { 'sample.exe' }
+        default { 'sample.txt' }
+    }
+    $benchSamplePath = Join-Path $benchDir $benchSampleName
+    $benchLocatorNames = @($benchSampleName, [IO.Path]::GetFileNameWithoutExtension($benchSampleName))
+    if ($script:scene -eq 'Png') {
+        $pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII='
+        [IO.File]::WriteAllBytes($benchSamplePath, [Convert]::FromBase64String($pngBase64))
+    } elseif ($script:scene -eq 'Zip') {
+        $zip = [IO.Compression.ZipFile]::Open($benchSamplePath, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            $entry = $zip.CreateEntry('note.txt')
+            $stream = $entry.Open()
+            try {
+                $bytes = [Text.UTF8Encoding]::new($false).GetBytes("Arem Wave 5 D-01 deterministic local ZIP sample.`r`n")
+                $stream.Write($bytes, 0, $bytes.Length)
+            } finally { $stream.Dispose() }
+        } finally { $zip.Dispose() }
+    } elseif ($script:scene -eq 'Exe') {
+        Copy-Item -LiteralPath $runtimeExe -Destination $benchSamplePath -Force
+    } else {
+        [IO.File]::WriteAllText($benchSamplePath, "Arem Wave 5 D-01 deterministic local TXT sample.`r`n", [Text.UTF8Encoding]::new($false))
+    }
 }
 
 $backupDir = Join-Path ([IO.Path]::GetTempPath()) "arem-d01-backup-$RunId-$runTempSuffix"
@@ -552,6 +591,7 @@ function Locate-Item([IntPtr] $Hwnd, [string[]] $Names) {
                         return [pscustomobject]@{
                             X = [int][math]::Round($r.Left + [math]::Min(110.0, $r.Width / 2.0))
                             Y = [int][math]::Round($r.Top + ($r.Height / 2.0))
+                            Element = $el
                         }
                     }
                 }
@@ -718,17 +758,23 @@ function Open-IsolatedExplorer {
         } elseif ($script:scene -eq 'Folder') {
             Locate-Item $hwnd @('AremBenchFolder')
         } else {
-            Locate-Item $hwnd @('sample.txt', 'sample')
+            Locate-Item $hwnd $benchLocatorNames
         }
         [A02Native]::SetForegroundWindow($hwnd) | Out-Null
-        $selectContext = if ($script:scene -eq 'Background') { 'Checking background point' } elseif ($script:scene -eq 'Folder') { 'Selecting AremBenchFolder' } else { 'Selecting sample.txt' }
+        $selectContext = if ($script:scene -eq 'Background') { 'Checking background point' } elseif ($script:scene -eq 'Folder') { 'Selecting AremBenchFolder' } else { "Selecting $benchSampleName" }
         if ($script:standardOnly) { Assert-ForegroundTarget $hwnd $selectContext }
         $root = [A02Native]::RootAt($pt.X, $pt.Y)
         if ($root.ToInt64() -ne $hwnd.ToInt64()) {
             throw "test item covered before left-click (target=$($hwnd.ToInt64()), root=$($root.ToInt64()))."
         }
         if ($script:scene -ne 'Background') {
-            [A02Native]::SendLeftClick($pt.X, $pt.Y)
+            if ($script:standardOnly) {
+                $sel = $pt.Element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+                if ($null -eq $sel) { throw "$selectContext aborted: SelectionItemPattern is unavailable." }
+                $sel.Select()
+            } else {
+                [A02Native]::SendLeftClick($pt.X, $pt.Y)
+            }
             Start-Sleep -Milliseconds 300
         }
         [pscustomobject]@{ Hwnd = $hwnd; Pid = $expPid; ClickX = $pt.X; ClickY = $pt.Y }
@@ -802,8 +848,8 @@ function Clear-SelfCreatedRunArtifacts {
         Remove-SelfCreatedEmptyDir $backupDir 1500
     }
     # Delete only this run's sample and then wait up to 75s for Explorer to release the empty sample directory.
-    if ($script:scene -eq 'File') {
-        Remove-SelfCreatedFile (Join-Path $benchDir 'sample.txt') 2500
+    if ($benchSamplePath) {
+        Remove-SelfCreatedFile $benchSamplePath 2500
     } elseif ($script:scene -eq 'Folder' -and $benchFolder) {
         Remove-SelfCreatedEmptyDir $benchFolder 75000
     }
@@ -937,6 +983,15 @@ $memoryAudit = [ordered]@{}
 $warmIdleSnapshots = [ordered]@{}
 $activeExp = $null
 
+function Get-ObservationCpuMs($Obs, [string] $Name, [bool] $Valid) {
+    if (-not $Valid -or $null -eq $Obs) { return $null }
+    $raw = $Obs.$Name
+    if ($null -eq $raw) { return $null }
+    try { $ms = [double]$raw } catch { return $null }
+    if ([double]::IsNaN($ms) -or [double]::IsInfinity($ms) -or $ms -lt 0) { return $null }
+    return $ms
+}
+
 function Record-Sample(
     [string] $Group,
     [string] $State,
@@ -952,6 +1007,8 @@ function Record-Sample(
         $valid = $false
         $reason = "unexpected_class_$($Obs.PopupClass)"
     }
+    $ownerThreadCpuMs = Get-ObservationCpuMs $Obs 'OwnerThreadCpuMs' $valid
+    $explorerCpuMs = Get-ObservationCpuMs $Obs 'ExplorerCpuMs' $valid
     $samples.Add([pscustomobject]@{
         group             = $Group
         state             = $State
@@ -964,6 +1021,8 @@ function Record-Sample(
         popup_class       = [string]$Obs.PopupClass
         window_hit_ms     = if ($Obs.WindowHitMs -ge 0) { [math]::Round($Obs.WindowHitMs, 2) } else { $null }
         pixel_change_ms   = if ($Obs.PixelChangeMs -ge 0) { [math]::Round($Obs.PixelChangeMs, 2) } else { $null }
+        owner_thread_cpu_ms = $ownerThreadCpuMs
+        explorer_cpu_ms   = $explorerCpuMs
         click_up_unix_us  = if ($Obs.ClickUpUnixUs -gt 0) { [long]$Obs.ClickUpUnixUs } else { $null }
         probe_start_unix_us = if ($Timings) { $Timings.probe_start_unix_us } else { $null }
         shell_selection_ms = if ($Timings) { $Timings.shell_selection_ms } else { $null }

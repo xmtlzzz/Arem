@@ -31,6 +31,7 @@ MEDIAN_FIELDS = (
     "shell_query_to_probe_ms",
     "internal_total_ms",
 )
+CPU_FIELDS = ("owner_thread_cpu_ms", "explorer_cpu_ms")
 
 GroupKey = tuple[str, str, str, str]
 
@@ -41,7 +42,7 @@ class Bucket:
     valid: int = 0
     pixel: list[float] = field(default_factory=list)
     medians: dict[str, list[float]] = field(
-        default_factory=lambda: {name: [] for name in MEDIAN_FIELDS}
+        default_factory=lambda: {name: [] for name in (*MEDIAN_FIELDS, *CPU_FIELDS)}
     )
     ratios: list[float] = field(default_factory=list)
 
@@ -116,7 +117,7 @@ def add_sample(bucket: Bucket, sample: Any) -> None:
     if pixel is not None:
         bucket.pixel.append(pixel)
 
-    for name in MEDIAN_FIELDS:
+    for name in (*MEDIAN_FIELDS, *CPU_FIELDS):
         value = clean_number(sample.get(name))
         if value is not None:
             bucket.medians[name].append(value)
@@ -173,6 +174,11 @@ def render(buckets: dict[GroupKey, Bucket], input_count: int) -> None:
         "internal_total_ms median",
         "query_to_probe/pixel median (%)",
         "ratio coverage (pairs/valid)",
+        *(
+            header
+            for name in CPU_FIELDS
+            for header in (f"{name} median", f"{name} coverage (samples/valid)")
+        ),
     ]
     align = ["---"] * 4 + ["---:"] * (len(headers) - 4)
 
@@ -202,6 +208,11 @@ def render(buckets: dict[GroupKey, Bucket], input_count: int) -> None:
             fmt_ratio(median(bucket.ratios)),
             f"{len(bucket.ratios)}/{bucket.valid}",
         ]
+        for name in CPU_FIELDS:
+            cells += [
+                fmt_ms(median(bucket.medians[name])),
+                f"{len(bucket.medians[name])}/{bucket.valid}",
+            ]
         print("| " + " | ".join(cells) + " |")
 
 
