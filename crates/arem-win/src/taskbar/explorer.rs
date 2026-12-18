@@ -37,6 +37,9 @@ const DRIVE_FIXED: u32 = 3;
 const MAX_ACCESSIBLE_PARENTS: usize = 16;
 const MAX_PROCESS_PATH: usize = 1024;
 const BROWSER_TTL: Duration = Duration::from_secs(1);
+const LIST_ITEM_TTL: Duration = Duration::from_secs(1);
+const STATE_SYSTEM_INVISIBLE: u32 = 0x0000_8000;
+const STATE_SYSTEM_OFFSCREEN: u32 = 0x0001_0000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ViewKey {
@@ -203,6 +206,22 @@ fn is_selected_state(state: i32) -> bool {
     state >= 0 && (state as u32 & STATE_SYSTEM_SELECTED) != 0
 }
 
+fn is_visible_selected_state(state: i32) -> bool {
+    is_selected_state(state)
+        && (state as u32 & (STATE_SYSTEM_INVISIBLE | STATE_SYSTEM_OFFSCREEN)) == 0
+}
+
+fn point_in_rect(point: POINT, left: i32, top: i32, width: i32, height: i32) -> bool {
+    if width <= 0 || height <= 0 {
+        return false;
+    }
+    let x = i64::from(point.x);
+    let y = i64::from(point.y);
+    let left = i64::from(left);
+    let top = i64::from(top);
+    x >= left && x < left + i64::from(width) && y >= top && y < top + i64::from(height)
+}
+
 fn parent_walk_stops(role: i32) -> bool {
     role == ROLE_SYSTEM_LIST as i32 || role == ROLE_SYSTEM_WINDOW as i32
 }
@@ -212,11 +231,12 @@ fn accessible_role(acc: &IAccessible, child: &VARIANT) -> Option<i32> {
     variant_i32(&role)
 }
 
-fn selected_list_item_name(acc: &IAccessible, child: &VARIANT) -> Option<BSTR> {
+fn accessible_state(acc: &IAccessible, child: &VARIANT) -> Option<i32> {
     let state = unsafe { acc.get_accState(child) }.ok()?;
-    if !is_selected_state(variant_i32(&state)?) {
-        return None;
-    }
+    variant_i32(&state)
+}
+
+fn accessible_name(acc: &IAccessible, child: &VARIANT) -> Option<BSTR> {
     let name = unsafe { acc.get_accName(child) }.ok()?;
     if name.is_empty() || name.contains(&0) {
         return None;
@@ -224,7 +244,20 @@ fn selected_list_item_name(acc: &IAccessible, child: &VARIANT) -> Option<BSTR> {
     Some(name)
 }
 
-fn walk_parent_chain(mut acc: IAccessible) -> Option<BSTR> {
+fn selected_list_item_name(acc: &IAccessible, child: &VARIANT) -> Option<BSTR> {
+    if !is_selected_state(accessible_state(acc, child)?) {
+        return None;
+    }
+    accessible_name(acc, child)
+}
+
+struct SelectedListItem {
+    accessible: IAccessible,
+    child_id: i32,
+    name: BSTR,
+}
+
+fn walk_parent_chain(mut acc: IAccessible) -> Option<(IAccessible, BSTR)> {
     let self_child = VARIANT::from(CHILDID_SELF as i32);
     let mut seen = [0usize; MAX_ACCESSIBLE_PARENTS];
     for depth in 0..MAX_ACCESSIBLE_PARENTS {
@@ -235,7 +268,8 @@ fn walk_parent_chain(mut acc: IAccessible) -> Option<BSTR> {
         seen[depth] = raw;
         let role = accessible_role(&acc, &self_child)?;
         if is_list_item_role(role) {
-            return selected_list_item_name(&acc, &self_child);
+            let name = selected_list_item_name(&acc, &self_child)?;
+            return Some((acc, name));
         }
         if parent_walk_stops(role) {
             return None;
@@ -249,27 +283,49 @@ fn walk_parent_chain(mut acc: IAccessible) -> Option<BSTR> {
 
 /// Finds the ListItem containing the pointer (including a hit on one of its
 /// child elements) and verifies that it is currently selected.
-fn selected_list_item(point: POINT) -> Option<BSTR> {
+fn selected_list_item(point: POINT) -> Option<SelectedListItem> {
     let mut accessible: Option<IAccessible> = None;
     let mut child = VARIANT::default();
     unsafe { AccessibleObjectFromPoint(point, &mut accessible, &mut child) }.ok()?;
     let acc = accessible?;
     match child_target(&child)? {
-        ChildTarget::SelfObject => walk_parent_chain(acc),
+        ChildTarget::SelfObject => {
+            let (accessible, name) = walk_parent_chain(acc)?;
+            Some(SelectedListItem {
+                accessible,
+                child_id: CHILDID_SELF as i32,
+                name,
+            })
+        }
         ChildTarget::Child(id) => {
             let varchild = VARIANT::from(id);
             let role = accessible_role(&acc, &varchild)?;
             if is_list_item_role(role) {
-                selected_list_item_name(&acc, &varchild)
+                let name = selected_list_item_name(&acc, &varchild)?;
+                Some(SelectedListItem {
+                    accessible: acc,
+                    child_id: id,
+                    name,
+                })
             } else {
                 drop(varchild);
-                walk_parent_chain(acc)
+                let (accessible, name) = walk_parent_chain(acc)?;
+                Some(SelectedListItem {
+                    accessible,
+                    child_id: CHILDID_SELF as i32,
+                    name,
+                })
             }
         }
         ChildTarget::Dispatch => {
             let dispatch = IDispatch::try_from(&child).ok()?;
             let child_acc: IAccessible = dispatch.cast().ok()?;
-            walk_parent_chain(child_acc)
+            let (accessible, name) = walk_parent_chain(child_acc)?;
+            Some(SelectedListItem {
+                accessible,
+                child_id: CHILDID_SELF as i32,
+                name,
+            })
         }
     }
 }
@@ -503,6 +559,64 @@ struct CachedBrowser {
     browser: IShellBrowser,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ListItemLease {
+    key: ViewKey,
+    point: POINT,
+    expires_at: Instant,
+}
+
+impl ListItemLease {
+    fn start(key: ViewKey, point: POINT, now: Instant) -> Self {
+        Self {
+            key,
+            point,
+            expires_at: now + LIST_ITEM_TTL,
+        }
+    }
+
+    fn usable(self, key: ViewKey, point: POINT, now: Instant) -> bool {
+        self.key == key && self.point == point && now < self.expires_at
+    }
+
+    fn expired(self, now: Instant) -> bool {
+        now >= self.expires_at
+    }
+}
+
+struct CachedListItem {
+    lease: ListItemLease,
+    child_id: i32,
+    accessible: IAccessible,
+}
+
+fn cached_list_item_name(item: &CachedListItem, point: POINT) -> Option<BSTR> {
+    if item.child_id < 0 {
+        return None;
+    }
+    let child = VARIANT::from(item.child_id);
+    let mut left = 0i32;
+    let mut top = 0i32;
+    let mut width = 0i32;
+    let mut height = 0i32;
+    unsafe {
+        item.accessible
+            .accLocation(&mut left, &mut top, &mut width, &mut height, &child)
+    }
+    .ok()?;
+    if !point_in_rect(point, left, top, width, height) {
+        return None;
+    }
+    if !is_list_item_role(accessible_role(&item.accessible, &child)?) {
+        return None;
+    }
+    let state = accessible_state(&item.accessible, &child)?;
+    if !is_visible_selected_state(state) {
+        return None;
+    }
+    accessible_name(&item.accessible, &child)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CacheDecision {
     Reuse,
@@ -561,6 +675,7 @@ fn same_foreground_view(key: ViewKey) -> bool {
 pub(super) struct ExplorerProbe {
     viewed: Option<ViewKey>,
     cached: Option<CachedBrowser>,
+    list_item: Option<CachedListItem>,
 }
 
 impl ExplorerProbe {
@@ -572,6 +687,13 @@ impl ExplorerProbe {
         {
             self.cached = None;
         }
+        if self
+            .list_item
+            .as_ref()
+            .is_some_and(|item| item.lease.expired(now))
+        {
+            self.list_item = None;
+        }
     }
 
     fn retain_usable(&mut self, key: ViewKey, now: Instant) {
@@ -582,10 +704,39 @@ impl ExplorerProbe {
         }
     }
 
+    fn retain_list_item(&mut self, key: ViewKey, point: POINT, now: Instant) {
+        if self
+            .list_item
+            .as_ref()
+            .is_some_and(|item| !item.lease.usable(key, point, now))
+        {
+            self.list_item = None;
+        }
+    }
+
     fn remember(&mut self, key: ViewKey, browser: IShellBrowser, now: Instant) {
         self.cached = Some(CachedBrowser {
             lease: BrowserLease::start(key, now),
             browser,
+        });
+    }
+
+    fn remember_list_item(
+        &mut self,
+        key: ViewKey,
+        point: POINT,
+        item: SelectedListItem,
+        now: Instant,
+    ) {
+        let SelectedListItem {
+            accessible,
+            child_id,
+            name: _,
+        } = item;
+        self.list_item = Some(CachedListItem {
+            lease: ListItemLease::start(key, point, now),
+            child_id,
+            accessible,
         });
     }
 
@@ -604,8 +755,16 @@ impl ExplorerProbe {
         let Some(key) = view.and_then(foreground_key) else {
             self.viewed = None;
             self.cached = None;
+            self.list_item = None;
             return;
         };
+        if self
+            .list_item
+            .as_ref()
+            .is_some_and(|item| item.lease.key != key)
+        {
+            self.list_item = None;
+        }
         if self.viewed == Some(key) {
             if self
                 .cached
@@ -626,6 +785,7 @@ impl ExplorerProbe {
         }
         self.cached = None;
         if !unique_visible_defview(key.root, key.view) {
+            self.list_item = None;
             return;
         }
         if let Some(browser) = discover_browser(key) {
@@ -666,15 +826,16 @@ impl ExplorerProbe {
         }
     }
 
-    /// Returns a single selected local file only when the native custom-first
-    /// menu should handle the gesture. Never synthesizes input or writes state.
-    pub(super) fn probe(&mut self, point: POINT, behavior: &BehaviorConfig) -> Option<MenuContext> {
-        let key = foreground_view(point)?;
-        let now = Instant::now();
-        self.retain_usable(key, now);
-        let item_name = selected_list_item(point)?;
+    fn verified_context(
+        &mut self,
+        key: ViewKey,
+        point: POINT,
+        now: Instant,
+        item_name: &BSTR,
+        behavior: &BehaviorConfig,
+    ) -> Option<MenuContext> {
         let path = self.shell_selection(key, now)?;
-        if !matches_name(&item_name, &path) {
+        if !matches_name(item_name, &path) {
             return None;
         }
         let path_ref = Path::new(&path);
@@ -705,6 +866,72 @@ impl ExplorerProbe {
             return None;
         }
         Some(context)
+    }
+
+    /// Returns a single selected local file only when the native custom-first
+    /// menu should handle the gesture. Never synthesizes input or writes state.
+    pub(super) fn probe(&mut self, point: POINT, behavior: &BehaviorConfig) -> Option<MenuContext> {
+        let Some(key) = foreground_view(point) else {
+            self.list_item = None;
+            return None;
+        };
+        let now = Instant::now();
+        self.retain_usable(key, now);
+        self.retain_list_item(key, point, now);
+        let item = match selected_list_item(point) {
+            Some(item) => item,
+            None => {
+                self.list_item = None;
+                return None;
+            }
+        };
+        let context = self.verified_context(key, point, now, &item.name, behavior);
+        if context.is_none() {
+            self.list_item = None;
+            return None;
+        }
+        self.remember_list_item(key, point, item, now);
+        context
+    }
+
+    /// On release, reuses at most one still-valid hover ListItem for the exact
+    /// view and point after live MSAA checks; any failure falls back to the
+    /// full hit test. Selection, path, policy and same_selection are still
+    /// verified afresh every time.
+    pub(super) fn probe_release(
+        &mut self,
+        point: POINT,
+        behavior: &BehaviorConfig,
+    ) -> Option<MenuContext> {
+        let Some(key) = foreground_view(point) else {
+            self.list_item = None;
+            return None;
+        };
+        let now = Instant::now();
+        self.retain_usable(key, now);
+        self.retain_list_item(key, point, now);
+        let item_name = match self.list_item.take() {
+            Some(item) => match cached_list_item_name(&item, point) {
+                Some(name) => {
+                    self.list_item = Some(item);
+                    Some(name)
+                }
+                None => {
+                    drop(item);
+                    selected_list_item(point).map(|hit| hit.name)
+                }
+            },
+            None => selected_list_item(point).map(|hit| hit.name),
+        };
+        let Some(item_name) = item_name else {
+            self.list_item = None;
+            return None;
+        };
+        let context = self.verified_context(key, point, now, &item_name, behavior);
+        if context.is_none() {
+            self.list_item = None;
+        }
+        context
     }
 }
 
@@ -897,5 +1124,84 @@ mod tests {
         assert!(!ascii_eq(file_name_component(&[]), "explorer.exe", true));
         assert!(ascii_eq(&wide("CabinetWClass"), "CabinetWClass", false));
         assert!(!ascii_eq(&wide("cabinetwclass"), "CabinetWClass", false));
+    }
+
+    #[test]
+    fn accessible_point_requires_inside_non_empty_rect() {
+        let point = POINT { x: 10, y: 20 };
+        assert!(point_in_rect(point, 10, 20, 1, 1));
+        assert!(point_in_rect(POINT { x: 19, y: 29 }, 10, 20, 10, 10));
+        assert!(!point_in_rect(POINT { x: 9, y: 20 }, 10, 20, 10, 10));
+        assert!(!point_in_rect(POINT { x: 10, y: 19 }, 10, 20, 10, 10));
+        assert!(!point_in_rect(POINT { x: 20, y: 20 }, 10, 20, 10, 10));
+        assert!(!point_in_rect(POINT { x: 10, y: 30 }, 10, 20, 10, 10));
+        assert!(!point_in_rect(point, 10, 20, 0, 10));
+        assert!(!point_in_rect(point, 10, 20, 10, 0));
+        assert!(!point_in_rect(point, 10, 20, -1, 10));
+        assert!(!point_in_rect(point, 10, 20, 10, -1));
+        assert!(point_in_rect(
+            POINT { x: -50, y: -25 },
+            i32::MIN,
+            i32::MIN,
+            i32::MAX,
+            i32::MAX
+        ));
+        assert!(!point_in_rect(
+            POINT { x: -1, y: -1 },
+            i32::MIN,
+            i32::MIN,
+            i32::MAX,
+            i32::MAX
+        ));
+        assert!(point_in_rect(
+            POINT {
+                x: i32::MAX,
+                y: i32::MAX
+            },
+            i32::MAX,
+            i32::MAX,
+            i32::MAX,
+            i32::MAX
+        ));
+    }
+
+    #[test]
+    fn list_item_lease_is_exact_view_point_and_expires_without_renewal() {
+        assert!(!LIST_ITEM_TTL.is_zero());
+        assert!(LIST_ITEM_TTL <= Duration::from_secs(1));
+        let start = Instant::now();
+        let key = view_key(1, 2, 3);
+        let point = POINT { x: 100, y: 200 };
+        let lease = ListItemLease::start(key, point, start);
+        assert!(lease.usable(key, point, start));
+        assert!(!lease.expired(start + LIST_ITEM_TTL - Duration::from_millis(1)));
+        assert!(lease.usable(key, point, start + LIST_ITEM_TTL - Duration::from_millis(1)));
+        assert!(lease.expired(start + LIST_ITEM_TTL));
+        assert!(!lease.usable(key, point, start + LIST_ITEM_TTL));
+        // Checking a live hit never extends the fixed one-second deadline.
+        assert!(!lease.usable(key, point, start + LIST_ITEM_TTL + Duration::from_secs(1)));
+        for switched in [view_key(9, 2, 3), view_key(1, 9, 3), view_key(1, 2, 9)] {
+            assert!(!lease.usable(switched, point, start));
+        }
+        assert!(!lease.usable(key, POINT { x: 101, y: 200 }, start));
+        assert!(!lease.usable(key, POINT { x: 100, y: 201 }, start));
+    }
+
+    #[test]
+    fn cached_list_item_state_must_be_selected_visible_and_onscreen() {
+        assert!(is_visible_selected_state(STATE_SYSTEM_SELECTED as i32));
+        assert!(is_visible_selected_state(
+            (STATE_SYSTEM_SELECTED | 0x20) as i32
+        ));
+        assert!(!is_visible_selected_state(0));
+        assert!(!is_visible_selected_state(-1));
+        assert!(!is_visible_selected_state(
+            (STATE_SYSTEM_SELECTED | STATE_SYSTEM_INVISIBLE) as i32
+        ));
+        assert!(!is_visible_selected_state(
+            (STATE_SYSTEM_SELECTED | STATE_SYSTEM_OFFSCREEN) as i32
+        ));
+        assert!(!is_visible_selected_state(STATE_SYSTEM_INVISIBLE as i32));
+        assert!(!is_visible_selected_state(STATE_SYSTEM_OFFSCREEN as i32));
     }
 }

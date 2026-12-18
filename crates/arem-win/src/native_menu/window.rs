@@ -25,7 +25,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowLongPtrW,
     GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow, IsWindowVisible, KillTimer, LoadCursorW, MSG,
-    PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE, SW_SHOW,
+    PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
@@ -310,6 +310,9 @@ pub struct NativePopupWindow {
     /// different popup instance; message handling always sees `Some`.
     renderer: Option<NativeMenuRenderer>,
     dpi: u32,
+    /// DPI of the frame currently stored in the renderer, or `None` before the popup's
+    /// first frame is rendered for this open.
+    rendered_dpi: Option<u32>,
     anchor: POINT,
     tracking_mouse: bool,
     edge_timer_active: bool,
@@ -331,6 +334,8 @@ pub struct NativePopupWindow {
     can_show: Option<Box<dyn FnOnce() -> bool + Send>>,
     on_shown: Option<Box<dyn FnOnce() -> bool + Send>>,
     offscreen: bool,
+    /// Whether the current `ShowWindow` pass has already painted a valid frame.
+    show_paint_handled: bool,
 }
 
 impl Drop for NativePopupWindow {
@@ -345,10 +350,24 @@ impl Drop for NativePopupWindow {
 impl NativePopupWindow {
     fn render_frame(&mut self) -> Result<(), WinError> {
         let dpi = self.dpi;
+        self.rendered_dpi = None;
         match self.renderer.as_mut() {
-            Some(renderer) => renderer.render(&self.state, dpi).map(|_| ()),
-            None => Ok(()),
+            Some(renderer) => {
+                renderer.render(&self.state, dpi)?;
+            }
+            None => return Ok(()),
         }
+        self.rendered_dpi = Some(dpi);
+        Ok(())
+    }
+
+    /// Renders the current frame at most once for the current DPI. Modal popups pre-render
+    /// before window creation; a reused host renders here after placement and DPI correction.
+    fn ensure_initial_frame(&mut self) -> Result<(), WinError> {
+        if self.rendered_dpi != Some(self.dpi) {
+            self.render_frame()?;
+        }
+        Ok(())
     }
 
     fn renderer_surface(&self) -> Option<&OffscreenSurface> {
@@ -534,6 +553,7 @@ impl NativePopupWindow {
             state,
             renderer: Some(renderer),
             dpi,
+            rendered_dpi: None,
             anchor,
             tracking_mouse: false,
             edge_timer_active: false,
@@ -555,6 +575,7 @@ impl NativePopupWindow {
             can_show,
             on_shown,
             offscreen,
+            show_paint_handled: false,
         }
     }
 
@@ -602,10 +623,10 @@ impl NativePopupWindow {
             .and_then(|hwnd| self.run_window(hwnd, WindowRetention::Destroy))
     }
 
-    /// Reuses the hidden host window: render, reposition, and only re-apply DWM/Acrylic
-    /// appearance when the requested appearance actually changed.
+    /// Reuses the hidden host window: reposition, reconcile the target monitor's DPI at
+    /// window creation/render time, and only re-apply DWM/Acrylic appearance when the
+    /// requested appearance actually changed.
     fn run_hosted(&mut self, hwnd: HWND, retention: WindowRetention<'_>) -> Result<(), WinError> {
-        self.render_frame()?;
         let (logical_w, logical_h) = self.state.layout().size;
         let placement = if self.offscreen {
             PopupPlacement {
@@ -630,6 +651,52 @@ impl NativePopupWindow {
             )?;
         }
         self.run_window(hwnd, retention)
+    }
+
+    /// Applies an actual window DPI that differs from the monitor estimate used during
+    /// construction, updating the logical work area/layout and returning the corrected
+    /// physical placement on the anchor monitor.
+    fn apply_window_dpi_layout(&mut self, win_dpi: u32) -> (i32, i32, i32, i32) {
+        self.dpi = win_dpi;
+        self.rendered_dpi = None;
+        let scale = dpi_scale(win_dpi);
+        let (work_px, _) = monitor_work_area(POINT {
+            x: self.anchor.x,
+            y: self.anchor.y,
+        });
+        let work_width = work_px.right.saturating_sub(work_px.left).max(1);
+        let work_height = work_px.bottom.saturating_sub(work_px.top).max(1);
+        self.state.set_work_area(Some((
+            work_width as f32 / scale,
+            work_height as f32 / scale,
+        )));
+        let (logical_w, logical_h) = self.state.layout().size;
+        let width = scale_px(logical_w, win_dpi).max(1).min(work_width);
+        let height = scale_px(logical_h, win_dpi).max(1).min(work_height);
+        let x = self.anchor.x.clamp(work_px.left, work_px.right - width);
+        let y = self.anchor.y.clamp(work_px.top, work_px.bottom - height);
+        (x, y, width, height)
+    }
+
+    fn reconcile_window_dpi(&mut self, hwnd: HWND, win_dpi: u32) -> Result<(), WinError> {
+        if self.offscreen {
+            self.dpi = win_dpi;
+            self.rendered_dpi = None;
+            return Ok(());
+        }
+        let (x, y, width, height) = self.apply_window_dpi_layout(win_dpi);
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            )?;
+        }
+        Ok(())
     }
 
     fn run_window(&mut self, hwnd: HWND, retention: WindowRetention<'_>) -> Result<(), WinError> {
@@ -719,9 +786,9 @@ impl NativePopupWindow {
             return Err(WinError::Unavailable("failed to query window DPI"));
         }
         if win_dpi >= 96 && win_dpi != self.dpi {
-            self.dpi = win_dpi;
-            self.render_frame()?;
+            self.reconcile_window_dpi(hwnd, win_dpi)?;
         }
+        self.ensure_initial_frame()?;
         let appearance = self.state.palette().popup_appearance();
         if let Some((last_appearance, appearance_applications)) = appearance_state {
             // Warm opens skip the five synchronous DWM/Acrylic roundtrips unless the
@@ -776,14 +843,17 @@ impl NativePopupWindow {
             // opened this popup is never mistaken for a new outside click.
             self.watch_buttons = popup_buttons();
         }
+        self.show_paint_handled = false;
         unsafe {
-            let command = if self.offscreen {
-                SW_SHOWNOACTIVATE
-            } else {
-                SW_SHOW
-            };
-            let _ = ShowWindow(hwnd, command);
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            // Show without activation first so the first frame paints before activation;
+            // interactive popups still activate after the synchronous frame below.
+            // ShowWindow may synchronously deliver WM_PAINT. Invalidation issued while the
+            // window is hidden can be discarded, so only when ShowWindow has not painted a
+            // valid frame do we invalidate the now-visible window before UpdateWindow.
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if !self.show_paint_handled {
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
             // Paint the first frame synchronously so no white/black frame flashes.
             let _ = UpdateWindow(hwnd);
             if !self.offscreen {
@@ -1219,15 +1289,23 @@ impl NativePopupWindow {
             WM_PAINT => {
                 let mut ps = PAINTSTRUCT::default();
                 let dc = unsafe { BeginPaint(hwnd, &mut ps) };
+                let mut painted = false;
                 if !dc.is_invalid() {
                     if self.renderer_surface().is_none() {
                         let _ = self.render_frame();
                     }
                     if let Some(surface) = self.renderer_surface() {
-                        let _ = surface.blit_to(dc);
+                        painted = surface.blit_to(dc).is_ok();
                     }
                 }
                 let _ = unsafe { EndPaint(hwnd, &ps) };
+                if painted {
+                    self.show_paint_handled = true;
+                    #[cfg(test)]
+                    if let Some(renderer) = self.renderer.as_mut() {
+                        renderer.note_paint();
+                    }
+                }
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
@@ -1438,6 +1516,8 @@ impl NativePopupWindow {
             WM_DPICHANGED => {
                 let new_dpi = (wp.0 & 0xFFFF) as u32;
                 if new_dpi >= 96 {
+                    let previous_dpi = self.dpi;
+                    let previous_layout_size = self.state.layout().size;
                     self.dpi = new_dpi;
                     let suggested = unsafe { (lp.0 as *const RECT).as_ref() }.copied();
                     let anchor = suggested
@@ -1455,6 +1535,7 @@ impl NativePopupWindow {
                     );
                     self.state.set_work_area(Some(work_logical));
                     let (lw, lh) = self.state.layout().size;
+                    let layout_changed = self.state.layout().size != previous_layout_size;
                     let pw = scale_px(lw, self.dpi).max(1);
                     let ph = scale_px(lh, self.dpi).max(1);
                     let _ = unsafe {
@@ -1468,7 +1549,13 @@ impl NativePopupWindow {
                             SWP_NOACTIVATE | SWP_NOZORDER,
                         )
                     };
-                    let _ = self.render_frame();
+                    if new_dpi != previous_dpi
+                        || layout_changed
+                        || self.rendered_dpi != Some(new_dpi)
+                    {
+                        self.rendered_dpi = None;
+                        let _ = self.render_frame();
+                    }
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
                 Some(LRESULT(0))
@@ -1605,6 +1692,10 @@ impl WarmPopupHost {
         &self.renderer
     }
 
+    fn prewarm_fonts(&mut self, dpi: u32, font_size: f32) -> Result<(), WinError> {
+        self.renderer.prewarm_fonts(dpi, font_size)
+    }
+
     fn retains_large_surface(&self) -> bool {
         self.renderer
             .surface()
@@ -1643,6 +1734,8 @@ impl WarmPopupHost {
             origin_hwnd,
         } = request;
         let (hwnd, newly_created) = self.ensure_window()?;
+        #[cfg(test)]
+        self.renderer.reset_frame_counters();
         // Move (not clone) the renderer into this popup, then take it back after the modal
         // loop so `OffscreenSurface`, `FontCache`, and cached icons survive the hide.
         let renderer = std::mem::take(&mut self.renderer);
@@ -1757,8 +1850,19 @@ fn warm_popup_host_sender_with(prewarm: bool) -> Option<mpsc::Sender<WarmCommand
 fn run_warm_popup_host(receiver: mpsc::Receiver<WarmCommand>, prewarm: bool) {
     enable_per_monitor_dpi_v2();
     let mut host = WarmPopupHost::new();
-    if prewarm && let Err(error) = host.ensure_window() {
-        tracing::debug!(%error, "Could not precreate the warm native popup window");
+    if prewarm {
+        match host.ensure_window() {
+            Ok((hwnd, _)) => {
+                let dpi = unsafe { GetDpiForWindow(hwnd) };
+                let font_size = NativeMenuPalette::from_theme(&ThemeConfig::default()).font_size;
+                if let Err(error) = host.prewarm_fonts(dpi.max(96), font_size) {
+                    tracing::debug!(%error, "Could not prewarm native popup fonts");
+                }
+            }
+            Err(error) => {
+                tracing::debug!(%error, "Could not precreate the warm native popup window");
+            }
+        }
     }
     loop {
         let command = match host.wait_for_command(&receiver, LARGE_SURFACE_IDLE_TIMEOUT) {
@@ -2028,6 +2132,88 @@ mod tests {
             options: NativePopupOptions::default(),
             origin_hwnd: 0,
         }
+    }
+
+    #[test]
+    fn initial_frame_reconciles_dpi_layout_and_renders_once() {
+        let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        let mut popup = NativePopupWindow::new(
+            test_view(8),
+            &theme,
+            (320, 240),
+            NativePopupOptions {
+                restorer: Box::new(NoopFocusRestorer),
+                ..NativePopupOptions::default()
+            },
+            NativeMenuRenderer::new(),
+            0,
+        );
+        let initial_dpi = popup.dpi;
+        let target_dpi = [96u32, 120, 144, 192]
+            .into_iter()
+            .find(|&dpi| dpi != initial_dpi)
+            .expect("a different target DPI");
+        assert_eq!(popup.renderer.as_ref().expect("renderer").render_count(), 0);
+        let placement = popup.apply_window_dpi_layout(target_dpi);
+        assert_eq!(popup.dpi, target_dpi);
+        assert_eq!(popup.rendered_dpi, None);
+        assert_eq!(
+            popup.renderer.as_ref().expect("renderer").render_count(),
+            0,
+            "layout/DPI correction alone must not render"
+        );
+        popup.ensure_initial_frame().expect("render first frame");
+        assert_eq!(
+            popup.renderer.as_ref().expect("renderer").render_count(),
+            1,
+            "the reconciled first frame must render exactly once"
+        );
+        assert_eq!(popup.rendered_dpi, Some(target_dpi));
+        popup.ensure_initial_frame().expect("already rendered");
+        assert_eq!(
+            popup.renderer.as_ref().expect("renderer").render_count(),
+            1,
+            "a frame already rendered for this DPI must not render again"
+        );
+
+        let surface = popup.renderer_surface().expect("surface");
+        let (logical_w, logical_h) = popup.state.layout().size;
+        assert_eq!(surface.width(), scale_px(logical_w, target_dpi).max(1));
+        assert_eq!(surface.height(), scale_px(logical_h, target_dpi).max(1));
+        assert_eq!(
+            (placement.2, placement.3),
+            (surface.width(), surface.height())
+        );
+        let (work_px, _) = monitor_work_area(popup.anchor);
+        assert!(placement.0 >= work_px.left);
+        assert!(placement.1 >= work_px.top);
+        assert!(placement.0 + placement.2 <= work_px.right);
+        assert!(placement.1 + placement.3 <= work_px.bottom);
+        let scale = dpi_scale(target_dpi);
+        let work_logical_w = (work_px.right - work_px.left).max(1) as f32 / scale;
+        assert!(logical_w <= work_logical_w + 0.5);
+    }
+
+    #[test]
+    fn prewarm_fonts_prepares_font_cache_without_allocating_surface() {
+        let mut host = WarmPopupHost::new();
+        assert!(host.renderer.surface().is_none());
+        assert_eq!(host.renderer.font_cache_key(), None);
+        host.prewarm_fonts(144, 14.0).expect("prewarm fonts");
+        assert_eq!(host.renderer.font_cache_key(), Some((144, 140)));
+        assert!(
+            host.renderer.surface().is_none(),
+            "font prewarm must not allocate an offscreen DIB"
+        );
+        let state = test_state(4);
+        host.renderer
+            .render(&state, 144)
+            .expect("render after prewarm");
+        assert_eq!(
+            host.renderer.font_cache_key(),
+            Some((144, 140)),
+            "a matching first frame must reuse the prewarmed font cache"
+        );
     }
 
     #[test]

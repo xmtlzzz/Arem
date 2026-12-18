@@ -1186,6 +1186,40 @@ fn warm_popup_host_reuses_hwnd_and_skips_redundant_appearance() {
 }
 
 #[test]
+fn warm_open_renders_and_paints_first_frame_once() {
+    let view = synthetic_rows_view(6, Some(3));
+    let dark = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    enable_per_monitor_dpi_v2();
+    let mut host = WarmPopupHost::new();
+    let outcome = host
+        .open(WarmOpenRequest {
+            view,
+            theme: dark,
+            cursor: (-32_000, -32_000),
+            options: NativePopupOptions {
+                restorer: Box::new(NoopFocusRestorer),
+                on_shown: Some(Box::new(|| false)),
+                offscreen: true,
+                ..NativePopupOptions::default()
+            },
+            origin_hwnd: 0,
+        })
+        .expect("warm popup open");
+    assert_eq!(outcome, NativePopupOutcome::Dismissed);
+    assert_eq!(
+        host.renderer().render_count(),
+        1,
+        "first frame must render once, not once before placement and again after DPI correction"
+    );
+    assert_eq!(
+        host.renderer().paint_count(),
+        1,
+        "ShowWindow/UpdateWindow must present the first frame with a single WM_PAINT"
+    );
+    assert!(host.renderer().surface().is_some());
+}
+
+#[test]
 fn warm_popup_host_does_not_poison_message_loop_across_reopens() {
     let _handle_guard = HANDLE_STRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let view = synthetic_rows_view(6, Some(3));

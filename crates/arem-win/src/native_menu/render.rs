@@ -279,6 +279,10 @@ pub struct NativeMenuRenderer {
     surface: Option<OffscreenSurface>,
     fonts: Option<FontCache>,
     icons: NativeIconCache,
+    #[cfg(test)]
+    render_calls: usize,
+    #[cfg(test)]
+    paint_calls: usize,
 }
 
 impl Default for NativeMenuRenderer {
@@ -293,6 +297,10 @@ impl NativeMenuRenderer {
             surface: None,
             fonts: None,
             icons: NativeIconCache::new(),
+            #[cfg(test)]
+            render_calls: 0,
+            #[cfg(test)]
+            paint_calls: 0,
         }
     }
 
@@ -303,6 +311,10 @@ impl NativeMenuRenderer {
             surface: None,
             fonts: None,
             icons: NativeIconCache::shared(),
+            #[cfg(test)]
+            render_calls: 0,
+            #[cfg(test)]
+            paint_calls: 0,
         }
     }
 
@@ -312,6 +324,10 @@ impl NativeMenuRenderer {
             surface: None,
             fonts: None,
             icons,
+            #[cfg(test)]
+            render_calls: 0,
+            #[cfg(test)]
+            paint_calls: 0,
         }
     }
 
@@ -321,6 +337,40 @@ impl NativeMenuRenderer {
 
     pub fn icon_cache_mut(&mut self) -> &mut NativeIconCache {
         &mut self.icons
+    }
+
+    /// Prepares only the lightweight DPI-scaled GDI font cache for the hidden warm host.
+    /// Does not allocate the offscreen DIB surface or make anything visible.
+    pub(super) fn prewarm_fonts(&mut self, dpi: u32, font_size: f32) -> Result<(), WinError> {
+        self.ensure_fonts(dpi.max(96), font_size)
+    }
+
+    #[cfg(test)]
+    pub(super) fn reset_frame_counters(&mut self) {
+        self.render_calls = 0;
+        self.paint_calls = 0;
+    }
+
+    #[cfg(test)]
+    pub(super) fn note_paint(&mut self) {
+        self.paint_calls += 1;
+    }
+
+    #[cfg(test)]
+    pub(super) fn render_count(&self) -> usize {
+        self.render_calls
+    }
+
+    #[cfg(test)]
+    pub(super) fn paint_count(&self) -> usize {
+        self.paint_calls
+    }
+
+    #[cfg(test)]
+    pub(super) fn font_cache_key(&self) -> Option<(u32, u32)> {
+        self.fonts
+            .as_ref()
+            .map(|fonts| (fonts.dpi, fonts.font_size_tenths))
     }
 
     /// Drops only the retained drawing DIB; cleanup runs through `OffscreenSurface::drop` and
@@ -729,6 +779,10 @@ impl NativeMenuRenderer {
             }
         }
 
+        #[cfg(test)]
+        {
+            self.render_calls += 1;
+        }
         Ok(self.surface.as_ref().expect("surface present"))
     }
 

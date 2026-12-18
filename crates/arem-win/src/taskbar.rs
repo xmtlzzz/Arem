@@ -507,14 +507,74 @@ struct Hits {
 }
 
 struct CustomRequest {
-    hit: CustomHit,
+    hit: Box<CustomHit>,
     release: POINT,
+}
+
+const CUSTOM_QUEUE_CAPACITY: usize = 2;
+
+enum CustomMessage {
+    Prepare,
+    Open(CustomRequest),
+}
+
+struct CustomQueue {
+    sender: mpsc::SyncSender<CustomMessage>,
+    prepare_sent: bool,
+}
+
+impl CustomQueue {
+    fn new(sender: mpsc::SyncSender<CustomMessage>) -> Self {
+        Self {
+            sender,
+            prepare_sent: false,
+        }
+    }
+
+    fn prepare(&mut self) {
+        if self.prepare_sent {
+            return;
+        }
+        match self.sender.try_send(CustomMessage::Prepare) {
+            Ok(()) | Err(mpsc::TrySendError::Disconnected(_)) => self.prepare_sent = true,
+            Err(mpsc::TrySendError::Full(_)) => {}
+        }
+    }
+
+    fn open(&self, request: CustomRequest) -> Result<(), CustomRequest> {
+        let message = match self.sender.try_send(CustomMessage::Open(request)) {
+            Ok(()) => return Ok(()),
+            Err(mpsc::TrySendError::Full(message))
+            | Err(mpsc::TrySendError::Disconnected(message)) => message,
+        };
+        match message {
+            CustomMessage::Open(request) => Err(request),
+            CustomMessage::Prepare => Ok(()),
+        }
+    }
 }
 
 fn within_pair(hit_point: POINT, at: Instant, point: POINT, now: Instant) -> bool {
     (i64::from(point.x) - i64::from(hit_point.x)).abs() <= 4
         && (i64::from(point.y) - i64::from(hit_point.y)).abs() <= 4
         && now.saturating_duration_since(at) < Duration::from_secs(3)
+}
+
+fn custom_release(
+    hit: Box<CustomHit>,
+    pressed_at: Instant,
+    point: POINT,
+    window: isize,
+    now: Instant,
+) -> Option<CustomRequest> {
+    if within_pair(hit.point, pressed_at, point, now) && window == hit.window {
+        Some(CustomRequest {
+            hit,
+            release: point,
+        })
+    } else {
+        None
+    }
 }
 
 fn same_selection(expected: &MenuContext, actual: &MenuContext) -> bool {
@@ -582,7 +642,7 @@ fn handle_custom(
     }
     probe.maintain(Some(view.view));
     let consumed = probe
-        .probe(release, behavior)
+        .probe_release(release, behavior)
         .filter(|context| same_selection(&hit.context, context))
         .filter(|_| custom_target_current(&hit, release))
         .is_some_and(|context| {
@@ -618,7 +678,7 @@ fn accepts_custom(keys: ModifierState) -> bool {
 
 enum Pressed {
     Taskbar(Hit, ModifierState),
-    Custom(CustomHit, Instant),
+    Custom(Box<CustomHit>, Instant),
 }
 
 impl Pressed {
@@ -635,11 +695,13 @@ struct Input {
     hit: Option<Hit>,
     custom: Option<CustomHit>,
     pressed: Option<Pressed>,
-    prepare: Box<dyn Fn()>,
+    prepare: PrepareCallback,
     send: Box<dyn Fn(MenuContext)>,
-    custom_queue: Option<mpsc::SyncSender<CustomRequest>>,
+    custom_queue: Option<CustomQueue>,
     stopped: Arc<AtomicBool>,
 }
+
+type PrepareCallback = Box<dyn Fn() + Send + 'static>;
 
 impl Input {
     fn button(&mut self, message: u32, point: POINT) -> bool {
@@ -667,8 +729,10 @@ impl Input {
                     })
                     .cloned()
             {
-                self.pressed = Some(Pressed::Custom(hit, now));
-                (self.prepare)();
+                self.pressed = Some(Pressed::Custom(Box::new(hit), now));
+                if let Some(queue) = self.custom_queue.as_mut() {
+                    queue.prepare();
+                }
                 return true;
             }
             let Some(hit) = self.hit.filter(|hit| hit.current(point, now)) else {
@@ -705,17 +769,9 @@ impl Input {
                 }
             }
             Pressed::Custom(hit, pressed_at) => {
-                if within_pair(hit.point, pressed_at, point, now) && window == hit.window {
-                    let request = CustomRequest {
-                        hit,
-                        release: point,
-                    };
+                if let Some(request) = custom_release(hit, pressed_at, point, window, now) {
                     if let Some(queue) = &self.custom_queue {
-                        if let Err(error) = queue.try_send(request) {
-                            let request = match error {
-                                mpsc::TrySendError::Full(request)
-                                | mpsc::TrySendError::Disconnected(request) => request,
-                            };
+                        if let Err(request) = queue.open(request) {
                             fallback_to_view(&request.hit, request.release);
                         }
                     } else {
@@ -796,8 +852,19 @@ impl TaskbarListener {
         send: impl Fn(MenuContext) + Send + 'static,
         custom: impl Fn(MenuContext) -> bool + Send + 'static,
     ) -> Result<Self, WinError> {
+        Self::start_with_custom_first_and_prepare(behavior, || {}, send, custom)
+    }
+
+    /// The custom-first prepare callback runs asynchronously on the worker
+    /// thread after a matching press, never on the input thread.
+    pub fn start_with_custom_first_and_prepare(
+        behavior: BehaviorConfig,
+        prepare: impl Fn() + Send + 'static,
+        send: impl Fn(MenuContext) + Send + 'static,
+        custom: impl Fn(MenuContext) -> bool + Send + 'static,
+    ) -> Result<Self, WinError> {
         let custom: Box<dyn Fn(MenuContext) -> bool + Send + 'static> = Box::new(custom);
-        Self::start_inner(behavior, || {}, send, Some(custom))
+        Self::start_inner(behavior, prepare, send, Some(custom))
     }
 
     fn start_inner(
@@ -809,10 +876,20 @@ impl TaskbarListener {
         let stopped = Arc::new(AtomicBool::new(false));
         let stopping = stopped.clone();
         let (ready, start) = mpsc::sync_channel(1);
-        let custom_enabled = custom_first_enabled(&behavior, custom.is_some());
+        let custom_requested = custom.is_some();
+        let custom_enabled = custom_first_enabled(&behavior, custom_requested);
         let custom = if custom_enabled { custom } else { None };
-        let (request_tx, request_rx) = mpsc::sync_channel::<CustomRequest>(1);
-        let custom_tx = custom_enabled.then_some(request_tx);
+        let (custom_prepare, input_prepare): (Option<PrepareCallback>, PrepareCallback) =
+            if custom_requested {
+                let prepare: PrepareCallback = Box::new(prepare);
+                let empty: PrepareCallback = Box::new(|| {});
+                (custom_enabled.then_some(prepare), empty)
+            } else {
+                let prepare: PrepareCallback = Box::new(prepare);
+                (None, prepare)
+            };
+        let (request_tx, request_rx) = mpsc::sync_channel::<CustomMessage>(CUSTOM_QUEUE_CAPACITY);
+        let custom_tx = custom_enabled.then(|| CustomQueue::new(request_tx));
         thread::Builder::new()
             .name("arem-taskbar-input".into())
             .spawn(move || {
@@ -862,6 +939,7 @@ impl TaskbarListener {
                         let mut sent_custom_rev = 0u64;
                         let mut sent_taskbar = false;
                         let mut last_posted = None;
+                        let mut custom_prepare = custom_prepare;
                         while !closed.load(Ordering::Acquire) {
                             let now = Instant::now();
                             let point = cursor();
@@ -939,7 +1017,17 @@ impl TaskbarListener {
                             let interval = wake_interval(custom_enabled, view.is_some(), moving);
                             if let Some(callback) = custom.as_ref() {
                                 match request_rx.recv_timeout(interval) {
-                                    Ok(request) => {
+                                    Ok(CustomMessage::Prepare) => {
+                                        if closed.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        if let Some(prepare) = custom_prepare.take() {
+                                            let _ = std::panic::catch_unwind(
+                                                std::panic::AssertUnwindSafe(prepare),
+                                            );
+                                        }
+                                    }
+                                    Ok(CustomMessage::Open(request)) => {
                                         if closed.load(Ordering::Acquire) {
                                             break;
                                         }
@@ -970,7 +1058,7 @@ impl TaskbarListener {
                         hit: None,
                         custom: None,
                         pressed: None,
-                        prepare: Box::new(prepare),
+                        prepare: input_prepare,
                         send: Box::new(send),
                         custom_queue: custom_tx,
                         stopped: stopping.clone(),
@@ -1038,6 +1126,8 @@ mod tests {
         assert_send::<Hits>();
         assert_send::<CustomHit>();
         assert_send::<CustomRequest>();
+        assert_send::<CustomMessage>();
+        assert_send::<CustomQueue>();
         assert_send::<BehaviorConfig>();
     }
 
@@ -1337,6 +1427,80 @@ mod tests {
             })),
             ..Default::default()
         }
+    }
+
+    fn custom_hit(point: POINT) -> CustomHit {
+        CustomHit {
+            point,
+            window: 7,
+            view: 8,
+            root: 9,
+            pid: 10,
+            context: custom_context(r"C:\demo\report.txt", 8, "CabinetWClass"),
+        }
+    }
+
+    #[test]
+    fn custom_release_cancels_mismatched_presses_and_windows() {
+        let point = POINT { x: 320, y: 240 };
+        let now = Instant::now();
+        let hit = custom_hit(point);
+        let window = hit.window;
+        let dragged = POINT {
+            x: point.x + 5,
+            ..point
+        };
+
+        assert!(custom_release(Box::new(hit.clone()), now, dragged, window, now).is_none());
+        assert!(custom_release(Box::new(hit.clone()), now, point, window + 1, now).is_none());
+        assert!(
+            custom_release(
+                Box::new(hit.clone()),
+                now,
+                point,
+                window,
+                now + Duration::from_secs(3)
+            )
+            .is_none()
+        );
+
+        let Some(request) = custom_release(Box::new(hit), now, point, window, now) else {
+            panic!("matching custom press and release should open");
+        };
+        assert!(request.hit.point == point);
+        assert!(request.release == point);
+    }
+
+    #[test]
+    fn custom_queue_keeps_prepare_once_before_open_and_leaves_release_room() {
+        const { assert!(CUSTOM_QUEUE_CAPACITY >= 2) };
+        let point = POINT { x: 320, y: 240 };
+        let (tx, rx) = mpsc::sync_channel::<CustomMessage>(CUSTOM_QUEUE_CAPACITY);
+        let mut queue = CustomQueue::new(tx);
+
+        // The press queues Prepare once; a repeated press does not duplicate it.
+        queue.prepare();
+        queue.prepare();
+        // The release must fit even while Prepare is still waiting for the worker.
+        let request = CustomRequest {
+            hit: Box::new(custom_hit(point)),
+            release: point,
+        };
+        assert!(queue.open(request).is_ok());
+
+        assert!(matches!(rx.try_recv(), Ok(CustomMessage::Prepare)));
+        assert!(matches!(rx.try_recv(), Ok(CustomMessage::Open(_))));
+        assert!(rx.try_recv().is_err());
+
+        // Later presses only enqueue Open; Prepare is one-shot.
+        queue.prepare();
+        let request = CustomRequest {
+            hit: Box::new(custom_hit(POINT { x: 330, y: 240 })),
+            release: POINT { x: 330, y: 240 },
+        };
+        assert!(queue.open(request).is_ok());
+        assert!(matches!(rx.try_recv(), Ok(CustomMessage::Open(_))));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

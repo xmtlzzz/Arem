@@ -555,9 +555,11 @@ impl RuntimeHostImpl {
         };
         let started = if custom_first {
             let custom_service = service.clone();
+            let prepare_service = service.clone();
             let send_service = service;
-            arem_win::taskbar::TaskbarListener::start_with_custom_first(
+            arem_win::taskbar::TaskbarListener::start_with_custom_first_and_prepare(
                 behavior,
+                move || prepare_service.try_early_prewarm(),
                 move |context| send_service.show_taskbar(&context),
                 move |context| custom_service.show_custom_first(&context),
             )

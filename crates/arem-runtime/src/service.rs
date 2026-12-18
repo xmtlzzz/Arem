@@ -666,15 +666,17 @@ impl RuntimeService {
         if !native_bridge::native_taskbar_eligible(&settings)
             || settings.core.behavior.native_renderer != NativeRendererMode::Enabled
             || !settings.core.behavior.show_native_items
-            || custom_first_has_reserved_id(&settings)
         {
             return false;
         }
-        let derived = Arc::new(custom_first_menu_settings(&settings));
+        let Some(derived) = custom_first_menu_settings(&settings) else {
+            return false;
+        };
+        let derived = Arc::new(derived);
         let request_id = self.next_taskbar_id.fetch_add(1, Ordering::Relaxed);
         let mut bridge =
             NativeMenuBridge::new(request_id, Arc::clone(&derived), context.clone(), None);
-        if !custom_first_has_actions(&bridge.resolved_menu()) {
+        if !bridge.with_resolved_menu(custom_first_has_actions) {
             return false;
         }
         let (reply, receiver) = PopupReply::with_timeout(request_id, FIRST_SHOW);
@@ -772,7 +774,7 @@ fn custom_first_has_reserved_id(settings: &Settings) -> bool {
             .iter()
             .any(|item| item.id == CUSTOM_FIRST_FULL_MENU_ID || contains(&item.children))
     }
-    contains(&settings.expanded().core.items)
+    contains(&settings.core.items)
 }
 
 fn custom_first_context_eligible(context: &MenuContext) -> bool {
@@ -790,8 +792,13 @@ fn custom_first_context_eligible(context: &MenuContext) -> bool {
         && native_bridge::is_local_drive_path(&context.paths[0])
 }
 
-fn custom_first_menu_settings(settings: &Settings) -> Settings {
-    let mut derived = settings.expanded().into_owned();
+fn custom_first_menu_settings(settings: &Settings) -> Option<Settings> {
+    // Expand once so the reserved-id check and derived menu share one Cow.
+    let expanded = settings.expanded();
+    if custom_first_has_reserved_id(&expanded) {
+        return None;
+    }
+    let mut derived = expanded.into_owned();
     // Resolution is read-only and never saves or mutates persistent settings.
     derived.core.enabled = true;
     derived
@@ -821,7 +828,7 @@ fn custom_first_menu_settings(settings: &Settings) -> Settings {
         }),
         children: Vec::new(),
     });
-    derived
+    Some(derived)
 }
 
 fn custom_first_has_actions(menu: &ResolvedMenu) -> bool {
@@ -870,7 +877,8 @@ mod tests {
 
     use arem_core::{
         EscapeKey, IpcResponse, ItemAction, MatchCondition, MenuCommandRef, MenuItemRule,
-        NativeMenuItem, NativeRendererMode, RuleKind, TargetKind, UiLocale, VirtualContext,
+        NativeMenuItem, NativeRendererMode, QuickAction, QuickActionTarget, ResolvedAction,
+        ResolvedQuickAction, ResolvedSubMenu, RuleKind, TargetKind, UiLocale, VirtualContext,
         VirtualFolder, ipc::PopupFilePolicy,
     };
     use arem_win::native_menu::{ExpandDispatch, NativePopupOutcome};
@@ -1130,6 +1138,101 @@ mod tests {
         settings
     }
 
+    fn custom_entry(id: &str, enabled: bool) -> ResolvedEntry {
+        ResolvedEntry::Action(ResolvedAction {
+            id: id.into(),
+            title: id.into(),
+            icon: None,
+            native_icon: None,
+            enabled,
+            checked: false,
+            origin: ResolvedOrigin::Custom {
+                rule_id: id.into(),
+                action: ItemAction::CopyText {
+                    template: "@sel.paths".into(),
+                },
+            },
+            breadcrumb: Vec::new(),
+        })
+    }
+
+    fn custom_submenu(enabled: bool, children: Vec<ResolvedEntry>) -> ResolvedEntry {
+        ResolvedEntry::SubMenu(ResolvedSubMenu {
+            deferred_index: None,
+            id: "group".into(),
+            title: "Group".into(),
+            icon: None,
+            native_icon: None,
+            enabled,
+            children,
+        })
+    }
+
+    fn menu_with(
+        quick_actions: Vec<ResolvedQuickAction>,
+        entries: Vec<ResolvedEntry>,
+    ) -> ResolvedMenu {
+        ResolvedMenu {
+            quick_actions,
+            entries,
+            compacted_actions: Vec::new(),
+            search_enabled: false,
+        }
+    }
+
+    #[test]
+    fn custom_first_action_scan_keeps_nested_disabled_quick_and_reserved_rules() {
+        assert!(!custom_first_has_actions(&menu_with(
+            Vec::new(),
+            vec![
+                ResolvedEntry::Separator,
+                custom_entry(CUSTOM_FIRST_FULL_MENU_ID, true),
+                custom_entry("disabled", false),
+                custom_submenu(false, vec![custom_entry("hidden-child", true)]),
+            ],
+        )));
+        assert!(custom_first_has_actions(&menu_with(
+            Vec::new(),
+            vec![custom_submenu(
+                true,
+                vec![ResolvedEntry::Separator, custom_entry("nested", true),],
+            )],
+        )));
+        let quick = |enabled, origin| ResolvedQuickAction {
+            id: "quick".into(),
+            title: "Quick".into(),
+            icon: None,
+            enabled,
+            origin,
+        };
+        let custom_origin = || {
+            Some(ResolvedOrigin::Custom {
+                rule_id: "quick".into(),
+                action: ItemAction::CopyText {
+                    template: "@sel.paths".into(),
+                },
+            })
+        };
+        assert!(!custom_first_has_actions(&menu_with(
+            vec![quick(false, custom_origin())],
+            Vec::new(),
+        )));
+        assert!(!custom_first_has_actions(&menu_with(
+            vec![quick(
+                true,
+                Some(ResolvedOrigin::Native {
+                    command_id: 1,
+                    verb: None,
+                }),
+            )],
+            Vec::new(),
+        )));
+        assert!(custom_first_has_actions(&menu_with(
+            vec![quick(true, custom_origin())],
+            Vec::new(),
+        )));
+    }
+
     fn inspect_custom_first_menu(locale: UiLocale, full_menu_title: &'static str) {
         let native: NativeFn = Arc::new(move |bridge, context, reply, receiver| {
             let view = bridge.initial_view();
@@ -1244,12 +1347,61 @@ mod tests {
     }
 
     #[test]
+    fn custom_first_accepts_enabled_custom_quick_action_and_rejects_disabled_one() {
+        let custom_quick = |enabled| QuickAction {
+            id: "quick-custom".into(),
+            title: "Quick Custom".into(),
+            icon: None,
+            enabled,
+            condition: MatchCondition::default(),
+            target: QuickActionTarget::Custom(ItemAction::CopyText {
+                template: "@sel.paths".into(),
+            }),
+        };
+        let mut with_quick = custom_first_settings(UiLocale::EnUs);
+        with_quick.core.items.clear();
+        with_quick.core.quick_actions = vec![custom_quick(true)];
+        let (service, counts) = self::service(with_quick, Arc::new(dismiss));
+        assert!(service.show_custom_first(&txt_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.custom.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+
+        let mut disabled_quick = custom_first_settings(UiLocale::EnUs);
+        disabled_quick.core.items.clear();
+        disabled_quick.core.quick_actions = vec![custom_quick(false)];
+        let (service, counts) = self::service(disabled_quick, Arc::new(dismiss));
+        assert!(!service.show_custom_first(&txt_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
     fn custom_first_requires_eligible_single_file_and_available_actions() {
         let native: NativeFn = Arc::new(dismiss);
         let mut no_extensions = custom_first_settings(UiLocale::EnUs);
         no_extensions.core.behavior.custom_first_extensions.clear();
         let mut no_actions = custom_first_settings(UiLocale::EnUs);
         no_actions.core.items.retain(|item| item.id == "pdf-only");
+        let mut disabled_only = custom_first_settings(UiLocale::EnUs);
+        for item in &mut disabled_only.core.items {
+            item.enabled = false;
+        }
+        let mut no_action = custom_first_settings(UiLocale::EnUs);
+        no_action.core.items = vec![MenuItemRule {
+            id: "no-action".into(),
+            title: "No action".into(),
+            icon: None,
+            enabled: true,
+            kind: RuleKind::Item,
+            position: arem_core::MenuPosition::Middle,
+            condition: MatchCondition {
+                targets: vec![TargetKind::File],
+                ..Default::default()
+            },
+            action: None,
+            children: Vec::new(),
+        }];
         let mut wrong_extension = custom_first_settings(UiLocale::EnUs);
         wrong_extension.core.behavior.custom_first_extensions = vec!["pdf".into()];
         let mut disabled = custom_first_settings(UiLocale::EnUs);
@@ -1269,6 +1421,8 @@ mod tests {
         for settings in [
             no_extensions,
             no_actions,
+            disabled_only,
+            no_action,
             wrong_extension,
             disabled,
             excluded,

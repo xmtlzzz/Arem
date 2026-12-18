@@ -447,6 +447,12 @@ impl NativeMenuBridge {
             .clone()
     }
 
+    /// Runs a short read-only check against the latest resolved menu without cloning it.
+    pub(crate) fn with_resolved_menu<T>(&self, check: impl FnOnce(&ResolvedMenu) -> T) -> T {
+        let guard = self.state.lock().unwrap_or_else(|err| err.into_inner());
+        check(&guard.resolved)
+    }
+
     /// Snapshot of the latest [`MenuContext`] with all merged deferred branch items.
     pub fn context_snapshot(&self) -> MenuContext {
         self.state
@@ -1115,6 +1121,23 @@ mod tests {
         context.targets = vec![TargetKind::Directory];
         context.virtual_context = None;
         context
+    }
+
+    #[test]
+    fn borrowed_resolved_menu_check_sees_nested_custom_action() {
+        let bridge = NativeMenuBridge::new(9201, enabled_settings(), local_txt_context(), None);
+        fn contains_action(entries: &[ResolvedEntry], target: &str) -> bool {
+            entries.iter().any(|entry| match entry {
+                ResolvedEntry::Action(action) => action.id == target,
+                ResolvedEntry::SubMenu(submenu) => contains_action(&submenu.children, target),
+                ResolvedEntry::Separator => false,
+            })
+        }
+        assert!(bridge.with_resolved_menu(|menu| contains_action(&menu.entries, "copy-full-path")));
+        assert_eq!(
+            bridge.with_resolved_menu(|menu| menu.entries.len()),
+            bridge.resolved_menu().entries.len()
+        );
     }
 
     #[test]
