@@ -177,13 +177,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const UPDATE: u32 = WM_APP + 1;
 const INTERVAL: Duration = Duration::from_millis(65);
-const FAST_INTERVAL: Duration = Duration::from_millis(16);
+const FAST_INTERVAL: Duration = Duration::from_millis(12);
+const MOVING_INTERVAL: Duration = Duration::from_millis(8);
 const MAX_AGE: Duration = Duration::from_millis(165);
 // Keep continuous pointer movement from re-running Explorer COM probes too often.
 const EXPLORER_PROBE_GAP: Duration = Duration::from_millis(50);
 // Once the pointer settles, probe Explorer once and retry a single miss.
 const EXPLORER_RETRY: Duration = Duration::from_millis(180);
 const EXPLORER_ATTEMPTS: u8 = 2;
+// Throttle empty disarm updates while a press may still be held.
+const DISARM_INTERVAL: Duration = Duration::from_millis(250);
+const DISARM_GRACE: Duration = Duration::from_secs(3);
 
 #[derive(Clone, Copy)]
 struct Hit {
@@ -258,16 +262,37 @@ fn taskbar_enabled(behavior: &BehaviorConfig) -> bool {
     behavior.taskbar_menu != TaskbarMode::Off
 }
 
-fn foreground_is_cabinet() -> bool {
-    foreground_root().is_some_and(|root| class(root).eq_ignore_ascii_case("CabinetWClass"))
+fn cursor_moved(previous: Option<POINT>, current: Option<POINT>) -> bool {
+    previous != current
 }
 
-fn wake_interval(custom_first: bool, cabinet: bool) -> Duration {
-    if custom_first && cabinet {
-        FAST_INTERVAL
+// Keep waits below a 16 ms Windows timer tick where possible. Only the
+// opted-in custom-first foreground Explorer view gets fast polling, and only
+// actual pointer movement gets the shortest wait.
+fn wake_interval(custom_first: bool, foreground_explorer: bool, moving: bool) -> Duration {
+    if custom_first && foreground_explorer {
+        if moving {
+            MOVING_INTERVAL
+        } else {
+            FAST_INTERVAL
+        }
     } else {
         INTERVAL
     }
+}
+
+fn disarm_post_due(
+    last_active: Option<Instant>,
+    last_posted: Option<Instant>,
+    now: Instant,
+) -> bool {
+    let Some(last_active) = last_active else {
+        return false;
+    };
+    if now.saturating_duration_since(last_active) > DISARM_GRACE {
+        return true;
+    }
+    last_posted.is_none_or(|at| now.saturating_duration_since(at) >= DISARM_INTERVAL)
 }
 
 #[derive(Clone, Copy)]
@@ -312,6 +337,34 @@ fn explorer_view(point: POINT) -> Option<ExplorerView> {
     None
 }
 
+#[derive(Default)]
+struct ViewCache {
+    target: Option<(isize, isize, isize)>,
+    view: Option<ExplorerView>,
+}
+
+impl ViewCache {
+    fn update(
+        &mut self,
+        point: Option<POINT>,
+        target: Option<(isize, isize, isize)>,
+    ) -> Option<ExplorerView> {
+        match (point, target) {
+            (Some(point), Some(target)) => {
+                if self.target != Some(target) {
+                    self.target = Some(target);
+                    self.view = explorer_view(point);
+                }
+            }
+            _ => {
+                self.target = None;
+                self.view = None;
+            }
+        }
+        self.view
+    }
+}
+
 fn target_identity(point: POINT) -> Option<(isize, isize, isize)> {
     let window = unsafe { WindowFromPoint(point) };
     if window.is_invalid() {
@@ -334,11 +387,15 @@ struct ExplorerSchedule {
     target: Option<(isize, isize, isize)>,
     attempts: u8,
     retry_at: Option<Instant>,
-    last_probe: Option<Instant>,
+    last_probe: Option<(Instant, (isize, isize))>,
     resolved: bool,
 }
 
 impl ExplorerSchedule {
+    fn scope(target: Option<(isize, isize, isize)>) -> Option<(isize, isize)> {
+        target.map(|(_, root, foreground)| (root, foreground))
+    }
+
     fn observe(&mut self, point: Option<POINT>, target: Option<(isize, isize, isize)>) -> bool {
         if self.point == point && self.target == target {
             return false;
@@ -363,16 +420,19 @@ impl ExplorerSchedule {
     }
 
     fn probe_allowed(&self, now: Instant) -> bool {
-        match self.last_probe {
-            Some(at) => now.saturating_duration_since(at) >= EXPLORER_PROBE_GAP,
-            None => true,
+        let Some((at, scope)) = self.last_probe else {
+            return true;
+        };
+        if Self::scope(self.target) != Some(scope) {
+            return true;
         }
+        now.saturating_duration_since(at) >= EXPLORER_PROBE_GAP
     }
 
     fn begin(&mut self, now: Instant) {
         self.retry_at = None;
         self.attempts = self.attempts.saturating_add(1);
-        self.last_probe = Some(now);
+        self.last_probe = Self::scope(self.target).map(|scope| (now, scope));
     }
 
     fn finish(&mut self, now: Instant, found: bool) {
@@ -503,10 +563,15 @@ fn fallback_to_view(hit: &CustomHit, point: POINT) -> bool {
     .is_ok()
 }
 
+fn custom_target_current(hit: &CustomHit, point: POINT) -> bool {
+    explorer_view(point).is_some_and(|view| hit.matches_view(view))
+}
+
 fn handle_custom(
     behavior: &BehaviorConfig,
     custom: &(dyn Fn(MenuContext) -> bool + Send),
     request: CustomRequest,
+    probe: &mut explorer::ExplorerProbe,
 ) {
     let CustomRequest { hit, release } = request;
     let Some(view) = explorer_view(release) else {
@@ -515,8 +580,11 @@ fn handle_custom(
     if !hit.matches_view(view) {
         return;
     }
-    let consumed = explorer::probe(release, behavior)
+    probe.maintain(Some(view.view));
+    let consumed = probe
+        .probe(release, behavior)
         .filter(|context| same_selection(&hit.context, context))
+        .filter(|_| custom_target_current(&hit, release))
         .is_some_and(|context| {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| custom(context)))
                 .unwrap_or_else(|_| {
@@ -770,6 +838,7 @@ impl TaskbarListener {
                             tracing::warn!("Cannot initialize taskbar COM worker");
                             return;
                         };
+                        let mut probe = explorer::ExplorerProbe::default();
                         let client = if taskbar_on {
                             match client() {
                                 Ok(client) => Some(client),
@@ -784,12 +853,15 @@ impl TaskbarListener {
                         } else {
                             None
                         };
+                        let mut view_cache = ViewCache::default();
+                        let mut last_point = None;
                         let mut last_active = None;
                         let mut schedule = ExplorerSchedule::default();
                         let mut explorer_hit: Option<CustomHit> = None;
                         let mut custom_rev = 0u64;
                         let mut sent_custom_rev = 0u64;
                         let mut sent_taskbar = false;
+                        let mut last_posted = None;
                         while !closed.load(Ordering::Acquire) {
                             let now = Instant::now();
                             let point = cursor();
@@ -801,8 +873,14 @@ impl TaskbarListener {
                             } else {
                                 None
                             };
+                            let mut view: Option<ExplorerView> = None;
+                            let mut moving = false;
                             if custom_enabled {
                                 let target = point.and_then(target_identity);
+                                view = view_cache.update(point, target);
+                                moving = cursor_moved(last_point, point);
+                                last_point = point;
+                                probe.maintain(view.map(|v| v.view));
                                 let moved = schedule.observe(point, target);
                                 if moved && explorer_hit.take().is_some() {
                                     custom_rev = custom_rev.wrapping_add(1);
@@ -810,11 +888,11 @@ impl TaskbarListener {
                                 if let Some(point) = point
                                     && schedule.wants_probe(now)
                                     && schedule.probe_allowed(now)
-                                    && let Some(view) = explorer_view(point)
+                                    && let Some(view) = view
                                 {
                                     let started = Instant::now();
                                     schedule.begin(started);
-                                    let hit = explorer::probe(point, &config).and_then(|context| {
+                                    let hit = probe.probe(point, &config).and_then(|context| {
                                         CustomHit::new(&config, point, view, context)
                                     });
                                     let found = hit.is_some();
@@ -826,15 +904,18 @@ impl TaskbarListener {
                                 }
                             }
                             let active = taskbar.is_some() || explorer_hit.is_some();
-                            // Keep sending disarm messages while a press might still be
-                            // held. The callback must remain available for its release.
+                            // Keep throttled disarm messages while a press might still
+                            // be held. The callback must remain available for its release.
                             if active {
-                                last_active = Some(Instant::now());
+                                last_active = Some(now);
                             }
+                            // Active taskbar hits refresh their freshness stamp;
+                            // an empty state is posted once when a hit clears.
                             let taskbar_changed = taskbar.is_some() || sent_taskbar;
                             let custom_changed = sent_custom_rev != custom_rev;
-                            let disarming = !active && last_active.is_some();
-                            if (taskbar_changed || custom_changed || disarming)
+                            let disarm_due =
+                                !active && disarm_post_due(last_active, last_posted, now);
+                            if (taskbar_changed || custom_changed || disarm_due)
                                 && !closed.load(Ordering::Acquire)
                             {
                                 *found.lock().unwrap() = Hits {
@@ -848,23 +929,21 @@ impl TaskbarListener {
                                 }
                                 sent_taskbar = taskbar.is_some();
                                 sent_custom_rev = custom_rev;
-                                if last_active
-                                    .is_some_and(|at| at.elapsed() > Duration::from_secs(3))
-                                {
+                                last_posted = Some(now);
+                                if last_active.is_some_and(|at| {
+                                    now.saturating_duration_since(at) > DISARM_GRACE
+                                }) {
                                     last_active = None;
                                 }
                             }
-                            let interval = wake_interval(
-                                custom_enabled,
-                                custom_enabled && foreground_is_cabinet(),
-                            );
+                            let interval = wake_interval(custom_enabled, view.is_some(), moving);
                             if let Some(callback) = custom.as_ref() {
                                 match request_rx.recv_timeout(interval) {
                                     Ok(request) => {
                                         if closed.load(Ordering::Acquire) {
                                             break;
                                         }
-                                        handle_custom(&config, callback, request);
+                                        handle_custom(&config, callback, request, &mut probe);
                                         if closed.load(Ordering::Acquire) {
                                             break;
                                         }
@@ -963,11 +1042,45 @@ mod tests {
     }
 
     #[test]
-    fn fast_wake_is_limited_to_custom_first_foreground_cabinet() {
-        assert_eq!(wake_interval(true, true), FAST_INTERVAL);
-        assert_eq!(wake_interval(true, false), INTERVAL);
-        assert_eq!(wake_interval(false, true), INTERVAL);
-        assert_eq!(wake_interval(false, false), INTERVAL);
+    fn fast_wake_is_limited_to_custom_first_foreground_explorer_view() {
+        assert_eq!(wake_interval(true, true, true), MOVING_INTERVAL);
+        assert_eq!(wake_interval(true, true, false), FAST_INTERVAL);
+        assert_eq!(wake_interval(true, false, true), INTERVAL);
+        assert_eq!(wake_interval(true, false, false), INTERVAL);
+        assert_eq!(wake_interval(false, true, true), INTERVAL);
+        assert_eq!(wake_interval(false, true, false), INTERVAL);
+        assert_eq!(MOVING_INTERVAL, Duration::from_millis(8));
+        assert_eq!(FAST_INTERVAL, Duration::from_millis(12));
+        assert_eq!(INTERVAL, Duration::from_millis(65));
+
+        let point = POINT { x: 10, y: 20 };
+        assert!(cursor_moved(None, Some(point)));
+        assert!(!cursor_moved(Some(point), Some(point)));
+        assert!(cursor_moved(Some(point), Some(POINT { x: 11, ..point })));
+    }
+
+    #[test]
+    fn disarm_posts_are_throttled_and_finish_after_press_grace() {
+        let start = Instant::now();
+        assert!(!disarm_post_due(None, None, start));
+        assert!(disarm_post_due(
+            Some(start),
+            None,
+            start + Duration::from_millis(1)
+        ));
+        let posted = start + Duration::from_millis(1);
+        assert!(!disarm_post_due(
+            Some(start),
+            Some(posted),
+            posted + DISARM_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(disarm_post_due(
+            Some(start),
+            Some(posted),
+            posted + DISARM_INTERVAL
+        ));
+        let expired = start + DISARM_GRACE + Duration::from_millis(1);
+        assert!(disarm_post_due(Some(start), Some(expired), expired));
     }
 
     #[test]
@@ -1039,6 +1152,36 @@ mod tests {
         assert!(!schedule.wants_probe(start + EXPLORER_PROBE_GAP));
         assert!(schedule.observe(Some(point), Some(target)));
         assert!(schedule.wants_probe(start + EXPLORER_PROBE_GAP));
+    }
+
+    #[test]
+    fn explorer_schedule_does_not_block_a_new_window_on_old_probe_gap() {
+        let start = Instant::now();
+        let old = (1, 10, 10);
+        let child = (2, 10, 10);
+        let new_window = (3, 20, 20);
+        let mut schedule = ExplorerSchedule::default();
+        assert!(schedule.observe(Some(POINT { x: 1, y: 2 }), Some(old)));
+        schedule.begin(start);
+        schedule.finish(start, false);
+
+        let soon = start + Duration::from_millis(10);
+        // Another child of the same top-level window stays rate-limited.
+        assert!(schedule.observe(Some(POINT { x: 2, y: 2 }), Some(child)));
+        assert!(schedule.wants_probe(soon));
+        assert!(!schedule.probe_allowed(soon));
+
+        // Entering a different top-level window is not blocked by the old gap.
+        assert!(schedule.observe(Some(POINT { x: 3, y: 2 }), Some(new_window)));
+        assert!(schedule.wants_probe(soon));
+        assert!(schedule.probe_allowed(soon));
+        schedule.begin(soon);
+
+        let continued = soon + Duration::from_millis(10);
+        assert!(schedule.observe(Some(POINT { x: 4, y: 2 }), Some((4, 20, 20))));
+        assert!(schedule.wants_probe(continued));
+        assert!(!schedule.probe_allowed(continued));
+        assert!(schedule.probe_allowed(soon + EXPLORER_PROBE_GAP));
     }
 
     #[test]

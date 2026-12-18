@@ -2,6 +2,7 @@
 //! view. Used by the taskbar worker for the custom-first gesture.
 
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 use arem_core::{BehaviorConfig, MenuCaptureStats, MenuContext, TargetKind};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
@@ -35,6 +36,14 @@ use crate::{raw_handle, take_handle};
 const DRIVE_FIXED: u32 = 3;
 const MAX_ACCESSIBLE_PARENTS: usize = 16;
 const MAX_PROCESS_PATH: usize = 1024;
+const BROWSER_TTL: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewKey {
+    root: HWND,
+    view: HWND,
+    pid: u32,
+}
 
 fn ascii_eq(value: &[u16], expected: &str, ignore_case: bool) -> bool {
     !expected.is_empty()
@@ -95,7 +104,7 @@ fn explorer_process(pid: u32) -> bool {
     len <= path.len() && ascii_eq(file_name_component(&path[..len]), "explorer.exe", true)
 }
 
-fn foreground_view(point: POINT) -> Option<(HWND, u32)> {
+fn foreground_view(point: POINT) -> Option<ViewKey> {
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.is_invalid() || !class_is(foreground, "CabinetWClass") {
         return None;
@@ -147,7 +156,11 @@ fn foreground_view(point: POINT) -> Option<(HWND, u32)> {
     {
         return None;
     }
-    Some((view, pid))
+    Some(ViewKey {
+        root: foreground,
+        view,
+        pid,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -382,19 +395,22 @@ fn browser_hwnd(dispatch: &IDispatch) -> Option<HWND> {
     (!hwnd.is_invalid()).then_some(hwnd)
 }
 
-fn shell_selection(view_window: HWND) -> Option<String> {
-    let root = unsafe { GetAncestor(view_window, GA_ROOT) };
-    if root.is_invalid()
-        || !class_is(root, "CabinetWClass")
-        || !unique_visible_defview(root, view_window)
-    {
-        return None;
-    }
+fn dispatch_browser(dispatch: &IDispatch) -> Option<IShellBrowser> {
+    dispatch
+        .cast::<IServiceProvider>()
+        .and_then(|provider| unsafe {
+            provider.QueryService::<IShellBrowser>(&SID_STopLevelBrowser)
+        })
+        .or_else(|_| dispatch.cast::<IShellBrowser>())
+        .ok()
+}
+
+fn discover_browser(key: ViewKey) -> Option<IShellBrowser> {
     let shell_windows: IShellWindows =
         unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER) }.ok()?;
     let enumerator: IEnumVARIANT = unsafe { shell_windows._NewEnum() }.ok()?.cast().ok()?;
     let mut matched = false;
-    let mut selected = None;
+    let mut found = None;
     for _ in 0..256 {
         let mut value = [VARIANT::default()];
         let mut fetched = 0u32;
@@ -408,30 +424,288 @@ fn shell_selection(view_window: HWND) -> Option<String> {
         let Some(window) = browser_hwnd(&dispatch) else {
             continue;
         };
-        if unsafe { GetAncestor(window, GA_ROOT) } != root {
+        if unsafe { GetAncestor(window, GA_ROOT) } != key.root {
+            continue;
+        }
+        let mut pid = 0u32;
+        if unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) } == 0 || pid != key.pid {
             continue;
         }
         if matched {
             return None;
         }
         matched = true;
-        let browser = dispatch
-            .cast::<IServiceProvider>()
-            .and_then(|provider| unsafe {
-                provider.QueryService::<IShellBrowser>(&SID_STopLevelBrowser)
-            })
-            .or_else(|_| dispatch.cast::<IShellBrowser>());
-        let Ok(browser) = browser else {
-            continue;
-        };
-        let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
-            continue;
-        };
-        let folder: IFolderView2 = view.cast().ok()?;
-        let items = unsafe { folder.GetSelection(false) }.ok()?;
-        selected = Some(selected_path(&items)?);
+        if let Some(browser) = dispatch_browser(&dispatch) {
+            found = Some(browser);
+        }
     }
-    selected
+    found
+}
+
+#[derive(Debug, PartialEq)]
+enum SelectionRead {
+    Selected(String),
+    NoSelection,
+    InvalidBrowser,
+}
+
+impl SelectionRead {
+    fn cached(self) -> Option<Option<String>> {
+        match self {
+            Self::Selected(path) => Some(Some(path)),
+            Self::NoSelection => Some(None),
+            Self::InvalidBrowser => None,
+        }
+    }
+}
+
+fn selection_from_browser(browser: &IShellBrowser) -> SelectionRead {
+    let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
+        return SelectionRead::InvalidBrowser;
+    };
+    let Ok(folder) = view.cast::<IFolderView2>() else {
+        return SelectionRead::NoSelection;
+    };
+    let Ok(items) = (unsafe { folder.GetSelection(false) }) else {
+        return SelectionRead::InvalidBrowser;
+    };
+    match selected_path(&items) {
+        Some(path) => SelectionRead::Selected(path),
+        None => SelectionRead::NoSelection,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct BrowserLease {
+    key: ViewKey,
+    expires_at: Instant,
+}
+
+impl BrowserLease {
+    fn start(key: ViewKey, now: Instant) -> Self {
+        Self {
+            key,
+            expires_at: now + BROWSER_TTL,
+        }
+    }
+
+    fn usable(self, key: ViewKey, now: Instant) -> bool {
+        self.key == key && now < self.expires_at
+    }
+
+    fn expired(self, now: Instant) -> bool {
+        now >= self.expires_at
+    }
+}
+
+struct CachedBrowser {
+    lease: BrowserLease,
+    browser: IShellBrowser,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CacheDecision {
+    Reuse,
+    Rediscover,
+}
+
+fn cache_decision(lease: Option<BrowserLease>, key: ViewKey, now: Instant) -> CacheDecision {
+    match lease {
+        Some(lease) if lease.usable(key, now) => CacheDecision::Reuse,
+        _ => CacheDecision::Rediscover,
+    }
+}
+
+fn foreground_key(view: HWND) -> Option<ViewKey> {
+    if view.is_invalid()
+        || !class_is(view, "SHELLDLL_DefView")
+        || !unsafe { IsWindowVisible(view) }.as_bool()
+    {
+        return None;
+    }
+    let root = unsafe { GetAncestor(view, GA_ROOT) };
+    if root.is_invalid()
+        || unsafe { GetForegroundWindow() } != root
+        || !class_is(root, "CabinetWClass")
+    {
+        return None;
+    }
+    let mut pid = 0u32;
+    if unsafe { GetWindowThreadProcessId(root, Some(&mut pid)) } == 0
+        || pid == 0
+        || !explorer_process(pid)
+    {
+        return None;
+    }
+    let mut view_pid = 0u32;
+    if unsafe { GetWindowThreadProcessId(view, Some(&mut view_pid)) } == 0 || view_pid != pid {
+        return None;
+    }
+    Some(ViewKey { root, view, pid })
+}
+
+fn same_foreground_view(key: ViewKey) -> bool {
+    if key.view.is_invalid()
+        || unsafe { GetForegroundWindow() } != key.root
+        || unsafe { GetAncestor(key.view, GA_ROOT) } != key.root
+    {
+        return false;
+    }
+    let mut pid = 0u32;
+    (unsafe { GetWindowThreadProcessId(key.root, Some(&mut pid)) }) != 0 && pid == key.pid
+}
+
+/// Short-lived COM probe owned by the taskbar COM worker. Only the exact
+/// foreground browser is reused; selection is always read afresh.
+#[derive(Default)]
+pub(super) struct ExplorerProbe {
+    viewed: Option<ViewKey>,
+    cached: Option<CachedBrowser>,
+}
+
+impl ExplorerProbe {
+    fn drop_expired(&mut self, now: Instant) {
+        if self
+            .cached
+            .as_ref()
+            .is_some_and(|cached| cached.lease.expired(now))
+        {
+            self.cached = None;
+        }
+    }
+
+    fn retain_usable(&mut self, key: ViewKey, now: Instant) {
+        if cache_decision(self.cached.as_ref().map(|cached| cached.lease), key, now)
+            == CacheDecision::Rediscover
+        {
+            self.cached = None;
+        }
+    }
+
+    fn remember(&mut self, key: ViewKey, browser: IShellBrowser, now: Instant) {
+        self.cached = Some(CachedBrowser {
+            lease: BrowserLease::start(key, now),
+            browser,
+        });
+    }
+
+    /// Prefetches once when the foreground Explorer file view changes without
+    /// reading the selection. Repeated calls for the same view neither refresh
+    /// the lease nor re-prefetch after expiry.
+    pub(super) fn maintain(&mut self, view: Option<HWND>) {
+        let now = Instant::now();
+        self.drop_expired(now);
+        if let (Some(view), Some(viewed)) = (view, self.viewed)
+            && view == viewed.view
+            && same_foreground_view(viewed)
+        {
+            return;
+        }
+        let Some(key) = view.and_then(foreground_key) else {
+            self.viewed = None;
+            self.cached = None;
+            return;
+        };
+        if self.viewed == Some(key) {
+            if self
+                .cached
+                .as_ref()
+                .is_some_and(|cached| cached.lease.key != key)
+            {
+                self.cached = None;
+            }
+            return;
+        }
+        self.viewed = Some(key);
+        if self
+            .cached
+            .as_ref()
+            .is_some_and(|cached| cached.lease.usable(key, now))
+        {
+            return;
+        }
+        self.cached = None;
+        if !unique_visible_defview(key.root, key.view) {
+            return;
+        }
+        if let Some(browser) = discover_browser(key) {
+            self.remember(key, browser, now);
+        }
+    }
+
+    fn discover_selection(&mut self, key: ViewKey, now: Instant) -> Option<String> {
+        let browser = discover_browser(key)?;
+        match selection_from_browser(&browser).cached() {
+            Some(path) => {
+                self.remember(key, browser, now);
+                path
+            }
+            None => None,
+        }
+    }
+
+    fn shell_selection(&mut self, key: ViewKey, now: Instant) -> Option<String> {
+        if key.root.is_invalid()
+            || key.view.is_invalid()
+            || !class_is(key.root, "CabinetWClass")
+            || !unique_visible_defview(key.root, key.view)
+        {
+            self.cached = None;
+            return None;
+        }
+        self.retain_usable(key, now);
+        let Some(cached) = self.cached.take() else {
+            return self.discover_selection(key, now);
+        };
+        match selection_from_browser(&cached.browser).cached() {
+            Some(path) => {
+                self.cached = Some(cached);
+                path
+            }
+            None => self.discover_selection(key, now),
+        }
+    }
+
+    /// Returns a single selected local file only when the native custom-first
+    /// menu should handle the gesture. Never synthesizes input or writes state.
+    pub(super) fn probe(&mut self, point: POINT, behavior: &BehaviorConfig) -> Option<MenuContext> {
+        let key = foreground_view(point)?;
+        let now = Instant::now();
+        self.retain_usable(key, now);
+        let item_name = selected_list_item(point)?;
+        let path = self.shell_selection(key, now)?;
+        if !matches_name(&item_name, &path) {
+            return None;
+        }
+        let path_ref = Path::new(&path);
+        if !behavior.custom_first_matches(path_ref) {
+            return None;
+        }
+        let directory = path_ref.parent()?.to_str()?.to_owned();
+        let keys = crate::modifier_key_state();
+        let context = MenuContext {
+            targets: vec![TargetKind::File],
+            paths: vec![path],
+            directory: Some(directory),
+            cursor_x: point.x,
+            cursor_y: point.y,
+            shift_down: keys.shift,
+            ctrl_down: keys.ctrl,
+            alt_down: keys.alt,
+            win_down: keys.win,
+            source_process: "explorer.exe".into(),
+            window_class: "CabinetWClass".into(),
+            capture: Some(Box::new(MenuCaptureStats {
+                explorer_view: key.view.0 as usize as u64,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        if behavior.excludes(&context) {
+            return None;
+        }
+        Some(context)
+    }
 }
 
 fn name_matches_candidate(name: &[u16], candidate: &str) -> bool {
@@ -465,51 +739,84 @@ fn matches_name(name: &[u16], path: &str) -> bool {
         .any(|candidate| name_matches_candidate(name, candidate))
 }
 
-/// Returns a single selected local file only when the native custom-first
-/// menu should handle the gesture. Never synthesizes input or writes state.
-pub(super) fn probe(point: POINT, behavior: &BehaviorConfig) -> Option<MenuContext> {
-    let (view, _) = foreground_view(point)?;
-    let item_name = selected_list_item(point)?;
-    let path = shell_selection(view)?;
-    if !matches_name(&item_name, &path) {
-        return None;
-    }
-    let path_ref = Path::new(&path);
-    if !behavior.custom_first_matches(path_ref) {
-        return None;
-    }
-    let directory = path_ref.parent()?.to_str()?.to_owned();
-    let keys = crate::modifier_key_state();
-    let context = MenuContext {
-        targets: vec![TargetKind::File],
-        paths: vec![path],
-        directory: Some(directory),
-        cursor_x: point.x,
-        cursor_y: point.y,
-        shift_down: keys.shift,
-        ctrl_down: keys.ctrl,
-        alt_down: keys.alt,
-        win_down: keys.win,
-        source_process: "explorer.exe".into(),
-        window_class: "CabinetWClass".into(),
-        capture: Some(Box::new(MenuCaptureStats {
-            explorer_view: view.0 as usize as u64,
-            ..Default::default()
-        })),
-        ..Default::default()
-    };
-    if behavior.excludes(&context) {
-        return None;
-    }
-    Some(context)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn wide(value: &str) -> Vec<u16> {
         value.encode_utf16().collect()
+    }
+
+    fn hwnd(raw: usize) -> HWND {
+        HWND(raw as _)
+    }
+
+    fn view_key(root: usize, view: usize, pid: u32) -> ViewKey {
+        ViewKey {
+            root: hwnd(root),
+            view: hwnd(view),
+            pid,
+        }
+    }
+
+    #[test]
+    fn browser_lease_expires_without_renewal() {
+        assert!(!BROWSER_TTL.is_zero());
+        assert!(BROWSER_TTL <= Duration::from_secs(1));
+        let start = Instant::now();
+        let key = view_key(1, 2, 3);
+        let lease = BrowserLease::start(key, start);
+        assert_eq!(
+            cache_decision(Some(lease), key, start),
+            CacheDecision::Reuse
+        );
+        assert_eq!(
+            cache_decision(
+                Some(lease),
+                key,
+                start + BROWSER_TTL - Duration::from_millis(1)
+            ),
+            CacheDecision::Reuse
+        );
+        assert!(!lease.expired(start + BROWSER_TTL - Duration::from_millis(1)));
+        assert!(lease.expired(start + BROWSER_TTL));
+        assert_eq!(
+            cache_decision(Some(lease), key, start + BROWSER_TTL),
+            CacheDecision::Rediscover
+        );
+        // Reusing the lease never pushes its fixed deadline back.
+        assert_eq!(
+            cache_decision(Some(lease), key, start + BROWSER_TTL + BROWSER_TTL),
+            CacheDecision::Rediscover
+        );
+    }
+
+    #[test]
+    fn browser_lease_rejects_root_view_or_pid_switch() {
+        let now = Instant::now();
+        let key = view_key(1, 2, 3);
+        let lease = BrowserLease::start(key, now);
+        assert_eq!(cache_decision(Some(lease), key, now), CacheDecision::Reuse);
+        for switched in [view_key(9, 2, 3), view_key(1, 9, 3), view_key(1, 2, 9)] {
+            assert_eq!(
+                cache_decision(Some(lease), switched, now),
+                CacheDecision::Rediscover
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_browser_read_requests_full_rediscovery() {
+        assert_eq!(SelectionRead::NoSelection.cached(), Some(None));
+        assert_eq!(
+            SelectionRead::Selected(r"C:\demo\a.txt".into()).cached(),
+            Some(Some(r"C:\demo\a.txt".into()))
+        );
+        assert_eq!(SelectionRead::InvalidBrowser.cached(), None);
+        assert_eq!(
+            cache_decision(None, view_key(1, 2, 3), Instant::now()),
+            CacheDecision::Rediscover
+        );
     }
 
     #[test]
