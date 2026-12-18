@@ -243,6 +243,43 @@ impl RuntimeService {
         self.host.shutdown();
     }
 
+    /// One-shot early prewarm requested by the popup hint. Shares
+    /// `prewarm_attempted` with the first eligible Ping so only one runs.
+    pub fn try_early_prewarm(&self) {
+        let settings = {
+            let mut state = self.lock();
+            let behavior = &state.policy.settings.core.behavior;
+            if state.prewarm_attempted
+                || !state.enabled
+                || !state.policy.enabled
+                || self.stopping.load(Ordering::Acquire)
+                || diagnostics::cooling_down()
+                || self.inspector.is_armed()
+                || behavior.native_renderer != NativeRendererMode::Enabled
+                || !behavior.excluded_window_classes.is_empty()
+                || behavior
+                    .excluded_processes
+                    .iter()
+                    .any(|name| name.trim().eq_ignore_ascii_case("explorer.exe"))
+            {
+                return;
+            }
+            state.prewarm_attempted = true;
+            Arc::clone(&state.policy.settings)
+        };
+        if !self.stopping.load(Ordering::Acquire)
+            && !diagnostics::cooling_down()
+            && !self.inspector.is_armed()
+            && popup_prewarm_config_eligible(&settings, false)
+        {
+            self.host.prewarm_native_popup();
+        }
+    }
+
+    pub fn prewarm_attempted(&self) -> bool {
+        self.lock().prewarm_attempted
+    }
+
     /// Whether a `StopResident` request asked the host process to exit. The
     /// host loop owns teardown so the acknowledgement is flushed first.
     pub fn exit_requested(&self) -> bool {
@@ -1111,6 +1148,89 @@ mod tests {
             ));
         }
         assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn early_prewarm_is_one_shot_and_races_ping_only_once() {
+        let mut configured = enabled_settings();
+        configured.core.behavior.light_icon_extensions = vec!["txt".into()];
+        let (service, counts) = self::service(configured, Arc::new(dismiss));
+        service.try_early_prewarm();
+        service.try_early_prewarm();
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
+        let mut loader = |_| vec![];
+        assert!(matches!(
+            service.handle(cabinet_probe(), &mut loader),
+            IpcResponse::Pong {
+                file_policy: Some(_),
+                ..
+            }
+        ));
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
+
+        let (ping_first, counts) = self::service(enabled_settings(), Arc::new(dismiss));
+        let _ = ping_first.handle(cabinet_probe(), &mut loader);
+        ping_first.try_early_prewarm();
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
+
+        let (racing, counts) = self::service(enabled_settings(), Arc::new(dismiss));
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                barrier.wait();
+                racing.try_early_prewarm();
+            });
+            scope.spawn(|| {
+                barrier.wait();
+                let mut loader = |_| vec![];
+                let _ = racing.handle(cabinet_probe(), &mut loader);
+            });
+        });
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn early_prewarm_skips_disabled_excluded_inspected_and_unsupported() {
+        let mut disabled = enabled_settings();
+        disabled.core.enabled = false;
+        let (service, counts) = self::service(disabled, Arc::new(dismiss));
+        service.try_early_prewarm();
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+        service.toggle_enabled();
+        service.try_early_prewarm();
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
+
+        let mut excluded_class = enabled_settings();
+        excluded_class
+            .core
+            .behavior
+            .excluded_window_classes
+            .push("WorkerW".into());
+        let mut excluded_process = enabled_settings();
+        excluded_process
+            .core
+            .behavior
+            .excluded_processes
+            .push("EXPLORER.EXE".into());
+        for settings in [excluded_class, excluded_process, trial_settings()] {
+            let (service, counts) = self::service(settings, Arc::new(dismiss));
+            service.try_early_prewarm();
+            assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+        }
+
+        let (inspected, counts) = self::service(enabled_settings(), Arc::new(dismiss));
+        let mut loader = |_| vec![];
+        let _ = inspected.handle(IpcRequest::ArmInspector, &mut loader);
+        inspected.try_early_prewarm();
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+        let _ = inspected.handle(IpcRequest::CancelInspector, &mut loader);
+        inspected.try_early_prewarm();
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
+
+        let (stopped, counts) = self::service(enabled_settings(), Arc::new(dismiss));
+        stopped.shutdown();
+        stopped.try_early_prewarm();
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
     }
 
     #[test]

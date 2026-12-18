@@ -2,11 +2,12 @@ use std::cell::LazyCell;
 use std::ffi::c_void;
 use std::path::Path;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use arem_core::eval::{common_directory, drive_root, unc_root};
 use arem_core::{MAX_IPC_FRAME_BYTES, TargetKind, VirtualContext, VirtualFolder};
+use arem_win::{ModifierState, modifier_key_state};
 use windows::Win32::Foundation::{
     CLASS_E_CLASSNOTAVAILABLE, CLASS_E_NOAGGREGATION, E_INVALIDARG, E_NOTIMPL, E_POINTER,
     E_UNEXPECTED, HGLOBAL, S_OK,
@@ -44,7 +45,36 @@ use crate::state::{
 
 static NEXT_EXTENSION_ID: AtomicUsize = AtomicUsize::new(1);
 pub(crate) static SERVER_LOCKS: AtomicU32 = AtomicU32::new(0);
+static POPUP_WARM_HINT_SENT: AtomicBool = AtomicBool::new(false);
 const MAX_SELECTED_PATHS: u32 = 4_096;
+
+fn try_signal_popup_warm_hint(
+    sent: &AtomicBool,
+    menu: HMENU,
+    flags: u32,
+    matches_menu: impl FnOnce(HMENU) -> bool,
+    modifier_state: impl FnOnce() -> ModifierState,
+    emit: impl FnOnce(),
+) -> bool {
+    if sent.load(Ordering::Relaxed) {
+        return false;
+    }
+    if flags & (CMF_DEFAULTONLY | CMF_OPTIMIZEFORINVOKE | CMF_EXTENDEDVERBS) != 0
+        || menu.is_invalid()
+        || !matches_menu(menu)
+    {
+        return false;
+    }
+    let modifiers = modifier_state();
+    if modifiers.ctrl || modifiers.alt || modifiers.shift || modifiers.win {
+        return false;
+    }
+    if sent.swap(true, Ordering::Relaxed) {
+        return false;
+    }
+    emit();
+    true
+}
 
 fn arem_com_clsid() -> Result<GUID> {
     GUID::try_from(arem_win::AREM_COM_CLSID.trim_matches(['{', '}']))
@@ -113,6 +143,14 @@ impl IContextMenu_Impl for ShellExtension_Impl {
             HMENU::default()
         };
         bind_shell_menu(self.id, menu, flags & CMF_EXTENDEDVERBS != 0);
+        try_signal_popup_warm_hint(
+            &POPUP_WARM_HINT_SENT,
+            menu,
+            flags,
+            crate::state::matches_shell_menu,
+            modifier_key_state,
+            arem_win::pipe::PopupWarmHint::signal,
+        );
         S_OK
     }
 
@@ -655,6 +693,102 @@ mod tests {
             arem_com_clsid().unwrap(),
             GUID::from_u128(0xa7e4b910_5c3d_4e8a_9f12_6d8c2b4e10f9),
         );
+    }
+
+    #[test]
+    fn popup_warm_hint_ignores_invalid_queries_and_signals_once() {
+        let sent = AtomicBool::new(false);
+        let menu = HMENU(std::ptr::without_provenance_mut(1));
+        let modifiers = ModifierState::default();
+        let emitted = std::cell::Cell::new(0);
+
+        for flags in [CMF_EXTENDEDVERBS, CMF_DEFAULTONLY, CMF_OPTIMIZEFORINVOKE] {
+            assert!(!try_signal_popup_warm_hint(
+                &sent,
+                menu,
+                flags,
+                |_| true,
+                || panic!("modifiers must not be checked for an invalid query"),
+                || emitted.set(emitted.get() + 1),
+            ));
+        }
+        assert!(!try_signal_popup_warm_hint(
+            &sent,
+            HMENU::default(),
+            0,
+            |_| true,
+            || panic!("modifiers must not be checked for an invalid menu"),
+            || emitted.set(emitted.get() + 1),
+        ));
+        assert!(!try_signal_popup_warm_hint(
+            &sent,
+            menu,
+            0,
+            |_| false,
+            || panic!("modifiers must not be checked for an unrelated menu"),
+            || emitted.set(emitted.get() + 1),
+        ));
+        for modifiers in [
+            ModifierState {
+                ctrl: true,
+                ..Default::default()
+            },
+            ModifierState {
+                alt: true,
+                ..Default::default()
+            },
+            ModifierState {
+                shift: true,
+                ..Default::default()
+            },
+            ModifierState {
+                win: true,
+                ..Default::default()
+            },
+        ] {
+            assert!(!try_signal_popup_warm_hint(
+                &sent,
+                menu,
+                0,
+                |_| true,
+                || modifiers,
+                || emitted.set(emitted.get() + 1),
+            ));
+        }
+        assert_eq!(emitted.get(), 0);
+        assert!(!sent.load(Ordering::Relaxed));
+
+        let checks = std::cell::Cell::new(0);
+        assert!(try_signal_popup_warm_hint(
+            &sent,
+            menu,
+            0,
+            |_| {
+                checks.set(checks.get() + 1);
+                true
+            },
+            || {
+                checks.set(checks.get() + 1);
+                modifiers
+            },
+            || {
+                checks.set(checks.get() + 1);
+                emitted.set(emitted.get() + 1);
+            },
+        ));
+        assert_eq!(checks.get(), 3);
+        assert_eq!(emitted.get(), 1);
+        assert!(sent.load(Ordering::Relaxed));
+
+        assert!(!try_signal_popup_warm_hint(
+            &sent,
+            menu,
+            0,
+            |_| panic!("sent query must stop at the cheap load"),
+            || panic!("sent query must stop at the cheap load"),
+            || panic!("must not signal twice"),
+        ));
+        assert_eq!(emitted.get(), 1);
     }
 
     #[test]

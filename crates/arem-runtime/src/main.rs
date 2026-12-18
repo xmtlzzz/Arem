@@ -14,7 +14,7 @@ use arem_runtime::native_bridge::{self, NativeMenuBridge, NativeTrialRun, Pendin
 use arem_runtime::service::{FolderScanner, RuntimeHost, RuntimeService, SettingsLoader};
 use arem_runtime::settings::Settings;
 use arem_runtime::ticket::PopupReply;
-use arem_win::pipe::BranchLoader;
+use arem_win::pipe::{BranchLoader, PopupWarmHint};
 use arem_win::{PipeClient, PipeServer, TrayHandle};
 use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
 use windows::Win32::System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject};
@@ -372,6 +372,25 @@ fn main() {
     // No GPUI loop owns this process. Block until the tray or a `StopResident`
     // installer request asks us to exit; the pipe workers, tray and taskbar
     // listener are joined on drop afterwards.
+    let mut warm_hint = PopupWarmHint::listen();
+    while let Some(hint) = warm_hint.as_ref() {
+        if hint.wait(100) {
+            drop(warm_hint.take());
+            service.try_early_prewarm();
+            break;
+        }
+        if !matches!(quit_receiver.try_recv(), Err(mpsc::TryRecvError::Empty))
+            || service.exit_requested()
+        {
+            service.shutdown();
+            drop(server);
+            return;
+        }
+        if service.prewarm_attempted() {
+            break;
+        }
+    }
+    drop(warm_hint);
     loop {
         match quit_receiver.recv_timeout(Duration::from_millis(100)) {
             Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,

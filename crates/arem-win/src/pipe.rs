@@ -14,10 +14,10 @@ use arem_core::{
 pub type BranchLoader<'a> = dyn FnMut(usize) -> Vec<NativeMenuItem> + 'a;
 type Handler = dyn Fn(IpcRequest, &mut BranchLoader<'_>) -> IpcResponse + Send + Sync;
 use windows::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING, ERROR_NO_DATA,
-    ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED,
-    ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_FAILED, WAIT_OBJECT_0,
-    WAIT_TIMEOUT, WIN32_ERROR,
+    ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
+    ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+    ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
+    SetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE,
@@ -47,6 +47,8 @@ const SERVER_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const BUFFER_BYTES: u32 = 64 * 1024;
 // Two overlapping menus can wait for the UI and still leave room for a control request.
 const INSTANCE_COUNT: u32 = 3;
+const POPUP_WARM_HINT_NAME: PCWSTR =
+    windows_core::w!("Local\\Arem.PopupWarmHint.v1.{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}");
 
 struct Stop {
     requested: AtomicBool,
@@ -495,6 +497,59 @@ fn signalled(event: &OwnedHandle) -> bool {
     unsafe { WaitForSingleObject(raw_handle(event), 0) == WAIT_OBJECT_0 }
 }
 
+pub struct PopupWarmHint(OwnedHandle);
+
+impl PopupWarmHint {
+    pub fn listen() -> Option<Self> {
+        listen_pcwstr(POPUP_WARM_HINT_NAME)
+    }
+
+    pub fn signal() {
+        signal_pcwstr(POPUP_WARM_HINT_NAME);
+    }
+
+    pub fn wait(&self, timeout_ms: u32) -> bool {
+        match unsafe { WaitForSingleObject(raw_handle(&self.0), timeout_ms) } {
+            WAIT_OBJECT_0 => true,
+            WAIT_TIMEOUT => false,
+            _ => {
+                thread::sleep(Duration::from_millis(u64::from(timeout_ms.min(100))));
+                false
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn listen_named(name: &[u16]) -> Option<Self> {
+        debug_assert_eq!(name.last(), Some(&0));
+        listen_pcwstr(PCWSTR(name.as_ptr()))
+    }
+}
+
+fn listen_pcwstr(name: PCWSTR) -> Option<PopupWarmHint> {
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    let handle = unsafe { CreateEventW(None, true, false, name) }.ok()?;
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        drop(unsafe { take_handle(handle) });
+        return None;
+    }
+    Some(PopupWarmHint(unsafe { take_handle(handle) }))
+}
+
+fn signal_pcwstr(name: PCWSTR) {
+    let Ok(handle) = (unsafe { OpenEventW(EVENT_MODIFY_STATE, false, name) }) else {
+        return;
+    };
+    let event = unsafe { take_handle(handle) };
+    let _ = unsafe { SetEvent(raw_handle(&event)) };
+}
+
+#[cfg(test)]
+fn signal_named(name: &[u16]) {
+    debug_assert_eq!(name.last(), Some(&0));
+    signal_pcwstr(PCWSTR(name.as_ptr()));
+}
+
 fn watchdog_name(server: u32) -> Vec<u16> {
     format!(r"Local\Arem.PopupWatchdogV1.{server}")
         .encode_utf16()
@@ -828,6 +883,51 @@ mod tests {
             request_id,
             context: arem_core::MenuContext::sample_file(),
         }
+    }
+
+    fn unique_warm_hint_name(tag: &str) -> Vec<u16> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        format!(
+            r"Local\Arem.PopupWarmHintTest.{}.{id}.{tag}",
+            std::process::id()
+        )
+        .encode_utf16()
+        .chain([0])
+        .collect()
+    }
+
+    #[test]
+    fn popup_warm_hint_is_not_signalled_before_signal() {
+        let name = unique_warm_hint_name("untriggered");
+        let hint = PopupWarmHint::listen_named(&name).unwrap();
+        assert!(!hint.wait(0));
+        assert!(!hint.wait(10));
+    }
+
+    #[test]
+    fn popup_warm_hint_rejects_an_existing_event() {
+        let name = unique_warm_hint_name("conflict");
+        let hint = PopupWarmHint::listen_named(&name).unwrap();
+        assert!(PopupWarmHint::listen_named(&name).is_none());
+        assert!(!hint.wait(0));
+    }
+
+    #[test]
+    fn popup_warm_hint_signal_wakes_the_listener() {
+        let name = unique_warm_hint_name("wake");
+        let hint = PopupWarmHint::listen_named(&name).unwrap();
+        assert!(!hint.wait(0));
+        signal_named(&name);
+        assert!(hint.wait(1000));
+    }
+
+    #[test]
+    fn popup_warm_hint_releases_its_name_on_drop() {
+        let name = unique_warm_hint_name("release");
+        let hint = PopupWarmHint::listen_named(&name).unwrap();
+        drop(hint);
+        assert!(PopupWarmHint::listen_named(&name).is_some());
     }
 
     #[test]
