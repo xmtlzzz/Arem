@@ -1,6 +1,7 @@
 //! Optional taskbar integration. Only the UI Automation worker queries Explorer.
 //! The input thread never calls COM, opens a pipe, or waits for a UI response.
 mod commands;
+mod explorer;
 pub(crate) use commands::WindowCommand;
 
 use std::time::{Duration, Instant};
@@ -17,7 +18,8 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetClassNameW, GetShellWindow, GetWindowThreadProcessId, WindowFromPoint,
+    GA_PARENT, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetShellWindow,
+    GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint,
 };
 
 // UIA and low-level mouse events use physical coordinates. Keep the window
@@ -90,6 +92,15 @@ fn process(hwnd: HWND) -> u32 {
     pid
 }
 
+fn foreground_root() -> Option<HWND> {
+    let foreground = unsafe { GetForegroundWindow() };
+    if foreground.is_invalid() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(foreground, GA_ROOT) };
+    (!root.is_invalid()).then_some(root)
+}
+
 #[derive(Debug)]
 struct Surface {
     root: &'static str,
@@ -160,13 +171,16 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Accessibility::UIA_PaneControlTypeId;
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, GetCursorPos, GetMessageW, HHOOK, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE,
-    PeekMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_MOUSE_LL, WM_APP,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    PeekMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx,
+    WH_MOUSE_LL, WM_APP, WM_CONTEXTMENU, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP,
 };
 
 const UPDATE: u32 = WM_APP + 1;
 const INTERVAL: Duration = Duration::from_millis(65);
 const MAX_AGE: Duration = Duration::from_millis(165);
+const EXPLORER_STILL: Duration = Duration::from_millis(120);
+// Once the pointer settles, probe Explorer once and retry a single miss.
+const EXPLORER_RETRY: Duration = Duration::from_millis(180);
 
 #[derive(Clone, Copy)]
 struct Hit {
@@ -190,13 +204,16 @@ fn blank(surface: &Surface, el: &Element) -> bool {
         && el.id == "TaskbarFrame"
 }
 
-fn probe(client: &Client, behavior: &BehaviorConfig) -> Option<Hit> {
+fn cursor() -> Option<POINT> {
     let mut point = POINT::default();
     unsafe { GetCursorPos(&mut point) }.ok()?;
-    probe_at(client, behavior, point)
+    Some(point)
 }
 
 fn probe_at(client: &Client, behavior: &BehaviorConfig, point: POINT) -> Option<Hit> {
+    if behavior.taskbar_menu == TaskbarMode::Off {
+        return None;
+    }
     let at = Instant::now();
     // Ordinary application windows are inside the work area. Do not ask their
     // accessibility providers for anything. Auto-hidden bars fail open.
@@ -230,6 +247,214 @@ fn probe_at(client: &Client, behavior: &BehaviorConfig, point: POINT) -> Option<
     })
 }
 
+fn custom_first_enabled(behavior: &BehaviorConfig, has_custom: bool) -> bool {
+    has_custom && !behavior.custom_first_extensions.is_empty()
+}
+
+fn taskbar_enabled(behavior: &BehaviorConfig) -> bool {
+    behavior.taskbar_menu != TaskbarMode::Off
+}
+
+#[derive(Clone, Copy)]
+struct ExplorerView {
+    view: HWND,
+    root: HWND,
+    window: HWND,
+    pid: u32,
+}
+
+fn explorer_view(point: POINT) -> Option<ExplorerView> {
+    let window = unsafe { WindowFromPoint(point) };
+    if window.is_invalid() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(window, GA_ROOT) };
+    if root.is_invalid() || foreground_root() != Some(root) {
+        return None;
+    }
+    let pid = process(root);
+    if pid == 0 || !class(root).eq_ignore_ascii_case("CabinetWClass") {
+        return None;
+    }
+    let mut child = window;
+    for _ in 0..24 {
+        if child.is_invalid() || child == root {
+            break;
+        }
+        if class(child) == "SHELLDLL_DefView" {
+            if !unsafe { IsWindowVisible(child) }.as_bool() || process(child) != pid {
+                return None;
+            }
+            return Some(ExplorerView {
+                view: child,
+                root,
+                window,
+                pid,
+            });
+        }
+        child = unsafe { GetAncestor(child, GA_PARENT) };
+    }
+    None
+}
+
+fn target_identity(point: POINT) -> Option<(isize, isize, isize)> {
+    let window = unsafe { WindowFromPoint(point) };
+    if window.is_invalid() {
+        return None;
+    }
+    let root = unsafe { GetAncestor(window, GA_ROOT) };
+    if root.is_invalid() {
+        return None;
+    }
+    let foreground = foreground_root()?;
+    Some((window.0 as isize, root.0 as isize, foreground.0 as isize))
+}
+
+#[derive(Clone)]
+struct CustomHit {
+    point: POINT,
+    window: isize,
+    view: isize,
+    root: isize,
+    pid: u32,
+    context: MenuContext,
+}
+
+impl CustomHit {
+    fn new(
+        behavior: &BehaviorConfig,
+        point: POINT,
+        view: ExplorerView,
+        context: MenuContext,
+    ) -> Option<Self> {
+        if context.paths.len() != 1
+            || context.paths[0].trim().is_empty()
+            || !behavior.custom_first_matches(std::path::Path::new(&context.paths[0]))
+        {
+            return None;
+        }
+        if context
+            .capture
+            .as_ref()
+            .map(|capture| capture.explorer_view)
+            .is_some_and(|raw| raw != 0 && raw != view.view.0 as usize as u64)
+        {
+            return None;
+        }
+        Some(Self {
+            point,
+            window: view.window.0 as isize,
+            view: view.view.0 as isize,
+            root: view.root.0 as isize,
+            pid: view.pid,
+            context,
+        })
+    }
+
+    fn current(&self, point: POINT) -> bool {
+        self.point == point
+    }
+
+    fn matches_view(&self, view: ExplorerView) -> bool {
+        view.window.0 as isize == self.window
+            && view.view.0 as isize == self.view
+            && view.root.0 as isize == self.root
+            && view.pid == self.pid
+            && (self.context.window_class.is_empty()
+                || class(view.root).eq_ignore_ascii_case(&self.context.window_class))
+    }
+}
+
+#[derive(Clone, Default)]
+struct Hits {
+    taskbar: Option<Hit>,
+    custom: Option<CustomHit>,
+}
+
+struct CustomRequest {
+    hit: CustomHit,
+    release: POINT,
+}
+
+fn within_pair(hit_point: POINT, at: Instant, point: POINT, now: Instant) -> bool {
+    (i64::from(point.x) - i64::from(hit_point.x)).abs() <= 4
+        && (i64::from(point.y) - i64::from(hit_point.y)).abs() <= 4
+        && now.saturating_duration_since(at) < Duration::from_secs(3)
+}
+
+fn same_selection(expected: &MenuContext, actual: &MenuContext) -> bool {
+    expected.source_process.eq_ignore_ascii_case("explorer.exe")
+        && actual.source_process.eq_ignore_ascii_case("explorer.exe")
+        && expected.paths.len() == 1
+        && actual.paths.len() == 1
+        && expected.paths[0].eq_ignore_ascii_case(&actual.paths[0])
+        && (expected.window_class.is_empty()
+            || expected
+                .window_class
+                .eq_ignore_ascii_case(&actual.window_class))
+        && match (
+            expected
+                .capture
+                .as_ref()
+                .map(|capture| capture.explorer_view),
+            actual.capture.as_ref().map(|capture| capture.explorer_view),
+        ) {
+            (Some(a), Some(b)) if a != 0 && b != 0 => a == b,
+            _ => true,
+        }
+}
+
+fn context_menu_lparam(point: POINT) -> LPARAM {
+    let x = point.x as u16 as usize;
+    let y = point.y as u16 as usize;
+    LPARAM(((y << 16) | x) as isize)
+}
+
+fn fallback_to_view(hit: &CustomHit, point: POINT) -> bool {
+    let Some(view) = explorer_view(point) else {
+        return false;
+    };
+    if !hit.matches_view(view) {
+        return false;
+    }
+    unsafe {
+        PostMessageW(
+            Some(view.view),
+            WM_CONTEXTMENU,
+            WPARAM(view.view.0 as usize),
+            context_menu_lparam(point),
+        )
+    }
+    .is_ok()
+}
+
+fn handle_custom(
+    client: &Client,
+    behavior: &BehaviorConfig,
+    custom: &(dyn Fn(MenuContext) -> bool + Send),
+    request: CustomRequest,
+) {
+    let CustomRequest { hit, release } = request;
+    let Some(view) = explorer_view(release) else {
+        return;
+    };
+    if !hit.matches_view(view) {
+        return;
+    }
+    let consumed = explorer::probe(client, release, behavior)
+        .filter(|context| same_selection(&hit.context, context))
+        .is_some_and(|context| {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| custom(context)))
+                .unwrap_or_else(|_| {
+                    tracing::warn!("Custom-first callback panicked");
+                    false
+                })
+        });
+    if !consumed {
+        fallback_to_view(&hit, release);
+    }
+}
+
 fn accepts(behavior: &BehaviorConfig, keys: ModifierState) -> bool {
     if keys.win
         || (keys.ctrl && keys.shift)
@@ -245,12 +470,32 @@ fn accepts(behavior: &BehaviorConfig, keys: ModifierState) -> bool {
     }
 }
 
+fn accepts_custom(keys: ModifierState) -> bool {
+    !(keys.win || keys.ctrl || keys.shift || keys.alt)
+}
+
+enum Pressed {
+    Taskbar(Hit, ModifierState),
+    Custom(CustomHit, Instant),
+}
+
+impl Pressed {
+    fn at(&self) -> Instant {
+        match self {
+            Self::Taskbar(hit, _) => hit.at,
+            Self::Custom(_, at) => *at,
+        }
+    }
+}
+
 struct Input {
     behavior: BehaviorConfig,
     hit: Option<Hit>,
-    pressed: Option<(Hit, ModifierState)>,
+    custom: Option<CustomHit>,
+    pressed: Option<Pressed>,
     prepare: Box<dyn Fn()>,
     send: Box<dyn Fn(MenuContext)>,
+    custom_queue: Option<mpsc::SyncSender<CustomRequest>>,
     stopped: Arc<AtomicBool>,
 }
 
@@ -259,43 +504,83 @@ impl Input {
         if self.stopped.load(Ordering::Acquire) {
             return false;
         }
+        let now = Instant::now();
         if message == WM_RBUTTONDOWN {
             self.pressed = None;
-            let Some(hit) = self.hit.filter(|h| h.current(point, Instant::now())) else {
+            let keys = modifier_key_state();
+            let window_handle = unsafe { WindowFromPoint(point) };
+            let window = window_handle.0 as isize;
+            let root = (unsafe { GetAncestor(window_handle, GA_ROOT) }).0 as isize;
+            let foreground = foreground_root().map_or(0, |root| root.0 as isize);
+            if self.custom_queue.is_some()
+                && accepts_custom(keys)
+                && let Some(hit) = self
+                    .custom
+                    .as_ref()
+                    .filter(|hit| {
+                        hit.current(point)
+                            && hit.window == window
+                            && hit.root == root
+                            && hit.root == foreground
+                    })
+                    .cloned()
+            {
+                self.pressed = Some(Pressed::Custom(hit, now));
+                (self.prepare)();
+                return true;
+            }
+            let Some(hit) = self.hit.filter(|hit| hit.current(point, now)) else {
                 return false;
             };
-            let keys = modifier_key_state();
-            if !accepts(&self.behavior, keys)
-                || unsafe { WindowFromPoint(point) }.0 as isize != hit.window
-            {
+            if !accepts(&self.behavior, keys) || window != hit.window {
                 return false;
             }
-            self.pressed = Some((hit, keys));
+            self.pressed = Some(Pressed::Taskbar(hit, keys));
             // Only hint for a press we already accepted. A drag may cancel it.
             (self.prepare)();
             return true;
         }
-        let Some((hit, keys)) = self.pressed.take() else {
+        let Some(pressed) = self.pressed.take() else {
             return false;
         };
         // Pair only our own press and release. A drag or shell restart
         // cancels the request without executing anything.
-        if (i64::from(point.x) - i64::from(hit.point.x)).abs() <= 4
-            && (i64::from(point.y) - i64::from(hit.point.y)).abs() <= 4
-            && unsafe { WindowFromPoint(point) }.0 as isize == hit.window
-            && hit.at.elapsed() < Duration::from_secs(3)
-        {
-            (self.send)(MenuContext {
-                targets: vec![TargetKind::Taskbar],
-                source_process: "explorer.exe".into(),
-                window_class: hit.root.into(),
-                cursor_x: point.x,
-                cursor_y: point.y,
-                ctrl_down: keys.ctrl,
-                shift_down: keys.shift,
-                alt_down: keys.alt,
-                ..Default::default()
-            });
+        let window = unsafe { WindowFromPoint(point) }.0 as isize;
+        match pressed {
+            Pressed::Taskbar(hit, keys) => {
+                if within_pair(hit.point, hit.at, point, now) && window == hit.window {
+                    (self.send)(MenuContext {
+                        targets: vec![TargetKind::Taskbar],
+                        source_process: "explorer.exe".into(),
+                        window_class: hit.root.into(),
+                        cursor_x: point.x,
+                        cursor_y: point.y,
+                        ctrl_down: keys.ctrl,
+                        shift_down: keys.shift,
+                        alt_down: keys.alt,
+                        ..Default::default()
+                    });
+                }
+            }
+            Pressed::Custom(hit, pressed_at) => {
+                if within_pair(hit.point, pressed_at, point, now) && window == hit.window {
+                    let request = CustomRequest {
+                        hit,
+                        release: point,
+                    };
+                    if let Some(queue) = &self.custom_queue {
+                        if let Err(error) = queue.try_send(request) {
+                            let request = match error {
+                                mpsc::TrySendError::Full(request)
+                                | mpsc::TrySendError::Disconnected(request) => request,
+                            };
+                            fallback_to_view(&request.hit, request.release);
+                        }
+                    } else {
+                        fallback_to_view(&request.hit, request.release);
+                    }
+                }
+            }
         }
         true
     }
@@ -361,9 +646,31 @@ impl TaskbarListener {
         prepare: impl Fn() + Send + 'static,
         send: impl Fn(MenuContext) + Send + 'static,
     ) -> Result<Self, WinError> {
+        Self::start_inner(behavior, prepare, send, None)
+    }
+
+    pub fn start_with_custom_first(
+        behavior: BehaviorConfig,
+        send: impl Fn(MenuContext) + Send + 'static,
+        custom: impl Fn(MenuContext) -> bool + Send + 'static,
+    ) -> Result<Self, WinError> {
+        let custom: Box<dyn Fn(MenuContext) -> bool + Send + 'static> = Box::new(custom);
+        Self::start_inner(behavior, || {}, send, Some(custom))
+    }
+
+    fn start_inner(
+        behavior: BehaviorConfig,
+        prepare: impl Fn() + Send + 'static,
+        send: impl Fn(MenuContext) + Send + 'static,
+        custom: Option<Box<dyn Fn(MenuContext) -> bool + Send + 'static>>,
+    ) -> Result<Self, WinError> {
         let stopped = Arc::new(AtomicBool::new(false));
         let stopping = stopped.clone();
         let (ready, start) = mpsc::sync_channel(1);
+        let custom_enabled = custom_first_enabled(&behavior, custom.is_some());
+        let custom = if custom_enabled { custom } else { None };
+        let (request_tx, request_rx) = mpsc::sync_channel::<CustomRequest>(1);
+        let custom_tx = custom_enabled.then_some(request_tx);
         thread::Builder::new()
             .name("arem-taskbar-input".into())
             .spawn(move || {
@@ -373,13 +680,17 @@ impl TaskbarListener {
                 unsafe {
                     let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                 }
-                let latest = Arc::new(Mutex::new(None::<Hit>));
+                let latest = Arc::new(Mutex::new(Hits::default()));
                 let found = latest.clone();
                 let closed = stopping.clone();
                 let config = behavior.clone();
+                let taskbar_on = taskbar_enabled(&config);
                 let worker = thread::Builder::new()
                     .name("arem-taskbar-hit-test".into())
                     .spawn(move || {
+                        if !taskbar_on && !custom_enabled {
+                            return;
+                        }
                         let _pixels = PhysicalPixels::enter();
                         let Ok(_com) = Apartment::start() else {
                             tracing::warn!("Cannot initialize taskbar COM worker");
@@ -389,27 +700,114 @@ impl TaskbarListener {
                             tracing::warn!("Taskbar hit testing unavailable");
                             return;
                         };
-                        let mut last_hit = None;
+                        let mut last_active = None;
+                        let mut last_point = None;
+                        let mut last_target = None;
+                        let mut still_since = Instant::now();
+                        let mut explorer_attempts = 0u8;
+                        let mut explorer_retry_at: Option<Instant> = None;
+                        let mut explorer_hit: Option<CustomHit> = None;
                         while !closed.load(Ordering::Acquire) {
-                            let hit = probe(&client, &config);
+                            let now = Instant::now();
+                            let point = cursor();
+                            let taskbar = if taskbar_on {
+                                point.and_then(|point| probe_at(&client, &config, point))
+                            } else {
+                                None
+                            };
+                            let custom_hit = if custom_enabled {
+                                match point {
+                                    Some(point) => {
+                                        let target = target_identity(point);
+                                        if last_point != Some(point) || last_target != target {
+                                            last_point = Some(point);
+                                            last_target = target;
+                                            still_since = now;
+                                            explorer_attempts = 0;
+                                            explorer_retry_at = None;
+                                            explorer_hit = None;
+                                        }
+                                        if explorer_hit.is_none() && explorer_attempts < 2 {
+                                            let due = match explorer_attempts {
+                                                0 => {
+                                                    now.saturating_duration_since(still_since)
+                                                        >= EXPLORER_STILL
+                                                }
+                                                1 => explorer_retry_at.is_some_and(|at| now >= at),
+                                                _ => false,
+                                            };
+                                            if due {
+                                                explorer_attempts += 1;
+                                                explorer_hit =
+                                                    explorer_view(point).and_then(|view| {
+                                                        let context = explorer::probe(
+                                                            &client, point, &config,
+                                                        )?;
+                                                        CustomHit::new(
+                                                            &config, point, view, context,
+                                                        )
+                                                    });
+                                                if explorer_hit.is_none() && explorer_attempts == 1
+                                                {
+                                                    explorer_retry_at =
+                                                        Some(Instant::now() + EXPLORER_RETRY);
+                                                }
+                                            }
+                                        }
+                                        explorer_hit.clone()
+                                    }
+                                    None => {
+                                        last_point = None;
+                                        last_target = None;
+                                        explorer_attempts = 0;
+                                        explorer_retry_at = None;
+                                        explorer_hit = None;
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            };
                             // Keep sending disarm messages while a press might still be
                             // held. The callback must remain available for its release.
-                            if hit.is_some() {
-                                last_hit = Some(Instant::now());
+                            if taskbar.is_some() || custom_hit.is_some() {
+                                last_active = Some(Instant::now());
                             }
-                            if last_hit.is_some() && !closed.load(Ordering::Acquire) {
-                                *found.lock().unwrap() = hit;
+                            if (taskbar.is_some() || custom_hit.is_some() || last_active.is_some())
+                                && !closed.load(Ordering::Acquire)
+                            {
+                                *found.lock().unwrap() = Hits {
+                                    taskbar,
+                                    custom: custom_hit,
+                                };
                                 if unsafe { PostThreadMessageW(id, UPDATE, WPARAM(0), LPARAM(0)) }
                                     .is_err()
                                 {
                                     break;
                                 }
-                                if last_hit.is_some_and(|at| at.elapsed() > Duration::from_secs(3))
+                                if last_active
+                                    .is_some_and(|at| at.elapsed() > Duration::from_secs(3))
                                 {
-                                    last_hit = None;
+                                    last_active = None;
                                 }
                             }
-                            thread::sleep(INTERVAL);
+                            if let Some(callback) = custom.as_ref() {
+                                match request_rx.recv_timeout(INTERVAL) {
+                                    Ok(request) => {
+                                        if closed.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        handle_custom(&client, &config, callback, request);
+                                        if closed.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                    }
+                                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                                }
+                            } else {
+                                thread::sleep(INTERVAL);
+                            }
                         }
                     });
                 if let Err(err) = worker {
@@ -424,9 +822,11 @@ impl TaskbarListener {
                     cell.replace(Some(Input {
                         behavior,
                         hit: None,
+                        custom: None,
                         pressed: None,
                         prepare: Box::new(prepare),
                         send: Box::new(send),
+                        custom_queue: custom_tx,
                         stopped: stopping.clone(),
                     }))
                 });
@@ -435,21 +835,22 @@ impl TaskbarListener {
                     if msg.message != UPDATE {
                         continue;
                     }
-                    let hit = *latest.lock().unwrap();
-                    let armed = INPUT.with(|cell| {
-                        let mut borrow = cell.borrow_mut();
-                        let input = borrow.as_mut().unwrap();
-                        input.hit = hit;
-                        if input
-                            .pressed
-                            .is_some_and(|(h, _)| h.at.elapsed() > Duration::from_secs(3))
-                        {
-                            input.pressed = None;
-                        }
-                        hit.is_some() || input.pressed.is_some()
-                    });
+                    let hits = latest.lock().unwrap().clone();
+                    let armed =
+                        INPUT.with(|cell| {
+                            let mut borrow = cell.borrow_mut();
+                            let input = borrow.as_mut().unwrap();
+                            input.hit = hits.taskbar;
+                            input.custom = hits.custom;
+                            if input.pressed.as_ref().is_some_and(|pressed| {
+                                pressed.at().elapsed() > Duration::from_secs(3)
+                            }) {
+                                input.pressed = None;
+                            }
+                            input.hit.is_some() || input.custom.is_some() || input.pressed.is_some()
+                        });
                     if armed && listener.is_none() {
-                        // Register only while a recent taskbar hit is available.
+                        // Register only while a recent hit is available.
                         listener = Listener::arm()
                             .inspect_err(
                                 |err| tracing::warn!(%err, "Cannot listen for taskbar clicks"),
@@ -483,6 +884,16 @@ mod tests {
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowRect};
     use windows_core::w;
+
+    #[test]
+    fn worker_payloads_are_send() {
+        fn assert_send<T: Send + 'static>() {}
+        assert_send::<Hit>();
+        assert_send::<Hits>();
+        assert_send::<CustomHit>();
+        assert_send::<CustomRequest>();
+        assert_send::<BehaviorConfig>();
+    }
 
     #[test]
     fn reject_ambiguous_taskbar_controls_movement_and_stale_hits() {
@@ -570,10 +981,12 @@ mod tests {
         let mut input = Input {
             behavior: behavior.clone(),
             hit: None,
+            custom: None,
             pressed: None,
             prepare: Box::new(move || hint.send(()).unwrap()),
             stopped: Arc::new(AtomicBool::new(false)),
             send: Box::new(move |ctx| tx.send(ctx).unwrap()),
+            custom_queue: None,
         };
         for i in 0..64 {
             let pt = POINT {
@@ -620,5 +1033,140 @@ mod tests {
         eprintln!("Blank locations: {verified}, excluded controls: {passed}");
         assert!(verified > 0 && passed > 0 && rx.try_recv().is_err());
         drop(Listener::arm().expect("listener can be installed and removed"));
+    }
+
+    fn custom_context(path: &str, view: u64, class: &str) -> MenuContext {
+        MenuContext {
+            targets: vec![TargetKind::File],
+            paths: vec![path.into()],
+            directory: Some(r"C:\demo".into()),
+            source_process: "explorer.exe".into(),
+            window_class: class.into(),
+            capture: Some(Box::new(arem_core::MenuCaptureStats {
+                explorer_view: view,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn custom_first_is_opt_in_and_taskbar_off_is_skipped() {
+        let mut behavior = BehaviorConfig::default();
+        assert!(!custom_first_enabled(&behavior, true));
+        assert!(!custom_first_enabled(&behavior, false));
+        behavior.custom_first_extensions = vec![" .TXT ".into(), "md".into()];
+        assert!(custom_first_enabled(&behavior, true));
+        assert!(!custom_first_enabled(&behavior, false));
+        assert!(behavior.custom_first_matches(std::path::Path::new(r"C:\demo\report.txt")));
+        assert!(behavior.custom_first_matches(std::path::Path::new(r"C:\demo\README.MD")));
+        assert!(!behavior.custom_first_matches(std::path::Path::new(r"C:\demo\image.png")));
+        assert!(!behavior.custom_first_matches(std::path::Path::new(r"C:\demo\noext")));
+        assert!(!taskbar_enabled(&behavior));
+        behavior.taskbar_menu = TaskbarMode::CtrlRightClick;
+        assert!(taskbar_enabled(&behavior));
+    }
+
+    #[test]
+    fn custom_first_accepts_only_unmodified_matching_hits() {
+        let none = ModifierState::default();
+        assert!(accepts_custom(none));
+        for keys in [
+            ModifierState { ctrl: true, ..none },
+            ModifierState {
+                shift: true,
+                ..none
+            },
+            ModifierState { alt: true, ..none },
+            ModifierState { win: true, ..none },
+        ] {
+            assert!(!accepts_custom(keys));
+        }
+        let point = POINT { x: 320, y: 240 };
+        let now = Instant::now();
+        let hit = CustomHit {
+            point,
+            window: 7,
+            view: 8,
+            root: 9,
+            pid: 10,
+            context: custom_context(r"C:\demo\report.txt", 8, "CabinetWClass"),
+        };
+        assert!(hit.current(point));
+        assert!(!hit.current(POINT {
+            x: point.x + 1,
+            ..point
+        }));
+        assert!(within_pair(
+            point,
+            now,
+            point,
+            now + Duration::from_millis(100)
+        ));
+        assert!(within_pair(
+            point,
+            now,
+            POINT {
+                x: point.x + 4,
+                y: point.y - 4
+            },
+            now + Duration::from_millis(100)
+        ));
+        assert!(!within_pair(
+            point,
+            now,
+            POINT {
+                x: point.x + 5,
+                ..point
+            },
+            now + Duration::from_millis(100)
+        ));
+        assert!(!within_pair(
+            point,
+            now,
+            point,
+            now + Duration::from_secs(3)
+        ));
+    }
+
+    #[test]
+    fn custom_revalidation_requires_same_file_and_view_identity() {
+        let expected = custom_context(r"C:\Demo\Report.TXT", 21, "CabinetWClass");
+        let actual = custom_context(r"c:\demo\report.txt", 21, "CabinetWClass");
+        assert!(same_selection(&expected, &actual));
+        let mut changed = actual.clone();
+        changed.paths = vec![r"C:\demo\other.txt".into()];
+        assert!(!same_selection(&expected, &changed));
+        let mut multi = actual.clone();
+        multi.paths.push(r"C:\demo\other.txt".into());
+        assert!(!same_selection(&expected, &multi));
+        let mut other_view = actual.clone();
+        other_view.capture = Some(Box::new(arem_core::MenuCaptureStats {
+            explorer_view: 22,
+            ..Default::default()
+        }));
+        assert!(!same_selection(&expected, &other_view));
+        let mut other_class = actual.clone();
+        other_class.window_class = "ExploreWClass".into();
+        assert!(!same_selection(&expected, &other_class));
+        let mut other_process = actual.clone();
+        other_process.source_process = "other.exe".into();
+        assert!(!same_selection(&expected, &other_process));
+    }
+
+    #[test]
+    fn context_menu_fallback_packs_signed_screen_coordinates() {
+        for point in [
+            POINT { x: 1920, y: 1080 },
+            POINT { x: -10, y: -20 },
+            POINT {
+                x: -32768,
+                y: 32767,
+            },
+        ] {
+            let raw = context_menu_lparam(point).0 as usize;
+            assert_eq!((raw & 0xffff) as u16 as i16, point.x as i16);
+            assert_eq!(((raw >> 16) & 0xffff) as u16 as i16, point.y as i16);
+        }
     }
 }

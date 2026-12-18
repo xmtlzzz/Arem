@@ -9,7 +9,9 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
-use arem_core::{IpcRequest, IpcResponse, MenuContext, PIPE_NAME, TaskbarMode, UiLocale};
+use arem_core::{
+    IpcRequest, IpcResponse, MenuContext, NativeRendererMode, PIPE_NAME, TaskbarMode, UiLocale,
+};
 use arem_runtime::native_bridge::{self, NativeMenuBridge, NativeTrialRun, PendingCustomAction};
 use arem_runtime::service::{FolderScanner, RuntimeHost, RuntimeService, SettingsLoader};
 use arem_runtime::settings::Settings;
@@ -540,16 +542,31 @@ impl RuntimeHostImpl {
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         *taskbar = None;
-        if !enabled || settings.core.behavior.taskbar_menu == TaskbarMode::Off {
+        let behavior = settings.core.behavior.clone();
+        let custom_first = !behavior.custom_first_extensions.is_empty()
+            && behavior.native_renderer == NativeRendererMode::Enabled
+            && behavior.show_native_items
+            && native_bridge::native_taskbar_eligible(settings);
+        if !enabled || (behavior.taskbar_menu == TaskbarMode::Off && !custom_first) {
             return;
         }
         let Some(service) = self.service.get().and_then(Weak::upgrade) else {
             return;
         };
-        let behavior = settings.core.behavior.clone();
-        match arem_win::taskbar::TaskbarListener::start(behavior, move |context| {
-            service.show_taskbar(&context);
-        }) {
+        let started = if custom_first {
+            let custom_service = service.clone();
+            let send_service = service;
+            arem_win::taskbar::TaskbarListener::start_with_custom_first(
+                behavior,
+                move |context| send_service.show_taskbar(&context),
+                move |context| custom_service.show_custom_first(&context),
+            )
+        } else {
+            arem_win::taskbar::TaskbarListener::start(behavior, move |context| {
+                service.show_taskbar(&context);
+            })
+        };
+        match started {
             Ok(listener) => *taskbar = Some(listener),
             Err(error) => tracing::warn!(%error, "Could not start the taskbar runtime menu"),
         }

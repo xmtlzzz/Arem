@@ -325,7 +325,7 @@ pub fn native_trial_config_eligible_with(
             .is_some_and(|opacity| opacity < 0.999)
 }
 
-fn is_local_drive_path(path: &str) -> bool {
+pub(crate) fn is_local_drive_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 3
         && bytes[0].is_ascii_alphabetic()

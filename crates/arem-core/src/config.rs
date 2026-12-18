@@ -74,6 +74,9 @@ pub struct BehaviorConfig {
     /// File extensions (optional leading dot) eligible to skip unchecked owner-draw icons.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub light_icon_extensions: Vec<String>,
+    /// File extensions (optional leading dot) that show a custom-first menu.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_first_extensions: Vec<String>,
     #[serde(skip_serializing_if = "crate::menu::apps::HiddenMenus::is_empty")]
     pub hidden_menus: crate::menu::apps::HiddenMenus,
     pub enable_search: bool,
@@ -101,6 +104,7 @@ impl Default for BehaviorConfig {
             icon_skip_mode: IconSkipMode::Off,
             fast_menu_extensions: Vec::new(),
             light_icon_extensions: Vec::new(),
+            custom_first_extensions: Vec::new(),
             hidden_menus: Default::default(),
             enable_search: true,
             excluded_processes: Vec::new(),
@@ -194,6 +198,24 @@ fn is_true(value: &bool) -> bool {
 }
 
 impl BehaviorConfig {
+    /// Whether `path` has one of the configured extensions. Entries may include
+    /// one leading dot; matching is case-insensitive and never treats
+    /// wildcards or paths as patterns.
+    pub fn custom_first_matches(&self, path: &std::path::Path) -> bool {
+        let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
+            return false;
+        };
+        let extension = extension.to_lowercase();
+        !extension.is_empty()
+            && self.custom_first_extensions.iter().any(|configured| {
+                let configured = configured.trim();
+                let configured = configured.strip_prefix('.').unwrap_or(configured);
+                !configured.is_empty()
+                    && !configured.contains(['*', '?'])
+                    && configured.to_lowercase() == extension
+            })
+    }
+
     /// Missing capture data (including older hooks) never matches an exclusion.
     pub fn excludes(&self, ctx: &crate::context::MenuContext) -> bool {
         fn listed(names: &[String], actual: &str) -> bool {
@@ -838,15 +860,18 @@ mod tests {
         let legacy = AremConfig::from_toml_str("[behavior]\nshow_native_items = true\n").unwrap();
         assert!(legacy.behavior.fast_menu_extensions.is_empty());
         assert!(legacy.behavior.light_icon_extensions.is_empty());
+        assert!(legacy.behavior.custom_first_extensions.is_empty());
         let legacy_text = legacy.to_toml_pretty().unwrap();
         assert!(!legacy_text.contains("fast_menu_extensions"));
         assert!(!legacy_text.contains("light_icon_extensions"));
+        assert!(!legacy_text.contains("custom_first_extensions"));
 
         let configured = AremConfig::from_toml_str(
             r#"
             [behavior]
             fast_menu_extensions = [".TXT", "md", "*.exe"]
             light_icon_extensions = [".pdf", "PNG"]
+            custom_first_extensions = [".TXT", "md", "*.exe"]
             "#,
         )
         .unwrap();
@@ -855,10 +880,41 @@ mod tests {
             [".TXT", "md", "*.exe"]
         );
         assert_eq!(configured.behavior.light_icon_extensions, [".pdf", "PNG"]);
+        assert_eq!(
+            configured.behavior.custom_first_extensions,
+            [".TXT", "md", "*.exe"]
+        );
         let text = configured.to_toml_pretty().unwrap();
         assert!(text.contains("fast_menu_extensions"));
         assert!(text.contains("light_icon_extensions"));
+        assert!(text.contains("custom_first_extensions"));
         assert_eq!(AremConfig::from_toml_str(&text).unwrap(), configured);
+    }
+
+    #[test]
+    fn custom_first_matches_only_exact_file_extensions() {
+        let mut behavior = BehaviorConfig::default();
+        assert!(!behavior.custom_first_matches(Path::new(r"C:\notes.txt")));
+        behavior.custom_first_extensions = vec![
+            ".TXT".into(),
+            " md ".into(),
+            "*.exe".into(),
+            "t?t".into(),
+            "a/b".into(),
+            String::new(),
+            ".".into(),
+        ];
+        assert!(behavior.custom_first_matches(Path::new(r"C:\notes.txt")));
+        assert!(behavior.custom_first_matches(Path::new(r"C:\NOTES.TXT")));
+        assert!(behavior.custom_first_matches(Path::new("notes.TxT")));
+        assert!(behavior.custom_first_matches(Path::new(r"C:\notes.md")));
+        assert!(!behavior.custom_first_matches(Path::new(r"C:\notes.exe")));
+        assert!(!behavior.custom_first_matches(Path::new(r"C:\notes.tot")));
+        assert!(!behavior.custom_first_matches(Path::new(r"C:\notes.txt.bak")));
+        assert!(!behavior.custom_first_matches(Path::new(r"C:\notes")));
+        assert!(!behavior.custom_first_matches(Path::new(r"C:\notes.")));
+        assert!(!behavior.custom_first_matches(Path::new("")));
+        assert!(!behavior.custom_first_matches(Path::new(r"C:\folder.txt\file")));
     }
 
     #[test]

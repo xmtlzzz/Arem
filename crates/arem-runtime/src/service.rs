@@ -10,21 +10,24 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use arem_core::{
-    BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuContext, NativeRendererMode, UiLocale,
-    ipc::PopupProbe,
+    BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MatchCondition, MenuContext, MenuItemRule,
+    MenuPosition, MenuScene, NativeRendererMode, QuickActionTarget, ResolvedEntry, ResolvedMenu,
+    ResolvedOrigin, RuleKind, TargetKind, UiLocale, ipc::PopupProbe,
 };
 use arem_win::TrayEvent;
+use arem_win::native_menu::NativePopupOutcome;
 use arem_win::pipe::BranchLoader;
 
 use crate::diagnostics::{self, RendererKind};
 use crate::folders;
 use crate::inspector::{RuntimeInspectorCapture, RuntimeInspectorSlot};
 use crate::native_bridge::{
-    self, NativeMenuBridge, NativeTrialFallbackReason, NativeTrialRun, PendingCustomAction,
+    self, NativeBridgeResult, NativeMenuBridge, NativeTrialFallbackReason, NativeTrialRun,
+    PendingCustomAction,
 };
 use crate::policy::MenuPolicy;
 use crate::settings::Settings;
-use crate::ticket::{FIRST_SHOW, PopupReply};
+use crate::ticket::{FIRST_SHOW, MenuActivation, PopupReply};
 
 /// Loads settings for a reload. Injectable so a failed reload is deterministic.
 pub type SettingsLoader = Arc<dyn Fn() -> Result<Settings, String> + Send + Sync>;
@@ -633,6 +636,90 @@ impl RuntimeService {
         );
     }
 
+    /// Shows a custom-first menu for a single local file. Returns `true` when
+    /// the gesture was handled (cancelled or a custom action was selected) and
+    /// `false` when the caller should continue with the existing native flow.
+    pub fn show_custom_first(&self, context: &MenuContext) -> bool {
+        if !custom_first_context_eligible(context)
+            || self.inspector.is_armed()
+            || self.stopping.load(Ordering::Acquire)
+            || diagnostics::cooling_down()
+        {
+            return false;
+        }
+        let settings = {
+            let state = self.lock();
+            if !state.enabled
+                || state.capture.is_some()
+                || state.policy.fallback(context).is_some()
+                || !state
+                    .policy
+                    .settings
+                    .core
+                    .behavior
+                    .custom_first_matches(std::path::Path::new(&context.paths[0]))
+            {
+                return false;
+            }
+            Arc::clone(&state.policy.settings)
+        };
+        if !native_bridge::native_taskbar_eligible(&settings)
+            || settings.core.behavior.native_renderer != NativeRendererMode::Enabled
+            || !settings.core.behavior.show_native_items
+            || custom_first_has_reserved_id(&settings)
+        {
+            return false;
+        }
+        let derived = Arc::new(custom_first_menu_settings(&settings));
+        let request_id = self.next_taskbar_id.fetch_add(1, Ordering::Relaxed);
+        let mut bridge =
+            NativeMenuBridge::new(request_id, Arc::clone(&derived), context.clone(), None);
+        if !custom_first_has_actions(&bridge.resolved_menu()) {
+            return false;
+        }
+        let (reply, receiver) = PopupReply::with_timeout(request_id, FIRST_SHOW);
+        let mut load = |_: usize| -> Vec<arem_core::NativeMenuItem> { Vec::new() };
+        match self.host.native_popup(
+            &mut bridge,
+            context,
+            &derived,
+            reply,
+            receiver,
+            &self.stopping,
+            &mut load,
+        ) {
+            NativeTrialRun::Completed { outcome, .. } => {
+                if matches!(&outcome, NativePopupOutcome::Dismissed) {
+                    let _ = bridge.finish_to_ipc(outcome);
+                    return true;
+                }
+                let NativeBridgeResult {
+                    activation,
+                    custom_execution,
+                    ..
+                } = bridge.finish_to_ipc(outcome);
+                match activation {
+                    MenuActivation::Custom { rule_id, .. }
+                        if rule_id == CUSTOM_FIRST_FULL_MENU_ID =>
+                    {
+                        false
+                    }
+                    MenuActivation::Custom { .. } => {
+                        let Some(pending) = custom_execution else {
+                            return false;
+                        };
+                        self.dispatch_custom(Some(pending));
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            NativeTrialRun::TryGpuiFallback { .. } | NativeTrialRun::FallbackInstant { .. } => {
+                false
+            }
+        }
+    }
+
     fn dispatch_custom(&self, pending: Option<PendingCustomAction>) {
         let Some(pending) = pending else {
             return;
@@ -677,6 +764,82 @@ impl RuntimeService {
     }
 }
 
+const CUSTOM_FIRST_FULL_MENU_ID: &str = "arem.custom-first.full-menu";
+
+fn custom_first_has_reserved_id(settings: &Settings) -> bool {
+    fn contains(items: &[MenuItemRule]) -> bool {
+        items
+            .iter()
+            .any(|item| item.id == CUSTOM_FIRST_FULL_MENU_ID || contains(&item.children))
+    }
+    contains(&settings.expanded().core.items)
+}
+
+fn custom_first_context_eligible(context: &MenuContext) -> bool {
+    context.paths.len() == 1
+        && context.virtual_context.is_none()
+        && context.targets.contains(&TargetKind::File)
+        && context
+            .targets
+            .iter()
+            .all(|target| *target == TargetKind::File)
+        && !context.shift_down
+        && !context.ctrl_down
+        && !context.alt_down
+        && !context.win_down
+        && native_bridge::is_local_drive_path(&context.paths[0])
+}
+
+fn custom_first_menu_settings(settings: &Settings) -> Settings {
+    let mut derived = settings.expanded().into_owned();
+    // Resolution is read-only and never saves or mutates persistent settings.
+    derived.core.enabled = true;
+    derived
+        .core
+        .quick_actions
+        .retain(|quick| matches!(&quick.target, QuickActionTarget::Custom(_)));
+    derived.core.native_rules.clear();
+    derived.core.behavior.show_quick_actions = !derived.core.quick_actions.is_empty();
+    derived.core.behavior.compact_quick_actions = false;
+    derived.core.behavior.show_native_items = false;
+    derived.core.behavior.menu_scene = MenuScene::Off;
+    derived.core.behavior.enable_search = false;
+    let title = match derived.core.behavior.locale {
+        UiLocale::ZhCn => "完整菜单",
+        UiLocale::EnUs => "Full menu",
+    };
+    derived.core.items.push(MenuItemRule {
+        id: CUSTOM_FIRST_FULL_MENU_ID.into(),
+        title: title.into(),
+        icon: Some("ellipsis".into()),
+        enabled: true,
+        kind: RuleKind::Item,
+        position: MenuPosition::Bottom,
+        condition: MatchCondition::default(),
+        action: Some(ItemAction::Builtin {
+            command: BuiltinCommand::ReloadConfig,
+        }),
+        children: Vec::new(),
+    });
+    derived
+}
+
+fn custom_first_has_actions(menu: &ResolvedMenu) -> bool {
+    fn has_actions(entries: &[ResolvedEntry]) -> bool {
+        entries.iter().any(|entry| match entry {
+            ResolvedEntry::Action(action) => {
+                action.enabled && action.id != CUSTOM_FIRST_FULL_MENU_ID
+            }
+            ResolvedEntry::SubMenu(submenu) => submenu.enabled && has_actions(&submenu.children),
+            ResolvedEntry::Separator => false,
+        })
+    }
+    menu.quick_actions
+        .iter()
+        .any(|quick| quick.enabled && matches!(&quick.origin, Some(ResolvedOrigin::Custom { .. })))
+        || has_actions(&menu.entries)
+}
+
 fn popup_probe_context(probe: &PopupProbe) -> MenuContext {
     MenuContext {
         window_class: probe.window_class.clone(),
@@ -706,8 +869,9 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use arem_core::{
-        EscapeKey, IpcResponse, NativeMenuItem, NativeRendererMode, TargetKind,
-        ipc::PopupFilePolicy,
+        EscapeKey, IpcResponse, ItemAction, MatchCondition, MenuCommandRef, MenuItemRule,
+        NativeMenuItem, NativeRendererMode, RuleKind, TargetKind, UiLocale, VirtualContext,
+        VirtualFolder, ipc::PopupFilePolicy,
     };
     use arem_win::native_menu::{ExpandDispatch, NativePopupOutcome};
     use arem_win::pipe::{BranchLoader, PipeServer};
@@ -915,6 +1079,269 @@ mod tests {
             IpcResponse::Pong { file_policy, .. } => file_policy,
             other => panic!("expected a pong response, got {other:?}"),
         }
+    }
+
+    fn custom_first_settings(locale: UiLocale) -> Settings {
+        let mut settings = enabled_settings();
+        settings.core.behavior.locale = locale;
+        settings.core.behavior.custom_first_extensions =
+            vec![".TXT".into(), "md".into(), "*.pdf".into()];
+        settings.core.behavior.show_quick_actions = true;
+        settings.core.behavior.show_native_items = true;
+        let rule = |id: &str, title: &str, condition: MatchCondition| MenuItemRule {
+            id: id.into(),
+            title: title.into(),
+            icon: None,
+            enabled: true,
+            kind: RuleKind::Item,
+            position: arem_core::MenuPosition::Middle,
+            condition,
+            action: Some(ItemAction::CopyText {
+                template: "@sel.paths".into(),
+            }),
+            children: Vec::new(),
+        };
+        let file = MatchCondition {
+            targets: vec![TargetKind::File],
+            ..Default::default()
+        };
+        settings.core.items = vec![
+            rule(
+                "custom-txt",
+                "Custom TXT",
+                MatchCondition {
+                    extensions: vec!["txt".into()],
+                    ..file.clone()
+                },
+            ),
+            MenuItemRule {
+                enabled: false,
+                ..rule("disabled", "Disabled", file.clone())
+            },
+            rule(
+                "pdf-only",
+                "PDF only",
+                MatchCondition {
+                    extensions: vec!["pdf".into()],
+                    ..file
+                },
+            ),
+        ];
+        settings
+    }
+
+    fn inspect_custom_first_menu(locale: UiLocale, full_menu_title: &'static str) {
+        let native: NativeFn = Arc::new(move |bridge, context, reply, receiver| {
+            let view = bridge.initial_view();
+            assert!(view.quick_actions.is_empty());
+            assert!(!view.search_enabled);
+            assert_eq!(view.actions.len(), 2);
+            assert!(
+                view.actions
+                    .iter()
+                    .all(|action| matches!(action.command, MenuCommandRef::Custom { .. }))
+            );
+            assert!(view.find_by_action_id("custom-txt").is_some());
+            assert!(view.find_by_action_id("disabled").is_none());
+            assert!(view.find_by_action_id("pdf-only").is_none());
+            assert!(
+                !view
+                    .actions
+                    .iter()
+                    .any(|action| action.id.starts_with("native"))
+            );
+            let full = view
+                .find_by_action_id(CUSTOM_FIRST_FULL_MENU_ID)
+                .expect("full menu entry");
+            assert_eq!(full.title, full_menu_title);
+            dismiss(bridge, context, reply, receiver)
+        });
+        let (service, counts) = service(custom_first_settings(locale), native);
+        assert!(service.show_custom_first(&txt_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.custom.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.preview.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.studio.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn custom_first_menu_only_shows_custom_actions_and_localized_full_menu() {
+        inspect_custom_first_menu(UiLocale::EnUs, "Full menu");
+        inspect_custom_first_menu(UiLocale::ZhCn, "完整菜单");
+    }
+
+    #[test]
+    fn custom_first_executes_selected_action_and_full_menu_restores_native_flow() {
+        let select_txt: NativeFn = Arc::new(|bridge, _context, _reply, _receiver| {
+            let binding = bridge
+                .initial_view()
+                .find_by_action_id("custom-txt")
+                .cloned()
+                .expect("custom action");
+            NativeTrialRun::Completed {
+                outcome: NativePopupOutcome::Activated(binding),
+                shown_at: Some(Instant::now()),
+                build: None,
+            }
+        });
+        let settings = custom_first_settings(UiLocale::EnUs);
+        let (service, counts) = service(settings.clone(), select_txt);
+        assert!(service.show_custom_first(&txt_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.custom.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.studio.load(Ordering::Relaxed), 0);
+        assert_eq!(service.settings().core, settings.core);
+
+        let select_full: NativeFn = Arc::new(|bridge, _context, _reply, _receiver| {
+            let binding = bridge
+                .initial_view()
+                .find_by_action_id(CUSTOM_FIRST_FULL_MENU_ID)
+                .cloned()
+                .expect("full menu action");
+            NativeTrialRun::Completed {
+                outcome: NativePopupOutcome::Activated(binding),
+                shown_at: Some(Instant::now()),
+                build: None,
+            }
+        });
+        let (full, full_counts) = self::service(settings, select_full);
+        assert!(!full.show_custom_first(&txt_context()));
+        assert_eq!(full_counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(full_counts.custom.load(Ordering::Relaxed), 0);
+        assert_eq!(full_counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(full_counts.studio.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn custom_first_falls_back_when_user_action_uses_reserved_full_menu_id() {
+        let native: NativeFn = Arc::new(dismiss);
+        let mut direct = custom_first_settings(UiLocale::EnUs);
+        let mut reserved = direct.core.items[0].clone();
+        reserved.id = CUSTOM_FIRST_FULL_MENU_ID.into();
+        reserved.title = "User full menu".into();
+        direct.core.items.push(reserved.clone());
+        let mut nested = custom_first_settings(UiLocale::EnUs);
+        nested.core.items.push(MenuItemRule {
+            id: "user-group".into(),
+            title: "User group".into(),
+            icon: None,
+            enabled: true,
+            kind: RuleKind::SubMenu,
+            position: arem_core::MenuPosition::Middle,
+            condition: MatchCondition::default(),
+            action: None,
+            children: vec![reserved],
+        });
+        for settings in [direct, nested] {
+            let (service, counts) = self::service(settings, Arc::clone(&native));
+            assert!(!service.show_custom_first(&txt_context()));
+            assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+            assert_eq!(counts.custom.load(Ordering::Relaxed), 0);
+            assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    #[test]
+    fn custom_first_requires_eligible_single_file_and_available_actions() {
+        let native: NativeFn = Arc::new(dismiss);
+        let mut no_extensions = custom_first_settings(UiLocale::EnUs);
+        no_extensions.core.behavior.custom_first_extensions.clear();
+        let mut no_actions = custom_first_settings(UiLocale::EnUs);
+        no_actions.core.items.retain(|item| item.id == "pdf-only");
+        let mut wrong_extension = custom_first_settings(UiLocale::EnUs);
+        wrong_extension.core.behavior.custom_first_extensions = vec!["pdf".into()];
+        let mut disabled = custom_first_settings(UiLocale::EnUs);
+        disabled.core.enabled = false;
+        let mut excluded = custom_first_settings(UiLocale::EnUs);
+        excluded
+            .core
+            .behavior
+            .excluded_processes
+            .push("explorer.exe".into());
+        let mut native_off = custom_first_settings(UiLocale::EnUs);
+        native_off.core.behavior.native_renderer = NativeRendererMode::Off;
+        let mut trial = custom_first_settings(UiLocale::EnUs);
+        trial.core.behavior.native_renderer = NativeRendererMode::TrialLocalFiles;
+        let mut native_hidden = custom_first_settings(UiLocale::EnUs);
+        native_hidden.core.behavior.show_native_items = false;
+        for settings in [
+            no_extensions,
+            no_actions,
+            wrong_extension,
+            disabled,
+            excluded,
+            native_off,
+            trial,
+            native_hidden,
+        ] {
+            let (service, counts) = self::service(settings, Arc::clone(&native));
+            assert!(!service.show_custom_first(&txt_context()));
+            assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+            assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        }
+
+        let (service, counts) =
+            self::service(custom_first_settings(UiLocale::EnUs), Arc::clone(&native));
+        let mut folder = txt_context();
+        folder.targets = vec![TargetKind::Directory];
+        let mut multi = txt_context();
+        multi
+            .paths
+            .push(r"C:\Users\Alex\Projects\Arem Studio\other.txt".into());
+        multi.targets.push(TargetKind::Multiple);
+        let mut unc = txt_context();
+        unc.paths[0] = r"\\server\share\notes.txt".into();
+        let mut virtual_ctx = txt_context();
+        virtual_ctx.virtual_context = Some(VirtualContext {
+            id: VirtualFolder::ThisPc,
+            count: 1,
+        });
+        let mut shift = txt_context();
+        shift.shift_down = true;
+        let mut ctrl = txt_context();
+        ctrl.ctrl_down = true;
+        let mut alt = txt_context();
+        alt.alt_down = true;
+        let mut win = txt_context();
+        win.win_down = true;
+        for ctx in [folder, multi, unc, virtual_ctx, shift, ctrl, alt, win] {
+            assert!(!service.show_custom_first(&ctx));
+        }
+        assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+
+        let mut loader = |_| vec![];
+        assert_eq!(
+            service.handle(IpcRequest::ArmInspector, &mut loader),
+            IpcResponse::Ack
+        );
+        assert!(!service.show_custom_first(&txt_context()));
+        let _ = service.handle(IpcRequest::CancelInspector, &mut loader);
+        service.shutdown();
+        assert!(!service.show_custom_first(&txt_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn custom_first_display_failures_return_false_without_gpui_fallback() {
+        let (failed, failed_counts) = self::service(
+            custom_first_settings(UiLocale::EnUs),
+            Arc::new(native_failure),
+        );
+        assert!(!failed.show_custom_first(&txt_context()));
+        assert_eq!(failed_counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(failed_counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(failed_counts.custom.load(Ordering::Relaxed), 0);
+
+        let instant: NativeFn =
+            Arc::new(|_, _, _, _| NativeTrialRun::FallbackInstant { reason: "timeout" });
+        let (instant, instant_counts) =
+            self::service(custom_first_settings(UiLocale::EnUs), instant);
+        assert!(!instant.show_custom_first(&txt_context()));
+        assert_eq!(instant_counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(instant_counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(instant_counts.custom.load(Ordering::Relaxed), 0);
     }
 
     fn cabinet_probe() -> IpcRequest {

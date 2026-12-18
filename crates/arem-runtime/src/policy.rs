@@ -86,6 +86,14 @@ fn popup_file_policy(settings: &Settings) -> Option<PopupFilePolicy> {
         let expanded = settings.expanded();
         if has_enabled_custom_items(&expanded.core.items) {
             sanitize_extensions(&behavior.fast_menu_extensions)
+                .into_iter()
+                .filter(|extension| {
+                    // Reuse the custom-first matcher with a synthetic filename so
+                    // extensions owned by that menu never use the fast placeholder.
+                    let virtual_name = format!("arem-popup.{extension}");
+                    !behavior.custom_first_matches(std::path::Path::new(&virtual_name))
+                })
+                .collect()
         } else {
             Vec::new()
         }
@@ -181,5 +189,50 @@ mod tests {
         context.window_class.clear();
         context.source_process = "skip.exe".into();
         assert!(policy.fallback(&context).is_some());
+    }
+
+    fn popup_policy_settings() -> Settings {
+        let mut settings = Settings::default();
+        settings.core.behavior.native_renderer = NativeRendererMode::Enabled;
+        settings.core.behavior.show_native_items = true;
+        settings
+    }
+
+    #[test]
+    fn popup_file_policy_filters_fast_extensions_claimed_by_custom_first() {
+        let mut settings = popup_policy_settings();
+        settings.core.behavior.fast_menu_extensions =
+            vec![".TXT".into(), "md".into(), "png".into(), "log".into()];
+        settings.core.behavior.custom_first_extensions = vec!["txt".into(), "png".into()];
+        settings.core.behavior.light_icon_extensions =
+            vec!["TXT".into(), "png".into(), "pdf".into()];
+
+        let policy = popup_file_policy(&settings).expect("light icons keep the policy present");
+        assert_eq!(policy.fast_menu_extensions, ["md", "log"]);
+        assert_eq!(policy.light_icon_extensions, ["txt", "png", "pdf"]);
+    }
+
+    #[test]
+    fn popup_file_policy_keeps_fast_extensions_when_custom_first_is_unset() {
+        let mut settings = popup_policy_settings();
+        settings.core.behavior.fast_menu_extensions = vec!["txt".into(), "md".into()];
+
+        let policy = popup_file_policy(&settings).unwrap();
+        assert_eq!(policy.fast_menu_extensions, ["txt", "md"]);
+        assert!(policy.light_icon_extensions.is_empty());
+    }
+
+    #[test]
+    fn popup_file_policy_falls_back_when_custom_first_claims_all_fast_extensions() {
+        let mut settings = popup_policy_settings();
+        settings.core.behavior.fast_menu_extensions = vec!["txt".into(), ".PNG".into()];
+        settings.core.behavior.custom_first_extensions = vec!["txt".into(), "png".into()];
+
+        assert_eq!(popup_file_policy(&settings), None);
+
+        settings.core.behavior.light_icon_extensions = vec![".PNG".into()];
+        let policy = popup_file_policy(&settings).expect("light icons remain eligible");
+        assert!(policy.fast_menu_extensions.is_empty());
+        assert_eq!(policy.light_icon_extensions, ["png"]);
     }
 }
