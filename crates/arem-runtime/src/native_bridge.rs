@@ -1869,6 +1869,10 @@ mod tests {
             enabled: true,
             ..Default::default()
         }];
+        ctx.capture = Some(Box::new(arem_core::MenuCaptureStats {
+            deferred_root: true,
+            ..Default::default()
+        }));
         let bridge = NativeMenuBridge::new(8101, settings, ctx, None);
         let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
         let mut state = NativeMenuState::new(
@@ -1882,9 +1886,13 @@ mod tests {
             ResolvedEntry::Action(action) => matches!(action.origin, ResolvedOrigin::Custom { .. }),
             ResolvedEntry::SubMenu(sub) =>
                 sub.deferred_index.is_none()
-                    || (sub.title == "System menu" && sub.enabled && sub.children.is_empty()),
+                    || (sub.id == "arem.system-menu" && sub.enabled && sub.children.is_empty()),
             ResolvedEntry::Separator => true,
         }));
+        assert!(matches!(
+            initial.entries.last(),
+            Some(ResolvedEntry::SubMenu(sub)) if sub.id == "arem.system-menu"
+        ));
         assert!(
             initial
                 .quick_actions
@@ -1908,11 +1916,10 @@ mod tests {
         let row = state
             .visible_items()
             .iter()
-            .position(
-                |item| matches!(item, MenuViewItem::SubMenu(s) if s.deferred_index == Some(0)),
-            )
+            .position(|item| matches!(item, MenuViewItem::SubMenu(s) if s.id == "arem.system-menu"))
             .expect("System menu row");
-        state.set_selection(Some(ActiveSelection::Item(row)));
+        assert_eq!(row + 1, state.visible_items().len());
+        assert_eq!(state.on_key(MenuKey::End), StateOutcome::Changed);
         let StateOutcome::RequestExpand(request) = state.on_key(MenuKey::Right) else {
             panic!("expected RequestExpand");
         };

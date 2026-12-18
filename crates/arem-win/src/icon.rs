@@ -648,6 +648,32 @@ mod tests {
 
     #[test]
     fn raw_extraction_matches_menu_icon_payload_in_rgba_byte_order() {
+        use windows::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+            SetThreadDpiAwarenessContext,
+        };
+
+        struct ThreadDpiAwareness(DPI_AWARENESS_CONTEXT);
+
+        impl ThreadDpiAwareness {
+            fn enter() -> Self {
+                Self(unsafe {
+                    SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+                })
+            }
+        }
+
+        impl Drop for ThreadDpiAwareness {
+            fn drop(&mut self) {
+                if !self.0.0.is_null() {
+                    unsafe {
+                        SetThreadDpiAwarenessContext(self.0);
+                    }
+                }
+            }
+        }
+
+        let _dpi = ThreadDpiAwareness::enter();
         let raw = extract_path_icon_raw_rgba("notepad.exe", 16).expect("Notepad raw icon");
         let icon = extract_path_icon_rgba("notepad.exe", 16).expect("Notepad menu icon");
         assert_eq!((icon.width, icon.height), (raw.width, raw.height));
