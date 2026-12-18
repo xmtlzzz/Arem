@@ -258,16 +258,30 @@ impl RuntimeService {
         let icon_skip = (enabled && !armed)
             .then(|| state.policy.icon_skip.clone())
             .flatten();
-        let file_policy = if enabled
-            && state.policy.file_policy.is_some()
-            && !armed
-            && let Some(probe) = popup.as_ref()
-            && !probe.shift_down
-            && !probe.ctrl_down
-            && !probe.alt_down
-            && !probe.win_down
-            && state.policy.fallback(&popup_probe_context(probe)).is_none()
-        {
+        let eligible_probe = if enabled && !armed {
+            popup.as_ref()
+        } else {
+            None
+        };
+        let wants_file_policy = eligible_probe.is_some_and(|probe| {
+            state.policy.file_policy.is_some()
+                && !probe.shift_down
+                && !probe.ctrl_down
+                && !probe.alt_down
+                && !probe.win_down
+        });
+        let wants_prewarm = eligible_probe.is_some()
+            && !state.prewarm_attempted
+            && state.policy.settings.core.behavior.native_renderer == NativeRendererMode::Enabled;
+        // Lazily evaluate the probe fallback once and share it between the
+        // file-policy response and the one-shot prewarm.
+        let popup_allowed = if wants_file_policy || wants_prewarm {
+            eligible_probe
+                .is_some_and(|probe| state.policy.fallback(&popup_probe_context(probe)).is_none())
+        } else {
+            false
+        };
+        let file_policy = if wants_file_policy && popup_allowed {
             state.policy.file_policy.clone()
         } else {
             None
@@ -279,16 +293,7 @@ impl RuntimeService {
             icon_skip,
             file_policy,
         };
-        let prewarm_settings = if let Some(probe) = popup
-            && enabled
-            && !armed
-            && !state.prewarm_attempted
-            && state.policy.settings.core.behavior.native_renderer == NativeRendererMode::Enabled
-            && state
-                .policy
-                .fallback(&popup_probe_context(&probe))
-                .is_none()
-        {
+        let prewarm_settings = if wants_prewarm && popup_allowed {
             state.prewarm_attempted = true;
             Some(Arc::clone(&state.policy.settings))
         } else {
@@ -985,7 +990,7 @@ mod tests {
         let mut settings = enabled_settings();
         settings.core.behavior.escape_key = EscapeKey::None;
         settings.core.behavior.fast_menu_extensions = vec!["txt".into()];
-        let (service, _) = self::service(settings, Arc::new(dismiss));
+        let (service, counts) = self::service(settings, Arc::new(dismiss));
         let mut loader = |_| vec![];
         for (name, probe) in [
             (
@@ -1029,7 +1034,9 @@ mod tests {
                 "{name}"
             );
         }
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
         assert!(pong_file_policy(service.handle(cabinet_probe(), &mut loader)).is_some());
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -1157,6 +1164,7 @@ mod tests {
     fn bypass_or_excluded_popup_does_not_consume_prewarm() {
         let mut settings = enabled_settings();
         settings.core.behavior.escape_key = EscapeKey::Win;
+        settings.core.behavior.fast_menu_extensions = vec!["txt".into()];
         settings
             .core
             .behavior
@@ -1179,7 +1187,11 @@ mod tests {
         for request in [excluded, bypass] {
             assert!(matches!(
                 service.handle(request, &mut loader),
-                IpcResponse::Pong { enabled: true, .. }
+                IpcResponse::Pong {
+                    enabled: true,
+                    file_policy: None,
+                    ..
+                }
             ));
             assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
         }
@@ -1190,7 +1202,11 @@ mod tests {
                 },
                 &mut loader,
             ),
-            IpcResponse::Pong { enabled: true, .. }
+            IpcResponse::Pong {
+                enabled: true,
+                file_policy: Some(_),
+                ..
+            }
         ));
         assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
     }

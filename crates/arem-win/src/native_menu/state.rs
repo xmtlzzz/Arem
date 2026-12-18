@@ -972,12 +972,9 @@ impl NativeMenuState {
     }
 
     fn activate_item(&mut self, index: usize) -> StateOutcome {
-        let Some(item) = self.visible_items().get(index).cloned() else {
-            return StateOutcome::None;
-        };
-        match item {
-            MenuViewItem::Separator => StateOutcome::None,
-            MenuViewItem::Action(row) => {
+        match self.visible_items().get(index) {
+            None | Some(MenuViewItem::Separator) => StateOutcome::None,
+            Some(MenuViewItem::Action(row)) => {
                 if !row.enabled {
                     return StateOutcome::None;
                 }
@@ -990,7 +987,7 @@ impl NativeMenuState {
                 self.cancel_pending_expand();
                 StateOutcome::Activated(binding)
             }
-            MenuViewItem::SubMenu(sub) => {
+            Some(MenuViewItem::SubMenu(sub)) => {
                 if !sub.is_expandable() {
                     return StateOutcome::None;
                 }
@@ -1008,7 +1005,12 @@ impl NativeMenuState {
             ),
             _ => return StateOutcome::None,
         };
-        self.cancel_pending_expand();
+        let reuse_pending_hover = !has_children
+            && deferred_index
+                .is_some_and(|deferred_idx| self.pending_hover_expand_matches(deferred_idx, index));
+        if !reuse_pending_hover {
+            self.cancel_pending_expand();
+        }
         self.submenu_stack.push(SubmenuLevel {
             parent_index: index,
             title,
@@ -1018,6 +1020,12 @@ impl NativeMenuState {
         self.scroll_offset = 0.0;
         self.breadcrumb_hovered = false;
         self.recompute_layout();
+
+        if reuse_pending_hover {
+            self.pending_expand_is_hover = false;
+            self.selection = None;
+            return StateOutcome::Changed;
+        }
 
         if !has_children && let Some(deferred_idx) = deferred_index {
             self.expand_generation = self.expand_generation.wrapping_add(1);
@@ -1038,6 +1046,22 @@ impl NativeMenuState {
             .position(item_enabled)
             .map(ActiveSelection::Item);
         StateOutcome::Changed
+    }
+
+    fn pending_hover_expand_matches(&self, deferred_index: usize, item_index: usize) -> bool {
+        if !self.pending_expand_is_hover {
+            return false;
+        }
+        let Some(request) = self.pending_expand.as_ref() else {
+            return false;
+        };
+        request.generation == self.expand_generation
+            && request.deferred_index == deferred_index
+            && request.submenu_path.iter().copied().eq(self
+                .submenu_stack
+                .iter()
+                .map(|level| level.parent_index)
+                .chain(std::iter::once(item_index)))
     }
 
     fn ascend_submenu(&mut self) -> bool {

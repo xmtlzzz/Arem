@@ -9,9 +9,9 @@ use std::time::{Duration, Instant};
 use arem_core::eval::Evaluation;
 use arem_core::{
     ExecutionOutcome, IpcResponse, ItemAction, MenuActionBinding, MenuCommandRef, MenuContext,
-    MenuEngine, MenuItemRule, MenuView, NativeOperation, NativeRendererMode, ResolvedAction,
-    ResolvedEntry, ResolvedMenu, ResolvedOrigin, ResolvedSubMenu, RuleKind, TargetKind,
-    ThemeConfig,
+    MenuEngine, MenuItemRule, MenuView, NativeItemRule, NativeOperation, NativeRendererMode,
+    ResolvedAction, ResolvedEntry, ResolvedMenu, ResolvedOrigin, ResolvedSubMenu, RuleKind,
+    TargetKind, ThemeConfig,
 };
 use arem_win::WinError;
 use arem_win::native_menu::{
@@ -717,37 +717,75 @@ pub struct ShellResolution {
 /// `@clipboard`, `MenuEngine::resolve_with`, and `folders::populate`) but
 /// without the local Notepad++ fallback, which callers opt into explicitly.
 pub fn resolve_shell(settings: &Settings, context: &MenuContext) -> ShellResolution {
-    let expanded = settings.expanded();
-    let settings = expanded.as_ref();
-    let scoped;
-    let settings = if context.targets == [TargetKind::Taskbar] {
-        scoped = crate::taskbar::for_taskbar_context(settings, context);
-        &scoped
-    } else {
-        settings
-    };
+    resolve_shell_inner(settings, context, ShellResolveMode::Full)
+}
 
-    fn collect_submenus(rules: &[MenuItemRule], out: &mut BTreeSet<String>) {
-        for rule in rules {
-            if rule.kind == RuleKind::SubMenu {
-                out.insert(rule.id.clone());
-            }
-            collect_submenus(&rule.children, out);
+/// Full shell resolution including the local Notepad++ fallback used by live
+/// Explorer menus and previews.
+pub fn resolve_shell_menu(settings: &Settings, context: &MenuContext) -> ResolvedMenu {
+    let mut resolution = resolve_shell_inner(settings, context, ShellResolveMode::NativeMenu);
+    crate::notepad::resolve_editor(context, &mut resolution.menu);
+    resolution.menu
+}
+
+/// Internal switch so the GPUI model keeps the complete [`ShellResolution`]
+/// while the native bridge skips work that it never renders.
+#[derive(Clone, Copy)]
+enum ShellResolveMode {
+    /// GPUI previews and models: collect custom submenu ids and keep every
+    /// existing clipboard trigger.
+    Full,
+    /// Native popup: omit the unused submenu-id collection and, on the empty
+    /// deferred root first frame, native-rule-only clipboard probes.
+    NativeMenu,
+}
+
+fn collect_submenus(rules: &[MenuItemRule], out: &mut BTreeSet<String>) {
+    for rule in rules {
+        if rule.kind == RuleKind::SubMenu {
+            out.insert(rule.id.clone());
         }
+        collect_submenus(&rule.children, out);
     }
+}
 
-    fn clipboard_in_rules(rules: &[MenuItemRule]) -> bool {
-        rules.iter().any(|rule| {
-            rule.title.contains("@clipboard")
-                || rule
-                    .icon
+fn clipboard_in_rules(rules: &[MenuItemRule]) -> bool {
+    rules.iter().any(|rule| {
+        rule.title.contains("@clipboard")
+            || rule
+                .icon
+                .as_deref()
+                .is_some_and(|icon| icon.contains("@clipboard"))
+            || clipboard_in_rules(&rule.children)
+    })
+}
+
+fn native_rule_uses_clipboard(rule: &NativeItemRule) -> bool {
+    match &rule.operation {
+        NativeOperation::Rename {
+            new_title,
+            new_icon,
+        } => {
+            new_title.contains("@clipboard")
+                || new_icon
                     .as_deref()
                     .is_some_and(|icon| icon.contains("@clipboard"))
-                || clipboard_in_rules(&rule.children)
-        })
+        }
+        NativeOperation::MoveToSubmenu {
+            submenu_title,
+            submenu_icon,
+        } => {
+            submenu_title.contains("@clipboard")
+                || submenu_icon
+                    .as_deref()
+                    .is_some_and(|icon| icon.contains("@clipboard"))
+        }
+        _ => false,
     }
+}
 
-    let uses_clipboard = clipboard_in_rules(&settings.core.items)
+fn settings_use_clipboard(settings: &Settings, include_native_rules: bool) -> bool {
+    clipboard_in_rules(&settings.core.items)
         || settings
             .subtitles
             .values()
@@ -759,50 +797,81 @@ pub fn resolve_shell(settings: &Settings, context: &MenuContext) -> ShellResolut
                     .as_deref()
                     .is_some_and(|icon| icon.contains("@clipboard"))
         })
-        || settings
-            .core
-            .native_rules
-            .iter()
-            .any(|rule| match &rule.operation {
-                NativeOperation::Rename {
-                    new_title,
-                    new_icon,
-                } => {
-                    new_title.contains("@clipboard")
-                        || new_icon
-                            .as_deref()
-                            .is_some_and(|icon| icon.contains("@clipboard"))
-                }
-                NativeOperation::MoveToSubmenu {
-                    submenu_title,
-                    submenu_icon,
-                } => {
-                    submenu_title.contains("@clipboard")
-                        || submenu_icon
-                            .as_deref()
-                            .is_some_and(|icon| icon.contains("@clipboard"))
-                }
-                _ => false,
-            });
+        || (include_native_rules
+            && settings
+                .core
+                .native_rules
+                .iter()
+                .any(native_rule_uses_clipboard))
+}
+
+/// Matches the empty deferred-root placeholder before any native children are
+/// merged. Only then does the first frame contain no native commands or rules
+/// that could expand a native operation's `@clipboard` template.
+fn is_empty_deferred_root_placeholder(context: &MenuContext) -> bool {
+    let Some(capture) = context.capture.as_deref() else {
+        return false;
+    };
+    if !capture.deferred_root {
+        return false;
+    }
+    let [item] = context.native_items.as_slice() else {
+        return false;
+    };
+    item.deferred
+        && item.enabled
+        && item.command_id == 0
+        && !item.is_separator
+        && item.children.is_empty()
+}
+
+fn shell_needs_clipboard(
+    settings: &Settings,
+    context: &MenuContext,
+    mode: ShellResolveMode,
+) -> bool {
+    let include_native_rules = match mode {
+        ShellResolveMode::Full => true,
+        ShellResolveMode::NativeMenu => !is_empty_deferred_root_placeholder(context),
+    };
+    settings_use_clipboard(settings, include_native_rules)
+}
+
+fn resolve_shell_inner(
+    settings: &Settings,
+    context: &MenuContext,
+    mode: ShellResolveMode,
+) -> ShellResolution {
+    let expanded = settings.expanded();
+    let settings = expanded.as_ref();
+    let scoped;
+    let settings = if context.targets == [TargetKind::Taskbar] {
+        scoped = crate::taskbar::for_taskbar_context(settings, context);
+        &scoped
+    } else {
+        settings
+    };
+
+    let uses_clipboard = shell_needs_clipboard(settings, context, mode);
     let clipboard = uses_clipboard.then(arem_win::get_clipboard_text).flatten();
     let evaluation = Evaluation::new(context);
     let mut menu = MenuEngine::resolve_with(&settings.core, &evaluation, clipboard.as_deref());
-    let mut custom_submenus = BTreeSet::new();
-    collect_submenus(&settings.core.items, &mut custom_submenus);
+    let mut custom_submenus = match mode {
+        ShellResolveMode::Full => {
+            let mut submenus = BTreeSet::new();
+            collect_submenus(&settings.core.items, &mut submenus);
+            submenus
+        }
+        // `folders::populate` only inserts into this set and never reads its
+        // existing contents, so the native menu can pass an empty scratch set.
+        ShellResolveMode::NativeMenu => BTreeSet::new(),
+    };
     crate::folders::populate(&mut menu.entries, settings, &mut custom_submenus);
     ShellResolution {
         menu,
         custom_submenus,
         clipboard,
     }
-}
-
-/// Full shell resolution including the local Notepad++ fallback used by live
-/// Explorer menus and previews.
-pub fn resolve_shell_menu(settings: &Settings, context: &MenuContext) -> ResolvedMenu {
-    let mut resolution = resolve_shell(settings, context);
-    crate::notepad::resolve_editor(context, &mut resolution.menu);
-    resolution.menu
 }
 
 /// Locates the resolved children of the deferred root submenu `deferred_index` anywhere in
@@ -1964,5 +2033,58 @@ mod tests {
             }
         );
         assert!(result.custom_execution.is_none() && bridge.execution_count() == 1);
+    }
+
+    #[test]
+    fn shell_needs_clipboard_skips_native_rules_only_on_empty_deferred_root() {
+        let mut settings = sample_settings();
+        settings.core.native_rules[0].operation = NativeOperation::Rename {
+            new_title: "Open @clipboard".into(),
+            new_icon: None,
+        };
+        assert!(!settings_use_clipboard(&settings, false));
+        assert!(settings_use_clipboard(&settings, true));
+
+        let mut empty = MenuContext::sample_file_for(UiLocale::ZhCn);
+        empty.native_items = vec![NativeMenuItem {
+            deferred: true,
+            enabled: true,
+            command_id: 0,
+            title: "System menu".into(),
+            ..Default::default()
+        }];
+        empty.capture = Some(Box::new(arem_core::MenuCaptureStats {
+            deferred_root: true,
+            ..Default::default()
+        }));
+        assert!(!shell_needs_clipboard(
+            &settings,
+            &empty,
+            ShellResolveMode::NativeMenu
+        ));
+        assert!(shell_needs_clipboard(
+            &settings,
+            &empty,
+            ShellResolveMode::Full
+        ));
+
+        let mut expanded = empty.clone();
+        expanded.native_items[0].children = vec![NativeMenuItem {
+            command_id: 5101,
+            ..Default::default()
+        }];
+        assert!(shell_needs_clipboard(
+            &settings,
+            &expanded,
+            ShellResolveMode::NativeMenu
+        ));
+
+        let mut custom_title = settings.clone();
+        custom_title.core.items[0].title = "Open @clipboard".into();
+        assert!(shell_needs_clipboard(
+            &custom_title,
+            &empty,
+            ShellResolveMode::NativeMenu
+        ));
     }
 }

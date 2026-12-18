@@ -1302,6 +1302,11 @@ fn simple_native_resolver(raw: Vec<NativeMenuItem>) -> Vec<ResolvedEntry> {
         .collect()
 }
 
+fn deferred_row_center_y(state: &NativeMenuState, row: usize) -> f32 {
+    let layout = state.layout();
+    layout.content_rect.y + (layout.row + layout.row_gap) * (row as f32 + 0.5)
+}
+
 #[test]
 fn rapid_submenu_switching_across_24_branches_rejects_stale_and_supports_hover_cancel() {
     use std::sync::{Arc, Mutex};
@@ -1477,6 +1482,201 @@ fn rapid_submenu_switching_across_24_branches_rejects_stale_and_supports_hover_c
             }],
         ),
         DeliverOutcome::Stale { .. }
+    ));
+}
+
+#[test]
+fn hover_prefetch_is_reused_by_click_and_right_without_duplicate_request_or_leave_cancel() {
+    let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
+
+    // Actual pointer click reuses the in-flight hover prefetch.
+    let mut state =
+        NativeMenuState::new(synthetic_deferred_view(2), palette, Some((1280.0, 720.0)));
+    let session = NativeBranchSession::new(|_, raw| simple_native_resolver(raw));
+    let row0_y = deferred_row_center_y(&state, 0);
+    assert_eq!(
+        state
+            .on_mouse_move_with_hover(40.0, row0_y)
+            .hovered_deferred,
+        Some((0, 0))
+    );
+    let StateOutcome::RequestExpand(req) = state.request_hover_expand(0) else {
+        panic!("expected hover RequestExpand");
+    };
+    let ExpandDispatch::Pending(fetch) = session.submit_request(&req) else {
+        panic!("expected Pending hover fetch");
+    };
+    assert_eq!(fetch.generation, req.generation);
+
+    assert_eq!(state.on_click(40.0, row0_y), StateOutcome::Changed);
+    assert_eq!(state.submenu_stack().len(), 1);
+    assert_eq!(state.pending_expand(), Some(&req));
+    assert_eq!(state.expand_generation(), req.generation);
+    assert!(state.visible_items().is_empty());
+    let leave = state.on_mouse_leave_with_hover();
+    assert!(!leave.cancelled_expand);
+    assert_eq!(state.pending_expand(), Some(&req));
+    assert_eq!(state.expand_generation(), req.generation);
+    assert_eq!(session.stats().requests_submitted, 1);
+
+    // Keyboard Right reuses the same hover prefetch identically.
+    let mut key_state =
+        NativeMenuState::new(synthetic_deferred_view(2), palette, Some((1280.0, 720.0)));
+    let key_session = NativeBranchSession::new(|_, raw| simple_native_resolver(raw));
+    let row0_y = deferred_row_center_y(&key_state, 0);
+    assert_eq!(
+        key_state
+            .on_mouse_move_with_hover(40.0, row0_y)
+            .hovered_deferred,
+        Some((0, 0))
+    );
+    let StateOutcome::RequestExpand(key_req) = key_state.request_hover_expand(0) else {
+        panic!("expected hover RequestExpand");
+    };
+    assert!(matches!(
+        key_session.submit_request(&key_req),
+        ExpandDispatch::Pending(_)
+    ));
+    assert_eq!(key_state.on_key(MenuKey::Right), StateOutcome::Changed);
+    assert_eq!(key_state.pending_expand(), Some(&key_req));
+    assert_eq!(key_state.expand_generation(), key_req.generation);
+    assert!(!key_state.on_mouse_leave_with_hover().cancelled_expand);
+    assert_eq!(key_state.pending_expand(), Some(&key_req));
+    assert_eq!(key_session.stats().requests_submitted, 1);
+}
+
+#[test]
+fn reused_hover_prefetch_accepts_delayed_reply_after_mouse_leave() {
+    let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
+    let mut state =
+        NativeMenuState::new(synthetic_deferred_view(2), palette, Some((1280.0, 720.0)));
+    let session = NativeBranchSession::new(|_, raw| simple_native_resolver(raw));
+    let row0_y = deferred_row_center_y(&state, 0);
+    assert_eq!(
+        state
+            .on_mouse_move_with_hover(40.0, row0_y)
+            .hovered_deferred,
+        Some((0, 0))
+    );
+    let StateOutcome::RequestExpand(req) = state.request_hover_expand(0) else {
+        panic!("expected hover RequestExpand");
+    };
+    let ExpandDispatch::Pending(fetch) = session.submit_request(&req) else {
+        panic!("expected Pending hover fetch");
+    };
+    assert_eq!(state.on_click(40.0, row0_y), StateOutcome::Changed);
+    assert!(!state.on_mouse_leave_with_hover().cancelled_expand);
+
+    let payload = vec![NativeMenuItem {
+        command_id: 7100,
+        title: "Delayed Child".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+    assert_eq!(
+        session.deliver_reply(fetch.generation, fetch.deferred_index, payload),
+        DeliverOutcome::Applied
+    );
+    let ready = session.take_ready_updates();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].generation, req.generation);
+    assert!(state.apply_deferred_branch(
+        ready[0].generation,
+        ready[0].deferred_index,
+        &ready[0].entries
+    ));
+    assert!(state.pending_expand().is_none());
+    assert_eq!(state.submenu_stack().len(), 1);
+    assert_eq!(state.submenu_stack()[0].deferred_index, None);
+    assert_eq!(state.selection(), Some(ActiveSelection::Item(0)));
+    assert!(matches!(
+        &state.visible_items()[0],
+        MenuViewItem::Action(row) if row.title == "Delayed Child"
+    ));
+}
+
+#[test]
+fn reused_hover_prefetch_back_then_reenter_rejects_old_reply_and_requests_fresh_generation() {
+    let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
+    let mut state =
+        NativeMenuState::new(synthetic_deferred_view(2), palette, Some((1280.0, 720.0)));
+    let session = NativeBranchSession::new(|_, raw| simple_native_resolver(raw));
+    let row0_y = deferred_row_center_y(&state, 0);
+    assert_eq!(
+        state
+            .on_mouse_move_with_hover(40.0, row0_y)
+            .hovered_deferred,
+        Some((0, 0))
+    );
+    let StateOutcome::RequestExpand(req1) = state.request_hover_expand(0) else {
+        panic!("expected hover RequestExpand");
+    };
+    let ExpandDispatch::Pending(fetch1) = session.submit_request(&req1) else {
+        panic!("expected Pending hover fetch");
+    };
+    assert_eq!(state.on_key(MenuKey::Right), StateOutcome::Changed);
+    assert_eq!(state.pending_expand(), Some(&req1));
+
+    assert_eq!(state.on_key(MenuKey::Left), StateOutcome::Changed);
+    assert!(state.submenu_stack().is_empty());
+    assert!(state.pending_expand().is_none());
+    assert_eq!(state.selection(), Some(ActiveSelection::Item(0)));
+    session.cancel_active_expand();
+
+    let stale_payload = vec![NativeMenuItem {
+        command_id: 7200,
+        title: "Stale Child".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+    assert!(matches!(
+        session.deliver_reply(
+            fetch1.generation,
+            fetch1.deferred_index,
+            stale_payload.clone()
+        ),
+        DeliverOutcome::Stale { .. }
+    ));
+    assert!(!state.apply_deferred_branch(
+        req1.generation,
+        req1.deferred_index,
+        &simple_native_resolver(stale_payload)
+    ));
+
+    let StateOutcome::RequestExpand(req2) = state.on_key(MenuKey::Right) else {
+        panic!("expected fresh RequestExpand after backing out");
+    };
+    assert!(req2.generation > req1.generation);
+    assert_eq!(req2.deferred_index, 0);
+    assert_eq!(req2.submenu_path, vec![0]);
+    let ExpandDispatch::Pending(fetch2) = session.submit_request(&req2) else {
+        panic!("expected fresh Pending fetch");
+    };
+    assert_eq!(fetch2.generation, req2.generation);
+
+    let fresh_payload = vec![NativeMenuItem {
+        command_id: 7201,
+        title: "Fresh Child".into(),
+        enabled: true,
+        ..Default::default()
+    }];
+    assert_eq!(
+        session.deliver_reply(fetch2.generation, fetch2.deferred_index, fresh_payload),
+        DeliverOutcome::Applied
+    );
+    let ready = session.take_ready_updates();
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].generation, req2.generation);
+    assert!(state.apply_deferred_branch(
+        ready[0].generation,
+        ready[0].deferred_index,
+        &ready[0].entries
+    ));
+    assert!(state.pending_expand().is_none());
+    assert_eq!(state.submenu_stack().len(), 1);
+    assert!(matches!(
+        &state.visible_items()[0],
+        MenuViewItem::Action(row) if row.title == "Fresh Child"
     ));
 }
 
