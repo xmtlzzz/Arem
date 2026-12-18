@@ -469,6 +469,19 @@ fn resolve_root(
         *enabled = true;
     }
     action.enabled = true;
+    let automatic_icon = action.icon.as_deref().is_none_or(|icon| {
+        let icon = icon.trim();
+        icon.is_empty() || icon.eq_ignore_ascii_case("auto")
+    });
+    if context
+        .capture
+        .as_deref()
+        .is_some_and(|capture| capture.light_icons)
+        && action.native_icon.is_none()
+        && automatic_icon
+    {
+        action.icon = Some("edit".into());
+    }
     action.origin = ResolvedOrigin::Custom {
         rule_id: "arem.edit-with-notepad-plus-plus".into(),
         action: ItemAction::Launch {
@@ -485,7 +498,10 @@ fn resolve_root(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arem_core::{AremConfig, MenuEngine, NativeMenuItem, build_command_plan};
+    use arem_core::{
+        AremConfig, MenuActionRow, MenuEngine, MenuView, MenuViewItem, NativeMenuItem,
+        build_command_plan,
+    };
 
     fn sample() -> MenuContext {
         MenuContext {
@@ -506,6 +522,43 @@ mod tests {
         let mut menu = MenuEngine::resolve(&config, ctx, None);
         resolve_with(ctx, &mut menu, locate);
         menu
+    }
+    fn resolve_with_config(
+        ctx: &MenuContext,
+        config: &AremConfig,
+        locate: impl FnOnce() -> Option<String>,
+    ) -> ResolvedMenu {
+        let mut menu = MenuEngine::resolve(config, ctx, None);
+        resolve_with(ctx, &mut menu, locate);
+        menu
+    }
+    fn find_view_action<'a>(items: &'a [MenuViewItem], title: &str) -> Option<&'a MenuActionRow> {
+        items.iter().find_map(|item| match item {
+            MenuViewItem::Action(row) if row.title.contains(title) => Some(row),
+            MenuViewItem::SubMenu(sub) => find_view_action(&sub.children, title),
+            _ => None,
+        })
+    }
+    fn icon_config(icon: &str) -> AremConfig {
+        let mut config = AremConfig::from_toml_str(&format!(
+            r#"
+            [[native_rules]]
+            id = "icon"
+            find = ["*Notepad++*"]
+            operation = {{ type = "rename", new_title = "以 Notepad++ 编辑", new_icon = "{icon}" }}
+            "#
+        ))
+        .unwrap();
+        config.behavior.show_native_items = true;
+        config
+    }
+    fn light_context(light_icons: bool) -> MenuContext {
+        let mut ctx = sample();
+        ctx.capture = Some(Box::new(arem_core::MenuCaptureStats {
+            light_icons,
+            ..Default::default()
+        }));
+        ctx
     }
     #[test]
     fn grouped_editor_enables_its_synthetic_parent_only_when_installed() {
@@ -554,6 +607,86 @@ mod tests {
         assert_eq!(plans[0].program, r"D:\Apps\Notepad++\notepad++.exe");
         assert!(!plans[0].admin);
         assert!(!ctx.native_items[0].enabled);
+    }
+    #[test]
+    fn light_icons_fallback_uses_builtin_edit_without_launch_program() {
+        let program = r"D:\Apps\Notepad++\notepad++.exe";
+        let ctx = light_context(true);
+        let menu = resolve(&ctx, || Some(program.into()));
+        let view = MenuView::from_resolved(&menu);
+        let row = find_view_action(&view.items, "Notepad++").unwrap();
+        assert!(row.enabled);
+        assert_eq!(row.icon.key.as_deref(), Some("edit"));
+        assert_eq!(row.icon.launch_program, None);
+        let action = menu.filter_flat("Notepad++").pop().unwrap();
+        let ResolvedOrigin::Custom { action, .. } = &action.origin else {
+            panic!()
+        };
+        let plans = build_command_plan(action, &ctx, None).unwrap();
+        assert_eq!(plans[0].args, ctx.paths);
+        assert_eq!(plans[0].program, program);
+
+        for icon in ["", "auto", " AUTO "] {
+            let menu = resolve_with_config(&ctx, &icon_config(icon), || Some(program.into()));
+            let view = MenuView::from_resolved(&menu);
+            let row = find_view_action(&view.items, "Notepad++").unwrap();
+            assert_eq!(row.icon.key.as_deref(), Some("edit"), "{icon:?}");
+            assert_eq!(row.icon.launch_program, None, "{icon:?}");
+        }
+
+        let explicit = resolve_with_config(&ctx, &icon_config("terminal"), || Some(program.into()));
+        let view = MenuView::from_resolved(&explicit);
+        let row = find_view_action(&view.items, "Notepad++").unwrap();
+        assert_eq!(row.icon.key.as_deref(), Some("terminal"));
+        assert_eq!(row.icon.launch_program, None);
+
+        let mut with_bitmap = light_context(true);
+        with_bitmap.native_items[0].icon_rgba =
+            arem_core::MenuIconData::from_rgba(1, 1, &[1, 2, 3, 255]);
+        let menu = resolve(&with_bitmap, || Some(program.into()));
+        let view = MenuView::from_resolved(&menu);
+        let row = find_view_action(&view.items, "Notepad++").unwrap();
+        assert_eq!(row.icon.key, None);
+        assert!(row.icon.native.is_some());
+
+        let normal = resolve(&light_context(false), || Some(program.into()));
+        let view = MenuView::from_resolved(&normal);
+        let row = find_view_action(&view.items, "Notepad++").unwrap();
+        assert_eq!(row.icon.key, None);
+        assert_eq!(row.icon.launch_program.as_deref(), Some(program));
+    }
+
+    #[test]
+    fn light_icons_deferred_root_fallback_avoids_launch_program() {
+        let program = r"D:\Apps\Notepad++\notepad++.exe";
+        for light_icons in [false, true] {
+            let mut ctx = sample();
+            let children = ctx.native_items.clone();
+            ctx.native_items = vec![NativeMenuItem {
+                enabled: true,
+                deferred: true,
+                command_id: 0,
+                title: "System".into(),
+                children,
+                ..Default::default()
+            }];
+            ctx.capture = Some(Box::new(arem_core::MenuCaptureStats {
+                deferred_root: true,
+                light_icons,
+                ..Default::default()
+            }));
+            let menu = resolve(&ctx, || Some(program.into()));
+            let view = MenuView::from_resolved(&menu);
+            let row = find_view_action(&view.items, "Notepad++").unwrap();
+            assert!(row.enabled);
+            if light_icons {
+                assert_eq!(row.icon.key.as_deref(), Some("edit"));
+                assert_eq!(row.icon.launch_program, None);
+            } else {
+                assert_eq!(row.icon.key, None);
+                assert_eq!(row.icon.launch_program.as_deref(), Some(program));
+            }
+        }
     }
     #[test]
     fn localized_editor_labels_accept_mnemonics_but_reject_conflicting_commands() {

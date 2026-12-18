@@ -49,6 +49,9 @@ class Bucket:
     ratios: list[float] = field(default_factory=list)
     observed: int = 0
     modules: dict[str, list[Any]] = field(default_factory=dict)
+    cold_samples: list[tuple[frozenset[str], frozenset[str], float | None]] = field(
+        default_factory=list
+    )
 
 
 def fail(message: str) -> NoReturn:
@@ -103,6 +106,10 @@ def module_set(value: Any) -> dict[str, str] | None:
     return {n.lower(): n for n in names if SAFE_DLL.fullmatch(n) and THIRD_PARTY.search(n)}
 
 
+def is_cold(state: str) -> bool:
+    return state.lower().startswith("cold")
+
+
 def load_samples(source: str, index: int) -> list[Any]:
     try:
         if source == "-":
@@ -148,6 +155,8 @@ def add_sample(bucket: Bucket, sample: Any) -> None:
             if key in after and key not in before:
                 stat[1] += 1
                 stat[2].extend([] if pixel is None else [pixel])
+        if is_cold(safe_label(sample.get("state"), MISSING)):
+            bucket.cold_samples.append((frozenset(before), frozenset(after), query))
 
 
 def median(values: list[float]) -> float | None:
@@ -176,6 +185,37 @@ def fmt_ms(value: float | None) -> str:
 
 def fmt_ratio(value: float | None) -> str:
     return MISSING if value is None else f"{value * 100:.2f}%"
+
+
+def cold_module_cells(bucket: Bucket, module: str) -> list[str]:
+    counts = {"preloaded": 0, "first": 0, "absent": 0}
+    values: dict[str, list[float]] = {name: [] for name in counts}
+    for before, after, query in bucket.cold_samples:
+        name = "preloaded" if module in before else "first" if module in after else "absent"
+        counts[name] += 1
+        if query is not None:
+            values[name].append(query)
+    with_median = median(values["preloaded"] + values["first"])
+    without_median = median(values["absent"])
+    diff = (
+        None
+        if with_median is None or without_median is None
+        else with_median - without_median
+    )
+    cells = [str(len(bucket.cold_samples))]
+    for name in ("preloaded", "first", "absent"):
+        cells.extend([
+            str(counts[name]),
+            fmt_ms(median(values[name])),
+            str(len(values[name])),
+        ])
+    cells.extend([
+        fmt_ms(with_median),
+        str(len(values["preloaded"]) + len(values["first"])),
+        fmt_ms(without_median),
+        fmt_ms(diff),
+    ])
+    return cells
 
 
 def render(buckets: dict[GroupKey, Bucket], input_count: int) -> None:
@@ -238,27 +278,42 @@ def render(buckets: dict[GroupKey, Bucket], input_count: int) -> None:
                 f"{len(bucket.medians[name])}/{bucket.valid}",
             ]
         print("| " + " | ".join(cells) + " |")
-    rows = [
-        (key[1], f"{key[0]} ({key[4]})" if key[4] else key[0], key[2], key[3],
-         stat[0], f"{stat[1]}/{bucket.observed}", stat[2])
-        for key, bucket in buckets.items() for stat in bucket.modules.values()
-    ]
+    rows = []
+    for key, bucket in buckets.items():
+        scene = f"{key[0]} ({key[4]})" if key[4] else key[0]
+        for module_key, stat in bucket.modules.items():
+            rows.append((
+                key[1], scene, key[2], key[3], stat[0],
+                f"{stat[1]}/{bucket.observed}", stat[2],
+                cold_module_cells(bucket, module_key),
+            ))
     if not rows:
         return
     print()
     print("## Known third-party modules")
     print()
     print("Valid paired samples only. `newly loaded/observed` = newly-loaded / before+after "
-          "observed samples. `pixel_change_ms` median (first display, newly loaded) is not a single DLL timing.")
+          "observed samples. `pixel_change_ms` median (first display, newly loaded) is not a single DLL timing. "
+          "Cold columns use valid cold-open pairs: preloaded = present before, first loaded = absent before "
+          "and present after, absent = in neither. Query medians use valid `shell_query_to_probe_ms` values "
+          "only; `valid` is the contributing count, and `-` means no data. `with module` combines preloaded "
+          "and first loaded; `without module` is absent; `diff` is with median minus without median. "
+          "Correlation only: these associations do not establish causation.")
     print()
     print("| product | scene+mode | build_label | state | module | newly loaded/observed | "
-          "pixel_change_ms median (first display, newly loaded) |")
-    print("| --- | --- | --- | --- | --- | ---: | ---: |")
-    for product, scene, build, state, name, count, first in sorted(
+          "pixel_change_ms median (first display, newly loaded) | cold paired valid | "
+          "preloaded n | preloaded shell_query_to_probe_ms median | preloaded shell_query_to_probe_ms valid | "
+          "first loaded n | first loaded shell_query_to_probe_ms median | first loaded shell_query_to_probe_ms valid | "
+          "absent n | absent shell_query_to_probe_ms median | absent shell_query_to_probe_ms valid | "
+          "with module shell_query_to_probe_ms median | with module shell_query_to_probe_ms valid | "
+          "without module shell_query_to_probe_ms median | "
+          "with-without shell_query_to_probe_ms median diff (ms) |")
+    print("| --- | --- | --- | --- | --- | ---: | ---: |" + " ---: |" * 14)
+    for product, scene, build, state, name, count, first, cold_cells in sorted(
         rows, key=lambda row: (*row[:4], row[4].lower())
     ):
         print(f"| {product} | {scene} | {build} | {state} | {name} | {count} | "
-              f"{fmt_ms(median(first))} |")
+              f"{fmt_ms(median(first))} | " + " | ".join(cold_cells) + " |")
 
 
 def main(argv: list[str] | None = None) -> int:
