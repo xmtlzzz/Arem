@@ -41,8 +41,11 @@ param(
     [string] $BaselineDistDir = '',
     [ValidateSet('File', 'Folder', 'Background', 'Png', 'Zip', 'Exe')]
     [string] $Scene = 'File',
+    [ValidateSet('Normal', 'Fast', 'Light')]
+    [string] $FileMode = 'Normal',
     [switch] $AremOnly,
-    [switch] $StandardOnly
+    [switch] $StandardOnly,
+    [switch] $ProfileModules
 )
 
 $ErrorActionPreference = 'Stop'
@@ -51,6 +54,12 @@ if ($PSBoundParameters.ContainsKey('Scene') -and -not $StandardOnly) {
 }
 if ($AremOnly -and -not $StandardOnly) {
     throw '-AremOnly is only valid together with -StandardOnly.'
+}
+if ($ProfileModules -and (-not $StandardOnly -or -not $AremOnly)) {
+    throw '-ProfileModules is only valid together with -StandardOnly -AremOnly.'
+}
+if ($PSBoundParameters.ContainsKey('FileMode') -and (-not $StandardOnly -or -not $AremOnly)) {
+    throw '-FileMode is only valid together with -StandardOnly -AremOnly.'
 }
 if ($AremOnly -and $PSBoundParameters.ContainsKey('BaselineDistDir')) {
     throw '-AremOnly cannot be combined with -BaselineDistDir.'
@@ -71,6 +80,15 @@ $script:scene = switch ($Scene.ToLowerInvariant()) {
     'exe' { 'Exe' }
     default { 'File' }
 }
+if ($PSBoundParameters.ContainsKey('FileMode') -and $script:scene -notin @('File', 'Png', 'Zip', 'Exe')) {
+    throw '-FileMode is only valid with -Scene File, Png, Zip, or Exe.'
+}
+$script:fileMode = switch ($FileMode.ToLowerInvariant()) {
+    'fast' { 'Fast' }
+    'light' { 'Light' }
+    default { 'Normal' }
+}
+$script:profileModules = [bool]$ProfileModules
 $script:compareMode = [bool]($script:standardOnly -and $PSBoundParameters.ContainsKey('BaselineDistDir'))
 if ($script:compareMode -and [string]::IsNullOrWhiteSpace($BaselineDistDir)) {
     throw '-BaselineDistDir must be a non-empty directory path when used with -StandardOnly.'
@@ -254,6 +272,7 @@ $thirdPartyComClsids = [ordered]@{
     '{6D85624F-305A-491d-8848-C1927AA0D790}' = 'BaiduNetdisk (YunShellExt)'
     '{58B6AAE3-C0BC-49E8-BEB1-751726BBD0D2}' = 'QuarkCloudDrive'
 }
+$thirdPartyModulePattern = 'bdz|kwps|qing|filesync|cloudmusic|hrshell|hrshred|yunshell|quark'
 
 function Set-HkcuValue([string] $SubKey, [string] $Name, [string] $Value) {
     $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($SubKey, $true)
@@ -479,7 +498,18 @@ function Invoke-RuntimeCli([string] $Arguments) {
 function Write-TrialConfig([string] $Renderer = 'trial_local_files') {
     $raw = Get-Content -LiteralPath $minimalBase -Raw -Encoding UTF8
     $cleaned = [regex]::Replace($raw, '(?m)^\s*native_renderer\s*=.*\r?\n?', '')
-    $patched = [regex]::Replace($cleaned, '(?m)^\[behavior\][ \t]*\r?$', "[behavior]`nnative_renderer = `"$Renderer`"", 1)
+    $behaviorText = "[behavior]`nnative_renderer = `"$Renderer`""
+    if ($script:fileMode -ne 'Normal') {
+        $fileExt = switch ($script:scene) {
+            'Png' { 'png' }
+            'Zip' { 'zip' }
+            'Exe' { 'exe' }
+            default { 'txt' }
+        }
+        $fileModeKey = if ($script:fileMode -eq 'Fast') { 'fast_menu_extensions' } else { 'light_icon_extensions' }
+        $behaviorText += "`n$fileModeKey = [`"$fileExt`"]"
+    }
+    $patched = [regex]::Replace($cleaned, '(?m)^\[behavior\][ \t]*\r?$', $behaviorText, 1)
     if ($script:standardOnly -and $patched -notmatch '(?m)^native_renderer\s*=\s*"enabled"') {
         throw "Failed to apply native_renderer=`"enabled`" to the StandardOnly trial config."
     }
@@ -542,7 +572,7 @@ function Get-ExplorerExtensionAudit([int] $PidValue) {
                     sha256 = (Get-FileHash -LiteralPath $fn -Algorithm SHA256).Hash.ToLowerInvariant()
                 }
             }
-            if ($mn -match 'bdz|kwps|qing|filesync|cloudmusic|hrshell|hrshred|yunshell|quark') {
+            if ($mn -match $thirdPartyModulePattern) {
                 $thirdParty += $m.ModuleName
             }
         }
@@ -550,6 +580,22 @@ function Get-ExplorerExtensionAudit([int] $PidValue) {
     [ordered]@{
         hook_modules = $hooks
         third_party_loaded = @($thirdParty | Sort-Object -Unique)
+    }
+}
+
+function Get-ThirdPartyModuleNames([int] $PidValue) {
+    try {
+        $p = Get-Process -Id $PidValue -ErrorAction Stop
+        $thirdParty = @()
+        foreach ($m in $p.Modules) {
+            $mn = $m.ModuleName.ToLowerInvariant()
+            if ($mn -match $thirdPartyModulePattern) {
+                $thirdParty += $m.ModuleName
+            }
+        }
+        return ,@($thirdParty | Sort-Object -Unique)
+    } catch {
+        return $null
     }
 }
 
@@ -999,7 +1045,9 @@ function Record-Sample(
     [int] $Iter,
     $Obs,
     $Timings,
-    $TraySnap
+    $TraySnap,
+    $ThirdPartyBefore = $null,
+    $ThirdPartyAfter = $null
 ) {
     $valid = [bool]$Obs.Valid
     $reason = [string]$Obs.InvalidReason
@@ -1014,6 +1062,9 @@ function Record-Sample(
         state             = $State
         product           = $Product
         scene             = $script:scene
+        file_mode         = $script:fileMode
+        third_party_before = $ThirdPartyBefore
+        third_party_after  = $ThirdPartyAfter
         iteration         = $Iter
         build_label       = if ($script:compareMode) { $script:activeBuildLabel } else { $null }
         valid             = $valid
@@ -1058,9 +1109,13 @@ function Run-OneCold([string] $Group, [string] $Product, [int] $Iter, [ref] $Aud
         Stop-AremForMode
     }
     $script:activeExp = Open-IsolatedExplorer
+    $thirdPartyBefore = $null
+    $thirdPartyAfter = $null
     try {
+        if ($script:profileModules) { $thirdPartyBefore = Get-ThirdPartyModuleNames $script:activeExp.Pid }
         $expectedArg = if ($Product -eq 'arem_runtime') { 'arem' } elseif ($Product -eq 'nilesoft') { 'nilesoft' } else { 'native' }
         $obs = Invoke-MeasureRightClick $script:activeExp.Hwnd $script:activeExp.ClickX $script:activeExp.ClickY $expectedArg 3500
+        if ($script:profileModules) { $thirdPartyAfter = Get-ThirdPartyModuleNames $script:activeExp.Pid }
         Start-Sleep -Milliseconds 60
         if ($script:compareMode) {
             $hookMatch = Test-ExplorerHookMatch $script:activeExp.Pid $script:activeBuild.hook_dll $script:activeHookSha256
@@ -1080,7 +1135,7 @@ function Run-OneCold([string] $Group, [string] $Product, [int] $Iter, [ref] $Aud
             $timings = Parse-Timings $cli.Lines
             $traySnap = Get-RuntimeSnapshot $rtProc.Id
         }
-        Record-Sample $Group 'cold_explorer_cold_tray' $Product $Iter $obs $timings $traySnap
+        Record-Sample $Group 'cold_explorer_cold_tray' $Product $Iter $obs $timings $traySnap -ThirdPartyBefore $thirdPartyBefore -ThirdPartyAfter $thirdPartyAfter
     } finally {
         Close-IsolatedExplorer $script:activeExp
         $script:activeExp = $null
@@ -1272,6 +1327,7 @@ try {
             captured_utc = [DateTime]::UtcNow.ToString('o')
             mode = 'standard_only'
             scene = $script:scene
+            file_mode = $script:fileMode
             native_renderer = 'enabled'
             third_party_com_blocked = $false
             config_base = 'docs/baselines/wave1-cedb8a7/minimal-equivalent.toml'
@@ -1407,6 +1463,7 @@ try {
         git_commit = $gitSha
         captured_utc = [DateTime]::UtcNow.ToString('o')
         scene = $script:scene
+        file_mode = $script:fileMode
         architecture_decision = 'Option A (3-binary split accepted by user: arem-runtime.exe + arem-app.exe + arem_hook.dll)'
         blocked_third_party_com_clsids = $thirdPartyComClsids
         module_audits = $moduleAudits

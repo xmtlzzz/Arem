@@ -209,6 +209,12 @@ pub struct MenuCaptureStats {
     pub sent_unix_us: u64,
     pub initialized_submenus: u32,
     pub nilesoft_loaded: bool,
+    /// Whether the fast-menu deferred root placeholder was used for this capture.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_root: bool,
+    /// Whether unchecked owner-draw icons were skipped for this capture.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub light_icons: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -774,6 +780,32 @@ mod tests {
         assert!(!legacy.contains("shell_phases_us"));
         let old: MenuCaptureStats = serde_json::from_str(r#"{"total_us":7}"#).unwrap();
         assert_eq!(old.shell_phases_us, None);
+    }
+
+    #[test]
+    fn deferred_root_and_light_icons_default_false_and_omit_false() {
+        let default = MenuCaptureStats::default();
+        assert!(!default.deferred_root);
+        assert!(!default.light_icons);
+        let json = serde_json::to_string(&default).unwrap();
+        assert!(!json.contains("deferred_root"));
+        assert!(!json.contains("light_icons"));
+        let legacy: MenuCaptureStats = serde_json::from_str(r#"{"total_us":7}"#).unwrap();
+        assert!(!legacy.deferred_root);
+        assert!(!legacy.light_icons);
+
+        let enabled = MenuCaptureStats {
+            deferred_root: true,
+            light_icons: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_string(&enabled).unwrap();
+        assert!(json.contains(r#""deferred_root":true"#));
+        assert!(json.contains(r#""light_icons":true"#));
+        assert_eq!(
+            serde_json::from_str::<MenuCaptureStats>(&json).unwrap(),
+            enabled
+        );
     }
 
     #[test]

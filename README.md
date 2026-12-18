@@ -49,6 +49,8 @@ Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中
 
 ## 实机性能对比（vs Windows 11 原生 & Nilesoft Shell `1.9.18`）
 
+开发版支持[按扩展名启用快速菜单与轻图标](docs/file-menu-modes.md)。两项默认关闭。下表记录的是早期版本的基准数据。
+
 同机、同一隔离目录、同一 `sample.txt`，三款产品交替轮转采样；**保留全部样本，绝不剔除慢样本**。延迟为从松开右键到像素变化的 P50，内存与增量为同一环境的实测值。
 
 ![三方延迟对比](docs/images/benchmark-latency.svg)

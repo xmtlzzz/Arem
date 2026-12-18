@@ -16,11 +16,11 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
     GetMenuItemCount, GetMenuItemInfoW, GetSystemMetrics, GetWindowThreadProcessId,
-    HBMMENU_CALLBACK, HBMMENU_POPUP_MINIMIZE, HMENU, MENUITEMINFOW, MFS_CHECKED, MFS_DISABLED,
-    MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_CHECKMARKS, MIIM_DATA, MIIM_FTYPE,
-    MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SM_CXSMICON, SM_CYSMICON, SMTO_ABORTIFHUNG,
-    SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_DRAWITEM, WM_INITMENUPOPUP,
-    WM_MEASUREITEM,
+    HBMMENU_CALLBACK, HBMMENU_POPUP_MINIMIZE, HMENU, IsMenu, MENUITEMINFOW, MFS_CHECKED,
+    MFS_DISABLED, MFS_GRAYED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_CHECKMARKS,
+    MIIM_DATA, MIIM_FTYPE, MIIM_ID, MIIM_STATE, MIIM_STRING, MIIM_SUBMENU, SM_CXSMICON,
+    SM_CYSMICON, SMTO_ABORTIFHUNG, SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_DRAWITEM,
+    WM_INITMENUPOPUP, WM_MEASUREITEM,
 };
 use windows_core::{Owned, PWSTR};
 
@@ -95,6 +95,9 @@ pub(crate) struct CaptureBudget {
     initialized_submenus: u32,
     owner: HWND,
     defer: bool,
+    root: HMENU,
+    root_pending: bool,
+    light_icons: bool,
     pending: Vec<(usize, MenuRow)>,
     parents: Vec<MenuRow>,
     commands: Vec<(MenuRow, Vec<MenuRow>)>,
@@ -102,6 +105,13 @@ pub(crate) struct CaptureBudget {
 
 impl CaptureBudget {
     pub fn expand(&mut self, index: usize) -> Vec<NativeMenuItem> {
+        if self.root_pending {
+            if index != 0 {
+                return Vec::new();
+            }
+            self.root_pending = false;
+            return self.expand_root();
+        }
         let Some(pos) = self.pending.iter().position(|(i, _)| *i == index) else {
             return Vec::new();
         };
@@ -122,6 +132,22 @@ impl CaptureBudget {
         };
         let valid = self.parents.pop().is_some_and(|row| row.still_valid());
         if valid { items } else { Vec::new() }
+    }
+
+    fn expand_root(&mut self) -> Vec<NativeMenuItem> {
+        let root = self.root;
+        if !is_owner_thread(self.owner) || self.items == 0 || !unsafe { IsMenu(root) }.as_bool() {
+            return Vec::new();
+        }
+        initialize_popup(root, self.owner, 0);
+        if !is_owner_thread(self.owner) || !unsafe { IsMenu(root) }.as_bool() {
+            return Vec::new();
+        }
+        // Expanding the deferred native root captures level one and its
+        // descendants eagerly under the remaining item/icon budget.
+        self.defer = false;
+        let mut scratch = MenuCaptureScratch::default();
+        capture_level(root, self.owner, 0, self, &mut scratch)
     }
 
     pub fn valid_command(&self, id: u32) -> bool {
@@ -155,11 +181,32 @@ pub unsafe fn capture_timed(
 /// # Safety
 /// Call on the menu's owning thread while the caller still owns the menu. Its owner must
 /// be prepared to handle `WM_INITMENUPOPUP`, `WM_MEASUREITEM`, and `WM_DRAWITEM` synchronously.
+#[cfg(test)]
 pub unsafe fn capture_timed_with_policy(
     hmenu: HMENU,
     hwnd_owner: HWND,
     defer: bool,
     icon_skip: Option<&IconSkipManifest>,
+) -> (Vec<NativeMenuItem>, MenuCaptureStats, CaptureBudget) {
+    unsafe { capture_timed_with_file_options(hmenu, hwnd_owner, defer, icon_skip, false, false) }
+}
+
+/// Extended capture entry for negotiated per-file presentation modes.
+///
+/// `defer_root` returns the fast native-root placeholder without initializing
+/// the popup or reading icons; the first `expand(0)` initializes and eagerly
+/// captures the root. `light_icons` skips owner-draw callback rendering for
+/// unchecked rows while preserving real bitmaps.
+///
+/// # Safety
+/// Same caller requirements as `capture_timed_with_policy`.
+pub unsafe fn capture_timed_with_file_options(
+    hmenu: HMENU,
+    hwnd_owner: HWND,
+    defer: bool,
+    icon_skip: Option<&IconSkipManifest>,
+    defer_root: bool,
+    light_icons: bool,
 ) -> (Vec<NativeMenuItem>, MenuCaptureStats, CaptureBudget) {
     let started = Instant::now();
     let mut budget = CaptureBudget {
@@ -172,16 +219,25 @@ pub unsafe fn capture_timed_with_policy(
         initialized_submenus: 0,
         owner: hwnd_owner,
         defer,
+        root: hmenu,
+        root_pending: defer_root,
+        light_icons,
         pending: Vec::new(),
         parents: Vec::new(),
         commands: Vec::new(),
     };
-    if is_owner_thread(hwnd_owner) {
-        let init = Instant::now();
-        initialize_popup(hmenu, hwnd_owner, 0);
-        budget.initialization_time += init.elapsed();
-    }
-    let items = {
+    let items = if defer_root {
+        vec![NativeMenuItem {
+            deferred: true,
+            title: "System menu".into(),
+            ..Default::default()
+        }]
+    } else {
+        if is_owner_thread(hwnd_owner) {
+            let init = Instant::now();
+            initialize_popup(hmenu, hwnd_owner, 0);
+            budget.initialization_time += init.elapsed();
+        }
         let mut scratch = MenuCaptureScratch::default();
         capture_level(hmenu, hwnd_owner, 0, &mut budget, &mut scratch)
     };
@@ -191,6 +247,8 @@ pub unsafe fn capture_timed_with_policy(
         icon_stats: Some(budget.icon_stats),
         initialization_us: Some(budget.initialization_time.as_micros() as u64),
         initialized_submenus: budget.initialized_submenus,
+        deferred_root: defer_root,
+        light_icons,
         ..Default::default()
     };
     (items, stats, budget)
@@ -410,7 +468,8 @@ fn capture_item_icon(
     scratch: &mut MenuCaptureScratch,
     skip_decision: SkipDecision,
 ) -> Option<MenuIconData> {
-    let checkmark = if info.fState.contains(MFS_CHECKED) {
+    let checked = info.fState.contains(MFS_CHECKED);
+    let checkmark = if checked {
         info.hbmpChecked
     } else {
         info.hbmpUnchecked
@@ -427,8 +486,9 @@ fn capture_item_icon(
     let owner_draw_eligible = (info.hbmpItem == HBMMENU_CALLBACK
         || info.fType.contains(MFT_OWNERDRAW))
         && is_owner_thread(owner);
+    let skip_owner_draw = budget.light_icons && !checked;
     let has_bitmap = bitmaps.iter().flatten().copied().any(is_real_bitmap);
-    if !has_bitmap && !owner_draw_eligible {
+    if !has_bitmap && (!owner_draw_eligible || skip_owner_draw) {
         return None;
     }
 
@@ -469,7 +529,7 @@ fn capture_item_icon(
         }
     }
 
-    if !owner_draw_eligible {
+    if !owner_draw_eligible || skip_owner_draw {
         if attempted {
             budget.icon_stats.failed += 1;
         } else {
@@ -1772,5 +1832,301 @@ mod tests {
             );
         }
         assert!(skip_items[7].children[0].icon_rgba.is_some());
+    }
+
+    #[test]
+    fn fast_deferred_root_uses_placeholder_and_eager_expand_after_init() {
+        let owner = MenuOwner::new(w!("AremDeferredRootExpandTestWindow"));
+        let bitmap = menu_bitmap([5, 30, 60, 255]);
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let submenu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let data = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_DATA,
+            dwItemData: (*bitmap).0 as usize,
+            ..Default::default()
+        };
+        unsafe {
+            AppendMenuW(submenu.0, MF_STRING, 124, w!("Nested")).unwrap();
+            AppendMenuW(menu.0, MF_POPUP, submenu.0.0 as usize, w!("Tools")).unwrap();
+            AppendMenuW(menu.0, MF_STRING, LAZY_ICON_ID as usize, w!("Lazy icon")).unwrap();
+            SetMenuItemInfoW(menu.0, LAZY_ICON_ID, false, &data).unwrap();
+        }
+        std::mem::forget(submenu);
+
+        let (placeholder, stats, mut session) =
+            unsafe { capture_timed_with_file_options(menu.0, owner.hwnd, true, None, true, false) };
+        assert_eq!(
+            placeholder,
+            vec![NativeMenuItem {
+                deferred: true,
+                title: "System menu".into(),
+                ..Default::default()
+            }]
+        );
+        assert!(stats.deferred_root);
+        assert!(!stats.light_icons);
+        assert_eq!(stats.initialization_us, Some(0));
+        assert_eq!(stats.initialized_submenus, 0);
+        assert_eq!(stats.icons_us, 0);
+
+        let mut info = MENUITEMINFOW {
+            cbSize: size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_BITMAP,
+            ..Default::default()
+        };
+        unsafe { GetMenuItemInfoW(menu.0, LAZY_ICON_ID, false, &mut info) }.unwrap();
+        assert!(
+            info.hbmpItem.is_invalid(),
+            "fast capture must not send WM_INITMENUPOPUP"
+        );
+
+        assert!(session.expand(1).is_empty());
+        let items = session.expand(0);
+        assert_eq!(items.len(), 2);
+        assert!(!items[0].deferred);
+        assert_eq!(items[0].title, "Tools");
+        assert_eq!(items[0].children.len(), 1);
+        assert_eq!(items[0].children[0].command_id, 124);
+        assert!(!items[0].children[0].deferred);
+        assert_eq!(items[1].command_id, LAZY_ICON_ID);
+        let icon = items[1]
+            .icon_rgba
+            .as_ref()
+            .expect("expand initialized the root and captured its icon");
+        assert_eq!(
+            icon.decode_rgba().unwrap(),
+            [60, 30, 5, 255].repeat(16 * 16)
+        );
+        assert!(session.valid_command(124));
+        assert!(session.valid_command(LAZY_ICON_ID));
+        assert!(session.expand(0).is_empty());
+    }
+
+    #[test]
+    fn deferred_root_expand_rejects_stale_owner_and_destroyed_menu() {
+        let owner = MenuOwner::new(w!("AremDeferredRootStaleTestWindow"));
+        let live = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe { AppendMenuW(live.0, MF_STRING, 1, w!("Open")).unwrap() };
+        let (placeholder, stats, mut session) = unsafe {
+            capture_timed_with_file_options(live.0, HWND::default(), false, None, true, false)
+        };
+        assert_eq!(placeholder.len(), 1);
+        assert!(stats.deferred_root);
+        assert!(session.expand(0).is_empty());
+        assert!(session.expand(0).is_empty());
+
+        let stale = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe { AppendMenuW(stale.0, MF_STRING, 1, w!("Open")).unwrap() };
+        let handle = stale.0;
+        let (_, _, mut session) = unsafe {
+            capture_timed_with_file_options(handle, owner.hwnd, false, None, true, false)
+        };
+        let _ = unsafe { DestroyMenu(handle) };
+        std::mem::forget(stale);
+        assert!(session.expand(0).is_empty());
+        assert!(session.expand(0).is_empty());
+    }
+
+    #[test]
+    fn light_mode_skips_unchecked_owner_draw_and_keeps_bitmaps_and_checked() {
+        let owner = MenuOwner::new(w!("AremLightModeInitialTestWindow"));
+        let bitmap = menu_bitmap([5, 30, 60, 255]);
+        let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let set_item = |position: u32, info: MENUITEMINFOW| {
+            unsafe { SetMenuItemInfoW(menu.0, position, true, &info).unwrap() };
+        };
+        unsafe {
+            AppendMenuW(menu.0, MF_STRING, 101, w!("Unchecked callback")).unwrap();
+            AppendMenuW(menu.0, MF_STRING, 102, w!("Unchecked owner draw")).unwrap();
+            AppendMenuW(
+                menu.0,
+                MF_STRING | MF_CHECKED,
+                102,
+                w!("Checked owner draw"),
+            )
+            .unwrap();
+            AppendMenuW(menu.0, MF_STRING, 201, w!("Owner draw bitmap")).unwrap();
+        }
+        set_item(
+            0,
+            MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP | MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_STRING,
+                hbmpItem: HBMMENU_CALLBACK,
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            },
+        );
+        set_item(
+            1,
+            MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP | MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_OWNERDRAW,
+                hbmpItem: HBITMAP::default(),
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            },
+        );
+        set_item(
+            2,
+            MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP | MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_OWNERDRAW,
+                hbmpItem: HBITMAP::default(),
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            },
+        );
+        set_item(
+            3,
+            MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP | MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_OWNERDRAW,
+                hbmpItem: *bitmap,
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            },
+        );
+
+        let (baseline_items, _, _) = unsafe { capture_timed(menu.0, owner.hwnd, false) };
+        assert!(baseline_items.iter().all(|item| item.icon_rgba.is_some()));
+
+        let (items, stats, _) = unsafe {
+            capture_timed_with_file_options(menu.0, owner.hwnd, false, None, false, true)
+        };
+        assert_eq!(items.len(), 4);
+        assert!(stats.light_icons);
+        assert!(!stats.deferred_root);
+        assert!(items[0].icon_rgba.is_none());
+        assert!(items[1].icon_rgba.is_none());
+        assert!(items[2].checked);
+        assert!(items[2].icon_rgba.is_some());
+        let icon = items[3]
+            .icon_rgba
+            .as_ref()
+            .expect("real HBITMAP icon must be preserved");
+        assert_eq!((icon.width, icon.height), (16, 16));
+        assert_eq!(
+            icon.decode_rgba().unwrap(),
+            [60, 30, 5, 255].repeat(16 * 16)
+        );
+        let icon_stats = stats.icon_stats.expect("icon telemetry");
+        assert_eq!(icon_stats.candidates, 2);
+        assert_eq!(icon_stats.converted, 2);
+        assert_eq!(icon_stats.failed, 0);
+        assert_eq!(icon_stats.budget_capped, 0);
+        assert_eq!(icon_stats.skipped_builtin, 0);
+    }
+
+    #[test]
+    fn light_mode_applies_to_deferred_root_and_lazy_submenu_expansion() {
+        let owner = MenuOwner::new(w!("AremLightModeDeferredTestWindow"));
+        let set_item = |menu: HMENU, position: u32, info: MENUITEMINFOW| {
+            unsafe { SetMenuItemInfoW(menu, position, true, &info).unwrap() };
+        };
+
+        let root = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let submenu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        let submenu_handle = submenu.0;
+        unsafe {
+            AppendMenuW(submenu_handle, MF_STRING, 101, w!("Unchecked callback")).unwrap();
+            AppendMenuW(
+                submenu_handle,
+                MF_STRING | MF_CHECKED,
+                102,
+                w!("Checked owner draw"),
+            )
+            .unwrap();
+            AppendMenuW(root.0, MF_POPUP, submenu_handle.0 as usize, w!("Lazy")).unwrap();
+        }
+        set_item(
+            submenu_handle,
+            0,
+            MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP | MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_STRING,
+                hbmpItem: HBMMENU_CALLBACK,
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            },
+        );
+        set_item(
+            submenu_handle,
+            1,
+            MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP | MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_OWNERDRAW,
+                hbmpItem: HBITMAP::default(),
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            },
+        );
+        std::mem::forget(submenu);
+
+        let (initial, stats, mut session) =
+            unsafe { capture_timed_with_file_options(root.0, owner.hwnd, true, None, false, true) };
+        assert!(stats.light_icons);
+        assert!(!stats.deferred_root);
+        assert_eq!(initial.len(), 1);
+        assert!(initial[0].deferred && initial[0].children.is_empty());
+        let children = session.expand(0);
+        assert_eq!(children.len(), 2);
+        assert!(children[0].icon_rgba.is_none());
+        assert!(children[1].checked);
+        assert!(children[1].icon_rgba.is_some());
+        assert!(session.valid_command(102));
+
+        let fast = Menu(unsafe { CreatePopupMenu() }.unwrap());
+        unsafe {
+            AppendMenuW(fast.0, MF_STRING, 101, w!("Unchecked callback")).unwrap();
+            AppendMenuW(
+                fast.0,
+                MF_STRING | MF_CHECKED,
+                102,
+                w!("Checked owner draw"),
+            )
+            .unwrap();
+        }
+        set_item(
+            fast.0,
+            0,
+            MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP | MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_STRING,
+                hbmpItem: HBMMENU_CALLBACK,
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            },
+        );
+        set_item(
+            fast.0,
+            1,
+            MENUITEMINFOW {
+                cbSize: size_of::<MENUITEMINFOW>() as u32,
+                fMask: MIIM_BITMAP | MIIM_FTYPE | MIIM_DATA,
+                fType: MFT_OWNERDRAW,
+                hbmpItem: HBITMAP::default(),
+                dwItemData: DRAW_ITEM_DATA,
+                ..Default::default()
+            },
+        );
+        let (placeholder, stats, mut session) =
+            unsafe { capture_timed_with_file_options(fast.0, owner.hwnd, false, None, true, true) };
+        assert_eq!(placeholder.len(), 1);
+        assert!(placeholder[0].deferred);
+        assert!(stats.deferred_root && stats.light_icons);
+        let items = session.expand(0);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].icon_rgba.is_none());
+        assert!(items[1].checked);
+        assert!(items[1].icon_rgba.is_some());
     }
 }

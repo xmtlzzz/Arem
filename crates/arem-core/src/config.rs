@@ -68,6 +68,12 @@ pub struct BehaviorConfig {
     /// commands whose visual display is provably replaced by a bundled built-in icon.
     #[serde(skip_serializing_if = "IconSkipMode::is_off")]
     pub icon_skip_mode: IconSkipMode,
+    /// File extensions (optional leading dot) eligible for the fast root placeholder menu.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fast_menu_extensions: Vec<String>,
+    /// File extensions (optional leading dot) eligible to skip unchecked owner-draw icons.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub light_icon_extensions: Vec<String>,
     #[serde(skip_serializing_if = "crate::menu::apps::HiddenMenus::is_empty")]
     pub hidden_menus: crate::menu::apps::HiddenMenus,
     pub enable_search: bool,
@@ -93,6 +99,8 @@ impl Default for BehaviorConfig {
             compact_quick_actions: false,
             show_native_items: true,
             icon_skip_mode: IconSkipMode::Off,
+            fast_menu_extensions: Vec::new(),
+            light_icon_extensions: Vec::new(),
             hidden_menus: Default::default(),
             enable_search: true,
             excluded_processes: Vec::new(),
@@ -823,6 +831,34 @@ mod tests {
         let off = AremConfig::from_toml_str("[behavior]\nnative_renderer = \"off\"\n").unwrap();
         assert_eq!(off.behavior.native_renderer, NativeRendererMode::Off);
         assert!(!off.to_toml_pretty().unwrap().contains("native_renderer"));
+    }
+
+    #[test]
+    fn popup_extension_lists_are_optional_and_round_trip_under_behavior() {
+        let legacy = AremConfig::from_toml_str("[behavior]\nshow_native_items = true\n").unwrap();
+        assert!(legacy.behavior.fast_menu_extensions.is_empty());
+        assert!(legacy.behavior.light_icon_extensions.is_empty());
+        let legacy_text = legacy.to_toml_pretty().unwrap();
+        assert!(!legacy_text.contains("fast_menu_extensions"));
+        assert!(!legacy_text.contains("light_icon_extensions"));
+
+        let configured = AremConfig::from_toml_str(
+            r#"
+            [behavior]
+            fast_menu_extensions = [".TXT", "md", "*.exe"]
+            light_icon_extensions = [".pdf", "PNG"]
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            configured.behavior.fast_menu_extensions,
+            [".TXT", "md", "*.exe"]
+        );
+        assert_eq!(configured.behavior.light_icon_extensions, [".pdf", "PNG"]);
+        let text = configured.to_toml_pretty().unwrap();
+        assert!(text.contains("fast_menu_extensions"));
+        assert!(text.contains("light_icon_extensions"));
+        assert_eq!(AremConfig::from_toml_str(&text).unwrap(), configured);
     }
 
     #[test]

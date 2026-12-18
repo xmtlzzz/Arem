@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use arem_core::{
     BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuContext, NativeRendererMode, UiLocale,
+    ipc::PopupProbe,
 };
 use arem_win::TrayEvent;
 use arem_win::pipe::BranchLoader;
@@ -248,7 +249,7 @@ impl RuntimeService {
         self.exit_requested.load(Ordering::Acquire)
     }
 
-    fn ping(&self, popup: Option<arem_core::ipc::PopupProbe>) -> IpcResponse {
+    fn ping(&self, popup: Option<PopupProbe>) -> IpcResponse {
         let mut state = self.lock();
         let armed = self.inspector.is_armed();
         let enabled =
@@ -257,18 +258,36 @@ impl RuntimeService {
         let icon_skip = (enabled && !armed)
             .then(|| state.policy.icon_skip.clone())
             .flatten();
+        let file_policy = if enabled
+            && state.policy.file_policy.is_some()
+            && !armed
+            && let Some(probe) = popup.as_ref()
+            && !probe.shift_down
+            && !probe.ctrl_down
+            && !probe.alt_down
+            && !probe.win_down
+            && state.policy.fallback(&popup_probe_context(probe)).is_none()
+        {
+            state.policy.file_policy.clone()
+        } else {
+            None
+        };
         let response = IpcResponse::Pong {
             version: env!("CARGO_PKG_VERSION").into(),
             enabled,
             lazy_submenus: state.policy.lazy_submenus,
             icon_skip,
+            file_policy,
         };
         let prewarm_settings = if let Some(probe) = popup
             && enabled
             && !armed
             && !state.prewarm_attempted
             && state.policy.settings.core.behavior.native_renderer == NativeRendererMode::Enabled
-            && state.policy.fallback(&popup_probe_context(probe)).is_none()
+            && state
+                .policy
+                .fallback(&popup_probe_context(&probe))
+                .is_none()
         {
             state.prewarm_attempted = true;
             Some(Arc::clone(&state.policy.settings))
@@ -616,9 +635,9 @@ impl RuntimeService {
     }
 }
 
-fn popup_probe_context(probe: arem_core::ipc::PopupProbe) -> MenuContext {
+fn popup_probe_context(probe: &PopupProbe) -> MenuContext {
     MenuContext {
-        window_class: probe.window_class,
+        window_class: probe.window_class.clone(),
         source_process: "explorer.exe".into(),
         shift_down: probe.shift_down,
         ctrl_down: probe.ctrl_down,
@@ -644,7 +663,10 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use arem_core::{EscapeKey, IpcResponse, NativeMenuItem, NativeRendererMode, TargetKind};
+    use arem_core::{
+        EscapeKey, IpcResponse, NativeMenuItem, NativeRendererMode, TargetKind,
+        ipc::PopupFilePolicy,
+    };
     use arem_win::native_menu::{ExpandDispatch, NativePopupOutcome};
     use arem_win::pipe::{BranchLoader, PipeServer};
 
@@ -844,6 +866,218 @@ mod tests {
             Arc::new(|_| folders::Index::default()),
         );
         (service, counts)
+    }
+
+    fn pong_file_policy(response: IpcResponse) -> Option<PopupFilePolicy> {
+        match response {
+            IpcResponse::Pong { file_policy, .. } => file_policy,
+            other => panic!("expected a pong response, got {other:?}"),
+        }
+    }
+
+    fn cabinet_probe() -> IpcRequest {
+        IpcRequest::Ping {
+            popup: Some(PopupProbe {
+                window_class: "CabinetWClass".into(),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn ping_negotiates_sanitized_file_policy_only_for_eligible_popups() {
+        let mut settings = enabled_settings();
+        settings.core.behavior.fast_menu_extensions = vec![
+            ".TXT".into(),
+            "txt".into(),
+            " md ".into(),
+            "*.exe".into(),
+            "t?t".into(),
+            "..rs".into(),
+            "tar.gz".into(),
+            "a/b".into(),
+            "é".into(),
+            String::new(),
+            ".".into(),
+            "x".repeat(17),
+            "1234567890123456".into(),
+        ];
+        settings.core.behavior.light_icon_extensions = vec![
+            "PDF".into(),
+            ".pdf".into(),
+            "jpeg".into(),
+            "bad ext".into(),
+            "*.png".into(),
+        ];
+        let expected = PopupFilePolicy {
+            fast_menu_extensions: vec!["txt".into(), "md".into(), "1234567890123456".into()],
+            light_icon_extensions: vec!["pdf".into(), "jpeg".into()],
+        };
+        let (service, _) = self::service(settings.clone(), Arc::new(dismiss));
+        let mut loader = |_| vec![];
+        assert_eq!(
+            pong_file_policy(service.handle(cabinet_probe(), &mut loader)),
+            Some(expected)
+        );
+        assert_eq!(
+            pong_file_policy(service.handle(IpcRequest::Ping { popup: None }, &mut loader)),
+            None
+        );
+
+        let mut disabled = settings.clone();
+        disabled.core.enabled = false;
+        let (disabled_service, _) = self::service(disabled, Arc::new(dismiss));
+        assert_eq!(
+            pong_file_policy(disabled_service.handle(cabinet_probe(), &mut loader)),
+            None
+        );
+
+        for mode in [NativeRendererMode::Off, NativeRendererMode::TrialLocalFiles] {
+            let mut other = settings.clone();
+            other.core.behavior.native_renderer = mode;
+            let (other_service, _) = self::service(other, Arc::new(dismiss));
+            assert_eq!(
+                pong_file_policy(other_service.handle(cabinet_probe(), &mut loader)),
+                None,
+                "{mode:?}"
+            );
+        }
+
+        let mut hidden = settings.clone();
+        hidden.core.behavior.show_native_items = false;
+        let (hidden_service, _) = self::service(hidden, Arc::new(dismiss));
+        assert_eq!(
+            pong_file_policy(hidden_service.handle(cabinet_probe(), &mut loader)),
+            None
+        );
+
+        let (inspected, _) = self::service(settings.clone(), Arc::new(dismiss));
+        assert_eq!(
+            inspected.handle(IpcRequest::ArmInspector, &mut loader),
+            IpcResponse::Ack
+        );
+        assert_eq!(
+            pong_file_policy(inspected.handle(cabinet_probe(), &mut loader)),
+            None
+        );
+
+        let mut excluded = settings;
+        excluded
+            .core
+            .behavior
+            .excluded_window_classes
+            .push("WorkerW".into());
+        let (excluded_service, _) = self::service(excluded, Arc::new(dismiss));
+        let excluded_probe = IpcRequest::Ping {
+            popup: Some(PopupProbe {
+                window_class: "WorkerW".into(),
+                ..Default::default()
+            }),
+        };
+        assert_eq!(
+            pong_file_policy(excluded_service.handle(excluded_probe, &mut loader)),
+            None
+        );
+    }
+
+    #[test]
+    fn ping_file_policy_is_disabled_by_any_modifier_even_without_a_bypass_key() {
+        let mut settings = enabled_settings();
+        settings.core.behavior.escape_key = EscapeKey::None;
+        settings.core.behavior.fast_menu_extensions = vec!["txt".into()];
+        let (service, _) = self::service(settings, Arc::new(dismiss));
+        let mut loader = |_| vec![];
+        for (name, probe) in [
+            (
+                "shift",
+                PopupProbe {
+                    shift_down: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "ctrl",
+                PopupProbe {
+                    ctrl_down: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "alt",
+                PopupProbe {
+                    alt_down: true,
+                    ..Default::default()
+                },
+            ),
+            (
+                "win",
+                PopupProbe {
+                    win_down: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            let request = IpcRequest::Ping {
+                popup: Some(PopupProbe {
+                    window_class: "CabinetWClass".into(),
+                    ..probe
+                }),
+            };
+            assert_eq!(
+                pong_file_policy(service.handle(request, &mut loader)),
+                None,
+                "{name}"
+            );
+        }
+        assert!(pong_file_policy(service.handle(cabinet_probe(), &mut loader)).is_some());
+    }
+
+    #[test]
+    fn ping_file_policy_requires_enabled_custom_items_for_fast_and_limits_lists() {
+        let mut no_items = enabled_settings();
+        no_items.core.behavior.fast_menu_extensions = vec!["txt".into()];
+        no_items.core.behavior.light_icon_extensions = vec!["pdf".into()];
+        no_items.core.items.clear();
+        let (service, _) = self::service(no_items, Arc::new(dismiss));
+        let mut loader = |_| vec![];
+        let policy = pong_file_policy(service.handle(cabinet_probe(), &mut loader)).unwrap();
+        assert!(policy.fast_menu_extensions.is_empty());
+        assert_eq!(policy.light_icon_extensions, ["pdf"]);
+
+        let mut disabled_items = enabled_settings();
+        disabled_items.core.behavior.fast_menu_extensions = vec!["txt".into()];
+        for item in &mut disabled_items.core.items {
+            item.enabled = false;
+        }
+        let (disabled_service, _) = self::service(disabled_items, Arc::new(dismiss));
+        assert_eq!(
+            pong_file_policy(disabled_service.handle(cabinet_probe(), &mut loader)),
+            None
+        );
+
+        let mut many = enabled_settings();
+        many.core.behavior.fast_menu_extensions = (0..40).map(|i| format!("F{i}")).collect();
+        many.core.behavior.light_icon_extensions = (0..40).map(|i| format!(".L{i}")).collect();
+        let (many_service, _) = self::service(many, Arc::new(dismiss));
+        let policy = pong_file_policy(many_service.handle(cabinet_probe(), &mut loader)).unwrap();
+        assert_eq!(
+            policy.fast_menu_extensions,
+            (0..32).map(|i| format!("f{i}")).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            policy.light_icon_extensions,
+            (0..32).map(|i| format!("l{i}")).collect::<Vec<_>>()
+        );
+
+        let mut invalid = enabled_settings();
+        invalid.core.behavior.fast_menu_extensions =
+            vec!["*.txt".into(), "a/b".into(), "x".repeat(17)];
+        invalid.core.behavior.light_icon_extensions = vec![String::new(), "?".into()];
+        let (invalid_service, _) = self::service(invalid, Arc::new(dismiss));
+        assert_eq!(
+            pong_file_policy(invalid_service.handle(cabinet_probe(), &mut loader)),
+            None
+        );
     }
 
     #[test]

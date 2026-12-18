@@ -913,6 +913,7 @@ mod tests {
                 version: "test".into(),
                 enabled: true,
                 icon_skip: None,
+                file_policy: None,
             },
             _ => IpcResponse::Ack,
         })
@@ -1086,6 +1087,7 @@ mod tests {
                 version: "test".into(),
                 enabled: true,
                 icon_skip: None,
+                file_policy: None,
             },
             IpcRequest::ShowContextMenu {
                 request_id,
@@ -1107,6 +1109,7 @@ mod tests {
                 version: "test".into(),
                 enabled: true,
                 icon_skip: None,
+                file_policy: None,
             }
         );
         let payload = "预览".repeat(BUFFER_BYTES as usize / 2);
@@ -1219,6 +1222,7 @@ mod tests {
                 version: String::new(),
                 enabled: responded.0 != 0,
                 icon_skip: None,
+                file_policy: None,
             }
         })
         .unwrap();

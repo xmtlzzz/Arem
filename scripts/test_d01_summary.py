@@ -64,6 +64,52 @@ class SummaryTest(unittest.TestCase):
         self.assertEqual(data[1][16:20], ['0.000', '1/2', '500.000', '1/2'])
         self.assertEqual(data[2][16:20], ['10.000', '1/1', '-', '0/1'])
 
+    def test_file_mode_groups_and_old_display(self):
+        out, data = run([
+            {'scene': 'File', 'valid': True, 'pixel_change_ms': 10},
+            {'scene': 'File', 'file_mode': 'Normal', 'valid': True, 'pixel_change_ms': 30},
+            {'scene': 'File', 'file_mode': 'Fast', 'valid': True, 'pixel_change_ms': 100},
+            {'scene': 'File', 'file_mode': 'Light', 'valid': True, 'pixel_change_ms': 200},
+        ])
+        data = [[c.strip() for c in line.split('|')] for line in out.splitlines()
+                if line.startswith(('| File |', '| File (Fast) |', '| File (Light) |'))]
+        self.assertEqual([(r[1], r[5], r[6]) for r in data],
+                         [('File', '2/2', '20.000'), ('File (Fast)', '1/1', '100.000'),
+                          ('File (Light)', '1/1', '200.000')])
+        self.assertNotIn('Known third-party modules', out)
+
+    def test_third_party_stats(self):
+        base = {'scene': 'File', 'file_mode': 'Fast', 'product': 'arem_runtime',
+                'build_label': 'b1', 'state': 'cold', 'valid': True}
+        out, _ = run([
+            {**base, 'pixel_change_ms': 10,
+             'third_party_before': ['bdz.dll', 'C:\\secret\\FileSync.dll', 'bad.dll', 'bdz.dll.exe'],
+             'third_party_after': ['BDZ.DLL', 'filesync.dll', 'safe/HRShell.dll',
+                                   'C:\\secret\\badwhitelist.dll']},
+            {**base, 'pixel_change_ms': 30, 'third_party_before': [], 'third_party_after': ['filesync.dll']},
+            {**base, 'valid': False, 'pixel_change_ms': 999,
+             'third_party_before': [], 'third_party_after': ['quark.dll']},
+            {**base, 'pixel_change_ms': 999, 'third_party_before': None,
+             'third_party_after': ['quark.dll']},
+            {**base, 'product': 'windows_native', 'pixel_change_ms': 50,
+             'third_party_before': [], 'third_party_after': ['QuarkCloud.dll', 'bdz.dll']},
+        ])
+        stats = {
+            (r[1], r[5].lower()): (r[2], r[3], r[4], r[6], r[7])
+            for line in out.splitlines()
+            if line.startswith(('| arem_runtime |', '| windows_native |'))
+            for r in [[c.strip() for c in line.split('|')]]
+        }
+        self.assertEqual(stats, {
+            ('arem_runtime', 'bdz.dll'): ('File (Fast)', 'b1', 'cold', '0/2', '-'),
+            ('arem_runtime', 'filesync.dll'): ('File (Fast)', 'b1', 'cold', '1/2', '30.000'),
+            ('arem_runtime', 'hrshell.dll'): ('File (Fast)', 'b1', 'cold', '1/2', '10.000'),
+            ('windows_native', 'bdz.dll'): ('File (Fast)', 'b1', 'cold', '1/1', '50.000'),
+            ('windows_native', 'quarkcloud.dll'): ('File (Fast)', 'b1', 'cold', '1/1', '50.000'),
+        })
+        for leaked in ('secret', 'bad.dll', 'badwhitelist', 'bdz.dll.exe'):
+            self.assertNotIn(leaked, out)
+
 
 if __name__ == '__main__':
     unittest.main()

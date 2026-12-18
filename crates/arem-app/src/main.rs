@@ -506,6 +506,7 @@ fn handle_ipc_with(
                 version: env!("CARGO_PKG_VERSION").into(),
                 enabled: enabled && reason.is_none(),
                 icon_skip,
+                file_policy: None,
             }
         }
         IpcRequest::OpenStudio => {
@@ -1026,6 +1027,7 @@ fn handle_compat_ipc(
                 enabled: enabled && reason.is_none(),
                 lazy_submenus,
                 icon_skip,
+                file_policy: None,
             }
         }
         IpcRequest::ShowContextMenu {
@@ -1632,6 +1634,7 @@ mod tests {
             settings: Arc::new(Settings::default()),
             lazy_submenus: true,
             icon_skip: None,
+            file_policy: None,
             behavior: arem_core::BehaviorConfig {
                 escape_key: EscapeKey::Shift,
                 ..Default::default()
@@ -1657,6 +1660,7 @@ mod tests {
                 version: env!("CARGO_PKG_VERSION").into(),
                 enabled: true,
                 icon_skip: None,
+                file_policy: None,
             }
         );
         let bypass = IpcRequest::ShowContextMenu {

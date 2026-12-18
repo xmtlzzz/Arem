@@ -23,7 +23,7 @@ use std::collections::HashMap;
 
 use crate::config::{
     AremConfig, ItemAction, MenuItemRule, MenuPosition, NativeItemRule, NativeOperation,
-    QuickActionTarget, RuleKind, SeparatorPosition, TargetKind,
+    QuickActionTarget, RuleKind, SeparatorPosition, TargetKind, UiLocale,
 };
 use crate::context::{
     MenuContext, MenuIconData, NativeMenuItem, infer_verb, native_display_title, verb_name,
@@ -125,11 +125,16 @@ impl MenuEngine {
         let ctx = evaluation.ctx;
         evaluation.set_file_predicates(config.behavior.file_predicates);
         let fill = |text: &str| evaluation.expand_template(text, clipboard);
+        let deferred_root = deferred_root_placeholder(ctx);
         let quick_actions = if config.enabled && config.behavior.show_quick_actions {
             let commands = LazyCell::new(|| QuickCommands::new(&ctx.native_items));
             config
                 .quick_actions
                 .iter()
+                .filter(|quick| {
+                    deferred_root.is_none()
+                        || !matches!(quick.target, QuickActionTarget::NativeVerb(_))
+                })
                 .filter(|quick| quick.enabled && evaluation.matches_condition(&quick.condition))
                 .filter(|quick| {
                     !matches!(&quick.target, QuickActionTarget::Custom(action)
@@ -162,6 +167,10 @@ impl MenuEngine {
         } else {
             Vec::new()
         };
+
+        if let Some(root) = deferred_root {
+            return resolve_deferred_root(config, ctx, evaluation, &fill, quick_actions, root);
+        }
 
         let mut native = Sections::default();
         let mut custom = Sections::default();
@@ -207,6 +216,84 @@ impl MenuEngine {
             ]),
             search_enabled: config.enabled && config.behavior.enable_search,
         }
+    }
+}
+
+/// The fast-mode root placeholder is identified by capture metadata and structure, not its title.
+fn deferred_root_placeholder(ctx: &MenuContext) -> Option<&NativeMenuItem> {
+    let capture = ctx.capture.as_deref()?;
+    if !capture.deferred_root {
+        return None;
+    }
+    let [item] = ctx.native_items.as_slice() else {
+        return None;
+    };
+    (item.deferred && item.enabled && item.command_id == 0 && !item.is_separator).then_some(item)
+}
+
+fn resolve_deferred_root(
+    config: &AremConfig,
+    ctx: &MenuContext,
+    evaluation: &Evaluation<'_>,
+    fill: &impl Fn(&str) -> String,
+    quick_actions: Vec<ResolvedQuickAction>,
+    root: &NativeMenuItem,
+) -> ResolvedMenu {
+    let mut custom = Sections::default();
+    let mut native_children = Sections::default();
+    if config.enabled {
+        custom = resolve_custom(&config.items, evaluation, fill, false);
+        if config.behavior.show_native_items {
+            // Merged root contents keep original root-level parent paths and filters.
+            let rules = active_native_rules(config, evaluation);
+            let filter = apps::Filter::new(&config.behavior.hidden_menus, ctx);
+            native_children = resolve_native(
+                &root.children,
+                &rules,
+                filter,
+                &mut Vec::new(),
+                true,
+                // Never compact native commands hidden inside the system menu.
+                &[],
+                fill,
+            );
+        }
+        // Scene grouping may reorganize custom rows, but the system entry stays last.
+        let mut no_native = Vec::new();
+        scene::apply(&config.behavior, ctx, &mut custom, &mut no_native);
+    } else if config.behavior.show_native_items {
+        native_children =
+            resolve_native(&root.children, &[], None, &mut Vec::new(), true, &[], fill);
+    }
+    let Sections {
+        top,
+        middle,
+        bottom,
+        compacted_actions,
+    } = native_children;
+    let children = join_sections([top, middle, bottom]);
+    let system = if config.behavior.show_native_items {
+        let title = match config.behavior.locale {
+            UiLocale::ZhCn => "系统菜单",
+            UiLocale::EnUs => "System menu",
+        };
+        vec![ResolvedEntry::SubMenu(ResolvedSubMenu {
+            deferred_index: Some(0),
+            id: "arem.system-menu".into(),
+            title: title.into(),
+            icon: None,
+            native_icon: None,
+            enabled: true,
+            children,
+        })]
+    } else {
+        Vec::new()
+    };
+    ResolvedMenu {
+        quick_actions,
+        compacted_actions,
+        entries: join_sections([custom.top, custom.middle, custom.bottom, system]),
+        search_enabled: config.enabled && config.behavior.enable_search,
     }
 }
 
@@ -766,3 +853,6 @@ impl<'a> QuickCommands<'a> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod deferred_root_tests;

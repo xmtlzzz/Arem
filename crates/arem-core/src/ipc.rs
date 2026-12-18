@@ -25,6 +25,14 @@ pub struct PopupProbe {
     pub win_down: bool,
 }
 
+/// Per-popup file extension policy negotiated for the Explorer hook.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PopupFilePolicy {
+    pub fast_menu_extensions: Vec<String>,
+    pub light_icon_extensions: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -85,6 +93,9 @@ pub enum IpcResponse {
         /// Optional built-in icon skip manifest negotiated for this config generation.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         icon_skip: Option<crate::menu::IconSkipManifest>,
+        /// Optional per-extension fast menu/light icon policy for this popup.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        file_policy: Option<PopupFilePolicy>,
     },
     /// Intermediate frame. The client answers on the original connection, on the owning thread.
     Expand {
@@ -240,6 +251,7 @@ mod tests {
                 enabled: true,
                 lazy_submenus: false,
                 icon_skip: None,
+                file_policy: None,
                 ..
             }
         ));
@@ -249,9 +261,11 @@ mod tests {
             enabled: true,
             lazy_submenus: true,
             icon_skip: None,
+            file_policy: None,
         };
         let plain_json = serde_json::to_string(&plain_pong).unwrap();
         assert!(!plain_json.contains("icon_skip"));
+        assert!(!plain_json.contains("file_policy"));
         // A new Pong with icon_skip round-trips and remains readable by legacy decoders.
         #[derive(Deserialize, Debug, PartialEq)]
         #[serde(tag = "type", rename_all = "snake_case")]
@@ -272,6 +286,7 @@ mod tests {
                 mode: crate::IconSkipMode::Enabled,
                 verbs: vec!["copy".into(), "cut".into()],
             }),
+            file_policy: None,
         };
         let manifest_json = serde_json::to_string(&manifest_pong).unwrap();
         assert_eq!(
@@ -323,6 +338,76 @@ mod tests {
         .unwrap();
         assert_eq!(pre_a04_stats.skipped_builtin, 0);
         assert_eq!(pre_a04_stats.would_skip_builtin, 0);
+    }
+
+    #[test]
+    fn popup_file_policy_pong_round_trips_and_keeps_the_legacy_wire_format() {
+        let default = PopupFilePolicy::default();
+        assert!(default.fast_menu_extensions.is_empty());
+        assert!(default.light_icon_extensions.is_empty());
+        assert_eq!(
+            serde_json::from_str::<PopupFilePolicy>("{}").unwrap(),
+            default
+        );
+        let partial: PopupFilePolicy =
+            serde_json::from_str(r#"{"fast_menu_extensions":["txt"]}"#).unwrap();
+        assert_eq!(partial.fast_menu_extensions, ["txt"]);
+        assert!(partial.light_icon_extensions.is_empty());
+
+        let pong = IpcResponse::Pong {
+            version: "0.2.3".into(),
+            enabled: true,
+            lazy_submenus: true,
+            icon_skip: None,
+            file_policy: Some(PopupFilePolicy {
+                fast_menu_extensions: vec!["txt".into(), "md".into()],
+                light_icon_extensions: vec!["pdf".into()],
+            }),
+        };
+        let json = serde_json::to_string(&pong).unwrap();
+        assert!(json.contains("file_policy"));
+        assert_eq!(serde_json::from_str::<IpcResponse>(&json).unwrap(), pong);
+
+        #[derive(Deserialize, Debug, PartialEq)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyPong {
+            Pong {
+                version: String,
+                enabled: bool,
+                #[serde(default)]
+                lazy_submenus: bool,
+            },
+        }
+        assert_eq!(
+            serde_json::from_str::<LegacyPong>(&json).unwrap(),
+            LegacyPong::Pong {
+                version: "0.2.3".into(),
+                enabled: true,
+                lazy_submenus: true,
+            }
+        );
+
+        let plain = IpcResponse::Pong {
+            version: "0.2.3".into(),
+            enabled: true,
+            lazy_submenus: false,
+            icon_skip: None,
+            file_policy: None,
+        };
+        assert!(
+            !serde_json::to_string(&plain)
+                .unwrap()
+                .contains("file_policy")
+        );
+        let old: IpcResponse =
+            serde_json::from_str(r#"{"type":"pong","version":"0.1.0","enabled":true}"#).unwrap();
+        assert!(matches!(
+            old,
+            IpcResponse::Pong {
+                file_policy: None,
+                ..
+            }
+        ));
     }
 
     #[test]

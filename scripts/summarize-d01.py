@@ -23,6 +23,8 @@ DEFAULT_SCENE = "File"
 MISSING = "-"
 REDACTED = "[redacted]"
 SAFE_LABEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_. -]{0,63}\Z")
+THIRD_PARTY = re.compile(r"bdz|kwps|qing|filesync|cloudmusic|hrshell|hrshred|yunshell|quark", re.I)
+SAFE_DLL = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\.dll\Z", re.I)
 MEDIAN_FIELDS = (
     "click_to_shell_init_ms",
     "shell_selection_ms",
@@ -33,7 +35,7 @@ MEDIAN_FIELDS = (
 )
 CPU_FIELDS = ("owner_thread_cpu_ms", "explorer_cpu_ms")
 
-GroupKey = tuple[str, str, str, str]
+GroupKey = tuple[str, str, str, str, str]
 
 
 @dataclass
@@ -45,6 +47,8 @@ class Bucket:
         default_factory=lambda: {name: [] for name in (*MEDIAN_FIELDS, *CPU_FIELDS)}
     )
     ratios: list[float] = field(default_factory=list)
+    observed: int = 0
+    modules: dict[str, list[Any]] = field(default_factory=dict)
 
 
 def fail(message: str) -> NoReturn:
@@ -80,13 +84,23 @@ def safe_label(value: Any, missing: str) -> str:
 
 def group_key(sample: Any) -> GroupKey:
     if not isinstance(sample, dict):
-        return (DEFAULT_SCENE, MISSING, MISSING, MISSING)
+        return (DEFAULT_SCENE, MISSING, MISSING, MISSING, "")
+    mode = sample.get("file_mode")
+    mode = mode if mode in ("Fast", "Light") else ""
     return (
         safe_label(sample.get("scene"), DEFAULT_SCENE),
         safe_label(sample.get("product"), MISSING),
         safe_label(sample.get("build_label"), MISSING),
         safe_label(sample.get("state"), MISSING),
+        mode,
     )
+
+
+def module_set(value: Any) -> dict[str, str] | None:
+    if not isinstance(value, list):
+        return None
+    names = [x.replace("\\", "/").rsplit("/", 1)[-1] for x in value if isinstance(x, str)]
+    return {n.lower(): n for n in names if SAFE_DLL.fullmatch(n) and THIRD_PARTY.search(n)}
 
 
 def load_samples(source: str, index: int) -> list[Any]:
@@ -125,6 +139,15 @@ def add_sample(bucket: Bucket, sample: Any) -> None:
     query = clean_number(sample.get("shell_query_to_probe_ms"))
     if pixel is not None and query is not None and pixel > 0 and query <= pixel:
         bucket.ratios.append(query / pixel)
+    before = module_set(sample.get("third_party_before"))
+    after = module_set(sample.get("third_party_after"))
+    if before is not None and after is not None:
+        bucket.observed += 1
+        for key in before.keys() | after.keys():
+            stat = bucket.modules.setdefault(key, [after.get(key) or before[key], 0, []])
+            if key in after and key not in before:
+                stat[1] += 1
+                stat[2].extend([] if pixel is None else [pixel])
 
 
 def median(values: list[float]) -> float | None:
@@ -200,7 +223,8 @@ def render(buckets: dict[GroupKey, Bucket], input_count: int) -> None:
         bucket = buckets[key]
         medians = [fmt_ms(median(bucket.medians[name])) for name in MEDIAN_FIELDS]
         cells = [
-            *key,
+            f"{key[0]} ({key[4]})" if key[4] else key[0],
+            *key[1:4],
             f"{bucket.valid}/{bucket.total}",
             fmt_ms(median(bucket.pixel)),
             fmt_ms(nearest_rank_p95(bucket.pixel)),
@@ -214,6 +238,27 @@ def render(buckets: dict[GroupKey, Bucket], input_count: int) -> None:
                 f"{len(bucket.medians[name])}/{bucket.valid}",
             ]
         print("| " + " | ".join(cells) + " |")
+    rows = [
+        (key[1], f"{key[0]} ({key[4]})" if key[4] else key[0], key[2], key[3],
+         stat[0], f"{stat[1]}/{bucket.observed}", stat[2])
+        for key, bucket in buckets.items() for stat in bucket.modules.values()
+    ]
+    if not rows:
+        return
+    print()
+    print("## Known third-party modules")
+    print()
+    print("Valid paired samples only. `newly loaded/observed` = newly-loaded / before+after "
+          "observed samples. `pixel_change_ms` median (first display, newly loaded) is not a single DLL timing.")
+    print()
+    print("| product | scene+mode | build_label | state | module | newly loaded/observed | "
+          "pixel_change_ms median (first display, newly loaded) |")
+    print("| --- | --- | --- | --- | --- | ---: | ---: |")
+    for product, scene, build, state, name, count, first in sorted(
+        rows, key=lambda row: (*row[:4], row[4].lower())
+    ):
+        print(f"| {product} | {scene} | {build} | {state} | {name} | {count} | "
+              f"{fmt_ms(median(first))} |")
 
 
 def main(argv: list[str] | None = None) -> int:

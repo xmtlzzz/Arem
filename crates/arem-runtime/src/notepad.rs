@@ -328,13 +328,13 @@ fn remove_disabled_native(entries: &mut Vec<ResolvedEntry>, drop_ids: &HashSet<u
 ///
 /// Deliberately conservative: an explicit verb, a checkmark, children, or a
 /// disabled row without an enabled counterpart is never removed.
-fn drop_redundant_placeholders(context: &MenuContext, menu: &mut ResolvedMenu) -> bool {
+fn drop_redundant_placeholders(
+    context: &MenuContext,
+    root_items: &[NativeMenuItem],
+    menu: &mut ResolvedMenu,
+) -> bool {
     let mut groups: HashMap<String, (Vec<u32>, Vec<u32>)> = HashMap::new();
-    for item in context
-        .native_items
-        .iter()
-        .filter(|item| duplicate_leaf(item))
-    {
+    for item in root_items.iter().filter(|item| duplicate_leaf(item)) {
         let key = native_title_key(&item.display_title());
         if key.trim().is_empty() {
             continue;
@@ -373,11 +373,46 @@ fn resolve_with(
     menu: &mut ResolvedMenu,
     locate: impl FnOnce() -> Option<String>,
 ) {
+    if context.capture.as_deref().is_some_and(|s| s.deferred_root) {
+        let [root] = context.native_items.as_slice() else {
+            return;
+        };
+        if root.is_separator
+            || !root.enabled
+            || !root.deferred
+            || root.command_id != 0
+            || root.children.is_empty()
+        {
+            return;
+        }
+        let Some(group) = menu.entries.iter_mut().find_map(|entry| match entry {
+            ResolvedEntry::SubMenu(group) if group.deferred_index == Some(0) => Some(group),
+            _ => None,
+        }) else {
+            return;
+        };
+        let children = std::mem::take(&mut group.children);
+        let mut resolved = ResolvedMenu {
+            entries: children,
+            ..Default::default()
+        };
+        resolve_root(context, &root.children, &mut resolved, locate);
+        group.children = resolved.entries;
+        return;
+    }
+    resolve_root(context, &context.native_items, menu, locate);
+}
+
+fn resolve_root(
+    context: &MenuContext,
+    root_items: &[NativeMenuItem],
+    menu: &mut ResolvedMenu,
+    locate: impl FnOnce() -> Option<String>,
+) {
     // Clean every third-party duplicate before the Notepad++-specific pass so a
     // grey placeholder never survives into the Win32 or GPUI renderer.
-    drop_redundant_placeholders(context, menu);
-    let candidates: Vec<&NativeMenuItem> = context
-        .native_items
+    drop_redundant_placeholders(context, root_items, menu);
+    let candidates: Vec<&NativeMenuItem> = root_items
         .iter()
         .filter(|item| {
             !item.is_separator && !item.deferred && item.children.is_empty() && edit_label(item)
@@ -1086,9 +1121,132 @@ mod tests {
         let mut menu = MenuEngine::resolve(&config, &ctx, None);
         let quick_actions = menu.quick_actions.clone();
         let compacted_actions = menu.compacted_actions.clone();
-        assert!(drop_redundant_placeholders(&ctx, &mut menu));
+        assert!(drop_redundant_placeholders(
+            &ctx,
+            &ctx.native_items,
+            &mut menu
+        ));
         assert_eq!(menu.quick_actions, quick_actions);
         assert_eq!(menu.compacted_actions, compacted_actions);
         assert_eq!(menu.filter_flat("Open with Foo").len(), 1);
+    }
+
+    #[test]
+    fn deferred_root_cleans_third_party_duplicates_and_skips_unexpanded_lookup() {
+        let mut ctx = MenuContext {
+            targets: vec![TargetKind::File],
+            paths: vec![r"C:\docs\archive.zip".into()],
+            native_items: vec![NativeMenuItem {
+                enabled: true,
+                deferred: true,
+                command_id: 0,
+                title: "System".into(),
+                children: vec![
+                    NativeMenuItem {
+                        command_id: 6001,
+                        title: "Compress to ZIP file".into(),
+                        enabled: true,
+                        ..Default::default()
+                    },
+                    NativeMenuItem {
+                        command_id: 6002,
+                        title: "Compress to ZIP file".into(),
+                        enabled: false,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            }],
+            capture: Some(Box::new(arem_core::MenuCaptureStats {
+                deferred_root: true,
+                ..Default::default()
+            })),
+            ..Default::default()
+        };
+        let menu = resolve(&ctx, || panic!("cleanup must not locate an editor"));
+        let group = menu
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ResolvedEntry::SubMenu(group) if group.deferred_index == Some(0) => Some(group),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(group.children.len(), 1);
+        assert!(matches!(
+            &group.children[0],
+            ResolvedEntry::Action(action)
+                if action.enabled
+                    && matches!(
+                        action.origin,
+                        ResolvedOrigin::Native { command_id: 6001, .. }
+                    )
+        ));
+
+        ctx.native_items[0].children.clear();
+        let unexpanded = resolve(&ctx, || {
+            panic!("unexpanded root must not touch the registry")
+        });
+        assert!(matches!(
+            unexpanded.entries.as_slice(),
+            [ResolvedEntry::SubMenu(group)]
+                if group.deferred_index == Some(0) && group.children.is_empty()
+        ));
+    }
+
+    #[test]
+    fn deferred_root_expands_notepad_editor_single_item_fallback() {
+        let mut ctx = sample();
+        ctx.native_items = vec![NativeMenuItem {
+            enabled: true,
+            deferred: true,
+            command_id: 0,
+            title: "System".into(),
+            children: ctx.native_items.clone(),
+            ..Default::default()
+        }];
+        ctx.capture = Some(Box::new(arem_core::MenuCaptureStats {
+            deferred_root: true,
+            ..Default::default()
+        }));
+        let menu = resolve(&ctx, || Some(r"D:\Apps\Notepad++\notepad++.exe".into()));
+        let group = menu
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ResolvedEntry::SubMenu(group) if group.deferred_index == Some(0) => Some(group),
+                _ => None,
+            })
+            .unwrap();
+        let [ResolvedEntry::Action(action)] = &group.children[..] else {
+            panic!("expected one expanded editor row");
+        };
+        assert!(action.enabled);
+        let ResolvedOrigin::Custom { rule_id, action } = &action.origin else {
+            panic!("expected direct launch fallback");
+        };
+        assert_eq!(rule_id, "arem.edit-with-notepad-plus-plus");
+        assert!(matches!(
+            action,
+            ItemAction::Launch { program, .. }
+                if program == r"D:\Apps\Notepad++\notepad++.exe"
+        ));
+        assert!(!ctx.native_items[0].children[0].enabled);
+
+        let missing = resolve(&ctx, || None);
+        let group = missing
+            .entries
+            .iter()
+            .find_map(|entry| match entry {
+                ResolvedEntry::SubMenu(group) if group.deferred_index == Some(0) => Some(group),
+                _ => None,
+            })
+            .unwrap();
+        assert!(matches!(
+            &group.children[..],
+            [ResolvedEntry::Action(action)]
+                if !action.enabled
+                    && matches!(action.origin, ResolvedOrigin::Native { command_id: 88, .. })
+        ));
     }
 }

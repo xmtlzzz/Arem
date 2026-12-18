@@ -4,7 +4,8 @@ use std::ptr::null_mut;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use arem_core::{IpcRequest, IpcResponse, MenuContext, PIPE_NAME};
+use arem_core::ipc::PopupFilePolicy;
+use arem_core::{IpcRequest, IpcResponse, MenuContext, PIPE_NAME, TargetKind};
 use arem_win::{PipeClient, modifier_key_state};
 use windows::Win32::Foundation::{FreeLibrary, HMODULE, HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Diagnostics::Debug::{
@@ -32,8 +33,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows_core::{BOOL, PCWSTR, s, w};
 
 use crate::catch_ffi;
-use crate::hmenu::capture_timed_with_policy;
-use crate::state::{HookGuard, matches_shell_menu, take_fresh_shell_context};
+use crate::hmenu::capture_timed_with_file_options;
+use crate::state::{CapturedShellContext, HookGuard, matches_shell_menu, take_fresh_shell_context};
 
 const MODULE_NAMES: [PCWSTR; 5] = [
     w!("explorer.exe"),
@@ -537,6 +538,60 @@ fn nilesoft_loaded() -> bool {
         })
 }
 
+fn file_policy_modes(
+    policy: Option<&PopupFilePolicy>,
+    extension: Option<&str>,
+    same_version: bool,
+    unmodified: bool,
+) -> (bool, bool) {
+    if !same_version || !unmodified {
+        return (false, false);
+    }
+    let (Some(policy), Some(extension)) = (policy, extension) else {
+        return (false, false);
+    };
+    (
+        extension_matches(&policy.fast_menu_extensions, extension),
+        extension_matches(&policy.light_icon_extensions, extension),
+    )
+}
+
+fn extension_matches(extensions: &[String], extension: &str) -> bool {
+    if extension.is_empty() {
+        return false;
+    }
+    extensions.iter().any(|wanted| {
+        let wanted = wanted.trim().trim_start_matches('.');
+        !wanted.is_empty() && wanted.eq_ignore_ascii_case(extension)
+    })
+}
+
+fn policy_file_extension(snapshot: &CapturedShellContext) -> Option<&str> {
+    if snapshot.virtual_context.is_some() || snapshot.targets.as_slice() != [TargetKind::File] {
+        return None;
+    }
+    let [path] = snapshot.paths.as_slice() else {
+        return None;
+    };
+    local_drive_file_extension(path)
+}
+
+fn local_drive_file_extension(path: &str) -> Option<&str> {
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+        || matches!(bytes.last().copied(), Some(b'\\' | b'/'))
+        || bytes[3..].contains(&b':')
+        || bytes[3..].contains(&0)
+    {
+        return None;
+    }
+    let extension = std::path::Path::new(path).extension()?.to_str()?;
+    (!extension.is_empty()).then_some(extension)
+}
+
 fn next_request_id() -> u64 {
     // Different Explorer processes have independent counters but share the
     // same Arem server and its per-request cancellation events.
@@ -611,17 +666,35 @@ fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Opti
         enabled: true,
         lazy_submenus,
         icon_skip,
+        file_policy,
     }) = PipeClient::request(PIPE_NAME, &ping, 60)
     else {
         return None;
     };
     let probe_us = probe.elapsed().as_micros() as u64;
     // Cross-version or legacy apps always receive full icon capture.
-    let icon_skip = (version == env!("CARGO_PKG_VERSION"))
-        .then_some(icon_skip)
-        .flatten();
-    let (native_items, mut capture, mut session) =
-        unsafe { capture_timed_with_policy(menu, owner, lazy_submenus, icon_skip.as_ref()) };
+    let same_version = version == env!("CARGO_PKG_VERSION");
+    let icon_skip = same_version.then_some(icon_skip).flatten();
+    let unmodified = !(modifiers.shift || modifiers.ctrl || modifiers.alt || modifiers.win);
+    let file_extension = file_policy
+        .as_ref()
+        .and_then(|_| policy_file_extension(&snapshot));
+    let (defer_root, light_icons) = file_policy_modes(
+        file_policy.as_ref(),
+        file_extension,
+        same_version,
+        unmodified,
+    );
+    let (native_items, mut capture, mut session) = unsafe {
+        capture_timed_with_file_options(
+            menu,
+            owner,
+            lazy_submenus,
+            icon_skip.as_ref(),
+            defer_root,
+            light_icons,
+        )
+    };
     if native_items.is_empty() {
         return None;
     }
@@ -703,6 +776,145 @@ fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Opti
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{TrackPopupMenu, TrackPopupMenuEx};
+
+    fn snapshot_with(
+        paths: &[&str],
+        targets: Vec<TargetKind>,
+        virtual_context: Option<arem_core::VirtualContext>,
+    ) -> CapturedShellContext {
+        CapturedShellContext {
+            extended_verbs: false,
+            paths: paths.iter().map(|path| (*path).to_owned()).collect(),
+            directory: Some(r"C:\Work".into()),
+            virtual_context,
+            targets,
+            captured_at: Instant::now(),
+            initialize_started_at: None,
+            capture_finished_at: None,
+            initialize_finished_at: None,
+            query_at: None,
+        }
+    }
+
+    #[test]
+    fn file_policy_extensions_are_case_insensitive_and_switches_are_independent() {
+        let policy = PopupFilePolicy {
+            fast_menu_extensions: vec![" .PNG ".into(), "txt".into()],
+            light_icon_extensions: vec!["TXT".into(), "jpeg".into()],
+        };
+        assert_eq!(
+            file_policy_modes(Some(&policy), Some("png"), true, true),
+            (true, false)
+        );
+        assert_eq!(
+            file_policy_modes(Some(&policy), Some("PNG"), true, true),
+            (true, false)
+        );
+        assert_eq!(
+            file_policy_modes(Some(&policy), Some("TxT"), true, true),
+            (true, true)
+        );
+        assert_eq!(
+            file_policy_modes(Some(&policy), Some("JPEG"), true, true),
+            (false, true)
+        );
+        assert_eq!(
+            file_policy_modes(Some(&policy), Some("jpg"), true, true),
+            (false, false)
+        );
+        assert_eq!(
+            file_policy_modes(Some(&policy), Some("png"), false, true),
+            (false, false)
+        );
+        assert_eq!(
+            file_policy_modes(Some(&policy), Some("png"), true, false),
+            (false, false)
+        );
+        assert_eq!(
+            file_policy_modes(Some(&policy), None, true, true),
+            (false, false)
+        );
+        assert_eq!(
+            file_policy_modes(None, Some("txt"), true, true),
+            (false, false)
+        );
+        let off = PopupFilePolicy::default();
+        assert_eq!(
+            file_policy_modes(Some(&off), Some("txt"), true, true),
+            (false, false)
+        );
+        let blank = PopupFilePolicy {
+            fast_menu_extensions: vec!["".into(), ".".into()],
+            light_icon_extensions: Vec::new(),
+        };
+        assert_eq!(
+            file_policy_modes(Some(&blank), Some("txt"), true, true),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn file_policy_requires_one_plain_drive_absolute_local_file() {
+        let file = |path: &str| snapshot_with(&[path], vec![TargetKind::File], None);
+        assert_eq!(
+            policy_file_extension(&file(r"C:\Work\Photo.PNG")),
+            Some("PNG")
+        );
+        assert_eq!(policy_file_extension(&file(r"d:\a\b.psd")), Some("psd"));
+        for rejected in [
+            r"\\server\share\photo.png",
+            r"//server/share/photo.png",
+            r"\\?\C:\Work\photo.png",
+            r"\\.\C:\Work\photo.png",
+            r"C:photo.png",
+            r"photo.png",
+            r"C:\Work\photo.png\",
+            r"C:\Work\photo.png:stream",
+            r"C:\Work\noextension",
+            r"C:\",
+        ] {
+            assert_eq!(policy_file_extension(&file(rejected)), None, "{rejected}");
+        }
+        assert_eq!(
+            policy_file_extension(&snapshot_with(
+                &[r"C:\Work\a.txt", r"C:\Work\b.txt"],
+                vec![TargetKind::File, TargetKind::Multiple],
+                None,
+            )),
+            None
+        );
+        assert_eq!(
+            policy_file_extension(&snapshot_with(
+                &[r"C:\Work\a.txt"],
+                vec![TargetKind::File, TargetKind::Multiple],
+                None,
+            )),
+            None
+        );
+        assert_eq!(
+            policy_file_extension(&snapshot_with(
+                &[r"C:\Work\photo.png"],
+                vec![TargetKind::Directory],
+                None,
+            )),
+            None
+        );
+        assert_eq!(
+            policy_file_extension(&snapshot_with(
+                &[r"C:\Work\photo.png"],
+                vec![TargetKind::File],
+                Some(arem_core::VirtualContext {
+                    id: arem_core::VirtualFolder::Network,
+                    count: 1,
+                }),
+            )),
+            None
+        );
+        assert_eq!(
+            policy_file_extension(&snapshot_with(&[], vec![], None)),
+            None
+        );
+    }
 
     #[test]
     fn request_ids_distinguish_processes_and_overlapping_menus() {

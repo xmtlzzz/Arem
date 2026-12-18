@@ -1844,4 +1844,118 @@ mod tests {
             }
         );
     }
+
+    #[test]
+    fn fast_deferred_root_expands_root_rule_and_dispatches_native_command() {
+        let mut settings = sample_settings();
+        settings.core.native_rules = vec![NativeItemRule {
+            id: "rename-root-open".into(),
+            enabled: true,
+            verb: None,
+            title: Some("Open".into()),
+            find: Vec::new(),
+            parent_path: None,
+            condition: Default::default(),
+            operation: NativeOperation::Rename {
+                new_title: "Open (root rule)".into(),
+                new_icon: None,
+            },
+        }];
+        let mut ctx = MenuContext::sample_file_for(UiLocale::ZhCn);
+        ctx.native_items = vec![NativeMenuItem {
+            deferred: true,
+            command_id: 0,
+            title: "System menu".into(),
+            enabled: true,
+            ..Default::default()
+        }];
+        let bridge = NativeMenuBridge::new(8101, settings, ctx, None);
+        let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
+        let mut state = NativeMenuState::new(
+            bridge.initial_view().clone(),
+            palette,
+            Some((1280.0, 720.0)),
+        );
+        let initial = bridge.resolved_menu();
+        assert_eq!(bridge.initial_view().deferred_submenus(), vec![0]);
+        assert!(initial.entries.iter().all(|entry| match entry {
+            ResolvedEntry::Action(action) => matches!(action.origin, ResolvedOrigin::Custom { .. }),
+            ResolvedEntry::SubMenu(sub) =>
+                sub.deferred_index.is_none()
+                    || (sub.title == "System menu" && sub.enabled && sub.children.is_empty()),
+            ResolvedEntry::Separator => true,
+        }));
+        assert!(
+            initial
+                .quick_actions
+                .iter()
+                .all(|q| !q.enabled && q.origin.is_none())
+        );
+        let premature = MenuActionBinding {
+            id: "native:5101".into(),
+            title: "Open".into(),
+            from_quick_bar: false,
+            command: MenuCommandRef::Native {
+                command_id: 5101,
+                verb: None,
+            },
+        };
+        assert!(matches!(
+            resolve_binding_in_menu(&initial, &premature),
+            MenuActivation::Dismissed
+        ));
+
+        let row = state
+            .visible_items()
+            .iter()
+            .position(
+                |item| matches!(item, MenuViewItem::SubMenu(s) if s.deferred_index == Some(0)),
+            )
+            .expect("System menu row");
+        state.set_selection(Some(ActiveSelection::Item(row)));
+        let StateOutcome::RequestExpand(request) = state.on_key(MenuKey::Right) else {
+            panic!("expected RequestExpand");
+        };
+        let session = bridge.session();
+        assert!(matches!(
+            session.submit_request(&request),
+            ExpandDispatch::Pending(_)
+        ));
+        let fetch = session.take_next_fetch().expect("queued fetch");
+        let native = |command_id, title: &str| NativeMenuItem {
+            command_id,
+            title: title.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            session.deliver_reply(
+                fetch.generation,
+                fetch.deferred_index,
+                vec![native(5101, "Open"), native(5102, "Share")]
+            ),
+            DeliverOutcome::Applied
+        );
+        let updates = session.take_ready_updates();
+        assert_eq!(updates.len(), 1);
+        assert!(state.apply_deferred_branch(
+            updates[0].generation,
+            updates[0].deferred_index,
+            &updates[0].entries
+        ));
+        assert!(matches!(state.visible_items().first(),
+            Some(MenuViewItem::Action(row)) if row.title == "Open (root rule)"));
+        let binding = state
+            .on_key(MenuKey::Enter)
+            .into_binding()
+            .expect("expanded binding");
+        let result = bridge.finish_to_ipc(NativePopupOutcome::Activated(binding));
+        assert_eq!(
+            result.response,
+            IpcResponse::InvokeNative {
+                request_id: 8101,
+                command_id: 5101
+            }
+        );
+        assert!(result.custom_execution.is_none() && bridge.execution_count() == 1);
+    }
 }

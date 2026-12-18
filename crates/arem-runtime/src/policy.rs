@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use arem_core::{BehaviorConfig, EscapeKey, IconSkipManifest, MenuContext, QuickActionTarget};
+use arem_core::{
+    BehaviorConfig, EscapeKey, IconSkipManifest, MenuContext, MenuItemRule, NativeRendererMode,
+    QuickActionTarget, RuleKind, ipc::PopupFilePolicy,
+};
 
 use crate::settings::Settings;
 
@@ -16,6 +19,7 @@ pub struct MenuPolicy {
     pub behavior: BehaviorConfig,
     pub lazy_submenus: bool,
     pub icon_skip: Option<IconSkipManifest>,
+    pub file_policy: Option<PopupFilePolicy>,
 }
 
 impl MenuPolicy {
@@ -25,6 +29,7 @@ impl MenuPolicy {
 
     pub(crate) fn from_shared(settings: Arc<Settings>, generation: u64) -> Self {
         let icon_pack_active = !settings.appearance.icon_pack.trim().is_empty();
+        let file_policy = popup_file_policy(&settings);
         Self {
             enabled: settings.core.enabled,
             behavior: settings.core.behavior.clone(),
@@ -44,6 +49,7 @@ impl MenuPolicy {
                         _ => true,
                     }),
             icon_skip: IconSkipManifest::build(&settings.core, generation, icon_pack_active, false),
+            file_policy,
             settings,
         }
     }
@@ -64,6 +70,75 @@ impl MenuPolicy {
         };
         pressed.then_some("The native menu bypass key is pressed")
     }
+}
+
+fn popup_file_policy(settings: &Settings) -> Option<PopupFilePolicy> {
+    let behavior = &settings.core.behavior;
+    if behavior.fast_menu_extensions.is_empty() && behavior.light_icon_extensions.is_empty() {
+        return None;
+    }
+    if behavior.native_renderer != NativeRendererMode::Enabled || !behavior.show_native_items {
+        return None;
+    }
+    let fast_menu_extensions = if behavior.fast_menu_extensions.is_empty() {
+        Vec::new()
+    } else {
+        let expanded = settings.expanded();
+        if has_enabled_custom_items(&expanded.core.items) {
+            sanitize_extensions(&behavior.fast_menu_extensions)
+        } else {
+            Vec::new()
+        }
+    };
+    let light_icon_extensions = sanitize_extensions(&behavior.light_icon_extensions);
+    if fast_menu_extensions.is_empty() && light_icon_extensions.is_empty() {
+        None
+    } else {
+        Some(PopupFilePolicy {
+            fast_menu_extensions,
+            light_icon_extensions,
+        })
+    }
+}
+
+fn has_enabled_custom_items(items: &[MenuItemRule]) -> bool {
+    items.iter().any(|item| {
+        item.enabled
+            && match item.kind {
+                RuleKind::Item => item.action.is_some(),
+                RuleKind::SubMenu => has_enabled_custom_items(&item.children),
+                RuleKind::Separator => false,
+            }
+    })
+}
+
+const MAX_POPUP_EXTENSIONS: usize = 32;
+const MAX_POPUP_EXTENSION_BYTES: usize = 16;
+
+fn sanitize_extensions(configured: &[String]) -> Vec<String> {
+    let mut extensions: Vec<String> = Vec::new();
+    for value in configured {
+        let trimmed = value.trim();
+        let extension = trimmed.strip_prefix('.').unwrap_or(trimmed);
+        // The allowlist also rejects wildcards, path separators and non-ASCII bytes.
+        if extension.is_empty()
+            || extension.len() > MAX_POPUP_EXTENSION_BYTES
+            || !extension
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            continue;
+        }
+        let extension = extension.to_ascii_lowercase();
+        if extensions.iter().any(|existing| existing == &extension) {
+            continue;
+        }
+        extensions.push(extension);
+        if extensions.len() == MAX_POPUP_EXTENSIONS {
+            break;
+        }
+    }
+    extensions
 }
 
 #[cfg(test)]
