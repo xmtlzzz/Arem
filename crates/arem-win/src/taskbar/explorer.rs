@@ -14,28 +14,60 @@ use windows::Win32::System::SystemServices::{SFGAO_FILESYSTEM, SFGAO_FOLDER, SFG
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
-use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::System::Variant::{VARIANT, VT_DISPATCH, VT_I4};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomationSelectionItemPattern, UIA_ListItemControlTypeId, UIA_SelectionItemPatternId,
+    AccessibleObjectFromPoint, IAccessible, ROLE_SYSTEM_LIST, ROLE_SYSTEM_LISTITEM,
+    ROLE_SYSTEM_WINDOW,
 };
 use windows::Win32::UI::Shell::{
     IFolderView2, IShellBrowser, IShellItemArray, IShellWindows, IWebBrowser2, IWebBrowserApp,
     SID_STopLevelBrowser, SIGDN_FILESYSPATH, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetParent,
-    GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, WindowFromPoint,
+    CHILDID_SELF, EnumChildWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow,
+    GetParent, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible, STATE_SYSTEM_SELECTED,
+    WindowFromPoint,
 };
-use windows_core::{BOOL, Interface, PCWSTR, PWSTR};
+use windows_core::{BOOL, BSTR, Interface, PCWSTR, PWSTR};
 
 use crate::{raw_handle, take_handle};
 
 const DRIVE_FIXED: u32 = 3;
+const MAX_ACCESSIBLE_PARENTS: usize = 16;
+const MAX_PROCESS_PATH: usize = 1024;
 
-fn class(hwnd: HWND) -> String {
+fn ascii_eq(value: &[u16], expected: &str, ignore_case: bool) -> bool {
+    !expected.is_empty()
+        && value.len() == expected.len()
+        && value.iter().zip(expected.bytes()).all(|(&unit, byte)| {
+            unit < 0x80
+                && if ignore_case {
+                    (unit as u8).eq_ignore_ascii_case(&byte)
+                } else {
+                    unit as u8 == byte
+                }
+        })
+}
+
+fn file_name_component(path: &[u16]) -> &[u16] {
+    let start = path
+        .iter()
+        .rposition(|&unit| unit == b'\\' as u16 || unit == b'/' as u16)
+        .map_or(0, |index| index + 1);
+    &path[start..]
+}
+
+fn class_is(hwnd: HWND, expected: &str) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
     let mut buf = [0u16; 256];
-    let len = unsafe { GetClassNameW(hwnd, &mut buf) }.max(0) as usize;
-    String::from_utf16_lossy(&buf[..len])
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return false;
+    }
+    let len = len as usize;
+    len <= buf.len() && ascii_eq(&buf[..len], expected, false)
 }
 
 fn explorer_process(pid: u32) -> bool {
@@ -45,7 +77,7 @@ fn explorer_process(pid: u32) -> bool {
     // SAFETY: `OpenProcess` succeeded, so `handle` is a valid owned handle and
     // this is the only owner; `take_handle` takes sole ownership of it.
     let process = unsafe { take_handle(handle) };
-    let mut path = vec![0u16; 32768];
+    let mut path = [0u16; MAX_PROCESS_PATH];
     let mut len = path.len() as u32;
     if unsafe {
         QueryFullProcessImageNameW(
@@ -59,15 +91,13 @@ fn explorer_process(pid: u32) -> bool {
     {
         return false;
     }
-    let path = String::from_utf16_lossy(&path[..len as usize]);
-    Path::new(&path)
-        .file_name()
-        .is_some_and(|name| name.eq_ignore_ascii_case("explorer.exe"))
+    let len = len as usize;
+    len <= path.len() && ascii_eq(file_name_component(&path[..len]), "explorer.exe", true)
 }
 
 fn foreground_view(point: POINT) -> Option<(HWND, u32)> {
     let foreground = unsafe { GetForegroundWindow() };
-    if foreground.is_invalid() || class(foreground) != "CabinetWClass" {
+    if foreground.is_invalid() || !class_is(foreground, "CabinetWClass") {
         return None;
     }
     let mut pid = 0u32;
@@ -81,10 +111,14 @@ fn foreground_view(point: POINT) -> Option<(HWND, u32)> {
     if hit.is_invalid() || unsafe { GetAncestor(hit, GA_ROOT) } != foreground {
         return None;
     }
+    let mut hit_pid = 0u32;
+    if unsafe { GetWindowThreadProcessId(hit, Some(&mut hit_pid)) } == 0 || hit_pid != pid {
+        return None;
+    }
     let mut current = hit;
     let mut view = None;
     for _ in 0..64 {
-        if class(current) == "SHELLDLL_DefView" {
+        if class_is(current, "SHELLDLL_DefView") {
             view = Some(current);
             break;
         }
@@ -116,27 +150,115 @@ fn foreground_view(point: POINT) -> Option<(HWND, u32)> {
     Some((view, pid))
 }
 
-/// Finds the ListItem containing the pointer (including a hit on one of its
-/// child elements) and verifies that it is currently selected.
-fn selected_list_item(client: &super::Client, point: POINT, pid: u32) -> Option<String> {
-    let walker = unsafe { client.automation.ControlViewWalker() }.ok()?;
-    let mut element = unsafe { client.automation.ElementFromPoint(point) }.ok()?;
-    for _ in 0..32 {
-        if unsafe { element.CurrentControlType() }.ok()? == UIA_ListItemControlTypeId {
-            if unsafe { element.CurrentProcessId() }.ok()? as u32 != pid {
-                return None;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildTarget {
+    SelfObject,
+    Child(i32),
+    Dispatch,
+}
+
+fn variant_i32(variant: &VARIANT) -> Option<i32> {
+    if variant.vt() != VT_I4 {
+        return None;
+    }
+    // SAFETY: `vt` was checked above, so the payload is the `VT_I4` value.
+    Some(unsafe { variant.Anonymous.Anonymous.Anonymous.lVal })
+}
+
+fn child_target(variant: &VARIANT) -> Option<ChildTarget> {
+    match variant.vt() {
+        VT_I4 => {
+            let id = variant_i32(variant)?;
+            if id == CHILDID_SELF as i32 {
+                Some(ChildTarget::SelfObject)
+            } else if id > 0 {
+                Some(ChildTarget::Child(id))
+            } else {
+                None
             }
-            let pattern: IUIAutomationSelectionItemPattern =
-                unsafe { element.GetCurrentPatternAs(UIA_SelectionItemPatternId) }.ok()?;
-            if !unsafe { pattern.CurrentIsSelected() }.ok()?.as_bool() {
-                return None;
-            }
-            let name = unsafe { element.CurrentName() }.ok()?.to_string();
-            return (!name.is_empty()).then_some(name);
         }
-        element = unsafe { walker.GetParentElement(&element) }.ok()?;
+        VT_DISPATCH => Some(ChildTarget::Dispatch),
+        _ => None,
+    }
+}
+
+fn is_list_item_role(role: i32) -> bool {
+    role == ROLE_SYSTEM_LISTITEM as i32
+}
+
+fn is_selected_state(state: i32) -> bool {
+    state >= 0 && (state as u32 & STATE_SYSTEM_SELECTED) != 0
+}
+
+fn parent_walk_stops(role: i32) -> bool {
+    role == ROLE_SYSTEM_LIST as i32 || role == ROLE_SYSTEM_WINDOW as i32
+}
+
+fn accessible_role(acc: &IAccessible, child: &VARIANT) -> Option<i32> {
+    let role = unsafe { acc.get_accRole(child) }.ok()?;
+    variant_i32(&role)
+}
+
+fn selected_list_item_name(acc: &IAccessible, child: &VARIANT) -> Option<BSTR> {
+    let state = unsafe { acc.get_accState(child) }.ok()?;
+    if !is_selected_state(variant_i32(&state)?) {
+        return None;
+    }
+    let name = unsafe { acc.get_accName(child) }.ok()?;
+    if name.is_empty() || name.contains(&0) {
+        return None;
+    }
+    Some(name)
+}
+
+fn walk_parent_chain(mut acc: IAccessible) -> Option<BSTR> {
+    let self_child = VARIANT::from(CHILDID_SELF as i32);
+    let mut seen = [0usize; MAX_ACCESSIBLE_PARENTS];
+    for depth in 0..MAX_ACCESSIBLE_PARENTS {
+        let raw = acc.as_raw() as usize;
+        if seen[..depth].contains(&raw) {
+            return None;
+        }
+        seen[depth] = raw;
+        let role = accessible_role(&acc, &self_child)?;
+        if is_list_item_role(role) {
+            return selected_list_item_name(&acc, &self_child);
+        }
+        if parent_walk_stops(role) {
+            return None;
+        }
+        let parent = unsafe { acc.accParent() }.ok()?;
+        let next: IAccessible = parent.cast().ok()?;
+        acc = next;
     }
     None
+}
+
+/// Finds the ListItem containing the pointer (including a hit on one of its
+/// child elements) and verifies that it is currently selected.
+fn selected_list_item(point: POINT) -> Option<BSTR> {
+    let mut accessible: Option<IAccessible> = None;
+    let mut child = VARIANT::default();
+    unsafe { AccessibleObjectFromPoint(point, &mut accessible, &mut child) }.ok()?;
+    let acc = accessible?;
+    match child_target(&child)? {
+        ChildTarget::SelfObject => walk_parent_chain(acc),
+        ChildTarget::Child(id) => {
+            let varchild = VARIANT::from(id);
+            let role = accessible_role(&acc, &varchild)?;
+            if is_list_item_role(role) {
+                selected_list_item_name(&acc, &varchild)
+            } else {
+                drop(varchild);
+                walk_parent_chain(acc)
+            }
+        }
+        ChildTarget::Dispatch => {
+            let dispatch = IDispatch::try_from(&child).ok()?;
+            let child_acc: IAccessible = dispatch.cast().ok()?;
+            walk_parent_chain(child_acc)
+        }
+    }
 }
 
 struct ShellPath(PWSTR);
@@ -217,7 +339,7 @@ struct DefViewScan {
 
 unsafe extern "system" fn scan_visible_defview(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let scan = unsafe { &mut *(lparam.0 as *mut DefViewScan) };
-    if class(hwnd) == "SHELLDLL_DefView" && unsafe { IsWindowVisible(hwnd) }.as_bool() {
+    if class_is(hwnd, "SHELLDLL_DefView") && unsafe { IsWindowVisible(hwnd) }.as_bool() {
         scan.visible += 1;
         scan.last = Some(hwnd);
     }
@@ -225,7 +347,7 @@ unsafe extern "system" fn scan_visible_defview(hwnd: HWND, lparam: LPARAM) -> BO
 }
 
 fn unique_visible_defview(root: HWND, view_window: HWND) -> bool {
-    if class(view_window) != "SHELLDLL_DefView"
+    if !class_is(view_window, "SHELLDLL_DefView")
         || !unsafe { IsWindowVisible(view_window) }.as_bool()
     {
         return false;
@@ -263,7 +385,7 @@ fn browser_hwnd(dispatch: &IDispatch) -> Option<HWND> {
 fn shell_selection(view_window: HWND) -> Option<String> {
     let root = unsafe { GetAncestor(view_window, GA_ROOT) };
     if root.is_invalid()
-        || class(root) != "CabinetWClass"
+        || !class_is(root, "CabinetWClass")
         || !unique_visible_defview(root, view_window)
     {
         return None;
@@ -312,7 +434,24 @@ fn shell_selection(view_window: HWND) -> Option<String> {
     selected
 }
 
-fn matches_name(name: &str, path: &str) -> bool {
+fn name_matches_candidate(name: &[u16], candidate: &str) -> bool {
+    if name.is_empty() || candidate.is_empty() {
+        return false;
+    }
+    if name.iter().copied().eq(candidate.encode_utf16()) {
+        return true;
+    }
+    if name.iter().all(|&unit| unit < 0x80) && candidate.is_ascii() {
+        return name.len() == candidate.len()
+            && name
+                .iter()
+                .zip(candidate.bytes())
+                .all(|(&unit, byte)| (unit as u8).eq_ignore_ascii_case(&byte));
+    }
+    String::from_utf16_lossy(name).to_lowercase() == candidate.to_lowercase()
+}
+
+fn matches_name(name: &[u16], path: &str) -> bool {
     let path = Path::new(path);
     let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
         return false;
@@ -321,24 +460,16 @@ fn matches_name(name: &str, path: &str) -> bool {
         .file_stem()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    let lower = name.to_lowercase();
-    [file_name, stem].into_iter().any(|candidate| {
-        !candidate.is_empty()
-            && (name == candidate
-                || name.eq_ignore_ascii_case(candidate)
-                || lower == candidate.to_lowercase())
-    })
+    [file_name, stem]
+        .into_iter()
+        .any(|candidate| name_matches_candidate(name, candidate))
 }
 
 /// Returns a single selected local file only when the native custom-first
 /// menu should handle the gesture. Never synthesizes input or writes state.
-pub(super) fn probe(
-    client: &super::Client,
-    point: POINT,
-    behavior: &BehaviorConfig,
-) -> Option<MenuContext> {
-    let (view, pid) = foreground_view(point)?;
-    let item_name = selected_list_item(client, point, pid)?;
+pub(super) fn probe(point: POINT, behavior: &BehaviorConfig) -> Option<MenuContext> {
+    let (view, _) = foreground_view(point)?;
+    let item_name = selected_list_item(point)?;
     let path = shell_selection(view)?;
     if !matches_name(&item_name, &path) {
         return None;
@@ -371,4 +502,93 @@ pub(super) fn probe(
         return None;
     }
     Some(context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wide(value: &str) -> Vec<u16> {
+        value.encode_utf16().collect()
+    }
+
+    #[test]
+    fn child_target_requires_i4_self_or_positive_child() {
+        let self_child = VARIANT::from(CHILDID_SELF as i32);
+        assert_eq!(variant_i32(&self_child), Some(0));
+        assert_eq!(child_target(&self_child), Some(ChildTarget::SelfObject));
+
+        let child = VARIANT::from(9i32);
+        assert_eq!(variant_i32(&child), Some(9));
+        assert_eq!(child_target(&child), Some(ChildTarget::Child(9)));
+
+        assert_eq!(child_target(&VARIANT::from(-1i32)), None);
+        assert_eq!(child_target(&VARIANT::default()), None);
+        assert_eq!(variant_i32(&VARIANT::from(9i16)), None);
+        assert_eq!(child_target(&VARIANT::from(9i16)), None);
+    }
+
+    #[test]
+    fn role_state_and_parent_stop_are_strict() {
+        assert!(is_list_item_role(ROLE_SYSTEM_LISTITEM as i32));
+        assert!(!is_list_item_role(ROLE_SYSTEM_LIST as i32));
+        assert!(is_selected_state(STATE_SYSTEM_SELECTED as i32));
+        assert!(is_selected_state((STATE_SYSTEM_SELECTED | 0x20) as i32));
+        assert!(!is_selected_state(0));
+        assert!(!is_selected_state(-1));
+        assert!(parent_walk_stops(ROLE_SYSTEM_LIST as i32));
+        assert!(parent_walk_stops(ROLE_SYSTEM_WINDOW as i32));
+        assert!(!parent_walk_stops(ROLE_SYSTEM_LISTITEM as i32));
+    }
+
+    #[test]
+    fn names_match_shell_file_names_and_stems() {
+        assert!(matches_name(&wide("report.txt"), r"C:\demo\report.txt"));
+        assert!(matches_name(&wide("REPORT"), r"C:\demo\report.txt"));
+        assert!(matches_name(&wide("report.txt"), r"C:\demo\Report.TXT"));
+        assert!(matches_name(&wide("ångström"), r"C:\demo\ÅNGSTRÖM.txt"));
+        assert!(matches_name(&wide("Ångström"), r"C:\demo\ångström.txt"));
+        assert!(!matches_name(&[], r"C:\demo\report.txt"));
+        assert!(!matches_name(&wide("other.txt"), r"C:\demo\report.txt"));
+        assert!(!matches_name(&wide("report"), r"C:\demo"));
+    }
+
+    #[test]
+    fn local_file_drive_requires_absolute_clean_leaf_path() {
+        assert_eq!(local_file_drive(r"C:\demo\report.txt"), Some('C'));
+        assert_eq!(local_file_drive(r"D:/demo/file.md"), Some('D'));
+        assert_eq!(local_file_drive(r"C:\demo\..\report.txt"), None);
+        assert_eq!(local_file_drive(r"C:\demo\.\report.txt"), None);
+        assert_eq!(local_file_drive(r"C:\demo\"), None);
+        assert_eq!(local_file_drive(r"C:demo\report.txt"), None);
+        assert_eq!(local_file_drive(r"\\server\share\report.txt"), None);
+        assert_eq!(local_file_drive(r"C:\demo\bad:name.txt"), None);
+        assert_eq!(local_file_drive("C:"), None);
+    }
+
+    #[test]
+    fn process_path_helpers_compare_only_file_name() {
+        let path = wide(r"C:\Windows\explorer.exe");
+        let expected = wide("explorer.exe");
+        assert_eq!(file_name_component(&path), expected.as_slice());
+        assert!(ascii_eq(file_name_component(&path), "explorer.exe", true));
+        assert!(ascii_eq(
+            file_name_component(&wide(r"C:\Windows\EXPLORER.EXE")),
+            "explorer.exe",
+            true
+        ));
+        assert!(!ascii_eq(
+            file_name_component(&wide(r"C:\Windows\notexplorer.exe")),
+            "explorer.exe",
+            true
+        ));
+        assert!(!ascii_eq(
+            file_name_component(&wide(r"C:\Windows\explorer.exe.bak")),
+            "explorer.exe",
+            true
+        ));
+        assert!(!ascii_eq(file_name_component(&[]), "explorer.exe", true));
+        assert!(ascii_eq(&wide("CabinetWClass"), "CabinetWClass", false));
+        assert!(!ascii_eq(&wide("cabinetwclass"), "CabinetWClass", false));
+    }
 }
