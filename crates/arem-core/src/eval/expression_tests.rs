@@ -41,6 +41,33 @@ fn probe_code(ctx: &MenuContext, path_expr: &str) -> String {
     code
 }
 
+/// Assert one local-file explanation, retrying only while probes report pool
+/// contention. Other outcomes are asserted immediately without retrying.
+fn assert_local_where(expr: &str, ctx: &MenuContext, expected: Option<bool>) {
+    let mut explanation = explain_where(expr, ctx, true);
+    for _ in 0..10 {
+        let contended = explanation
+            .probes
+            .iter()
+            .any(|probe| matches!(probe.reason, ProbeReason::Busy | ProbeReason::Timeout));
+        if !contended {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+        explanation = explain_where(expr, ctx, true);
+    }
+    assert_eq!(explanation.error, None, "{expr}: {explanation:?}");
+    assert_eq!(explanation.result, expected, "{expr}: {explanation:?}");
+    assert!(
+        explanation
+            .probes
+            .iter()
+            .all(|probe| !matches!(probe.reason, ProbeReason::Busy | ProbeReason::Timeout)),
+        "{expr}: {:?}",
+        explanation.probes
+    );
+}
+
 #[test]
 fn virtual_selection_counts_do_not_create_filesystem_paths() {
     use crate::{UiLocale, VirtualContext, VirtualFolder};
@@ -489,17 +516,13 @@ fn multi_select_aggregates_sum_sizes_and_explain_missing_items() {
         targets: vec![TargetKind::File, TargetKind::Multiple],
         ..MenuContext::default()
     };
-    if probe_code(&ctx, "sel.item(0)") == "ok" {
-        assert_eq!(
-            eval_where(
-                "sel.all_exists && !sel.all_readonly && !sel.any_hidden && sel.probe_reason == 'ok'",
-                &ctx
-            ),
-            Ok(true)
-        );
-        assert!(eval_true("sel.total_size == 8", &ctx));
-        assert!(eval_true("defined(sel.total_size) && sel.all_files", &ctx));
-    }
+    assert_local_where(
+        "sel.all_exists && !sel.all_readonly && !sel.any_hidden && sel.probe_reason == 'ok'",
+        &ctx,
+        Some(true),
+    );
+    assert_local_where("sel.total_size == 8", &ctx, Some(true));
+    assert_local_where("defined(sel.total_size) && sel.all_files", &ctx, Some(true));
     let missing = root.join("does-not-exist.txt");
     let partial = MenuContext {
         paths: vec![
@@ -509,19 +532,12 @@ fn multi_select_aggregates_sum_sizes_and_explain_missing_items() {
         targets: vec![TargetKind::File, TargetKind::Multiple],
         ..MenuContext::default()
     };
-    if probe_code(&partial, "sel.item(1)") == "not_found" {
-        assert_eq!(
-            eval_where(
-                "!defined(sel.total_size) && !sel.all_exists && defined(sel.all_readonly) && !sel.all_readonly",
-                &partial
-            ),
-            Ok(true)
-        );
-        assert_eq!(
-            explain_where("sel.probe_reason == 'not_found'", &partial, true).result,
-            Some(true)
-        );
-    }
+    assert_local_where(
+        "!defined(sel.total_size) && !sel.all_exists && defined(sel.all_readonly) && !sel.all_readonly",
+        &partial,
+        Some(true),
+    );
+    assert_local_where("sel.probe_reason == 'not_found'", &partial, Some(true));
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -577,28 +593,15 @@ fn unc_and_missing_paths_explain_concrete_codes_without_io() {
 
     let root = temp_path("missing");
     std::fs::create_dir_all(&root).unwrap();
-    let base = MenuContext {
-        paths: vec![root.to_string_lossy().into_owned()],
+    let missing = root.join("absent.txt");
+    let ctx = MenuContext {
+        paths: vec![missing.to_string_lossy().into_owned()],
         targets: vec![TargetKind::File],
         ..MenuContext::default()
     };
-    if probe_code(&base, "sel.item(0)") == "ok" {
-        let missing = root.join("absent.txt");
-        let ctx = MenuContext {
-            paths: vec![missing.to_string_lossy().into_owned()],
-            targets: vec![TargetKind::File],
-            ..MenuContext::default()
-        };
-        assert_eq!(probe_code(&ctx, "sel.item(0)"), "not_found");
-        assert_eq!(
-            explain_where("file.exists(sel.item(0))", &ctx, true).result,
-            Some(false)
-        );
-        assert_eq!(
-            explain_where("!defined(file.size(sel.item(0)))", &ctx, true).result,
-            Some(true)
-        );
-    }
+    assert_eq!(probe_code(&ctx, "sel.item(0)"), "not_found");
+    assert_local_where("file.exists(sel.item(0))", &ctx, Some(false));
+    assert_local_where("!defined(file.size(sel.item(0)))", &ctx, Some(true));
     std::fs::remove_dir_all(&root).unwrap();
     assert_eq!(ProbeReason::PermissionDenied.code(), "permission_denied");
 }
