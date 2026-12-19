@@ -197,23 +197,85 @@ fn is_true(value: &bool) -> bool {
     *value
 }
 
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "webp", "gif", "bmp", "tif", "tiff", "heic", "avif",
+];
+const ARCHIVE_EXTENSIONS: &[&str] = &["zip", "rar", "7z", "tar", "gz", "bz2", "xz"];
+const DOCUMENT_EXTENSIONS: &[&str] = &[
+    "txt", "md", "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "rtf",
+];
+
+/// Whether `extension` (without a leading dot) belongs to the static whitelist
+/// of a built-in file group (`:images`, `:archives`, `:documents`), matched
+/// ASCII-case-insensitively. Unknown groups never match.
+pub fn extension_in_group(group: &str, extension: &str) -> bool {
+    let whitelist = if group.eq_ignore_ascii_case("images") {
+        IMAGE_EXTENSIONS
+    } else if group.eq_ignore_ascii_case("archives") {
+        ARCHIVE_EXTENSIONS
+    } else if group.eq_ignore_ascii_case("documents") {
+        DOCUMENT_EXTENSIONS
+    } else {
+        return false;
+    };
+    whitelist
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(extension))
+}
+
 impl BehaviorConfig {
-    /// Whether `path` has one of the configured extensions. Entries may include
-    /// one leading dot; matching is case-insensitive and never treats
-    /// wildcards or paths as patterns.
+    /// Whether `path` has one of the configured extensions or group tokens.
+    ///
+    /// Legacy entries are exact extensions with an optional single leading dot;
+    /// matching preserves Unicode-aware case folding and never treats wildcards
+    /// or paths as patterns. A leading colon selects one of the built-in,
+    /// wildcard-free file groups (`:images`, `:archives`, `:documents`), matched
+    /// ASCII-case-insensitively. Unknown or dotted group tokens are rejected.
+    /// Windows file names cannot contain `:`, so group tokens never collide with
+    /// real file extensions. The feature stays disabled while
+    /// `custom_first_extensions` is empty (the default).
     pub fn custom_first_matches(&self, path: &std::path::Path) -> bool {
         let Some(extension) = path.extension().and_then(|value| value.to_str()) else {
             return false;
         };
-        let extension = extension.to_lowercase();
-        !extension.is_empty()
-            && self.custom_first_extensions.iter().any(|configured| {
-                let configured = configured.trim();
-                let configured = configured.strip_prefix('.').unwrap_or(configured);
-                !configured.is_empty()
-                    && !configured.contains(['*', '?'])
-                    && configured.to_lowercase() == extension
-            })
+        if extension.is_empty() {
+            return false;
+        }
+
+        // Only non-ASCII extensions need Unicode lowercasing; ASCII paths stay
+        // allocation-free on the hot path.
+        let extension_lower = (!extension.is_ascii()).then(|| extension.to_lowercase());
+
+        self.custom_first_extensions.iter().any(|configured| {
+            let configured = configured.trim();
+
+            // A leading colon selects a built-in file group. Reject dotted or
+            // unknown group names instead of treating them as legacy extensions.
+            if let Some(group) = configured.strip_prefix(':') {
+                if group.contains('.') {
+                    return false;
+                }
+                return extension_in_group(group, extension);
+            }
+
+            // Legacy exact extension entry: optional single leading dot, no
+            // wildcards, with Unicode-aware folding for non-ASCII extensions.
+            let configured = configured.strip_prefix('.').unwrap_or(configured);
+            if configured.is_empty()
+                || configured.starts_with(':')
+                || configured.contains(['*', '?'])
+            {
+                return false;
+            }
+            if configured.is_ascii() && extension_lower.is_none() {
+                return configured.eq_ignore_ascii_case(extension);
+            }
+            let configured_lower = configured.to_lowercase();
+            match extension_lower.as_deref() {
+                Some(extension_lower) => configured_lower == extension_lower,
+                None => configured_lower.eq_ignore_ascii_case(extension),
+            }
+        })
     }
 
     /// Missing capture data (including older hooks) never matches an exclusion.
@@ -915,6 +977,128 @@ mod tests {
         assert!(!behavior.custom_first_matches(Path::new(r"C:\notes.")));
         assert!(!behavior.custom_first_matches(Path::new("")));
         assert!(!behavior.custom_first_matches(Path::new(r"C:\folder.txt\file")));
+    }
+
+    #[test]
+    fn custom_first_groups_are_disabled_by_default() {
+        let behavior = BehaviorConfig::default();
+        assert!(behavior.custom_first_extensions.is_empty());
+        for path in ["photo.png", "archive.zip", "document.pdf"] {
+            assert!(
+                !behavior.custom_first_matches(Path::new(path)),
+                "default config matched {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn custom_first_groups_match_static_whitelists_case_insensitively() {
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec![" :IMAGES ".into()],
+            ..BehaviorConfig::default()
+        };
+        for name in [
+            "a.png", "a.JPG", "a.jpeg", "a.WebP", "a.gif", "a.bmp", "a.tif", "a.tiff", "a.heic",
+            "a.avif",
+        ] {
+            assert!(behavior.custom_first_matches(Path::new(name)), "{name}");
+        }
+        for name in ["a.zip", "a.txt", "a.svg", "a", "a.", "a.png.bak"] {
+            assert!(!behavior.custom_first_matches(Path::new(name)), "{name}");
+        }
+
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec![":ArChIvEs".into()],
+            ..BehaviorConfig::default()
+        };
+        for name in [
+            "a.zip", "a.RAR", "a.7z", "a.tar", "a.gz", "a.bz2", "a.xz", "a.tar.gz",
+        ] {
+            assert!(behavior.custom_first_matches(Path::new(name)), "{name}");
+        }
+        for name in ["a.png", "a.txt", "a.zst", "a.tar.gz.bak"] {
+            assert!(!behavior.custom_first_matches(Path::new(name)), "{name}");
+        }
+
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec!["\t:DOCUMENTS ".into()],
+            ..BehaviorConfig::default()
+        };
+        for name in [
+            "a.txt", "a.MD", "a.pdf", "a.doc", "a.docx", "a.xls", "a.xlsx", "a.ppt", "a.pptx",
+            "a.csv", "a.rtf",
+        ] {
+            assert!(behavior.custom_first_matches(Path::new(name)), "{name}");
+        }
+        for name in ["a.png", "a.zip", "a.json", "a.html"] {
+            assert!(!behavior.custom_first_matches(Path::new(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn custom_first_groups_reject_unknown_dotted_and_invalid_tokens() {
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec![
+                ":unknown".into(),
+                ":image".into(),
+                ":png".into(),
+                ":images.".into(),
+                ":.images".into(),
+                ".:images".into(),
+                ":images.png".into(),
+                ":documents.extra".into(),
+                ":".into(),
+                ": images".into(),
+            ],
+            ..BehaviorConfig::default()
+        };
+        for name in [
+            "a.unknown",
+            "a.image",
+            "a.png",
+            "a.images",
+            "a.images.png",
+            "a.txt",
+            "a.extra",
+            "a.",
+            "a",
+        ] {
+            assert!(!behavior.custom_first_matches(Path::new(name)), "{name}");
+        }
+
+        // A plain legacy entry still matches its exact extension; the colon is
+        // what opts into group syntax.
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec!["images".into()],
+            ..BehaviorConfig::default()
+        };
+        assert!(behavior.custom_first_matches(Path::new("a.images")));
+        assert!(!behavior.custom_first_matches(Path::new("a.png")));
+    }
+
+    #[test]
+    fn custom_first_groups_combine_with_legacy_extensions_and_unicode() {
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec![
+                " :Images ".into(),
+                " md ".into(),
+                ".TXT".into(),
+                "ä".into(),
+                "\u{212A}".into(),
+                "*.exe".into(),
+                "t?t".into(),
+            ],
+            ..BehaviorConfig::default()
+        };
+        assert!(behavior.custom_first_matches(Path::new("photo.HEIC")));
+        assert!(behavior.custom_first_matches(Path::new("notes.md")));
+        assert!(behavior.custom_first_matches(Path::new("readme.TXT")));
+        assert!(behavior.custom_first_matches(Path::new("datei.Ä")));
+        assert!(behavior.custom_first_matches(Path::new("file.K")));
+        assert!(!behavior.custom_first_matches(Path::new("notes.exe")));
+        assert!(!behavior.custom_first_matches(Path::new("notes.tot")));
+        assert!(!behavior.custom_first_matches(Path::new("notes.json")));
+        assert!(!behavior.custom_first_matches(Path::new("notes.zip")));
     }
 
     #[test]

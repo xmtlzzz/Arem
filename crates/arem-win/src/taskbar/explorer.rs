@@ -4,9 +4,12 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use arem_core::{BehaviorConfig, MenuCaptureStats, MenuContext, TargetKind};
+use arem_core::{BehaviorConfig, MenuCaptureStats, MenuContext, TargetKind, extension_in_group};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_DEVICE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_REPARSE_POINT, GetDriveTypeW, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+};
 use windows::Win32::System::Com::{
     CLSCTX_LOCAL_SERVER, CoCreateInstance, CoTaskMemFree, IDispatch, IServiceProvider,
 };
@@ -377,7 +380,52 @@ fn shortcut(path: &str) -> bool {
         })
 }
 
-fn selected_path(items: &IShellItemArray) -> Option<String> {
+fn archive_extension(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension_in_group("archives", extension))
+}
+
+fn regular_file_attributes(attributes: u32) -> bool {
+    let rejected = FILE_ATTRIBUTE_DIRECTORY.0
+        | FILE_ATTRIBUTE_REPARSE_POINT.0
+        | FILE_ATTRIBUTE_OFFLINE.0
+        | FILE_ATTRIBUTE_DEVICE.0;
+    attributes != INVALID_FILE_ATTRIBUTES && attributes & rejected == 0
+}
+
+fn folder_exception(
+    path: &str,
+    behavior: &BehaviorConfig,
+    query_attributes: impl FnOnce() -> u32,
+) -> bool {
+    archive_extension(path)
+        && behavior.custom_first_matches(Path::new(path))
+        && regular_file_attributes(query_attributes())
+}
+
+fn selected_attributes_allowed(
+    path: &str,
+    behavior: &BehaviorConfig,
+    attributes: u32,
+    query_file_attributes: impl FnOnce() -> u32,
+) -> bool {
+    if attributes & SFGAO_FILESYSTEM.0 == 0 || attributes & SFGAO_LINK.0 != 0 {
+        return false;
+    }
+    if attributes & SFGAO_FOLDER.0 == 0 {
+        return true;
+    }
+    folder_exception(path, behavior, query_file_attributes)
+}
+
+fn query_file_attributes(path: &str) -> u32 {
+    let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) }
+}
+
+fn selected_path(items: &IShellItemArray, behavior: &BehaviorConfig) -> Option<String> {
     if unsafe { items.GetCount() }.ok()? != 1 {
         return None;
     }
@@ -394,8 +442,9 @@ fn selected_path(items: &IShellItemArray) -> Option<String> {
     // Only attributes of a verified local fixed-drive path are queried.
     let attributes =
         unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_LINK) }.ok()?;
-    if attributes.0 & SFGAO_FILESYSTEM.0 == 0 || attributes.0 & (SFGAO_FOLDER.0 | SFGAO_LINK.0) != 0
-    {
+    if !selected_attributes_allowed(&path, behavior, attributes.0, || {
+        query_file_attributes(&path)
+    }) {
         return None;
     }
     Some(path)
@@ -515,7 +564,7 @@ impl SelectionRead {
     }
 }
 
-fn selection_from_browser(browser: &IShellBrowser) -> SelectionRead {
+fn selection_from_browser(browser: &IShellBrowser, behavior: &BehaviorConfig) -> SelectionRead {
     let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
         return SelectionRead::InvalidBrowser;
     };
@@ -525,7 +574,7 @@ fn selection_from_browser(browser: &IShellBrowser) -> SelectionRead {
     let Ok(items) = (unsafe { folder.GetSelection(false) }) else {
         return SelectionRead::InvalidBrowser;
     };
-    match selected_path(&items) {
+    match selected_path(&items, behavior) {
         Some(path) => SelectionRead::Selected(path),
         None => SelectionRead::NoSelection,
     }
@@ -793,9 +842,14 @@ impl ExplorerProbe {
         }
     }
 
-    fn discover_selection(&mut self, key: ViewKey, now: Instant) -> Option<String> {
+    fn discover_selection(
+        &mut self,
+        key: ViewKey,
+        now: Instant,
+        behavior: &BehaviorConfig,
+    ) -> Option<String> {
         let browser = discover_browser(key)?;
-        match selection_from_browser(&browser).cached() {
+        match selection_from_browser(&browser, behavior).cached() {
             Some(path) => {
                 self.remember(key, browser, now);
                 path
@@ -804,7 +858,12 @@ impl ExplorerProbe {
         }
     }
 
-    fn shell_selection(&mut self, key: ViewKey, now: Instant) -> Option<String> {
+    fn shell_selection(
+        &mut self,
+        key: ViewKey,
+        now: Instant,
+        behavior: &BehaviorConfig,
+    ) -> Option<String> {
         if key.root.is_invalid()
             || key.view.is_invalid()
             || !class_is(key.root, "CabinetWClass")
@@ -815,14 +874,14 @@ impl ExplorerProbe {
         }
         self.retain_usable(key, now);
         let Some(cached) = self.cached.take() else {
-            return self.discover_selection(key, now);
+            return self.discover_selection(key, now, behavior);
         };
-        match selection_from_browser(&cached.browser).cached() {
+        match selection_from_browser(&cached.browser, behavior).cached() {
             Some(path) => {
                 self.cached = Some(cached);
                 path
             }
-            None => self.discover_selection(key, now),
+            None => self.discover_selection(key, now, behavior),
         }
     }
 
@@ -834,7 +893,7 @@ impl ExplorerProbe {
         item_name: &BSTR,
         behavior: &BehaviorConfig,
     ) -> Option<MenuContext> {
-        let path = self.shell_selection(key, now)?;
+        let path = self.shell_selection(key, now, behavior)?;
         if !matches_name(item_name, &path) {
             return None;
         }
@@ -1203,5 +1262,150 @@ mod tests {
         ));
         assert!(!is_visible_selected_state(STATE_SYSTEM_INVISIBLE as i32));
         assert!(!is_visible_selected_state(STATE_SYSTEM_OFFSCREEN as i32));
+    }
+
+    #[test]
+    fn archive_folder_exception_accepts_zip_with_regular_file_attributes() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec![":archives".into()],
+            ..BehaviorConfig::default()
+        };
+        assert!(selected_attributes_allowed(
+            r"C:\demo\bundle.ZIP",
+            &behavior,
+            SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0,
+            || FILE_ATTRIBUTE_ARCHIVE.0,
+        ));
+    }
+
+    #[test]
+    fn archive_folder_exception_rejects_directory_masquerade() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec![":archives".into()],
+            ..BehaviorConfig::default()
+        };
+        for attributes in [
+            FILE_ATTRIBUTE_DIRECTORY.0,
+            FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_ARCHIVE.0,
+        ] {
+            assert!(!selected_attributes_allowed(
+                r"C:\demo\fake.zip",
+                &behavior,
+                SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0,
+                || attributes,
+            ));
+        }
+    }
+
+    #[test]
+    fn archive_folder_exception_rejects_abnormal_file_attributes() {
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec![":archives".into()],
+            ..BehaviorConfig::default()
+        };
+        for attributes in [
+            INVALID_FILE_ATTRIBUTES,
+            FILE_ATTRIBUTE_REPARSE_POINT.0,
+            FILE_ATTRIBUTE_OFFLINE.0,
+            FILE_ATTRIBUTE_DEVICE.0,
+        ] {
+            assert!(!selected_attributes_allowed(
+                r"C:\demo\bundle.zip",
+                &behavior,
+                SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0,
+                || attributes,
+            ));
+        }
+    }
+
+    #[test]
+    fn archive_folder_exception_queries_zero_times_without_config_match() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+        let path = r"C:\demo\bundle.zip";
+        let folder = SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0;
+        let mut queries = 0usize;
+
+        let unconfigured = BehaviorConfig::default();
+        assert!(!selected_attributes_allowed(
+            path,
+            &unconfigured,
+            folder,
+            || {
+                queries += 1;
+                FILE_ATTRIBUTE_ARCHIVE.0
+            }
+        ));
+        assert_eq!(queries, 0);
+
+        let text_only = BehaviorConfig {
+            custom_first_extensions: vec![".txt".into()],
+            ..BehaviorConfig::default()
+        };
+        assert!(!selected_attributes_allowed(
+            path,
+            &text_only,
+            folder,
+            || {
+                queries += 1;
+                FILE_ATTRIBUTE_ARCHIVE.0
+            }
+        ));
+        assert_eq!(queries, 0);
+
+        let documents = BehaviorConfig {
+            custom_first_extensions: vec![":documents".into()],
+            ..BehaviorConfig::default()
+        };
+        assert!(!selected_attributes_allowed(
+            r"C:\demo\notes.txt",
+            &documents,
+            folder,
+            || {
+                queries += 1;
+                FILE_ATTRIBUTE_ARCHIVE.0
+            }
+        ));
+        assert_eq!(queries, 0);
+
+        let archives = BehaviorConfig {
+            custom_first_extensions: vec![":archives".into()],
+            ..BehaviorConfig::default()
+        };
+        assert!(selected_attributes_allowed(path, &archives, folder, || {
+            queries += 1;
+            FILE_ATTRIBUTE_ARCHIVE.0
+        }));
+        assert_eq!(queries, 1);
+    }
+
+    #[test]
+    fn ordinary_files_and_shell_rejections_skip_file_attribute_queries() {
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec![":archives".into()],
+            ..BehaviorConfig::default()
+        };
+        assert!(selected_attributes_allowed(
+            r"C:\demo\bundle.zip",
+            &behavior,
+            SFGAO_FILESYSTEM.0,
+            || panic!("ordinary files must not query extra attributes"),
+        ));
+        assert!(!selected_attributes_allowed(
+            r"C:\demo\bundle.zip",
+            &behavior,
+            SFGAO_FOLDER.0,
+            || panic!("missing filesystem attribute must not query extra attributes"),
+        ));
+        assert!(!selected_attributes_allowed(
+            r"C:\demo\bundle.zip",
+            &behavior,
+            SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0 | SFGAO_LINK.0,
+            || panic!("links must not query extra attributes"),
+        ));
     }
 }
