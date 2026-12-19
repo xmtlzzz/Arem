@@ -500,6 +500,12 @@ fn init_tracing() {
         .try_init();
 }
 
+fn custom_first_configured(extensions: &[String]) -> bool {
+    extensions
+        .iter()
+        .any(|extension| !extension.trim().eq_ignore_ascii_case(":slow"))
+}
+
 /// Process-owned side effects for [`RuntimeService`].
 struct RuntimeHostImpl {
     tray: Mutex<Option<TrayHandle>>,
@@ -543,7 +549,7 @@ impl RuntimeHostImpl {
             .unwrap_or_else(|error| error.into_inner());
         *taskbar = None;
         let behavior = settings.core.behavior.clone();
-        let custom_first = !behavior.custom_first_extensions.is_empty()
+        let custom_first = custom_first_configured(&behavior.custom_first_extensions)
             && behavior.native_renderer == NativeRendererMode::Enabled
             && behavior.show_native_items
             && native_bridge::native_taskbar_eligible(settings);
@@ -715,6 +721,19 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<OsString> {
         values.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn custom_first_ignores_slow_learning_token() {
+        assert!(!custom_first_configured(&[]));
+        for token in [":slow", " :SLOW ", "\t:Slow"] {
+            assert!(!custom_first_configured(&[token.into()]), "{token:?}");
+        }
+        assert!(custom_first_configured(&[":slow".into(), ".TXT".into()]));
+        assert!(custom_first_configured(&[
+            " :slow ".into(),
+            ":images".into()
+        ]));
     }
 
     #[test]

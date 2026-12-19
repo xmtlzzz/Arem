@@ -72,6 +72,7 @@ struct RuntimeState {
     generation: u64,
     capture: Option<RuntimeInspectorCapture>,
     prewarm_attempted: bool,
+    slow_extensions: Vec<String>,
 }
 
 /// Shared resident dispatch state. Cloning shares the same live settings and
@@ -79,6 +80,8 @@ struct RuntimeState {
 #[derive(Clone)]
 pub struct RuntimeService {
     state: Arc<Mutex<RuntimeState>>,
+    // Shared across clones so settings publication and shutdown serialize together.
+    publish: Arc<Mutex<()>>,
     host: Arc<dyn RuntimeHost>,
     inspector: RuntimeInspectorSlot,
     stopping: Arc<AtomicBool>,
@@ -113,7 +116,9 @@ impl RuntimeService {
                 generation: 1,
                 capture: None,
                 prewarm_attempted: false,
+                slow_extensions: Vec::new(),
             })),
+            publish: Arc::new(Mutex::new(())),
             host,
             inspector: RuntimeInspectorSlot::new(),
             stopping: Arc::new(AtomicBool::new(false)),
@@ -127,15 +132,18 @@ impl RuntimeService {
     /// Publishes the initial tray/taskbar state and starts the one background
     /// folder scan. There is no polling loop and no background update service.
     pub fn start(&self) {
-        let (settings, enabled, generation) = {
-            let state = self.lock();
-            (
-                Arc::clone(&state.policy.settings),
-                state.enabled,
-                state.generation,
-            )
+        let generation = {
+            let _publish = self.lock_publish();
+            if self.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let (settings, enabled, generation) = {
+                let state = self.lock();
+                (Self::host_settings(&state), state.enabled, state.generation)
+            };
+            self.host.apply_settings(&settings, enabled);
+            generation
         };
-        self.host.apply_settings(&settings, enabled);
         self.spawn_folder_scan(generation);
     }
 
@@ -212,19 +220,30 @@ impl RuntimeService {
                 };
             }
         };
-        let (settings, enabled, generation) = {
-            let mut state = self.lock();
-            let mut settings = loaded;
-            // Keep the previous index until the new background scan completes.
-            settings.folders = Arc::clone(&state.policy.settings.folders);
-            state.generation = state.generation.wrapping_add(1).max(1);
-            let generation = state.generation;
-            let settings = Arc::new(settings);
-            state.enabled = settings.core.enabled;
-            state.policy = MenuPolicy::from_shared(Arc::clone(&settings), generation);
-            (settings, state.enabled, generation)
+        let generation = {
+            let _publish = self.lock_publish();
+            if self.stopping.load(Ordering::Acquire) {
+                return IpcResponse::ReloadResult {
+                    ok: false,
+                    error: Some("runtime is shutting down".into()),
+                };
+            }
+            let (settings, enabled, generation) = {
+                let mut state = self.lock();
+                let mut settings = loaded;
+                // Keep the previous index until the new background scan completes.
+                settings.folders = Arc::clone(&state.policy.settings.folders);
+                state.generation = state.generation.wrapping_add(1).max(1);
+                let generation = state.generation;
+                let settings = Arc::new(settings);
+                state.enabled = settings.core.enabled;
+                state.policy = MenuPolicy::from_shared(Arc::clone(&settings), generation);
+                state.slow_extensions.clear();
+                (settings, state.enabled, generation)
+            };
+            self.host.apply_settings(&settings, enabled);
+            generation
         };
-        self.host.apply_settings(&settings, enabled);
         self.spawn_folder_scan(generation);
         IpcResponse::ReloadResult {
             ok: true,
@@ -242,7 +261,9 @@ impl RuntimeService {
 
     pub fn shutdown(&self) {
         self.stopping.store(true, Ordering::Release);
+        let publish = self.lock_publish();
         self.cancel_inspector();
+        drop(publish);
         self.host.shutdown();
     }
 
@@ -368,11 +389,15 @@ impl RuntimeService {
     }
 
     fn toggle_enabled(&self) {
+        let _publish = self.lock_publish();
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
         let (settings, enabled) = {
             let mut state = self.lock();
             state.enabled = !state.enabled;
             state.policy.enabled = state.enabled;
-            (Arc::clone(&state.policy.settings), state.enabled)
+            (Self::host_settings(&state), state.enabled)
         };
         // Reapply the full snapshot so the tray check mark and taskbar listener
         // follow the pause/resume state immediately.
@@ -388,7 +413,7 @@ impl RuntimeService {
     ) -> IpcResponse {
         let first_deadline = Instant::now() + FIRST_SHOW;
         let sample = diagnostics::Request::start(&context);
-        let (fallback, settings, native_mode) = {
+        let (fallback, settings, native_mode, generation) = {
             let state = self.lock();
             (
                 state.policy.fallback(&context).or_else(|| {
@@ -396,6 +421,7 @@ impl RuntimeService {
                 }),
                 Arc::clone(&state.policy.settings),
                 state.policy.settings.core.behavior.native_renderer,
+                state.generation,
             )
         };
         if let Some(reason) = fallback {
@@ -480,10 +506,15 @@ impl RuntimeService {
                         let result = bridge.finish_to_ipc(outcome);
                         tracing::debug!(activation = ?result.activation, "Runtime native menu completed");
                         self.dispatch_custom(result.custom_execution);
-                        sample
+                        let shown = shown_at.is_some();
+                        let response = sample
                             .with_renderer(RendererKind::Win32Native)
                             .with_build(build)
-                            .finish(shown_at, result.response)
+                            .finish(shown_at, result.response);
+                        if slow_adaptation_enabled(&settings) {
+                            self.observe_slow_extension(&context, shown, armed, generation);
+                        }
+                        response
                     }
                     NativeTrialRun::TryGpuiFallback {
                         reason,
@@ -649,16 +680,25 @@ impl RuntimeService {
         }
         let settings = {
             let state = self.lock();
-            if !state.enabled
-                || state.capture.is_some()
-                || state.policy.fallback(context).is_some()
-                || !state
-                    .policy
-                    .settings
-                    .core
-                    .behavior
-                    .custom_first_matches(std::path::Path::new(&context.paths[0]))
+            if !state.enabled || state.capture.is_some() || state.policy.fallback(context).is_some()
             {
+                return false;
+            }
+            let path = std::path::Path::new(&context.paths[0]);
+            let configured = state
+                .policy
+                .settings
+                .core
+                .behavior
+                .custom_first_matches(path);
+            let adapted = !configured
+                && slow_adaptation_enabled(&state.policy.settings)
+                && is_explorer_process(&context.source_process)
+                && state
+                    .slow_extensions
+                    .iter()
+                    .any(|extension| path_matches_extension(path, extension));
+            if (!configured && !adapted) || (adapted && self.inspector.is_armed()) {
                 return false;
             }
             Arc::clone(&state.policy.settings)
@@ -722,6 +762,79 @@ impl RuntimeService {
         }
     }
 
+    /// Session-only adaptive opt-in: after an ordinary Explorer menu has been
+    /// successfully shown and closed, remember slow extensions when
+    /// `custom_first_extensions` explicitly contains `:slow`. The real
+    /// settings snapshot stays untouched; only a temporary host copy is built.
+    fn observe_slow_extension(
+        &self,
+        context: &MenuContext,
+        shown: bool,
+        inspector_armed: bool,
+        generation: u64,
+    ) {
+        if !shown
+            || inspector_armed
+            || self.stopping.load(Ordering::Acquire)
+            || self.inspector.is_armed()
+            || !custom_first_context_eligible(context)
+            || !is_explorer_process(&context.source_process)
+        {
+            return;
+        }
+        let Some(phases) = context
+            .capture
+            .as_deref()
+            .and_then(|capture| capture.shell_phases_us)
+        else {
+            return;
+        };
+        if phases[3] < SLOW_MENU_PHASE_US {
+            return;
+        }
+        let path = std::path::Path::new(&context.paths[0]);
+        let _publish = self.lock_publish();
+        if self.stopping.load(Ordering::Acquire) {
+            return;
+        }
+        let (settings, enabled) = {
+            let mut state = self.lock();
+            if state.generation != generation
+                || !state.enabled
+                || state.capture.is_some()
+                || self.inspector.is_armed()
+                || state.policy.fallback(context).is_some()
+                || state.policy.settings.core.behavior.native_renderer
+                    != NativeRendererMode::Enabled
+                || !state.policy.settings.core.behavior.show_native_items
+                || !slow_adaptation_enabled(&state.policy.settings)
+                || !native_bridge::native_taskbar_eligible(&state.policy.settings)
+                || state
+                    .policy
+                    .settings
+                    .core
+                    .behavior
+                    .custom_first_matches(path)
+            {
+                return;
+            }
+            let Some(extension) = safe_slow_extension(path) else {
+                return;
+            };
+            if state.slow_extensions.len() >= MAX_SLOW_EXTENSIONS
+                || state
+                    .slow_extensions
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&extension))
+            {
+                return;
+            }
+            state.slow_extensions.push(extension);
+            (Self::host_settings(&state), state.enabled)
+        };
+        self.host.apply_settings(&settings, enabled);
+    }
+
     fn dispatch_custom(&self, pending: Option<PendingCustomAction>) {
         let Some(pending) = pending else {
             return;
@@ -764,9 +877,71 @@ impl RuntimeService {
     fn lock(&self) -> std::sync::MutexGuard<'_, RuntimeState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    fn lock_publish(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.publish.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn host_settings(state: &RuntimeState) -> Arc<Settings> {
+        if state.slow_extensions.is_empty() || !slow_adaptation_enabled(&state.policy.settings) {
+            return Arc::clone(&state.policy.settings);
+        }
+        let mut settings = state.policy.settings.as_ref().clone();
+        settings
+            .core
+            .behavior
+            .custom_first_extensions
+            .extend(state.slow_extensions.iter().cloned());
+        Arc::new(settings)
+    }
 }
 
 const CUSTOM_FIRST_FULL_MENU_ID: &str = "arem.custom-first.full-menu";
+const CUSTOM_FIRST_SLOW_TOKEN: &str = ":slow";
+const SLOW_MENU_PHASE_US: u64 = 200_000;
+const MAX_SLOW_EXTENSIONS: usize = 16;
+const MAX_SLOW_EXTENSION_BYTES: usize = 16;
+
+fn slow_adaptation_enabled(settings: &Settings) -> bool {
+    settings
+        .core
+        .behavior
+        .custom_first_extensions
+        .iter()
+        .any(|configured| {
+            configured
+                .trim()
+                .eq_ignore_ascii_case(CUSTOM_FIRST_SLOW_TOKEN)
+        })
+}
+
+fn is_explorer_process(source_process: &str) -> bool {
+    source_process
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .eq_ignore_ascii_case("explorer.exe")
+}
+
+fn path_matches_extension(path: &std::path::Path, extension: &str) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|actual| actual.eq_ignore_ascii_case(extension))
+}
+
+fn safe_slow_extension(path: &std::path::Path) -> Option<String> {
+    let extension = path.extension()?.to_str()?;
+    if extension.is_empty()
+        || extension.len() > MAX_SLOW_EXTENSION_BYTES
+        || !extension
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    {
+        return None;
+    }
+    Some(extension.to_ascii_lowercase())
+}
 
 fn custom_first_has_reserved_id(settings: &Settings) -> bool {
     fn contains(items: &[MenuItemRule]) -> bool {
@@ -903,6 +1078,7 @@ mod tests {
         native: AtomicUsize,
         custom: AtomicUsize,
         applied: AtomicUsize,
+        applied_settings: Mutex<Vec<(Settings, bool)>>,
         shutdown: AtomicUsize,
         prewarm: AtomicUsize,
     }
@@ -979,8 +1155,13 @@ mod tests {
             self.counts.custom.fetch_add(1, Ordering::Relaxed);
         }
 
-        fn apply_settings(&self, _settings: &Settings, _enabled: bool) {
+        fn apply_settings(&self, settings: &Settings, enabled: bool) {
             self.counts.applied.fetch_add(1, Ordering::Relaxed);
+            self.counts
+                .applied_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((settings.clone(), enabled));
         }
 
         fn shutdown(&self) {
@@ -1057,6 +1238,50 @@ mod tests {
         context.targets = vec![TargetKind::File];
         context.virtual_context = None;
         context
+    }
+
+    fn slow_context(path: &str, phase_us: u64) -> MenuContext {
+        let mut context = txt_context();
+        context.paths = vec![path.into()];
+        context.capture = Some(Box::new(arem_core::MenuCaptureStats {
+            shell_phases_us: Some([0, 0, 0, phase_us]),
+            ..Default::default()
+        }));
+        context
+    }
+
+    fn slow_enabled_settings() -> Settings {
+        let mut settings = custom_first_settings(UiLocale::EnUs);
+        settings.core.behavior.custom_first_extensions = vec![CUSTOM_FIRST_SLOW_TOKEN.into()];
+        settings
+    }
+
+    fn open_native(service: &RuntimeService, request_id: u64, context: MenuContext) -> IpcResponse {
+        let mut loader = |_| vec![];
+        service.handle(
+            IpcRequest::ShowContextMenu {
+                request_id,
+                context,
+            },
+            &mut loader,
+        )
+    }
+
+    fn run_slow_menu(
+        settings: Settings,
+        context: MenuContext,
+        arm_inspector: bool,
+    ) -> (RuntimeService, Arc<Counts>) {
+        let (service, counts) = self::service(settings, Arc::new(dismiss));
+        if arm_inspector {
+            let mut loader = |_| vec![];
+            assert_eq!(
+                service.handle(IpcRequest::ArmInspector, &mut loader),
+                IpcResponse::Ack
+            );
+        }
+        let _ = open_native(&service, 900, context);
+        (service, counts)
     }
 
     fn deferred_txt_context() -> MenuContext {
@@ -1496,6 +1721,301 @@ mod tests {
         assert_eq!(instant_counts.native.load(Ordering::Relaxed), 1);
         assert_eq!(instant_counts.compat.load(Ordering::Relaxed), 0);
         assert_eq!(instant_counts.custom.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn slow_native_menu_learns_only_after_opt_in_and_threshold() {
+        let mut plain_settings = custom_first_settings(UiLocale::EnUs);
+        plain_settings.core.behavior.custom_first_extensions.clear();
+        let (plain, plain_counts) = service(plain_settings, Arc::new(dismiss));
+        let _ = open_native(&plain, 801, slow_context(r"C:\Notes\report.log", 500_000));
+        assert!(plain.lock().slow_extensions.is_empty());
+        assert_eq!(plain_counts.applied.load(Ordering::Relaxed), 0);
+        assert!(!plain.show_custom_first(&txt_context()));
+
+        let (slow, counts) = service(slow_enabled_settings(), Arc::new(dismiss));
+        let response = open_native(&slow, 802, slow_context(r"C:\Notes\report.TXT", 199_999));
+        assert_eq!(response, IpcResponse::Dismissed { request_id: 802 });
+        assert!(slow.lock().slow_extensions.is_empty());
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 0);
+
+        let response = open_native(&slow, 803, slow_context(r"C:\Notes\report.TXT", 200_000));
+        assert_eq!(response, IpcResponse::Dismissed { request_id: 803 });
+        assert_eq!(slow.lock().slow_extensions, ["txt"]);
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 1);
+        {
+            let applied = counts
+                .applied_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            assert_eq!(
+                applied[0].0.core.behavior.custom_first_extensions,
+                [CUSTOM_FIRST_SLOW_TOKEN, "txt"]
+            );
+            assert!(applied[0].1);
+        }
+        assert_eq!(
+            slow.settings().core.behavior.custom_first_extensions,
+            [CUSTOM_FIRST_SLOW_TOKEN]
+        );
+        assert!(slow.show_custom_first(&txt_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn slow_learning_rejects_ineligible_contexts_and_unsafe_extensions() {
+        let base = slow_enabled_settings();
+        let file = r"C:\Notes\report.txt";
+        let mut modifier = slow_context(file, 500_000);
+        modifier.ctrl_down = true;
+        let mut other_process = slow_context(file, 500_000);
+        other_process.source_process = "notepad.exe".into();
+        let mut folder = slow_context(file, 500_000);
+        folder.targets = vec![TargetKind::Directory];
+        let mut unc = slow_context(r"\\server\share\report.txt", 500_000);
+        unc.source_process = "explorer.exe".into();
+        let mut virtual_context = slow_context(file, 500_000);
+        virtual_context.virtual_context = Some(VirtualContext {
+            id: VirtualFolder::ThisPc,
+            count: 1,
+        });
+        let cases = [
+            ("modifier", modifier),
+            ("process", other_process),
+            ("folder", folder),
+            ("unc", unc),
+            ("virtual", virtual_context),
+            ("no-extension", slow_context(r"C:\Notes\README", 500_000)),
+            (
+                "long",
+                slow_context(&format!(r"C:\Notes\file.{}", "x".repeat(17)), 500_000),
+            ),
+            ("non-ascii", slow_context(r"C:\Notes\file.é", 500_000)),
+            ("unsafe", slow_context(r"C:\Notes\file.a?b", 500_000)),
+        ];
+        for (name, context) in cases {
+            let (service, counts) = run_slow_menu(base.clone(), context, false);
+            assert!(service.lock().slow_extensions.is_empty(), "{name}");
+            assert_eq!(counts.applied.load(Ordering::Relaxed), 0, "{name}");
+        }
+
+        let mut excluded_process = base.clone();
+        excluded_process
+            .core
+            .behavior
+            .excluded_processes
+            .push("explorer.exe".into());
+        let mut excluded_window = base.clone();
+        excluded_window
+            .core
+            .behavior
+            .excluded_window_classes
+            .push("WorkerW".into());
+        let mut excluded_context = slow_context(file, 500_000);
+        excluded_context.window_class = "WorkerW".into();
+        let mut disabled = base.clone();
+        disabled.core.enabled = false;
+        let mut trial = base.clone();
+        trial.core.behavior.native_renderer = NativeRendererMode::TrialLocalFiles;
+        let mut hidden = base.clone();
+        hidden.core.behavior.show_native_items = false;
+        for (name, settings, context, armed) in [
+            (
+                "excluded-process",
+                excluded_process,
+                slow_context(file, 500_000),
+                false,
+            ),
+            ("excluded-window", excluded_window, excluded_context, false),
+            ("disabled", disabled, slow_context(file, 500_000), false),
+            ("trial", trial, slow_context(file, 500_000), false),
+            ("hidden", hidden, slow_context(file, 500_000), false),
+            ("inspector", base, slow_context(file, 500_000), true),
+        ] {
+            let (service, counts) = run_slow_menu(settings, context, armed);
+            assert!(service.lock().slow_extensions.is_empty(), "{name}");
+            assert_eq!(counts.applied.load(Ordering::Relaxed), 0, "{name}");
+        }
+    }
+
+    #[test]
+    fn slow_learning_caps_extensions_and_skips_repeat_applies() {
+        let (service, counts) = self::service(slow_enabled_settings(), Arc::new(dismiss));
+        for index in 0..17 {
+            let path = format!(r"C:\Notes\file.e{index}");
+            let _ = open_native(&service, 1000 + index, slow_context(&path, 200_000));
+        }
+        let learned = service.lock().slow_extensions.clone();
+        assert_eq!(learned.len(), MAX_SLOW_EXTENSIONS);
+        assert!(learned.iter().all(|extension| extension.as_str() != "e16"));
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 16);
+        assert_eq!(
+            counts
+                .applied_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .len(),
+            16
+        );
+
+        let _ = open_native(&service, 1100, slow_context(r"C:\Notes\file.E0", 500_000));
+        assert_eq!(service.lock().slow_extensions.len(), MAX_SLOW_EXTENSIONS);
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn adapted_extension_rechecks_state_and_clears_on_reload() {
+        let loaded = Arc::new(Mutex::new(Ok(slow_enabled_settings())));
+        let loader_state = Arc::clone(&loaded);
+        let (host, counts) = FakeHost::new(Arc::new(dismiss));
+        let service = RuntimeService::with_parts(
+            slow_enabled_settings(),
+            host,
+            Arc::new(move || {
+                loader_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            }),
+            Arc::new(|_| folders::Index::default()),
+        );
+        let _ = open_native(
+            &service,
+            1201,
+            slow_context(r"C:\Notes\report.txt", 200_000),
+        );
+        assert_eq!(service.lock().slow_extensions, ["txt"]);
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 1);
+
+        let mut shifted = txt_context();
+        shifted.shift_down = true;
+        assert!(!service.show_custom_first(&shifted));
+        let mut other_process = txt_context();
+        other_process.source_process = "notepad.exe".into();
+        assert!(!service.show_custom_first(&other_process));
+        let mut loader = |_| vec![];
+        assert_eq!(
+            service.handle(IpcRequest::ArmInspector, &mut loader),
+            IpcResponse::Ack
+        );
+        assert!(!service.show_custom_first(&txt_context()));
+        let _ = service.handle(IpcRequest::CancelInspector, &mut loader);
+        assert!(service.show_custom_first(&txt_context()));
+
+        assert!(!service.handle_tray(TrayEvent::ToggleEnabled));
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            counts
+                .applied_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)[1]
+                .0
+                .core
+                .behavior
+                .custom_first_extensions,
+            [CUSTOM_FIRST_SLOW_TOKEN, "txt"]
+        );
+        assert!(!service.show_custom_first(&txt_context()));
+        assert!(!service.handle_tray(TrayEvent::ToggleEnabled));
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 3);
+        assert_eq!(
+            counts
+                .applied_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)[2]
+                .0
+                .core
+                .behavior
+                .custom_first_extensions,
+            [CUSTOM_FIRST_SLOW_TOKEN, "txt"]
+        );
+        assert!(service.show_custom_first(&txt_context()));
+
+        *loaded.lock().unwrap_or_else(PoisonError::into_inner) = Ok(slow_enabled_settings());
+        assert_eq!(
+            service.reload(),
+            IpcResponse::ReloadResult {
+                ok: true,
+                error: None
+            }
+        );
+        assert!(service.lock().slow_extensions.is_empty());
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 4);
+        assert_eq!(
+            counts
+                .applied_settings
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)[3]
+                .0
+                .core
+                .behavior
+                .custom_first_extensions,
+            [CUSTOM_FIRST_SLOW_TOKEN]
+        );
+        assert!(!service.show_custom_first(&txt_context()));
+
+        let _ = open_native(
+            &service,
+            1202,
+            slow_context(r"C:\Notes\report.txt", 200_000),
+        );
+        assert_eq!(service.lock().slow_extensions, ["txt"]);
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 5);
+        *loaded.lock().unwrap_or_else(PoisonError::into_inner) = Err("broken".into());
+        assert!(matches!(
+            service.reload(),
+            IpcResponse::ReloadResult { ok: false, .. }
+        ));
+        assert_eq!(service.lock().slow_extensions, ["txt"]);
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 5);
+        assert!(service.show_custom_first(&txt_context()));
+    }
+
+    #[test]
+    fn concurrent_reload_during_popup_prevents_stale_learning() {
+        let service_slot: Arc<Mutex<Option<std::sync::Weak<RuntimeService>>>> =
+            Arc::new(Mutex::new(None));
+        let reload_slot = Arc::clone(&service_slot);
+        let native: NativeFn = Arc::new(move |_, _, _, _| {
+            let service = reload_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .as_ref()
+                .and_then(|service| service.upgrade());
+            if let Some(service) = service {
+                let _ = service.reload();
+            }
+            NativeTrialRun::Completed {
+                outcome: NativePopupOutcome::Dismissed,
+                shown_at: Some(Instant::now()),
+                build: None,
+            }
+        });
+        let loaded = Arc::new(Mutex::new(Ok(slow_enabled_settings())));
+        let loader_state = Arc::clone(&loaded);
+        let (host, counts) = FakeHost::new(native);
+        let service = Arc::new(RuntimeService::with_parts(
+            slow_enabled_settings(),
+            host,
+            Arc::new(move || {
+                loader_state
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone()
+            }),
+            Arc::new(|_| folders::Index::default()),
+        ));
+        *service_slot.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Arc::downgrade(&service));
+        let _ = open_native(
+            &service,
+            1301,
+            slow_context(r"C:\Notes\report.txt", 200_000),
+        );
+        assert!(service.lock().slow_extensions.is_empty());
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 1);
+        assert!(!service.show_custom_first(&txt_context()));
     }
 
     fn cabinet_probe() -> IpcRequest {

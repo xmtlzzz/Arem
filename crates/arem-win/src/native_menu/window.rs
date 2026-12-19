@@ -71,17 +71,100 @@ const FOCUS_DISMISS_GRACE: Duration = Duration::from_millis(80);
 const WM_MOUSELEAVE: u32 = 0x02A3;
 const GCS_COMPSTR: u32 = 0x0008;
 const GCS_RESULTSTR: u32 = 0x0800;
+const IACE_DEFAULT: u32 = 0x0010;
 
 type Himc = isize;
 
 windows_core::link!("imm32.dll" "system" fn ImmGetContext(hwnd: HWND) -> Himc);
 windows_core::link!("imm32.dll" "system" fn ImmReleaseContext(hwnd: HWND, himc: Himc) -> BOOL);
+windows_core::link!("imm32.dll" "system" fn ImmAssociateContextEx(
+    hwnd: HWND,
+    himc: Himc,
+    flags: u32,
+) -> BOOL);
 windows_core::link!("imm32.dll" "system" fn ImmGetCompositionStringW(
     himc: Himc,
     index: u32,
     buf: *mut core::ffi::c_void,
     buf_len: u32,
 ) -> i32);
+
+/// Only interactive menus without search detach IME from the popup HWND before display.
+///
+/// Offscreen automation never takes focus, and searchable menus need IME. Targeting only the
+/// popup HWND preserves focus/keyboard behavior and never disables IME for the thread/process.
+fn should_disassociate_ime(interactive: bool, search_enabled: bool) -> bool {
+    interactive && !search_enabled
+}
+
+trait PopupImeAssociator {
+    fn is_window(&self) -> bool;
+    fn disassociate(&mut self) -> bool;
+    fn restore_default(&mut self) -> bool;
+}
+
+struct Win32PopupImeAssociator {
+    hwnd: HWND,
+}
+
+impl PopupImeAssociator for Win32PopupImeAssociator {
+    fn is_window(&self) -> bool {
+        unsafe { IsWindow(Some(self.hwnd)) }.as_bool()
+    }
+
+    fn disassociate(&mut self) -> bool {
+        unsafe { ImmAssociateContextEx(self.hwnd, 0, 0) }.as_bool()
+    }
+
+    fn restore_default(&mut self) -> bool {
+        unsafe { ImmAssociateContextEx(self.hwnd, 0, IACE_DEFAULT) }.as_bool()
+    }
+}
+
+/// RAII guard for the popup's per-HWND IME association.
+///
+/// `prepare_show` disassociates IME just before `ShowWindow` only for interactive non-search
+/// menus. `WindowGuard::drop` restores the default association via `restore_after_hide` after
+/// hiding so a retained warm-host HWND returns to a searchable menu with IME available again.
+/// Restoration is skipped for destroyed HWNDs, and `Drop` is the safety net for early exits.
+struct ImeAssociationGuard<A: PopupImeAssociator> {
+    associator: A,
+    disassociated: bool,
+}
+
+impl<A: PopupImeAssociator> ImeAssociationGuard<A> {
+    fn new(associator: A) -> Self {
+        Self {
+            associator,
+            disassociated: false,
+        }
+    }
+
+    fn prepare_show(&mut self, interactive: bool, search_enabled: bool) {
+        if self.disassociated || !should_disassociate_ime(interactive, search_enabled) {
+            return;
+        }
+        if self.associator.disassociate() {
+            self.disassociated = true;
+        }
+    }
+
+    fn restore_after_hide(&mut self) {
+        if !self.disassociated {
+            return;
+        }
+        self.disassociated = false;
+        if self.associator.is_window() {
+            let _ = self.associator.restore_default();
+        }
+    }
+}
+
+impl<A: PopupImeAssociator> Drop for ImeAssociationGuard<A> {
+    fn drop(&mut self) {
+        self.restore_after_hide();
+    }
+}
 
 /// Reason the native Win32 menu should defer to GPUI prior to showing a popup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -718,6 +801,7 @@ impl NativePopupWindow {
             session: Option<NativeBranchSession>,
             cancel_handle: Option<NativePopupCancelHandle>,
             destroy_on_exit: bool,
+            ime_association: ImeAssociationGuard<Win32PopupImeAssociator>,
         }
         impl Drop for WindowGuard {
             fn drop(&mut self) {
@@ -747,15 +831,20 @@ impl NativePopupWindow {
                         }
                     }
                 }
+                // Restore only while the hidden HWND is still alive: destroyed fresh windows
+                // already released their IME association, while a retained warm-host HWND must
+                // be restored before it is reused for a searchable menu.
+                self.ime_association.restore_after_hide();
             }
         }
 
-        let _guard = WindowGuard {
+        let mut window_guard = WindowGuard {
             hwnd,
             notify_hwnd: Arc::clone(&self.notify_hwnd),
             session: self.session.clone(),
             cancel_handle: self.cancel_handle.clone(),
             destroy_on_exit,
+            ime_association: ImeAssociationGuard::new(Win32PopupImeAssociator { hwnd }),
         };
         if let Some(cancel_handle) = &self.cancel_handle {
             cancel_handle.bind_window(hwnd);
@@ -843,6 +932,9 @@ impl NativePopupWindow {
             // opened this popup is never mistaken for a new outside click.
             self.watch_buttons = popup_buttons();
         }
+        window_guard
+            .ime_association
+            .prepare_show(!self.offscreen, self.state.view().search_enabled);
         self.show_paint_handled = false;
         unsafe {
             // Show without activation first so the first frame paints before activation;
@@ -2085,6 +2177,8 @@ fn cursor_inside_window(hwnd: HWND) -> bool {
 mod tests {
     use super::*;
     use arem_core::{MenuActionRow, MenuCommandRef, MenuIconRef, MenuViewItem};
+    use std::cell::RefCell;
+    use std::rc::Rc;
 
     fn test_view(rows: usize) -> MenuView {
         let items = (0..rows)
@@ -2299,5 +2393,150 @@ mod tests {
             host.wait_for_command(&rx, LARGE_SURFACE_IDLE_TIMEOUT),
             Err(mpsc::RecvTimeoutError::Disconnected)
         ));
+    }
+
+    #[derive(Default)]
+    struct FakeImeState {
+        alive: bool,
+        disassociate_result: bool,
+        disassociate_calls: usize,
+        restore_calls: usize,
+    }
+
+    struct FakeImeAssociator {
+        state: Rc<RefCell<FakeImeState>>,
+    }
+
+    impl FakeImeAssociator {
+        fn create(alive: bool, disassociate_result: bool) -> (Self, Rc<RefCell<FakeImeState>>) {
+            let state = Rc::new(RefCell::new(FakeImeState {
+                alive,
+                disassociate_result,
+                ..FakeImeState::default()
+            }));
+            (
+                Self {
+                    state: Rc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl PopupImeAssociator for FakeImeAssociator {
+        fn is_window(&self) -> bool {
+            self.state.borrow().alive
+        }
+
+        fn disassociate(&mut self) -> bool {
+            let mut state = self.state.borrow_mut();
+            state.disassociate_calls += 1;
+            state.disassociate_result
+        }
+
+        fn restore_default(&mut self) -> bool {
+            self.state.borrow_mut().restore_calls += 1;
+            true
+        }
+    }
+
+    #[test]
+    fn ime_disassociation_applies_only_to_interactive_non_search_menus() {
+        assert!(should_disassociate_ime(true, false));
+        assert!(!should_disassociate_ime(true, true));
+        assert!(!should_disassociate_ime(false, false));
+        assert!(!should_disassociate_ime(false, true));
+
+        for (interactive, search_enabled, expect) in [
+            (true, false, true),
+            (true, true, false),
+            (false, false, false),
+            (false, true, false),
+        ] {
+            let (fake, state) = FakeImeAssociator::create(true, true);
+            {
+                let mut guard = ImeAssociationGuard::new(fake);
+                guard.prepare_show(interactive, search_enabled);
+                let expected = usize::from(expect);
+                assert_eq!(state.borrow().disassociate_calls, expected);
+            }
+            let expected = usize::from(expect);
+            assert_eq!(state.borrow().restore_calls, expected);
+        }
+    }
+
+    #[test]
+    fn ime_association_guard_handles_early_exit_failure_and_destroy_safely() {
+        // Early exit before ShowWindow: no IME calls at all.
+        let (fake, state) = FakeImeAssociator::create(true, true);
+        {
+            let _guard = ImeAssociationGuard::new(fake);
+            assert_eq!(state.borrow().disassociate_calls, 0);
+        }
+        assert_eq!(state.borrow().restore_calls, 0);
+
+        // A failed detachment does not arm a later restore call.
+        let (fake, state) = FakeImeAssociator::create(true, false);
+        {
+            let mut guard = ImeAssociationGuard::new(fake);
+            guard.prepare_show(true, false);
+            assert_eq!(state.borrow().disassociate_calls, 1);
+        }
+        assert_eq!(state.borrow().restore_calls, 0);
+
+        // Detachment followed by HWND destruction: never call IMM on a dead HWND.
+        let (fake, state) = FakeImeAssociator::create(true, true);
+        {
+            let mut guard = ImeAssociationGuard::new(fake);
+            guard.prepare_show(true, false);
+            state.borrow_mut().alive = false;
+        }
+        assert_eq!(state.borrow().disassociate_calls, 1);
+        assert_eq!(state.borrow().restore_calls, 0);
+
+        // Idempotent prepare/restore: at most one detach and one restore per popup run.
+        let (fake, state) = FakeImeAssociator::create(true, true);
+        {
+            let mut guard = ImeAssociationGuard::new(fake);
+            guard.prepare_show(true, false);
+            guard.prepare_show(true, false);
+            assert_eq!(state.borrow().disassociate_calls, 1);
+            guard.restore_after_hide();
+            assert_eq!(state.borrow().restore_calls, 1);
+        }
+        assert_eq!(state.borrow().restore_calls, 1);
+    }
+
+    #[test]
+    fn ime_association_restores_reused_hwnd_before_next_searchable_menu() {
+        let (fake, state) = FakeImeAssociator::create(true, true);
+        {
+            let mut guard = ImeAssociationGuard::new(fake);
+            guard.prepare_show(true, false);
+        }
+        assert_eq!(state.borrow().disassociate_calls, 1);
+        assert_eq!(state.borrow().restore_calls, 1);
+
+        // The same retained HWND is reopened for a searchable menu: the previous popup's
+        // drop already restored the default association, so no extra IMM calls are needed.
+        {
+            let mut guard = ImeAssociationGuard::new(FakeImeAssociator {
+                state: Rc::clone(&state),
+            });
+            guard.prepare_show(true, true);
+        }
+        assert_eq!(state.borrow().disassociate_calls, 1);
+        assert_eq!(state.borrow().restore_calls, 1);
+
+        // Reopening a non-search menu detaches and restores the same HWND again.
+        {
+            let mut guard = ImeAssociationGuard::new(FakeImeAssociator {
+                state: Rc::clone(&state),
+            });
+            guard.prepare_show(true, false);
+            assert_eq!(state.borrow().disassociate_calls, 2);
+            assert_eq!(state.borrow().restore_calls, 1);
+        }
+        assert_eq!(state.borrow().restore_calls, 2);
     }
 }
