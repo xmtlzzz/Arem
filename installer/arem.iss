@@ -7,7 +7,7 @@
 ; without elevation so Arem's HKCU writes land in the invoking user's hive.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.3"
+  #define MyAppVersion "0.2.4"
 #endif
 #ifndef SourceDir
   #define SourceDir "..\target\dist"

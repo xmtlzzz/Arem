@@ -4800,6 +4800,121 @@ picture { display: contents; }
   .bar-version { display: none; }
 }
 
+/* Latest main dev strip & comparison verdicts ---------------------------- */
+.layer-card--dev {
+  border-color: color-mix(in srgb, var(--accent) 28%, var(--stroke));
+  background: linear-gradient(
+    135deg,
+    color-mix(in srgb, var(--accent) 6%, var(--surface-solid)) 0%,
+    var(--surface-solid) 60%
+  );
+}
+
+.layer-card--dev .layer-metric strong {
+  color: var(--accent-text);
+}
+
+.verdict-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 18px;
+}
+
+.verdict-card {
+  padding: 20px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.verdict-card--arem {
+  border-color: color-mix(in srgb, var(--accent) 34%, var(--stroke));
+  background: linear-gradient(
+    180deg,
+    color-mix(in srgb, var(--accent) 7%, var(--surface-solid)) 0%,
+    var(--surface-solid) 72%
+  );
+}
+
+.verdict-kicker {
+  color: var(--ink-3);
+  font-family: var(--mono);
+  font-size: 0.54rem;
+  letter-spacing: 0.025em;
+}
+
+.verdict-card--arem .verdict-kicker {
+  color: var(--accent-text);
+}
+
+.verdict-card h3 {
+  color: var(--ink);
+  font-family: var(--display);
+  font-size: 1.02rem;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+}
+
+.verdict-list {
+  margin: 4px 0 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  color: var(--ink-2);
+  font-size: 0.66rem;
+  line-height: 1.55;
+}
+
+.verdict-list li::marker {
+  color: var(--ink-3);
+}
+
+.verdict-card--arem .verdict-list li::marker {
+  color: var(--accent-text);
+}
+
+.dev-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--stroke));
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  color: var(--accent-text);
+  font-family: var(--mono);
+  font-size: 0.54rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.release--dev .release-marker {
+  border-style: dashed;
+  border-color: var(--accent);
+}
+
+@media (max-width: 960px) {
+  .verdict-grid {
+    grid-template-columns: 1fr;
+    gap: 12px;
+  }
+}
+
+@media (max-width: 768px) {
+  .verdict-card {
+    padding: 16px;
+  }
+  .verdict-kicker,
+  .dev-badge {
+    font-size: 12px;
+  }
+  .verdict-list {
+    font-size: 13px;
+  }
+}
+
 /* Motion preferences ----------------------------------------------------- */
 @media (prefers-reduced-motion: reduce) {
   *,

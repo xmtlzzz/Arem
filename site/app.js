@@ -1665,7 +1665,7 @@
   }
 
   function setTomlTab(tab) {
-    if (!["hide", "filter", "taskbar"].includes(tab)) return;
+    if (!["hide", "filter", "taskbar", "fast"].includes(tab)) return;
     state.tomlTab = tab;
     renderToml();
   }

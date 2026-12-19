@@ -6,7 +6,7 @@
 
 <p align="center"><strong>用 Rust 与 GPUI 打造的 Windows 11 轻量自定义右键菜单与可视化编辑器</strong></p>
 
-<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/release-v0.2.3-2ea44f?style=flat-square" height="20" alt="Release v0.2.3"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
+<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4"><img src="https://img.shields.io/badge/release-v0.2.4-2ea44f?style=flat-square" height="20" alt="Release v0.2.4"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
 
 <p align="center">简体中文 · <a href="README.en.md">English</a> · <a href="https://xmtlzzz.github.io/Arem/">官网展示页</a></p>
 
@@ -16,9 +16,7 @@
 
 Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中打开」置顶，把低频系统命令收进子菜单，或只在选中某类文件时显示自己的工具。你不需要手写 `.nss` 配置，在 Studio 里所见即所得地改完、预览、保存即可。
 
-已发布的 v0.2.3 默认使用 **GPUI**。想降低常驻内存，可在 Studio 的「系统集成 → 菜单渲染器」选择 **Win32 原生** 并保存。v0.2.2 的独立托盘进程空闲时占用 **1.98 MiB** 私有内存，打开 Studio 或触发兼容回退时还会启动 GPUI。
-
-> **开发版（main）** 在找不到配置文件时默认选择 Win32 原生。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。若手动删除配置文件，下一次加载将使用新默认值。
+**v0.2.4** 在找不到配置文件（全新安装）时默认启用 **Win32 原生**渲染器，无需手动切换即可获得低常驻内存与接近原生速度；已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI，可在 Studio 的「系统集成 → 菜单渲染器」随时调整。v0.2.2 独立托盘进程空闲占用 **1.98 MiB** 私有内存，v0.2.4 抑制非搜索弹窗 IME 后关闭回落至 **3.61–3.66 MiB**；打开 Studio 或触发兼容回退时才会按需启动 GPUI。
 
 ## 为什么选择 Arem？
 
@@ -49,7 +47,7 @@ Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中
 
 ## 实机性能对比（vs Windows 11 原生 & Nilesoft Shell `1.9.18`）
 
-开发版支持[按扩展名启用快速菜单与轻图标](docs/file-menu-modes.md)。两项默认关闭。下表记录的是早期版本的基准数据。
+v0.2.4 新增[提前窗口预热](docs/early-popup-prewarm.md)（标准冷态 P50 降至 **505.73 ms**，仅比原生多 `+2.03 ms`、比 Nilesoft 快 `223.41 ms`）以及可选的[按扩展名自定义首屏与轻图标](docs/file-menu-modes.md)（支持 `:images`/`:archives`/`:documents` 与 `:slow` 会话学习，冷首帧 **23–35 ms**，默认关闭）。下表保留早期 v0.2.2 D-01（239/240 样本）的完整三方基准。
 
 同机、同一隔离目录、同一 `sample.txt`，三款产品交替轮转采样；**保留全部样本，绝不剔除慢样本**。延迟为从松开右键到像素变化的 P50，内存与增量为同一环境的实测值。
 
@@ -65,7 +63,7 @@ Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中
 
 ![内存与 Wave 1–5 演进](docs/images/benchmark-memory-evolution.svg)
 
-> **如何阅读这些数字。** 延迟来自 D-01 复测（commit `8bf761c`），Explorer 内存增量来自 A-02 基线（`cedb8a7`）首次打开。**层 1** 是 Arem 内部「探测→可见」耗时：冷态 **31.93 ms**、热复用 **17.42 ms**（显示阶段 **4.16 ms**）。**层 2** 是用户从松开右键到看到像素变化的完整体感，包含 Windows 自身初始化原生菜单的成本：标准冷态 **536.39 ms**，而同机裸 Windows 冷态已需 **518.32 ms**（屏蔽第三方 COM 后 **410.36 ms**），Arem 仅增加约 **18.07 ms**（无第三方 COM 时 **2.35 ms**）。热复用与原生持平，并比 Nilesoft 快 **48.20 ms**。连续 30 次连开后常驻私有内存峰值为 **5.027 MiB**。我们**不会**宣称冷态端到端 `< 150 ms`。`native_renderer` 默认 `off`，可在 Studio 切换 `trial_local_files` 或覆盖本地全场景的 `enabled`；完整口径、限制与原始样本见 [性能报告](docs/performance.md) 和 [Wave 1 基线](docs/baselines/wave1-cedb8a7/)。
+> **如何阅读这些数字。** 延迟来自 D-01 复测（commit `8bf761c`），Explorer 内存增量来自 A-02 基线（`cedb8a7`）首次打开。**层 1** 是 Arem 内部「探测→可见」耗时：冷态 **31.93 ms**（v0.2.4 提前预热后 **25.27 ms**）、热复用 **17.42 ms**（显示阶段 **4.16 ms**）。**层 2** 是用户从松开右键到看到像素变化的完整体感，包含 Windows 自身初始化原生菜单的成本：标准冷态 **536.39 ms**（v0.2.4 预热后 **505.73 ms**），而同机裸 Windows 冷态已需 **518.32 ms**（屏蔽第三方 COM 后 **410.36 ms**），Arem 仅增加约 **18.07 ms**（无第三方 COM 时 **2.35 ms**）。热复用与原生持平，并比 Nilesoft 快 **48.20 ms**。连续 30 次连开后常驻私有内存峰值为 **5.027 MiB**。我们**不会**宣称完整原生菜单的冷态端到端 `< 150 ms`（`23–35 ms` 仅适用于显式开启 `custom_first_extensions` 的自定义首屏模式）。v0.2.4 新配置默认启用 `native_renderer = "enabled"`，旧配置保留原设置，可在 Studio 随时切换；完整口径、限制与原始样本见 [性能报告](docs/performance.md) 和 [Wave 1 基线](docs/baselines/wave1-cedb8a7/)。
 
 D-01 共 **239/240** 个有效样本：标准冷态 15/15、热复用 30/30，无第三方 COM 对照冷态 14/15；所有慢样本保留在原始 CSV 中。测试不修改 `HKLM`，第三方 COM 仅在 `HKCU` 临时屏蔽后恢复。
 
@@ -97,18 +95,18 @@ D-01 共 **239/240** 个有效样本：标准冷态 15/15、热复用 30/30，�
 ## 设计边界
 
 - Arem 使用**自己的 TOML 格式**，规则设计受 Nilesoft Shell 启发，但**不能直接导入 `.nss` 脚本**；系统集成会提示重叠注册，但不会改动对方。
-- Win32 原生渲染器默认关闭，可在 Studio 选择「Win32 试用」或「Win32 原生」。原生档覆盖任意本地文件、单个文件夹、本地驱动器、文件夹/桌面空白处与本地多选；透明主题、图标包、虚拟目录、UNC 路径与读屏仍自动交给 `--compat-server`。
+- Win32 原生渲染器在 v0.2.4 全新配置中默认启用（旧配置保持原设置），可在 Studio 切换「GPUI」「Win32 试用」或「Win32 原生」。原生档覆盖任意本地文件、单个文件夹、本地驱动器、文件夹/桌面空白处与本地多选；透明主题、图标包、虚拟目录、UNC 路径与读屏仍自动交给 `--compat-server`。
 - 更新脚本不会定期联网，只在你手动运行时访问正式 Releases。
-- **Studio 内手动更新**　在 **系统集成 → 软件更新** 点击「检查更新」时才会访问 GitHub Releases；下载后本地校验 SHA-256 与 PE 头。已安装版静默原地同步升级并自动重开 Studio，便携版则打开标准安装向导。没有后台轮询。
+- **Studio 内手动更新**　在 **系统集成 → 软件更新** 点击「检查更新」时才会访问 GitHub Releases；下载后本地校验 SHA-256、ECDSA P-256 更新签名与 PE 头。已安装版静默原地同步升级并自动重开 Studio，便携版则打开标准安装向导。没有后台轮询。
 
 ## 快速开始
 
-> v0.2.3 的安装器、EXE 和 DLL 均未签名。运行前请[核对安装包或 ZIP 的 SHA-256](https://xmtlzzz.github.io/Arem/?lang=zh#verify)。同一发布页的校验值只能检查文件完整性，无法独立确认发布者身份。
+> v0.2.4 的安装器、EXE 和 DLL 未签 Windows Authenticode 证书；每个发布包均附带 `.sha256` 与 ECDSA P-256 更新签名（`.sha256.sig`）。运行前请[核对安装包或 ZIP 的 SHA-256 与签名](https://xmtlzzz.github.io/Arem/?lang=zh#verify)。
 
-开发分支的 Studio 和便携脚本在联网升级时会用内置公钥验证带版本的包名和摘要。缺少有效签名时会停止安装。此检查不追溯到已发布的 v0.2.3，也不提供 Windows Authenticode 证书。详见[发布签名流程](docs/release-signing.md)。
+v0.2.4 起，Studio 与便携更新脚本在联网升级时会使用内置公钥自动验证带版本的包名和摘要签名，缺少或无效签名会中止安装。该更新签名与 Windows Authenticode 相互独立，详见[发布签名流程](docs/release-signing.md)。
 
-1. 从 [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) 下载 **`Arem-0.2.3-windows-x64-setup.exe`（推荐）** 并运行。向导默认注册右键菜单 Hook、启用经典菜单并设置登录启动；安装目录位于 `%LOCALAPPDATA%\Programs\Arem`，纯当前用户、不弹 UAC。
-   便携用户可下载 `Arem-0.2.3-windows-x64.zip`，解压到固定目录并保持 `arem-app.exe`、`arem-runtime.exe`、`arem_hook.dll` 同目录。
+1. 从 [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4) 下载 **`Arem-0.2.4-windows-x64-setup.exe`（推荐）** 并运行。向导默认注册右键菜单 Hook、启用经典菜单并设置登录启动；安装目录位于 `%LOCALAPPDATA%\Programs\Arem`，纯当前用户、不弹 UAC。
+   便携用户可下载 `Arem-0.2.4-windows-x64.zip`，解压到固定目录并保持 `arem-app.exe`、`arem-runtime.exe`、`arem_hook.dll` 同目录。
 2. 启动 Arem Studio，在 Studio 里预览布局、主题和命令，满意后保存。
 3. 打开 **系统集成** 确认 Hook 与经典菜单状态；安装包已自动完成注册。便携版请依次点击 **启用经典菜单** → **注册 Hook** → **启用 Arem**，完成文件操作后再 **重启资源管理器**。
 
@@ -138,7 +136,7 @@ cargo build --locked --workspace
 
 ### 菜单渲染器与维护命令
 
-在 **系统集成 → 菜单渲染器** 可在 `GPUI（默认）`、`Win32 试用`、`Win32 原生` 之间切换并保存。对应配置项为 `[behavior] native_renderer = "off" | "trial_local_files" | "enabled"`。
+在 **系统集成 → 菜单渲染器** 可在 `GPUI`、`Win32 试用`、`Win32 原生`（v0.2.4 新配置默认）之间切换并保存。对应配置项为 `[behavior] native_renderer = "off" | "trial_local_files" | "enabled"`。
 
 安装包与卸载器通过 `arem-runtime.exe` 的零图形栈命令完成维护，也可以手动执行：
 

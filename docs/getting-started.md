@@ -2,22 +2,22 @@
 
 Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，确认布局和命令无误，再接入文件资源管理器。接入是可逆的：注册只写当前用户 `HKCU`，不改 `HKLM`，也不停用其他右键扩展。
 
-> 便携版的升级、回退与登录启动细节见 [PORTABLE.md](PORTABLE.md)。最新版本见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3)。
+> 便携版的升级、回退与登录启动细节见 [PORTABLE.md](PORTABLE.md)。最新版本见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4)。
 
-## 1. 安装包安装（推荐，v0.2.3）
+## 1. 安装包安装（推荐，v0.2.4）
 
-1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) 下载 `Arem-0.2.3-windows-x64-setup.exe` 和对应的 `.sha256`，先核对哈希。
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4) 下载 `Arem-0.2.4-windows-x64-setup.exe` 和对应的 `.sha256` / `.sha256.sig`，先核对哈希与签名。
 2. 双击安装包。向导为**纯当前用户安装**（`PrivilegesRequired=lowest`），不会弹出 UAC；默认目录是 `%LOCALAPPDATA%\Programs\Arem`。
 3. 保持默认勾选 **注册右键菜单 Hook 并启用经典菜单** 与 **登录 Windows 时自动启动**；桌面快捷方式默认不勾选，可按需选择。
 4. 安装完成后可直接启动 Arem Studio。向导还会提供「立即重启资源管理器」选项，首次安装时建议勾选以立刻加载扩展。
 
 安装包在覆盖升级前会自动执行 `arem-runtime.exe --stop-resident`，避免旧常驻进程占用文件。卸载时先 `--stop-resident`、再 `--unregister-hook`，最后询问是否删除 `%APPDATA%\Arem`（默认**否**，保留个人配置）。
 
-**Studio 内手动更新**：打开 **系统集成 → 软件更新**，点击「检查更新」才会访问 GitHub Releases。发现新版本后，Arem 下载安装包并在本地严格校验 SHA-256 与 PE 头；已安装版通过静默模式原地同步升级，完成后自动重新打开新版 Studio，便携版则打开标准安装向导让你确认目录。Arem 不会在启动、切页或托盘运行时自动联网。
+**Studio 内手动更新**：打开 **系统集成 → 软件更新**，点击「检查更新」才会访问 GitHub Releases。发现新版本后，Arem 下载安装包并在本地严格校验 SHA-256、ECDSA P-256 更新签名与 PE 头；已安装版通过静默模式原地同步升级，完成后自动重新打开新版 Studio，便携版则打开标准安装向导让你确认目录。Arem 不会在启动、切页或托盘运行时自动联网。
 
-## 2. 便携版安装（v0.2.3，可选）
+## 2. 便携版安装（v0.2.4，可选）
 
-1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) 下载 `Arem-0.2.3-windows-x64.zip` 和对应的 `.zip.sha256`。
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4) 下载 `Arem-0.2.4-windows-x64.zip` 和对应的 `.zip.sha256` / `.zip.sha256.sig`。
 2. 解压到固定目录，例如 `D:\Apps\Arem`。不要直接在压缩包里运行，也不要把不同构建的文件混在一起。
 3. 让下面三个文件保持同目录。`Update-Arem.ps1` 会按 `SHA256SUMS.txt` 联合核对它们及全部清单文件。
 
@@ -103,15 +103,15 @@ cargo build --locked --workspace
 
 ## 5. 菜单渲染器：GPUI / Win32 试用 / Win32 原生
 
-> **开发版（main）** 在找不到配置文件时默认选择 Win32 原生。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。手动删除配置文件后，下次加载会使用新默认值。在 Studio 选择恢复默认设置也会将草稿切换至 Win32 原生，保存后生效。
+> **v0.2.4 起**在找不到配置文件时默认选择 Win32 原生。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。手动删除配置文件后，下次加载会使用新默认值。在 Studio 选择恢复默认设置也会将草稿切换至 Win32 原生，保存后生效。
 
 在 **系统集成 → 菜单渲染器** 可在三档之间切换，保存后在同一个常驻实例中生效：
 
 | 档位 | 配置值 | 覆盖范围 |
 | --- | --- | --- |
-| GPUI（v0.2.3 默认） | `off` | 始终使用 `arem-app.exe` 的 GPUI 渲染路径。 |
+| GPUI（旧配置默认） | `off` | 始终使用 `arem-app.exe` 的 GPUI 渲染路径。 |
 | Win32 试用 | `trial_local_files` | 单个本地 `.txt`、单个本地文件夹及任务栏菜单。 |
-| Win32 原生 | `enabled` | 任意后缀单文件、单个目录、本地多选（文件/目录/混合）、本地驱动器、文件夹空白处、桌面空白处及任务栏。 |
+| Win32 原生（v0.2.4 新配置默认） | `enabled` | 任意后缀单文件、单个目录、本地多选（文件/目录/混合）、本地驱动器、文件夹空白处、桌面空白处及任务栏。 |
 
 也可以直接编辑：
 

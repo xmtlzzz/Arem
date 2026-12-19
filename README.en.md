@@ -6,7 +6,7 @@
 
 <p align="center"><strong>A lightweight, customizable Windows 11 context menu and visual editor built with Rust and GPUI</strong></p>
 
-<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3"><img src="https://img.shields.io/badge/release-v0.2.3-2ea44f?style=flat-square" height="20" alt="Release v0.2.3"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
+<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4"><img src="https://img.shields.io/badge/release-v0.2.4-2ea44f?style=flat-square" height="20" alt="Release v0.2.4"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
 
 <p align="center"><a href="README.md">简体中文</a> · English · <a href="https://xmtlzzz.github.io/Arem/">Website</a></p>
 
@@ -16,9 +16,7 @@
 
 Arem turns the Windows 11 context menu into a workspace you can compose: pin **Open in Terminal** to the top, tuck rarely used shell commands into a submenu, or show a tool only for the file types you care about. No `.nss` file to hand-write — arrange it in Studio, preview it live, and save.
 
-The published v0.2.3 release defaults to **GPUI**. To reduce resident memory, select **Win32 native** in Studio → System integration → Menu renderer and save. In v0.2.2 the standalone tray process used **1.98 MiB** of private memory at idle. Opening Studio or falling back for compatibility starts a separate GPUI process.
-
-> **Development builds (main)** select Win32 native when no configuration file exists. Existing configurations retain their renderer. Older files without `native_renderer` still use GPUI. Deleting the configuration restores the new default on the next load.
+**v0.2.4** defaults fresh installations (when no `config.toml` exists) to the **Win32 native** renderer for low resident memory and near-native speed out of the box. Existing configurations retain their renderer (older files omitting `native_renderer` keep GPUI), and you can switch anytime in Studio → System integration → Menu renderer. In v0.2.2 the standalone tray process used **1.98 MiB** at idle; v0.2.4 suppresses IME startup on non-search popups so post-close memory stays at **3.61–3.66 MiB**. GPUI starts only when opening Studio or falling back for compatibility.
 
 ## Why Arem?
 
@@ -49,6 +47,8 @@ The published v0.2.3 release defaults to **GPUI**. To reduce resident memory, se
 
 ## Benchmarks (vs Windows 11 native & Nilesoft Shell `1.9.18`)
 
+v0.2.4 adds [early popup prewarm](docs/early-popup-prewarm.md) (standard cold P50 down to **505.73 ms**, `+2.03 ms` vs native and `223.41 ms` faster than Nilesoft) and opt-in [custom-first menus & light icons](docs/file-menu-modes.md) (`:images`, `:archives`, `:documents`, and session `:slow` learning — **23–35 ms** cold first frame, off by default). The table below keeps the audited v0.2.2 D-01 (239/240-sample) baseline.
+
 Same machine, same isolated folder, same `sample.txt`; all three products sampled in alternating rotation. **Every sample is kept — no slow samples removed.** Latency is the P50 from right-button release to pixel change; memory and Explorer deltas come from the same environment.
 
 ![Latency comparison](docs/images/benchmark-latency.svg)
@@ -63,7 +63,7 @@ Same machine, same isolated folder, same `sample.txt`; all three products sample
 
 ![Memory and Wave 1–5 evolution](docs/images/benchmark-memory-evolution.svg)
 
-> **How to read these numbers.** Latencies are from the D-01 retest (commit `8bf761c`); Explorer deltas are from the A-02 baseline (`cedb8a7`) at first open. **Layer 1** is Arem-internal probe→visible time: **31.93 ms** cold and **17.42 ms** warm reuse (display stage **4.16 ms**). **Layer 2** is the user-perceived release-to-pixel path and includes Windows' own native-menu initialization. Standard cold is **536.39 ms**, while bare Windows already needs **518.32 ms** (**410.36 ms** with third-party COM blocked); Arem adds about **18.07 ms** (**2.35 ms** without third-party COM). Warm reuse matches native and beats Nilesoft by **48.20 ms**. We do **not** claim cold end-to-end `< 150 ms`. `native_renderer` defaults to `off`; `trial_local_files` is opt-in. After 30 consecutive popups, resident private memory peaks at **5.027 MiB**. Full methodology, limits and raw samples: [performance report](docs/performance.md) (Chinese) and [Wave 1 baseline](docs/baselines/wave1-cedb8a7/).
+> **How to read these numbers.** Latencies are from the D-01 retest (commit `8bf761c`); Explorer deltas are from the A-02 baseline (`cedb8a7`) at first open. **Layer 1** is Arem-internal probe→visible time: **31.93 ms** cold (**25.27 ms** with v0.2.4 early prewarm) and **17.42 ms** warm reuse (display stage **4.16 ms**). **Layer 2** is the user-perceived release-to-pixel path and includes Windows' own native-menu initialization. Standard cold is **536.39 ms** (**505.73 ms** with v0.2.4 prewarm), while bare Windows already needs **518.32 ms** (**410.36 ms** with third-party COM blocked); Arem adds about **18.07 ms** (**2.35 ms** without third-party COM). Warm reuse matches native and beats Nilesoft by **48.20 ms**. We do **not** claim full-menu cold end-to-end `< 150 ms` (**23–35 ms** applies only to opt-in `custom_first_extensions`). Fresh v0.2.4 configs default to `native_renderer = "enabled"` while existing configs keep their prior setting. After 30 consecutive popups, resident private memory peaks at **5.027 MiB**. Full methodology, limits and raw samples: [performance report](docs/performance.md) (Chinese) and [Wave 1 baseline](docs/baselines/wave1-cedb8a7/).
 
 D-01 recorded **239/240** valid samples: 15/15 standard cold, 30/30 warm reuse, and 14/15 no-third-party-COM cold. Every slow sample remains in the raw CSV. Tests never modify `HKLM`; third-party COM was blocked temporarily under `HKCU` and restored.
 
@@ -95,18 +95,18 @@ Explorer deltas in the table are A-02 **first-open** values; the same baseline's
 ## Scope and design boundaries
 
 - Arem uses **its own TOML format**. The rule design is inspired by Nilesoft Shell, but **`.nss` scripts cannot be imported directly**. System Integration reports overlapping registrations and changes neither side.
-- The Win32 native renderer is off by default; Studio offers **Win32 trial** and **Win32 native**. The native mode covers any local file, a single folder, local drives, folder/desktop blanks, and local multi-selections. Transparent themes, icon packs, virtual folders, UNC paths, and screen readers still hand off to `--compat-server` automatically.
+- Fresh v0.2.4 installs default to **Win32 native** (existing configs keep their renderer); Studio lets you switch between **GPUI**, **Win32 trial**, and **Win32 native** anytime. The native mode covers any local file, a single folder, local drives, folder/desktop blanks, and local multi-selections. Transparent themes, icon packs, virtual folders, UNC paths, and screen readers still hand off to `--compat-server` automatically.
 - The update script never checks on a schedule and contacts the official Releases only when you run it.
-- **Manual updates in Studio** — **System Integration → Software Updates → Check for updates** is the only path that contacts GitHub Releases. The download is verified locally with SHA-256 and a PE check; installed builds upgrade silently in place and reopen Studio, while portable builds open the standard setup wizard. No background polling.
+- **Manual updates in Studio** — **System Integration → Software Updates → Check for updates** is the only path that contacts GitHub Releases. Downloads are verified locally with SHA-256, an ECDSA P-256 update signature, and a PE check; installed builds upgrade silently in place and reopen Studio, while portable builds open the standard setup wizard. No background polling.
 
 ## Quick start
 
-> The v0.2.3 installer, executables and DLL are unsigned. [Check the installer or ZIP against its SHA-256 file](https://xmtlzzz.github.io/Arem/?lang=en#verify) before running it. A checksum from the same release checks file integrity but cannot independently confirm the publisher.
+> The v0.2.4 installer, executables and DLL do not carry a Windows Authenticode certificate; each package includes a `.sha256` checksum and an ECDSA P-256 update signature (`.sha256.sig`). [Verify your download](https://xmtlzzz.github.io/Arem/?lang=en#verify) before running it.
 
-On the development branch, Studio and the portable updater verify a signature over the versioned filename and digest before installing an online update. Missing or invalid signatures stop the update. This check does not apply retroactively to v0.2.3 or provide Windows Authenticode signing. See the [release signing guide](docs/release-signing.md).
+Starting with v0.2.4, Studio and the portable updater automatically verify the ECDSA P-256 signature over the versioned filename and digest before installing an online update. Missing or invalid signatures stop the update. Update signatures are separate from Windows Authenticode. See the [release signing guide](docs/release-signing.md).
 
-1. Download **`Arem-0.2.3-windows-x64-setup.exe` (recommended)** from [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.3) and run it. The wizard registers the context-menu Hook, enables the classic menu, and configures sign-in startup by default. It installs per user under `%LOCALAPPDATA%\Programs\Arem` without a UAC prompt.
-   Portable users can download `Arem-0.2.3-windows-x64.zip`, extract it to a permanent folder, and keep `arem-app.exe`, `arem-runtime.exe` and `arem_hook.dll` together.
+1. Download **`Arem-0.2.4-windows-x64-setup.exe` (recommended)** from [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4) and run it. The wizard registers the context-menu Hook, enables the classic menu, and configures sign-in startup by default. It installs per user under `%LOCALAPPDATA%\Programs\Arem` without a UAC prompt.
+   Portable users can download `Arem-0.2.4-windows-x64.zip`, extract it to a permanent folder, and keep `arem-app.exe`, `arem-runtime.exe` and `arem_hook.dll` together.
 2. Launch Arem Studio, preview layouts, themes and commands, then save.
 3. Open **System Integration** to confirm the Hook and classic-menu state. The installer already registered them; portable users should click **Enable Classic Menu** → **Register Hook** → **Enable Arem**, finish file operations, then **Restart Explorer**.
 
@@ -136,7 +136,7 @@ For installation, bypass, removal and taskbar details, read the [getting-started
 
 ### Menu renderer and maintenance commands
 
-Choose **System Integration → Menu renderer** to switch between `GPUI (default)`, `Win32 trial`, and `Win32 native`. The matching TOML key is `[behavior] native_renderer = "off" | "trial_local_files" | "enabled"`.
+Choose **System Integration → Menu renderer** to switch between `GPUI`, `Win32 trial`, and `Win32 native` (default for fresh v0.2.4 installs). The matching TOML key is `[behavior] native_renderer = "off" | "trial_local_files" | "enabled"`.
 
 The installer and uninstaller use the zero-GPU `arem-runtime.exe` commands, which you can also run manually:
 

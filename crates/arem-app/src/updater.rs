@@ -1567,7 +1567,7 @@ mod tests {
 
     #[test]
     fn current_version_is_the_workspace_version() {
-        assert_eq!(current_version(), Version::new(0, 2, 3));
+        assert_eq!(current_version(), Version::new(0, 2, 4));
     }
 
     #[test]
