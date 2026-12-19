@@ -10,9 +10,9 @@ use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use arem_core::{
-    BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MatchCondition, MenuContext, MenuItemRule,
-    MenuPosition, MenuScene, NativeRendererMode, QuickActionTarget, ResolvedEntry, ResolvedMenu,
-    ResolvedOrigin, RuleKind, TargetKind, UiLocale, ipc::PopupProbe,
+    BehaviorConfig, BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MatchCondition,
+    MenuContext, MenuItemRule, MenuPosition, MenuScene, NativeRendererMode, QuickActionTarget,
+    ResolvedEntry, ResolvedMenu, ResolvedOrigin, RuleKind, TargetKind, UiLocale, ipc::PopupProbe,
 };
 use arem_win::TrayEvent;
 use arem_win::native_menu::NativePopupOutcome;
@@ -667,12 +667,16 @@ impl RuntimeService {
         );
     }
 
-    /// Shows a custom-first menu for a single local file. Returns `true` when
-    /// the gesture was handled (cancelled or a custom action was selected) and
-    /// `false` when the caller should continue with the existing native flow.
+    /// Shows a custom-first menu for a single local file, or for a single
+    /// regular local folder when `:folders` is explicitly configured. Returns
+    /// `true` when the gesture was handled (cancelled or a custom action was
+    /// selected) and `false` when the caller should continue with the existing
+    /// native flow.
     pub fn show_custom_first(&self, context: &MenuContext) -> bool {
-        if !custom_first_context_eligible(context)
-            || self.inspector.is_armed()
+        let Some(target) = custom_first_target(context) else {
+            return false;
+        };
+        if self.inspector.is_armed()
             || self.stopping.load(Ordering::Acquire)
             || diagnostics::cooling_down()
         {
@@ -685,13 +689,13 @@ impl RuntimeService {
                 return false;
             }
             let path = std::path::Path::new(&context.paths[0]);
-            let configured = state
-                .policy
-                .settings
-                .core
-                .behavior
-                .custom_first_matches(path);
-            let adapted = !configured
+            let behavior = &state.policy.settings.core.behavior;
+            let configured = match target {
+                CustomFirstTarget::File => behavior.custom_first_matches(path),
+                CustomFirstTarget::Folder => custom_first_folders_enabled(behavior),
+            };
+            let adapted = target == CustomFirstTarget::File
+                && !configured
                 && slow_adaptation_enabled(&state.policy.settings)
                 && is_explorer_process(&context.source_process)
                 && state
@@ -777,7 +781,7 @@ impl RuntimeService {
             || inspector_armed
             || self.stopping.load(Ordering::Acquire)
             || self.inspector.is_armed()
-            || !custom_first_context_eligible(context)
+            || custom_first_target(context) != Some(CustomFirstTarget::File)
             || !is_explorer_process(&context.source_process)
         {
             return;
@@ -902,6 +906,19 @@ const SLOW_MENU_PHASE_US: u64 = 200_000;
 const MAX_SLOW_EXTENSIONS: usize = 16;
 const MAX_SLOW_EXTENSION_BYTES: usize = 16;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CustomFirstTarget {
+    File,
+    Folder,
+}
+
+fn custom_first_folders_enabled(behavior: &BehaviorConfig) -> bool {
+    behavior
+        .custom_first_extensions
+        .iter()
+        .any(|configured| configured.trim().eq_ignore_ascii_case(":folders"))
+}
+
 fn slow_adaptation_enabled(settings: &Settings) -> bool {
     settings
         .core
@@ -952,19 +969,54 @@ fn custom_first_has_reserved_id(settings: &Settings) -> bool {
     contains(&settings.core.items)
 }
 
-fn custom_first_context_eligible(context: &MenuContext) -> bool {
-    context.paths.len() == 1
-        && context.virtual_context.is_none()
-        && context.targets.contains(&TargetKind::File)
-        && context
-            .targets
-            .iter()
-            .all(|target| *target == TargetKind::File)
-        && !context.shift_down
-        && !context.ctrl_down
-        && !context.alt_down
-        && !context.win_down
-        && native_bridge::is_local_drive_path(&context.paths[0])
+fn custom_first_target(context: &MenuContext) -> Option<CustomFirstTarget> {
+    let target = match context.targets.as_slice() {
+        [TargetKind::File] => CustomFirstTarget::File,
+        [TargetKind::Directory] => CustomFirstTarget::Folder,
+        _ => return None,
+    };
+    if context.paths.len() != 1
+        || context.virtual_context.is_some()
+        || context.shift_down
+        || context.ctrl_down
+        || context.alt_down
+        || context.win_down
+        || (target == CustomFirstTarget::Folder && !is_explorer_process(&context.source_process))
+    {
+        return None;
+    }
+    let local = match target {
+        CustomFirstTarget::File => native_bridge::is_local_drive_path(&context.paths[0]),
+        CustomFirstTarget::Folder => is_local_folder_path(&context.paths[0]),
+    };
+    local.then_some(target)
+}
+
+fn is_local_folder_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    if bytes.len() <= 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+        || path.ends_with(['\\', '/'])
+        || path[3..].contains(':')
+        || std::path::Path::new(path)
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| {
+                ["lnk", "url", "pif"]
+                    .iter()
+                    .any(|shortcut| extension.eq_ignore_ascii_case(shortcut))
+            })
+    {
+        return false;
+    }
+    path[3..].split(['\\', '/']).all(|part| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && arem_core::create::validate_leaf(part).is_ok()
+    })
 }
 
 fn custom_first_menu_settings(settings: &Settings) -> Option<Settings> {
@@ -1363,6 +1415,41 @@ mod tests {
         settings
     }
 
+    fn add_folder_rule(settings: &mut Settings) {
+        settings.core.items.push(MenuItemRule {
+            id: "custom-folder".into(),
+            title: "Custom Folder".into(),
+            icon: None,
+            enabled: true,
+            kind: RuleKind::Item,
+            position: arem_core::MenuPosition::Middle,
+            condition: MatchCondition {
+                targets: vec![TargetKind::Directory],
+                ..Default::default()
+            },
+            action: Some(ItemAction::CopyText {
+                template: "@sel.paths".into(),
+            }),
+            children: Vec::new(),
+        });
+    }
+
+    fn folder_context() -> MenuContext {
+        let mut context = MenuContext::sample_folder();
+        context.paths = vec![r"C:\Users\Alex\Projects\Arem Studio".into()];
+        context.targets = vec![TargetKind::Directory];
+        context.virtual_context = None;
+        context.window_class = "CabinetWClass".into();
+        context
+    }
+
+    fn folder_custom_first_settings(locale: UiLocale) -> Settings {
+        let mut settings = custom_first_settings(locale);
+        settings.core.behavior.custom_first_extensions = vec![":folders".into()];
+        add_folder_rule(&mut settings);
+        settings
+    }
+
     fn custom_entry(id: &str, enabled: bool) -> ResolvedEntry {
         ResolvedEntry::Action(ResolvedAction {
             id: id.into(),
@@ -1700,6 +1787,313 @@ mod tests {
         service.shutdown();
         assert!(!service.show_custom_first(&txt_context()));
         assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+    }
+
+    fn inspect_custom_first_folder_menu(locale: UiLocale, full_menu_title: &'static str) {
+        let native: NativeFn = Arc::new(move |bridge, context, reply, receiver| {
+            assert_eq!(context.targets, [TargetKind::Directory]);
+            let view = bridge.initial_view();
+            assert!(view.quick_actions.is_empty());
+            assert!(!view.search_enabled);
+            assert_eq!(view.actions.len(), 2);
+            assert!(
+                view.actions
+                    .iter()
+                    .all(|action| matches!(action.command, MenuCommandRef::Custom { .. }))
+            );
+            assert!(view.find_by_action_id("custom-folder").is_some());
+            assert!(view.find_by_action_id("custom-txt").is_none());
+            assert!(view.find_by_action_id("pdf-only").is_none());
+            assert!(
+                !view
+                    .actions
+                    .iter()
+                    .any(|action| action.id.starts_with("native"))
+            );
+            let full = view
+                .find_by_action_id(CUSTOM_FIRST_FULL_MENU_ID)
+                .expect("full menu entry");
+            assert_eq!(full.title, full_menu_title);
+            dismiss(bridge, context, reply, receiver)
+        });
+        let (service, counts) = service(folder_custom_first_settings(locale), native);
+        assert!(service.show_custom_first(&folder_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.custom.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.preview.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.studio.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn custom_first_folder_menu_defers_native_commands_and_localizes_full_menu() {
+        inspect_custom_first_folder_menu(UiLocale::EnUs, "Full menu");
+        inspect_custom_first_folder_menu(UiLocale::ZhCn, "完整菜单");
+    }
+
+    #[test]
+    fn custom_first_folder_executes_action_and_full_menu_restores_native_flow() {
+        let select_folder: NativeFn = Arc::new(|bridge, _context, _reply, _receiver| {
+            let binding = bridge
+                .initial_view()
+                .find_by_action_id("custom-folder")
+                .cloned()
+                .expect("custom folder action");
+            NativeTrialRun::Completed {
+                outcome: NativePopupOutcome::Activated(binding),
+                shown_at: Some(Instant::now()),
+                build: None,
+            }
+        });
+        let settings = folder_custom_first_settings(UiLocale::EnUs);
+        let (service, counts) = self::service(settings.clone(), select_folder);
+        assert!(service.show_custom_first(&folder_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.custom.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(service.settings().core, settings.core);
+
+        let select_full: NativeFn = Arc::new(|bridge, _context, _reply, _receiver| {
+            let binding = bridge
+                .initial_view()
+                .find_by_action_id(CUSTOM_FIRST_FULL_MENU_ID)
+                .cloned()
+                .expect("full menu action");
+            NativeTrialRun::Completed {
+                outcome: NativePopupOutcome::Activated(binding),
+                shown_at: Some(Instant::now()),
+                build: None,
+            }
+        });
+        let (full, full_counts) = self::service(settings, select_full);
+        assert!(!full.show_custom_first(&folder_context()));
+        assert_eq!(full_counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(full_counts.custom.load(Ordering::Relaxed), 0);
+        assert_eq!(full_counts.compat.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn custom_first_folders_never_cross_match_files_or_file_extension_groups() {
+        let cfg = folder_custom_first_settings(UiLocale::EnUs);
+        let (folders, counts) = self::service(cfg, Arc::new(dismiss));
+        assert!(!folders.show_custom_first(&txt_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.custom.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+
+        let mut file_extensions = custom_first_settings(UiLocale::EnUs);
+        file_extensions.core.behavior.custom_first_extensions =
+            vec![".txt".into(), ":archives".into()];
+        add_folder_rule(&mut file_extensions);
+        let (file_extensions, ext_counts) = self::service(file_extensions, Arc::new(dismiss));
+        for path in [r"C:\Projects\notes.txt", r"C:\Projects\bundle.zip"] {
+            let mut context = folder_context();
+            context.paths = vec![path.into()];
+            assert!(!file_extensions.show_custom_first(&context), "{path}");
+        }
+        assert_eq!(ext_counts.native.load(Ordering::Relaxed), 0);
+
+        let mut upper = folder_custom_first_settings(UiLocale::EnUs);
+        upper.core.behavior.custom_first_extensions = vec![" \t:FoLdErS ".into()];
+        let (upper, upper_counts) = self::service(upper, Arc::new(dismiss));
+        assert!(upper.show_custom_first(&folder_context()));
+        assert_eq!(upper_counts.native.load(Ordering::Relaxed), 1);
+
+        let mut no_folder_action = custom_first_settings(UiLocale::EnUs);
+        no_folder_action.core.behavior.custom_first_extensions = vec![":folders".into()];
+        let (no_folder_action, no_counts) = self::service(no_folder_action, Arc::new(dismiss));
+        assert!(!no_folder_action.show_custom_first(&folder_context()));
+        assert_eq!(no_counts.native.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn custom_first_folder_rejects_blank_mixed_multi_modifier_unc_virtual_and_bad_paths() {
+        let (service, counts) = self::service(
+            folder_custom_first_settings(UiLocale::EnUs),
+            Arc::new(dismiss),
+        );
+        let mut multi_path = folder_context();
+        multi_path
+            .paths
+            .push(r"C:\Users\Alex\Projects\Other".into());
+        multi_path.targets.push(TargetKind::Multiple);
+        let mut mixed = folder_context();
+        mixed.targets = vec![TargetKind::File, TargetKind::Directory];
+        let mut file_target = folder_context();
+        file_target.targets = vec![TargetKind::File];
+        let mut duplicate_targets = folder_context();
+        duplicate_targets.targets = vec![TargetKind::Directory, TargetKind::Directory];
+        let mut unc = folder_context();
+        unc.paths = vec![r"\\server\share\Projects".into()];
+        let mut virtual_context = folder_context();
+        virtual_context.virtual_context = Some(VirtualContext {
+            id: VirtualFolder::ThisPc,
+            count: 1,
+        });
+        let background = MenuContext::sample_background();
+        let mut desktop = folder_context();
+        desktop.targets = vec![TargetKind::Desktop];
+        let mut cases = vec![
+            ("multi-path", multi_path),
+            ("mixed-targets", mixed),
+            ("file-target", file_target),
+            ("duplicate-targets", duplicate_targets),
+            ("unc", unc),
+            ("virtual", virtual_context),
+            ("background", background),
+            ("desktop", desktop),
+        ];
+        for (name, path) in [
+            ("drive-root", r"C:\"),
+            ("relative", r"C:Projects"),
+            ("traversal", r"C:\Projects\..\Windows"),
+            ("trailing-slash", r"C:\Projects\"),
+            ("bad-colon", r"C:\Projects\bad:name"),
+            ("shortcut-lnk", r"C:\Projects\folder.lnk"),
+            ("shortcut-url", r"C:\Projects\folder.url"),
+            ("shortcut-pif", r"C:\Projects\folder.pif"),
+        ] {
+            let mut context = folder_context();
+            context.paths = vec![path.into()];
+            cases.push((name, context));
+        }
+        let mut shift = folder_context();
+        shift.shift_down = true;
+        cases.push(("shift", shift));
+        let mut ctrl = folder_context();
+        ctrl.ctrl_down = true;
+        cases.push(("ctrl", ctrl));
+        let mut alt = folder_context();
+        alt.alt_down = true;
+        cases.push(("alt", alt));
+        let mut win = folder_context();
+        win.win_down = true;
+        cases.push(("win", win));
+        let mut other_process = folder_context();
+        other_process.source_process = "notepad.exe".into();
+        cases.push(("other-process", other_process));
+        for (name, context) in cases {
+            assert!(!service.show_custom_first(&context), "{name}");
+        }
+        assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn custom_first_folder_display_failures_return_false_without_gpui_fallback() {
+        let (failed, failed_counts) = self::service(
+            folder_custom_first_settings(UiLocale::EnUs),
+            Arc::new(native_failure),
+        );
+        assert!(!failed.show_custom_first(&folder_context()));
+        assert_eq!(failed_counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(failed_counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(failed_counts.custom.load(Ordering::Relaxed), 0);
+
+        let instant: NativeFn =
+            Arc::new(|_, _, _, _| NativeTrialRun::FallbackInstant { reason: "timeout" });
+        let (instant, instant_counts) =
+            self::service(folder_custom_first_settings(UiLocale::EnUs), instant);
+        assert!(!instant.show_custom_first(&folder_context()));
+        assert_eq!(instant_counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(instant_counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(instant_counts.custom.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn custom_first_folder_preserves_settings_and_inspector_guards() {
+        let base = folder_custom_first_settings(UiLocale::EnUs);
+        let native: NativeFn = Arc::new(dismiss);
+        let mut disabled = base.clone();
+        disabled.core.enabled = false;
+        let mut excluded_process = base.clone();
+        excluded_process
+            .core
+            .behavior
+            .excluded_processes
+            .push("explorer.exe".into());
+        let mut excluded_window = base.clone();
+        excluded_window
+            .core
+            .behavior
+            .excluded_window_classes
+            .push("CabinetWClass".into());
+        let mut native_off = base.clone();
+        native_off.core.behavior.native_renderer = NativeRendererMode::Off;
+        let mut trial = base.clone();
+        trial.core.behavior.native_renderer = NativeRendererMode::TrialLocalFiles;
+        let mut native_hidden = base.clone();
+        native_hidden.core.behavior.show_native_items = false;
+        let mut reserved = base.clone();
+        reserved.core.items.push(MenuItemRule {
+            id: CUSTOM_FIRST_FULL_MENU_ID.into(),
+            title: "Reserved".into(),
+            icon: None,
+            enabled: true,
+            kind: RuleKind::Item,
+            position: arem_core::MenuPosition::Bottom,
+            condition: MatchCondition::default(),
+            action: Some(ItemAction::CopyText {
+                template: "@sel.paths".into(),
+            }),
+            children: Vec::new(),
+        });
+        for settings in [
+            disabled,
+            excluded_process,
+            excluded_window,
+            native_off,
+            trial,
+            native_hidden,
+            reserved,
+        ] {
+            let (service, counts) = self::service(settings, Arc::clone(&native));
+            assert!(!service.show_custom_first(&folder_context()));
+            assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+            assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        }
+
+        let (inspected, counts) = self::service(base, Arc::clone(&native));
+        let mut loader = |_| vec![];
+        assert_eq!(
+            inspected.handle(IpcRequest::ArmInspector, &mut loader),
+            IpcResponse::Ack
+        );
+        assert!(!inspected.show_custom_first(&folder_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+        let _ = inspected.handle(IpcRequest::CancelInspector, &mut loader);
+        assert!(inspected.show_custom_first(&folder_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn slow_learning_never_learns_folders_even_with_folders_opt_in() {
+        fn folder_slow_context(path: &str) -> MenuContext {
+            let mut context = slow_context(path, 500_000);
+            context.targets = vec![TargetKind::Directory];
+            context
+        }
+        let mut with_folders = slow_enabled_settings();
+        with_folders.core.behavior.custom_first_extensions =
+            vec![CUSTOM_FIRST_SLOW_TOKEN.into(), ":folders".into()];
+        add_folder_rule(&mut with_folders);
+        let (service, counts) = self::service(with_folders, Arc::new(dismiss));
+        let _ = open_native(&service, 1401, folder_slow_context(r"C:\Notes\folder.txt"));
+        assert!(service.lock().slow_extensions.is_empty());
+        assert_eq!(counts.applied.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+
+        let mut slow_only = slow_enabled_settings();
+        add_folder_rule(&mut slow_only);
+        let (slow_only, slow_counts) = self::service(slow_only, Arc::new(dismiss));
+        let _ = open_native(
+            &slow_only,
+            1402,
+            folder_slow_context(r"C:\Notes\folder.txt"),
+        );
+        assert!(slow_only.lock().slow_extensions.is_empty());
+        assert_eq!(slow_counts.applied.load(Ordering::Relaxed), 0);
+        assert!(!slow_only.show_custom_first(&folder_context()));
+        assert_eq!(slow_counts.native.load(Ordering::Relaxed), 1);
     }
 
     #[test]

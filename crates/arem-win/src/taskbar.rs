@@ -462,10 +462,17 @@ impl CustomHit {
         view: ExplorerView,
         context: MenuContext,
     ) -> Option<Self> {
-        if context.paths.len() != 1
-            || context.paths[0].trim().is_empty()
-            || !behavior.custom_first_matches(std::path::Path::new(&context.paths[0]))
-        {
+        if context.paths.len() != 1 || context.paths[0].trim().is_empty() {
+            return None;
+        }
+        let configured = match context.targets.as_slice() {
+            [TargetKind::File] => {
+                behavior.custom_first_matches(std::path::Path::new(&context.paths[0]))
+            }
+            [TargetKind::Directory] => explorer::custom_first_folders_enabled(behavior),
+            _ => false,
+        };
+        if !configured {
             return None;
         }
         if context
@@ -583,6 +590,7 @@ fn same_selection(expected: &MenuContext, actual: &MenuContext) -> bool {
         && expected.paths.len() == 1
         && actual.paths.len() == 1
         && expected.paths[0].eq_ignore_ascii_case(&actual.paths[0])
+        && expected.targets == actual.targets
         && (expected.window_class.is_empty()
             || expected
                 .window_class
@@ -911,9 +919,16 @@ impl TaskbarListener {
                             return;
                         }
                         let _pixels = PhysicalPixels::enter();
-                        let Ok(_com) = Apartment::start() else {
-                            tracing::warn!("Cannot initialize taskbar COM worker");
-                            return;
+                        let mut com: Option<Apartment> = if taskbar_on {
+                            match Apartment::start() {
+                                Ok(apartment) => Some(apartment),
+                                Err(_) => {
+                                    tracing::warn!("Cannot initialize taskbar COM worker");
+                                    return;
+                                }
+                            }
+                        } else {
+                            None
                         };
                         let mut probe = explorer::ExplorerProbe::default();
                         let client = if taskbar_on {
@@ -968,6 +983,17 @@ impl TaskbarListener {
                                     && schedule.probe_allowed(now)
                                     && let Some(view) = view
                                 {
+                                    if com.is_none() {
+                                        match Apartment::start() {
+                                            Ok(apartment) => com = Some(apartment),
+                                            Err(_) => {
+                                                tracing::warn!(
+                                                    "Cannot initialize taskbar COM worker"
+                                                );
+                                                return;
+                                            }
+                                        }
+                                    }
                                     let started = Instant::now();
                                     schedule.begin(started);
                                     let hit = probe.probe(point, &config).and_then(|context| {
@@ -1521,6 +1547,42 @@ mod tests {
     }
 
     #[test]
+    fn custom_hit_checks_kind_specific_opt_in() {
+        let point = POINT { x: 320, y: 240 };
+        let view = ExplorerView {
+            view: HWND(8 as _),
+            root: HWND(9 as _),
+            window: HWND(7 as _),
+            pid: 10,
+        };
+        let mut behavior = BehaviorConfig {
+            custom_first_extensions: vec!["txt".into()],
+            ..BehaviorConfig::default()
+        };
+
+        let file = custom_context(r"C:\demo\report.txt", 8, "CabinetWClass");
+        assert!(CustomHit::new(&behavior, point, view, file).is_some());
+
+        let folder = {
+            let mut context = custom_context(r"C:\demo\Documents", 8, "CabinetWClass");
+            context.targets = vec![TargetKind::Directory];
+            context
+        };
+        assert!(CustomHit::new(&behavior, point, view, folder.clone()).is_none());
+
+        let txt_folder = {
+            let mut context = custom_context(r"C:\demo\notes.txt", 8, "CabinetWClass");
+            context.targets = vec![TargetKind::Directory];
+            context
+        };
+        assert!(CustomHit::new(&behavior, point, view, txt_folder.clone()).is_none());
+
+        behavior.custom_first_extensions.push(":folders".into());
+        assert!(CustomHit::new(&behavior, point, view, folder).is_some());
+        assert!(CustomHit::new(&behavior, point, view, txt_folder).is_some());
+    }
+
+    #[test]
     fn custom_first_accepts_only_unmodified_matching_hits() {
         let none = ModifierState::default();
         assert!(accepts_custom(none));
@@ -1590,6 +1652,9 @@ mod tests {
         let mut changed = actual.clone();
         changed.paths = vec![r"C:\demo\other.txt".into()];
         assert!(!same_selection(&expected, &changed));
+        let mut changed_kind = actual.clone();
+        changed_kind.targets = vec![TargetKind::Directory];
+        assert!(!same_selection(&expected, &changed_kind));
         let mut multi = actual.clone();
         multi.paths.push(r"C:\demo\other.txt".into());
         assert!(!same_selection(&expected, &multi));

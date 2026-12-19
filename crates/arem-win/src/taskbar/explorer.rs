@@ -1,5 +1,6 @@
-//! Read-only detection of one selected local file in the foreground Explorer
-//! view. Used by the taskbar worker for the custom-first gesture.
+//! Read-only detection of one selected local file or opted-in regular folder
+//! in the foreground Explorer view. Used by the taskbar worker for the
+//! custom-first gesture.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -387,6 +388,34 @@ fn archive_extension(path: &str) -> bool {
         .is_some_and(|extension| extension_in_group("archives", extension))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SelectedKind {
+    File,
+    Folder,
+}
+
+impl SelectedKind {
+    fn target_kind(self) -> TargetKind {
+        match self {
+            Self::File => TargetKind::File,
+            Self::Folder => TargetKind::Directory,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SelectedItem {
+    path: String,
+    kind: SelectedKind,
+}
+
+pub(super) fn custom_first_folders_enabled(behavior: &BehaviorConfig) -> bool {
+    behavior
+        .custom_first_extensions
+        .iter()
+        .any(|configured| configured.trim().eq_ignore_ascii_case(":folders"))
+}
+
 fn regular_file_attributes(attributes: u32) -> bool {
     let rejected = FILE_ATTRIBUTE_DIRECTORY.0
         | FILE_ATTRIBUTE_REPARSE_POINT.0
@@ -395,29 +424,53 @@ fn regular_file_attributes(attributes: u32) -> bool {
     attributes != INVALID_FILE_ATTRIBUTES && attributes & rejected == 0
 }
 
-fn folder_exception(
-    path: &str,
-    behavior: &BehaviorConfig,
-    query_attributes: impl FnOnce() -> u32,
-) -> bool {
-    archive_extension(path)
-        && behavior.custom_first_matches(Path::new(path))
-        && regular_file_attributes(query_attributes())
+fn regular_folder_attributes(attributes: u32) -> bool {
+    let rejected =
+        FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_OFFLINE.0 | FILE_ATTRIBUTE_DEVICE.0;
+    attributes != INVALID_FILE_ATTRIBUTES
+        && attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
+        && attributes & rejected == 0
 }
 
+/// Classifies one selected shell item after its local path has been validated.
+/// A shell `FOLDER` flag can also mark an archive file, so only that case (or
+/// an explicit `:folders` opt-in) queries real file attributes. Real folders
+/// and files are never accepted as the other kind.
+fn selected_kind_allowed(
+    path: &str,
+    behavior: &BehaviorConfig,
+    attributes: u32,
+    query_attributes: impl FnOnce() -> u32,
+) -> Option<SelectedKind> {
+    if attributes & SFGAO_FILESYSTEM.0 == 0 || attributes & SFGAO_LINK.0 != 0 {
+        return None;
+    }
+    if attributes & SFGAO_FOLDER.0 == 0 {
+        return Some(SelectedKind::File);
+    }
+    let folders = custom_first_folders_enabled(behavior);
+    let archive = archive_extension(path) && behavior.custom_first_matches(Path::new(path));
+    if !folders && !archive {
+        return None;
+    }
+    let actual = query_attributes();
+    if regular_folder_attributes(actual) {
+        return folders.then_some(SelectedKind::Folder);
+    }
+    if archive && regular_file_attributes(actual) {
+        return Some(SelectedKind::File);
+    }
+    None
+}
+
+#[cfg(test)]
 fn selected_attributes_allowed(
     path: &str,
     behavior: &BehaviorConfig,
     attributes: u32,
     query_file_attributes: impl FnOnce() -> u32,
 ) -> bool {
-    if attributes & SFGAO_FILESYSTEM.0 == 0 || attributes & SFGAO_LINK.0 != 0 {
-        return false;
-    }
-    if attributes & SFGAO_FOLDER.0 == 0 {
-        return true;
-    }
-    folder_exception(path, behavior, query_file_attributes)
+    selected_kind_allowed(path, behavior, attributes, query_file_attributes).is_some()
 }
 
 fn query_file_attributes(path: &str) -> u32 {
@@ -425,7 +478,7 @@ fn query_file_attributes(path: &str) -> u32 {
     unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) }
 }
 
-fn selected_path(items: &IShellItemArray, behavior: &BehaviorConfig) -> Option<String> {
+fn selected_item(items: &IShellItemArray, behavior: &BehaviorConfig) -> Option<SelectedItem> {
     if unsafe { items.GetCount() }.ok()? != 1 {
         return None;
     }
@@ -442,12 +495,10 @@ fn selected_path(items: &IShellItemArray, behavior: &BehaviorConfig) -> Option<S
     // Only attributes of a verified local fixed-drive path are queried.
     let attributes =
         unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_LINK) }.ok()?;
-    if !selected_attributes_allowed(&path, behavior, attributes.0, || {
+    let kind = selected_kind_allowed(&path, behavior, attributes.0, || {
         query_file_attributes(&path)
-    }) {
-        return None;
-    }
-    Some(path)
+    })?;
+    Some(SelectedItem { path, kind })
 }
 
 struct DefViewScan {
@@ -549,13 +600,13 @@ fn discover_browser(key: ViewKey) -> Option<IShellBrowser> {
 
 #[derive(Debug, PartialEq)]
 enum SelectionRead {
-    Selected(String),
+    Selected(SelectedItem),
     NoSelection,
     InvalidBrowser,
 }
 
 impl SelectionRead {
-    fn cached(self) -> Option<Option<String>> {
+    fn cached(self) -> Option<Option<SelectedItem>> {
         match self {
             Self::Selected(path) => Some(Some(path)),
             Self::NoSelection => Some(None),
@@ -574,7 +625,7 @@ fn selection_from_browser(browser: &IShellBrowser, behavior: &BehaviorConfig) ->
     let Ok(items) = (unsafe { folder.GetSelection(false) }) else {
         return SelectionRead::InvalidBrowser;
     };
-    match selected_path(&items, behavior) {
+    match selected_item(&items, behavior) {
         Some(path) => SelectionRead::Selected(path),
         None => SelectionRead::NoSelection,
     }
@@ -847,7 +898,7 @@ impl ExplorerProbe {
         key: ViewKey,
         now: Instant,
         behavior: &BehaviorConfig,
-    ) -> Option<String> {
+    ) -> Option<SelectedItem> {
         let browser = discover_browser(key)?;
         match selection_from_browser(&browser, behavior).cached() {
             Some(path) => {
@@ -863,7 +914,7 @@ impl ExplorerProbe {
         key: ViewKey,
         now: Instant,
         behavior: &BehaviorConfig,
-    ) -> Option<String> {
+    ) -> Option<SelectedItem> {
         if key.root.is_invalid()
             || key.view.is_invalid()
             || !class_is(key.root, "CabinetWClass")
@@ -893,18 +944,23 @@ impl ExplorerProbe {
         item_name: &BSTR,
         behavior: &BehaviorConfig,
     ) -> Option<MenuContext> {
-        let path = self.shell_selection(key, now, behavior)?;
-        if !matches_name(item_name, &path) {
+        let selected = self.shell_selection(key, now, behavior)?;
+        let path = selected.path;
+        if !matches_selected_name(item_name, &path, selected.kind) {
             return None;
         }
         let path_ref = Path::new(&path);
-        if !behavior.custom_first_matches(path_ref) {
+        let configured = match selected.kind {
+            SelectedKind::File => behavior.custom_first_matches(path_ref),
+            SelectedKind::Folder => custom_first_folders_enabled(behavior),
+        };
+        if !configured {
             return None;
         }
-        let directory = path_ref.parent()?.to_str()?.to_owned();
+        let directory = selection_directory(&path)?;
         let keys = crate::modifier_key_state();
         let context = MenuContext {
-            targets: vec![TargetKind::File],
+            targets: vec![selected.kind.target_kind()],
             paths: vec![path],
             directory: Some(directory),
             cursor_x: point.x,
@@ -927,8 +983,9 @@ impl ExplorerProbe {
         Some(context)
     }
 
-    /// Returns a single selected local file only when the native custom-first
-    /// menu should handle the gesture. Never synthesizes input or writes state.
+    /// Returns a single selected local file or opted-in regular folder only
+    /// when the native custom-first menu should handle the gesture. Never
+    /// synthesizes input, writes state or intercepts blank background areas.
     pub(super) fn probe(&mut self, point: POINT, behavior: &BehaviorConfig) -> Option<MenuContext> {
         let Some(key) = foreground_view(point) else {
             self.list_item = None;
@@ -1011,7 +1068,7 @@ fn name_matches_candidate(name: &[u16], candidate: &str) -> bool {
     String::from_utf16_lossy(name).to_lowercase() == candidate.to_lowercase()
 }
 
-fn matches_name(name: &[u16], path: &str) -> bool {
+fn matches_file_name(name: &[u16], path: &str) -> bool {
     let path = Path::new(path);
     let Some(file_name) = path.file_name().and_then(|value| value.to_str()) else {
         return false;
@@ -1023,6 +1080,24 @@ fn matches_name(name: &[u16], path: &str) -> bool {
     [file_name, stem]
         .into_iter()
         .any(|candidate| name_matches_candidate(name, candidate))
+}
+
+fn matches_folder_name(name: &[u16], path: &str) -> bool {
+    Path::new(path)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .is_some_and(|folder_name| name_matches_candidate(name, folder_name))
+}
+
+fn selection_directory(path: &str) -> Option<String> {
+    Path::new(path).parent()?.to_str().map(str::to_owned)
+}
+
+fn matches_selected_name(name: &[u16], path: &str, kind: SelectedKind) -> bool {
+    match kind {
+        SelectedKind::File => matches_file_name(name, path),
+        SelectedKind::Folder => matches_folder_name(name, path),
+    }
 }
 
 #[cfg(test)]
@@ -1095,8 +1170,15 @@ mod tests {
     fn invalid_browser_read_requests_full_rediscovery() {
         assert_eq!(SelectionRead::NoSelection.cached(), Some(None));
         assert_eq!(
-            SelectionRead::Selected(r"C:\demo\a.txt".into()).cached(),
-            Some(Some(r"C:\demo\a.txt".into()))
+            SelectionRead::Selected(SelectedItem {
+                path: r"C:\demo\a.txt".into(),
+                kind: SelectedKind::File,
+            })
+            .cached(),
+            Some(Some(SelectedItem {
+                path: r"C:\demo\a.txt".into(),
+                kind: SelectedKind::File,
+            }))
         );
         assert_eq!(SelectionRead::InvalidBrowser.cached(), None);
         assert_eq!(
@@ -1136,14 +1218,110 @@ mod tests {
 
     #[test]
     fn names_match_shell_file_names_and_stems() {
-        assert!(matches_name(&wide("report.txt"), r"C:\demo\report.txt"));
-        assert!(matches_name(&wide("REPORT"), r"C:\demo\report.txt"));
-        assert!(matches_name(&wide("report.txt"), r"C:\demo\Report.TXT"));
-        assert!(matches_name(&wide("ångström"), r"C:\demo\ÅNGSTRÖM.txt"));
-        assert!(matches_name(&wide("Ångström"), r"C:\demo\ångström.txt"));
-        assert!(!matches_name(&[], r"C:\demo\report.txt"));
-        assert!(!matches_name(&wide("other.txt"), r"C:\demo\report.txt"));
-        assert!(!matches_name(&wide("report"), r"C:\demo"));
+        assert!(matches_file_name(
+            &wide("report.txt"),
+            r"C:\demo\report.txt"
+        ));
+        assert!(matches_file_name(&wide("REPORT"), r"C:\demo\report.txt"));
+        assert!(matches_file_name(
+            &wide("report.txt"),
+            r"C:\demo\Report.TXT"
+        ));
+        assert!(matches_file_name(
+            &wide("ångström"),
+            r"C:\demo\ÅNGSTRÖM.txt"
+        ));
+        assert!(matches_file_name(
+            &wide("Ångström"),
+            r"C:\demo\ångström.txt"
+        ));
+        assert!(!matches_file_name(&[], r"C:\demo\report.txt"));
+        assert!(!matches_file_name(
+            &wide("other.txt"),
+            r"C:\demo\report.txt"
+        ));
+        assert!(!matches_file_name(&wide("report"), r"C:\demo"));
+    }
+
+    #[test]
+    fn custom_first_folders_requires_explicit_token_and_never_matches_files() {
+        let mut behavior = BehaviorConfig::default();
+        assert!(!custom_first_folders_enabled(&behavior));
+        for (value, expected) in [
+            (":folders", true),
+            (" \t:FoLdErS ", true),
+            (":images", false),
+            (":archives", false),
+            ("folders", false),
+            (":folder", false),
+            (":folders.zip", false),
+            (".folders", false),
+            ("", false),
+        ] {
+            behavior.custom_first_extensions = vec![value.into()];
+            assert_eq!(
+                custom_first_folders_enabled(&behavior),
+                expected,
+                "{value:?}"
+            );
+        }
+        behavior.custom_first_extensions = vec![":folders".into()];
+        assert!(!behavior.custom_first_matches(Path::new(r"C:\demo\report.txt")));
+        behavior.custom_first_extensions = vec!["txt".into(), ":FOLDERS".into()];
+        assert!(custom_first_folders_enabled(&behavior));
+        assert!(behavior.custom_first_matches(Path::new(r"C:\demo\report.txt")));
+        assert!(matches!(
+            selected_kind_allowed(
+                r"C:\demo\report.txt",
+                &behavior,
+                SFGAO_FILESYSTEM.0,
+                || panic!("ordinary files must not query extra attributes")
+            ),
+            Some(SelectedKind::File)
+        ));
+    }
+
+    #[test]
+    fn selected_kind_maps_to_matching_target_kind() {
+        assert_eq!(SelectedKind::File.target_kind(), TargetKind::File);
+        assert_eq!(SelectedKind::Folder.target_kind(), TargetKind::Directory);
+        assert_eq!(
+            selection_directory(r"C:\Users\Alex\Projects\Arem Studio").as_deref(),
+            Some(r"C:\Users\Alex\Projects")
+        );
+        assert_eq!(
+            selection_directory(r"C:\Users\Alex\Projects\notes.txt").as_deref(),
+            Some(r"C:\Users\Alex\Projects")
+        );
+    }
+
+    #[test]
+    fn folder_name_matching_does_not_share_file_stem_fallback() {
+        assert!(matches_selected_name(
+            &wide("Arem Studio"),
+            r"C:\Projects\Arem Studio",
+            SelectedKind::Folder
+        ));
+        assert!(matches_selected_name(
+            &wide("arem studio"),
+            r"C:\Projects\Arem Studio",
+            SelectedKind::Folder
+        ));
+        assert!(!matches_selected_name(
+            &wide("bundle"),
+            r"C:\Projects\bundle.zip",
+            SelectedKind::Folder
+        ));
+        assert!(matches_selected_name(
+            &wide("bundle.zip"),
+            r"C:\Projects\bundle.zip",
+            SelectedKind::Folder
+        ));
+        assert!(matches_selected_name(
+            &wide("bundle"),
+            r"C:\Projects\bundle.zip",
+            SelectedKind::File
+        ));
     }
 
     #[test]
@@ -1381,6 +1559,184 @@ mod tests {
             FILE_ATTRIBUTE_ARCHIVE.0
         }));
         assert_eq!(queries, 1);
+    }
+
+    #[test]
+    fn regular_folders_require_explicit_opt_in_and_verified_attributes() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+        let folder_shell = SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0;
+        let folders = BehaviorConfig {
+            custom_first_extensions: vec![":folders".into()],
+            ..BehaviorConfig::default()
+        };
+        let text = BehaviorConfig {
+            custom_first_extensions: vec!["txt".into()],
+            ..BehaviorConfig::default()
+        };
+        let mut directory_queries = 0usize;
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\Arem Studio", &folders, folder_shell, || {
+                directory_queries += 1;
+                FILE_ATTRIBUTE_DIRECTORY.0
+            }),
+            Some(SelectedKind::Folder)
+        );
+        assert_eq!(directory_queries, 1);
+        let mut archive_flag_queries = 0usize;
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\Arem Studio", &folders, folder_shell, || {
+                archive_flag_queries += 1;
+                FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_ARCHIVE.0
+            }),
+            Some(SelectedKind::Folder)
+        );
+        assert_eq!(archive_flag_queries, 1);
+        let mut unconfigured_queries = 0usize;
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\Arem Studio", &text, folder_shell, || {
+                unconfigured_queries += 1;
+                FILE_ATTRIBUTE_DIRECTORY.0
+            }),
+            None
+        );
+        assert_eq!(
+            selected_kind_allowed(
+                r"C:\Projects\Arem Studio",
+                &BehaviorConfig::default(),
+                folder_shell,
+                || {
+                    unconfigured_queries += 1;
+                    FILE_ATTRIBUTE_DIRECTORY.0
+                }
+            ),
+            None
+        );
+        assert_eq!(
+            unconfigured_queries, 0,
+            "non-opted folders must not query disk"
+        );
+    }
+
+    #[test]
+    fn regular_folders_reject_reparse_offline_device_and_non_directory_attributes() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+        let folders = BehaviorConfig {
+            custom_first_extensions: vec![":folders".into()],
+            ..BehaviorConfig::default()
+        };
+        let folder_shell = SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0;
+        for attributes in [
+            INVALID_FILE_ATTRIBUTES,
+            FILE_ATTRIBUTE_REPARSE_POINT.0,
+            FILE_ATTRIBUTE_OFFLINE.0,
+            FILE_ATTRIBUTE_DEVICE.0,
+            FILE_ATTRIBUTE_ARCHIVE.0,
+            FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0,
+            FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_OFFLINE.0,
+            FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_DEVICE.0,
+        ] {
+            let mut queries = 0usize;
+            assert_eq!(
+                selected_kind_allowed(r"C:\Projects\Arem Studio", &folders, folder_shell, || {
+                    queries += 1;
+                    attributes
+                }),
+                None,
+                "{attributes:#x}"
+            );
+            assert_eq!(queries, 1);
+        }
+        for attributes in [
+            SFGAO_FOLDER.0,
+            SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0 | SFGAO_LINK.0,
+        ] {
+            assert_eq!(
+                selected_kind_allowed(r"C:\Projects\Arem Studio", &folders, attributes, || {
+                    panic!("rejected shell flags must not query disk")
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn folders_and_archive_exceptions_remain_separate() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+        let folders = BehaviorConfig {
+            custom_first_extensions: vec![":folders".into()],
+            ..BehaviorConfig::default()
+        };
+        let archives = BehaviorConfig {
+            custom_first_extensions: vec![":archives".into()],
+            ..BehaviorConfig::default()
+        };
+        let both = BehaviorConfig {
+            custom_first_extensions: vec![":folders".into(), ":archives".into()],
+            ..BehaviorConfig::default()
+        };
+        let folder_shell = SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0;
+
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\bundle.zip", &archives, folder_shell, || {
+                FILE_ATTRIBUTE_ARCHIVE.0
+            }),
+            Some(SelectedKind::File)
+        );
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\bundle.zip", &archives, folder_shell, || {
+                FILE_ATTRIBUTE_DIRECTORY.0
+            }),
+            None
+        );
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\bundle.zip", &folders, folder_shell, || {
+                FILE_ATTRIBUTE_ARCHIVE.0
+            }),
+            None
+        );
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\bundle.zip", &folders, folder_shell, || {
+                FILE_ATTRIBUTE_DIRECTORY.0
+            }),
+            Some(SelectedKind::Folder)
+        );
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\bundle.zip", &both, folder_shell, || {
+                FILE_ATTRIBUTE_ARCHIVE.0
+            }),
+            Some(SelectedKind::File)
+        );
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\bundle.zip", &both, folder_shell, || {
+                FILE_ATTRIBUTE_DIRECTORY.0
+            }),
+            Some(SelectedKind::Folder)
+        );
+        assert_eq!(
+            selected_kind_allowed(r"C:\Projects\notes.txt", &folders, folder_shell, || {
+                FILE_ATTRIBUTE_ARCHIVE.0
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn folder_path_validation_rejects_unc_and_shortcuts() {
+        for path in [
+            r"\\server\share\Projects",
+            r"C:\Projects\folder.lnk",
+            r"C:\Projects\folder.url",
+            r"C:\Projects\folder.pif",
+        ] {
+            assert!(local_file_drive(path).is_none() || shortcut(path), "{path}");
+        }
+        assert_eq!(local_file_drive(r"C:\Projects\Arem Studio"), Some('C'));
+        assert_eq!(local_file_drive(r"\\server\share\Projects"), None);
+        assert!(shortcut(r"C:\Projects\folder.LNK"));
+        assert!(!shortcut(r"C:\Projects\Arem Studio"));
     }
 
     #[test]
