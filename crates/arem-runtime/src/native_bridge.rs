@@ -580,9 +580,22 @@ impl Drop for NativeMenuBridge {
     }
 }
 
+type WarmPopupEnqueueResult = Result<
+    mpsc::Receiver<Result<NativePopupOutcome, WinError>>,
+    Box<(MenuView, ThemeConfig, NativePopupOptions)>,
+>;
+
+type WarmPopupEnqueuer = Box<
+    dyn FnOnce(MenuView, ThemeConfig, (i32, i32), NativePopupOptions) -> WarmPopupEnqueueResult
+        + Send,
+>;
+
 enum TrialPopupLaunch {
     Executor(NativePopupExecutor),
-    CustomFirstWarm,
+    Warm {
+        enqueue: WarmPopupEnqueuer,
+        fallback: NativePopupExecutor,
+    },
 }
 
 type NativePopupThread = std::thread::JoinHandle<Result<NativePopupOutcome, WinError>>;
@@ -745,10 +758,10 @@ pub fn run_native_trial_popup(
 
 /// Production entry point for the runtime pipe worker.
 ///
-/// Custom-first menus use the asynchronous warm host directly on the calling
-/// worker and pump the original lazy-branch session; every other menu keeps the
-/// dedicated executor thread. If the warm host cannot accept the popup, its
-/// returned inputs are run through the ordinary executor thread instead.
+/// Every interactive default Win32 popup prefers the asynchronous warm host on
+/// the calling worker and pumps the original lazy-branch session. If the warm
+/// host cannot accept the popup, its returned inputs are run through the
+/// ordinary executor thread instead.
 #[allow(clippy::too_many_arguments)]
 pub fn run_default_native_trial_popup(
     bridge: &mut NativeMenuBridge,
@@ -759,19 +772,25 @@ pub fn run_default_native_trial_popup(
     stopping: &AtomicBool,
     load: &mut BranchLoader<'_>,
 ) -> NativeTrialRun {
-    let custom_first_warm = !settings.core.behavior.show_native_items
-        && bridge
-            .initial_view
-            .find_by_action_id(crate::service::CUSTOM_FIRST_FULL_MENU_ID)
-            .is_some();
-    let launch = if custom_first_warm {
-        TrialPopupLaunch::CustomFirstWarm
-    } else {
-        TrialPopupLaunch::Executor(default_native_popup_executor())
-    };
     run_native_trial_popup_with(
-        bridge, context, settings, reply, receiver, stopping, load, launch,
+        bridge,
+        context,
+        settings,
+        reply,
+        receiver,
+        stopping,
+        load,
+        default_native_popup_launch(),
     )
+}
+
+fn default_native_popup_launch() -> TrialPopupLaunch {
+    TrialPopupLaunch::Warm {
+        enqueue: Box::new(|view, theme, cursor, options| {
+            NativePopupWindow::try_enqueue_warm(view, theme, cursor, options)
+        }),
+        fallback: default_native_popup_executor(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -821,31 +840,24 @@ fn run_native_trial_popup_with(
                 }
             }
         }
-        TrialPopupLaunch::CustomFirstWarm => {
-            match NativePopupWindow::try_enqueue_warm(view, theme, cursor, options) {
-                Ok(receiver) => NativePopupWait::Warm {
-                    receiver,
-                    received: None,
-                },
-                Err(inputs) => {
-                    let (view, theme, options) = *inputs;
-                    match spawn_native_popup_thread(
-                        default_native_popup_executor(),
-                        view,
-                        theme,
-                        cursor,
-                        options,
-                    ) {
-                        Ok(popup) => NativePopupWait::Thread(popup),
-                        Err(_) => {
-                            return launch_native_popup_failed(
-                                &ticket, context, stopping, reply, receiver,
-                            );
-                        }
+        TrialPopupLaunch::Warm { enqueue, fallback } => match enqueue(view, theme, cursor, options)
+        {
+            Ok(receiver) => NativePopupWait::Warm {
+                receiver,
+                received: None,
+            },
+            Err(inputs) => {
+                let (view, theme, options) = *inputs;
+                match spawn_native_popup_thread(fallback, view, theme, cursor, options) {
+                    Ok(popup) => NativePopupWait::Thread(popup),
+                    Err(_) => {
+                        return launch_native_popup_failed(
+                            &ticket, context, stopping, reply, receiver,
+                        );
                     }
                 }
             }
-        }
+        },
     };
 
     let mut timed_out = false;
@@ -2490,6 +2502,203 @@ mod tests {
                 assert!(build.is_some());
             }
             _ => panic!("a shown menu must never fall back or replay after panic"),
+        }
+    }
+
+    #[test]
+    fn default_native_popup_launch_always_prefers_the_warm_host() {
+        assert!(matches!(
+            default_native_popup_launch(),
+            TrialPopupLaunch::Warm { .. }
+        ));
+    }
+
+    #[test]
+    fn warm_enqueue_failure_falls_back_to_the_executor_thread_without_replay() {
+        let settings = trial_settings();
+        let context = local_txt_context();
+        let mut bridge = NativeMenuBridge::new(9701, settings.clone(), context.clone(), None);
+        let (reply, receiver) = PopupReply::with_timeout(9701, Duration::from_secs(30));
+        let stopping = AtomicBool::new(false);
+        let mut load = |_index: usize| -> Vec<arem_core::NativeMenuItem> { Vec::new() };
+        let executed = Arc::new(AtomicBool::new(false));
+        let worker_executed = Arc::clone(&executed);
+        let run = run_native_trial_popup_with(
+            &mut bridge,
+            &context,
+            &settings,
+            reply,
+            receiver,
+            &stopping,
+            &mut load,
+            TrialPopupLaunch::Warm {
+                enqueue: Box::new(|view, theme, _cursor, options| {
+                    assert!(!view.items.is_empty());
+                    Err(Box::new((view, theme, options)))
+                }),
+                fallback: Box::new(move |view, _theme, _cursor, mut options| {
+                    assert!(view.find_by_action_id("open-studio").is_some());
+                    assert!((options.can_show.take().expect("can_show"))());
+                    assert!((options.on_shown.take().expect("on_shown"))());
+                    worker_executed.store(true, Ordering::Release);
+                    Ok(NativePopupOutcome::Dismissed)
+                }),
+            },
+        );
+        assert!(executed.load(Ordering::Acquire));
+        match run {
+            NativeTrialRun::Completed {
+                outcome,
+                shown_at,
+                build,
+            } => {
+                assert_eq!(outcome, NativePopupOutcome::Dismissed);
+                assert!(shown_at.is_some());
+                assert!(build.is_some());
+            }
+            _ => panic!("the fallback executor must complete the popup"),
+        }
+    }
+
+    #[test]
+    fn warm_popup_path_keeps_the_lazy_submenu_pump() {
+        let settings = sample_settings();
+        let mut context = local_txt_context();
+        context.native_items = vec![NativeMenuItem {
+            deferred: true,
+            title: "7-Zip".into(),
+            raw_title: "7-Zip".into(),
+            enabled: true,
+            ..Default::default()
+        }];
+        let mut bridge = NativeMenuBridge::new(9702, settings.clone(), context.clone(), None);
+        let session = bridge.session();
+        let palette = NativeMenuPalette::from_theme(&ThemeConfig::default());
+        let mut state = NativeMenuState::new(
+            bridge.initial_view().clone(),
+            palette,
+            Some((1280.0, 720.0)),
+        );
+        let deferred_index = state
+            .visible_items()
+            .iter()
+            .position(
+                |item| matches!(item, MenuViewItem::SubMenu(sub) if sub.deferred_index == Some(0)),
+            )
+            .expect("deferred submenu row");
+        state.set_selection(Some(ActiveSelection::Item(deferred_index)));
+        let StateOutcome::RequestExpand(request) = state.on_key(MenuKey::Right) else {
+            panic!("expected RequestExpand");
+        };
+        assert!(matches!(
+            session.submit_request(&request),
+            ExpandDispatch::Pending(_)
+        ));
+
+        let (reply, receiver) = PopupReply::with_timeout(9702, Duration::from_secs(30));
+        let stopping = AtomicBool::new(false);
+        let loaded = Arc::new(AtomicBool::new(false));
+        let load_loaded = Arc::clone(&loaded);
+        let worker_loaded = Arc::clone(&loaded);
+        let mut load = |index: usize| -> Vec<NativeMenuItem> {
+            assert_eq!(index, 0);
+            load_loaded.store(true, Ordering::Release);
+            vec![NativeMenuItem {
+                command_id: 9123,
+                title: "Lazy Child".into(),
+                raw_title: "Lazy Child".into(),
+                enabled: true,
+                ..Default::default()
+            }]
+        };
+        let run = run_native_trial_popup_with(
+            &mut bridge,
+            &context,
+            &settings,
+            reply,
+            receiver,
+            &stopping,
+            &mut load,
+            TrialPopupLaunch::Warm {
+                enqueue: Box::new(move |_view, _theme, _cursor, mut options| {
+                    assert!((options.can_show.take().expect("can_show"))());
+                    assert!((options.on_shown.take().expect("on_shown"))());
+                    let (sender, receiver) = mpsc::channel();
+                    thread::spawn(move || {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                        while !worker_loaded.load(Ordering::Acquire)
+                            && std::time::Instant::now() < deadline
+                        {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        let _ = sender.send(Ok(NativePopupOutcome::Dismissed));
+                    });
+                    Ok(receiver)
+                }),
+                fallback: Box::new(|_, _, _, _| {
+                    panic!("fallback must not run after warm enqueue succeeds")
+                }),
+            },
+        );
+        assert!(
+            loaded.load(Ordering::Acquire),
+            "the warm path must pump lazy branches through the loader"
+        );
+        assert!(matches!(
+            run,
+            NativeTrialRun::Completed {
+                outcome: NativePopupOutcome::Dismissed,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn warm_popup_path_cancels_on_timeout_without_gpui_fallback() {
+        let settings = trial_settings();
+        let context = local_txt_context();
+        let mut bridge = NativeMenuBridge::new(9703, settings.clone(), context.clone(), None);
+        let (reply, receiver) = PopupReply::with_timeout(9703, Duration::from_millis(40));
+        let stopping = AtomicBool::new(false);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let worker_saw_cancel = Arc::clone(&saw_cancel);
+        let mut load = |_index: usize| -> Vec<NativeMenuItem> { Vec::new() };
+        let run = run_native_trial_popup_with(
+            &mut bridge,
+            &context,
+            &settings,
+            reply,
+            receiver,
+            &stopping,
+            &mut load,
+            TrialPopupLaunch::Warm {
+                enqueue: Box::new(move |_view, _theme, _cursor, options| {
+                    let cancel = options.cancel_handle.expect("cancel handle");
+                    let (sender, receiver) = mpsc::channel();
+                    thread::spawn(move || {
+                        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                        while !cancel.is_cancelled() && std::time::Instant::now() < deadline {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        worker_saw_cancel.store(cancel.is_cancelled(), Ordering::Release);
+                        let _ = sender.send(Ok(NativePopupOutcome::Dismissed));
+                    });
+                    Ok(receiver)
+                }),
+                fallback: Box::new(|_, _, _, _| {
+                    panic!("a timed-out warm popup must not fall back to GPUI")
+                }),
+            },
+        );
+        assert!(
+            saw_cancel.load(Ordering::Acquire),
+            "timeout must cancel the warm popup handle"
+        );
+        match run {
+            NativeTrialRun::FallbackInstant { reason } => {
+                assert_eq!(reason, "Arem menu did not appear in time");
+            }
+            _ => panic!("a timed-out pre-display popup must not fall back to GPUI"),
         }
     }
 }

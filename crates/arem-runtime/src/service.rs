@@ -63,6 +63,12 @@ pub trait RuntimeHost: Send + Sync {
     /// Applies a validated settings snapshot to the tray, taskbar listener and
     /// language/enablement state. Never called for a failed reload.
     fn apply_settings(&self, settings: &Settings, enabled: bool);
+    /// Wakes the resident host loop after `StopResident` was acknowledged so the
+    /// process can exit without periodic polling. Default no-op keeps test hosts simple.
+    fn request_exit(&self) {}
+    /// Best-effort notification that a reload succeeded, so an on-demand
+    /// compatibility renderer can refresh its own policy. Must not block reload.
+    fn notify_compat_reload(&self) {}
     fn shutdown(&self);
 }
 
@@ -182,6 +188,7 @@ impl RuntimeService {
             // clients only ever see the requests they already understand.
             IpcRequest::StopResident => {
                 self.exit_requested.store(true, Ordering::Release);
+                self.host.request_exit();
                 IpcResponse::Ack
             }
             IpcRequest::ShowContextMenu {
@@ -201,6 +208,7 @@ impl RuntimeService {
             }
             TrayEvent::ToggleEnabled => self.toggle_enabled(),
             TrayEvent::Exit => {
+                self.exit_requested.store(true, Ordering::Release);
                 self.shutdown();
                 return true;
             }
@@ -245,6 +253,7 @@ impl RuntimeService {
             generation
         };
         self.spawn_folder_scan(generation);
+        self.host.notify_compat_reload();
         IpcResponse::ReloadResult {
             ok: true,
             error: None,
@@ -1172,6 +1181,8 @@ mod tests {
         applied_settings: Mutex<Vec<(Settings, bool)>>,
         shutdown: AtomicUsize,
         prewarm: AtomicUsize,
+        exit_requests: AtomicUsize,
+        compat_reloads: AtomicUsize,
     }
 
     struct FakeHost {
@@ -1253,6 +1264,14 @@ mod tests {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push((settings.clone(), enabled));
+        }
+
+        fn request_exit(&self) {
+            self.counts.exit_requests.fetch_add(1, Ordering::Relaxed);
+        }
+
+        fn notify_compat_reload(&self) {
+            self.counts.compat_reloads.fetch_add(1, Ordering::Relaxed);
         }
 
         fn shutdown(&self) {
@@ -3240,6 +3259,7 @@ operation = { type = "hide" }
         assert_eq!(service.settings().core.items[0].title, "Reloaded title");
         assert_eq!(service.settings().core.behavior.locale, UiLocale::EnUs);
         assert_eq!(counts.applied.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.compat_reloads.load(Ordering::Relaxed), 1);
 
         let before = service.settings();
         *loaded.lock().unwrap_or_else(PoisonError::into_inner) = Err("line 4: unknown key".into());
@@ -3254,6 +3274,7 @@ operation = { type = "hide" }
         assert!(error.contains("line 4"));
         assert_eq!(service.settings(), before);
         assert_eq!(counts.applied.load(Ordering::Relaxed), 2);
+        assert_eq!(counts.compat_reloads.load(Ordering::Relaxed), 1);
     }
 
     #[test]
@@ -3392,14 +3413,20 @@ operation = { type = "hide" }
     #[test]
     fn stop_resident_acknowledges_and_requests_a_graceful_exit() {
         let native: NativeFn = Arc::new(dismiss);
-        let (service, _counts) = service(trial_settings(), native);
+        let (service, counts) = service(trial_settings(), native);
         let mut loader = |_| vec![];
         assert!(!service.exit_requested());
+        assert_eq!(counts.exit_requests.load(Ordering::Relaxed), 0);
         assert_eq!(
             service.handle(IpcRequest::StopResident, &mut loader),
             IpcResponse::Ack
         );
         assert!(service.exit_requested());
+        assert_eq!(
+            counts.exit_requests.load(Ordering::Relaxed),
+            1,
+            "StopResident must wake the host immediately through request_exit"
+        );
         // The acknowledgement was already produced; the host still answers
         // control traffic once more before tearing down.
         assert!(matches!(

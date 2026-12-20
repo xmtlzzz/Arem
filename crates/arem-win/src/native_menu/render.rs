@@ -1,18 +1,24 @@
 //! Flicker-free offscreen 32-bit top-down BGRA `DIBSection` renderer with strict GDI RAII.
 
 use std::ptr::NonNull;
+use std::sync::OnceLock;
 
 use arem_core::MenuViewItem;
-use windows::Win32::Foundation::{RECT, SIZE};
+use windows::Win32::Foundation::{LPARAM, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
     DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, FW_NORMAL, GdiFlush, GetTextExtentPoint32W, HBITMAP, HDC, HFONT,
-    HGDIOBJ, IntersectClipRect, OUT_DEFAULT_PRECIS, RestoreDC, SRCCOPY, SaveDC, SelectObject,
-    SetBkMode, SetTextColor, TRANSPARENT,
+    DeleteObject, DrawTextW, EnumFontFamiliesExW, FW_NORMAL, GdiFlush, GetDC,
+    GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect, LOGFONTW,
+    OUT_DEFAULT_PRECIS, ReleaseDC, RestoreDC, SRCCOPY, SaveDC, SelectObject, SetBkMode,
+    SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
-use windows_core::w;
+use windows::Win32::UI::WindowsAndMessaging::{
+    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SystemParametersInfoW,
+};
+use windows_core::PCWSTR;
 
 use crate::WinError;
 
@@ -58,6 +64,7 @@ struct OwnedFont(HFONT);
 impl OwnedFont {
     fn create(pixel_height: i32) -> Result<Self, WinError> {
         let height = pixel_height.max(8);
+        let face = system_menu_font_face();
         let font = unsafe {
             CreateFontW(
                 -height,
@@ -73,7 +80,7 @@ impl OwnedFont {
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
                 0,
-                w!("Microsoft YaHei UI"),
+                PCWSTR(face.as_ptr()),
             )
         };
         if font.is_invalid() {
@@ -85,6 +92,89 @@ impl OwnedFont {
     fn handle(&self) -> HGDIOBJ {
         HGDIOBJ(self.0.0)
     }
+}
+
+/// Resolves the shell menu font once per process. Non-Chinese Windows 11 may
+/// not have the CJK supplemental face, while the system menu metric always
+/// names a font that is actually installed.
+fn system_menu_font_face() -> &'static [u16] {
+    static FACE: OnceLock<Vec<u16>> = OnceLock::new();
+    FACE.get_or_init(|| {
+        let face = query_system_menu_font_face()
+            .or_else(|| {
+                font_family_installed("Microsoft YaHei UI").then(|| "Microsoft YaHei UI".to_owned())
+            })
+            .unwrap_or_else(|| "Segoe UI".to_owned());
+        face.encode_utf16().chain(std::iter::once(0)).collect()
+    })
+}
+
+fn query_system_menu_font_face() -> Option<String> {
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETNONCLIENTMETRICS,
+            size_of::<NONCLIENTMETRICSW>() as u32,
+            Some((&raw mut metrics).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    if !ok {
+        return None;
+    }
+    menu_font_face_from_units(&metrics.lfMenuFont.lfFaceName)
+}
+
+fn menu_font_face_from_units(units: &[u16]) -> Option<String> {
+    let len = units
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(units.len());
+    let face = String::from_utf16(&units[..len]).ok()?;
+    let face = face.trim();
+    (!face.is_empty()).then(|| face.to_owned())
+}
+
+fn font_family_installed(face: &str) -> bool {
+    let mut logfont = LOGFONTW {
+        lfCharSet: DEFAULT_CHARSET,
+        ..Default::default()
+    };
+    let capacity = logfont.lfFaceName.len().saturating_sub(1);
+    let wide: Vec<u16> = face.encode_utf16().take(capacity).collect();
+    logfont.lfFaceName[..wide.len()].copy_from_slice(&wide);
+    let dc = unsafe { GetDC(None) };
+    if dc.is_invalid() {
+        return false;
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumFontFamiliesExW(
+            dc,
+            &logfont,
+            Some(enum_font_family_found),
+            LPARAM((&raw mut found) as isize),
+            0,
+        );
+        let _ = ReleaseDC(None, dc);
+    }
+    found
+}
+
+unsafe extern "system" fn enum_font_family_found(
+    _logfont: *const LOGFONTW,
+    _textmetric: *const TEXTMETRICW,
+    _font_type: u32,
+    lparam: LPARAM,
+) -> i32 {
+    if let Some(found) = unsafe { (lparam.0 as *mut bool).as_mut() } {
+        *found = true;
+    }
+    0
 }
 
 impl Drop for OwnedFont {
@@ -1501,5 +1591,47 @@ mod tests {
                 "text must not be truncated or corrupted"
             );
         }
+    }
+
+    #[test]
+    fn menu_font_face_parses_nul_terminated_utf16_and_rejects_empty_names() {
+        let mut units = [0u16; 32];
+        for (slot, unit) in units.iter_mut().zip("Segoe UI".encode_utf16()) {
+            *slot = unit;
+        }
+        assert_eq!(
+            menu_font_face_from_units(&units).as_deref(),
+            Some("Segoe UI")
+        );
+        assert_eq!(menu_font_face_from_units(&[0u16; 32]), None);
+
+        let mut spaces = [0u16; 32];
+        for (slot, unit) in spaces.iter_mut().zip("   ".encode_utf16()) {
+            *slot = unit;
+        }
+        assert_eq!(menu_font_face_from_units(&spaces), None);
+        let full: Vec<u16> = "Microsoft YaHei UI".encode_utf16().collect();
+        assert_eq!(
+            menu_font_face_from_units(&full).as_deref(),
+            Some("Microsoft YaHei UI")
+        );
+    }
+
+    #[test]
+    fn system_menu_font_face_is_cached_non_empty_and_nul_terminated() {
+        let face = system_menu_font_face();
+        assert!(face.len() >= 2);
+        assert_eq!(face.last(), Some(&0));
+        assert!(!face[..face.len() - 1].contains(&0));
+        let decoded = String::from_utf16(&face[..face.len() - 1]).expect("valid UTF-16 font name");
+        assert!(!decoded.trim().is_empty());
+        assert_eq!(face.as_ptr(), system_menu_font_face().as_ptr());
+        if let Some(queried) = query_system_menu_font_face() {
+            let expected: Vec<u16> = queried.encode_utf16().chain([0]).collect();
+            assert_eq!(face, expected.as_slice());
+        }
+        assert!(font_family_installed(&decoded));
+        assert!(!font_family_installed("Arem-Nonexistent-Font-Face-XYZ"));
+        assert!(OwnedFont::create(14).is_ok());
     }
 }

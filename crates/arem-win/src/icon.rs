@@ -59,6 +59,11 @@ pub fn extract_path_icon_rgba(path: &str, size: u32) -> Option<MenuIconData> {
 }
 
 pub(crate) fn extract_path_icon_raw_rgba(path: &str, size: u32) -> Option<ExtractedIconRgba> {
+    // Never touch a UNC/network path here: this runs on the warm popup host
+    // thread and an offline share would block the menu synchronously.
+    if is_unc_network_path(path) {
+        return None;
+    }
     let input = wide(path).ok()?;
     let path = Path::new(path);
     let exists = path.exists();
@@ -112,6 +117,27 @@ pub(crate) fn extract_path_icon_raw_rgba(path: &str, size: u32) -> Option<Extrac
             let fallback = resolved.as_deref().unwrap_or(&input);
             extract(fallback, flags | SHGFI_USEFILEATTRIBUTES)
         })
+}
+
+fn is_unc_network_path(path: &str) -> bool {
+    // Forward-slash share paths (`//server/share`) and UNC/device paths (`\\`)
+    // are network/device namespaces. `\\?\C:\...` is a local drive verbatim
+    // path and stays eligible for normal icon extraction.
+    if path.starts_with("//") {
+        return true;
+    }
+    let Some(rest) = path.strip_prefix(r"\\") else {
+        return false;
+    };
+    let Some(verbatim) = rest.strip_prefix(r"?\").or_else(|| rest.strip_prefix("?/")) else {
+        return true;
+    };
+    let bytes = verbatim.as_bytes();
+    let verbatim_local_drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    !verbatim_local_drive
 }
 
 fn parse_app_exec_link(buffer: &[u8]) -> Option<(String, String)> {
@@ -686,6 +712,37 @@ mod tests {
     fn rejects_invalid_paths_before_shell_extraction() {
         assert!(extract_path_icon_raw_rgba("", 16).is_none());
         assert!(extract_path_icon_raw_rgba("bad\0path.exe", 16).is_none());
+    }
+
+    #[test]
+    fn rejects_unc_and_network_paths_without_touching_the_filesystem() {
+        for path in [
+            r"\\server\share\tool.exe",
+            r"\\server\share\folder",
+            r"//server/share/tool.exe",
+            r"//?/C:/Windows/System32/notepad.exe",
+            r"\\?\UNC\server\share\tool.exe",
+            r"\\.\pipe\missing.exe",
+        ] {
+            assert!(is_unc_network_path(path), "{path}");
+            assert!(
+                extract_path_icon_raw_rgba(path, 16).is_none(),
+                "UNC path must be skipped: {path}"
+            );
+        }
+        for path in [
+            r"C:\Windows\System32\notepad.exe",
+            r"C:/Windows/System32/notepad.exe",
+            r"\\?\C:\Windows\System32\notepad.exe",
+            r"\\?\C:/Windows/System32/notepad.exe",
+            r"D:\Work\report.txt",
+            "notepad.exe",
+        ] {
+            assert!(!is_unc_network_path(path), "{path}");
+        }
+        // Local drive extraction, including the extension-only fallback, is unchanged.
+        assert!(extract_path_icon_raw_rgba(r"C:\Windows\System32\notepad.exe", 16).is_some());
+        assert!(extract_path_icon_raw_rgba("arem-nonexistent-local-test.exe", 16).is_some());
     }
 
     #[test]

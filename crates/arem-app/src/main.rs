@@ -48,6 +48,7 @@ struct Status {
 struct AppState {
     actions: Arc<()>,
     notify_resident: bool,
+    owns_taskbar: bool,
     folder_refresh: Option<Task<()>>,
     folder_due: Option<Instant>,
     config_load_failed: bool,
@@ -78,6 +79,7 @@ impl AppState {
         Self {
             actions: Arc::new(()),
             notify_resident: false,
+            owns_taskbar: true,
             folder_refresh: None,
             folder_due: None,
             config_load_failed: false,
@@ -118,7 +120,8 @@ impl AppState {
         }
         self.taskbar = None;
         let behavior = &self.applied.core.behavior;
-        if self.runtime_enabled
+        if self.owns_taskbar
+            && self.runtime_enabled
             && behavior.taskbar_menu != arem_core::TaskbarMode::Off
             && let Some(bridge) = self.bridge.clone()
         {
@@ -517,20 +520,7 @@ fn handle_ipc_with(
             bridge.send(UiEvent::Tray(TrayEvent::PreviewMenu));
             IpcResponse::Ack
         }
-        IpcRequest::ReloadConfig => {
-            let (sender, receiver) = mpsc::sync_channel(1);
-            if bridge.send(UiEvent::Reload(sender)) {
-                return wait_for_ui(&receiver, Instant::now() + Duration::from_secs(5), stopping)
-                    .unwrap_or(IpcResponse::ReloadResult {
-                        ok: false,
-                        error: Some("The Arem UI did not confirm the reload.".into()),
-                    });
-            }
-            IpcResponse::ReloadResult {
-                ok: false,
-                error: Some("The Arem UI is unavailable.".into()),
-            }
-        }
+        IpcRequest::ReloadConfig => reload_through_ui(bridge, stopping),
         IpcRequest::ArmInspector | IpcRequest::CancelInspector => IpcResponse::Ack,
         IpcRequest::TakeInspectorSnapshot => IpcResponse::InspectorSnapshot { context: None },
         // An installer asks the resident process to exit gracefully. Reuse the
@@ -765,6 +755,21 @@ fn wait_for_ui(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return None,
         }
+    }
+}
+
+fn reload_through_ui(bridge: &UiSender, stopping: &AtomicBool) -> IpcResponse {
+    let (sender, receiver) = mpsc::sync_channel(1);
+    if bridge.send(UiEvent::Reload(sender)) {
+        return wait_for_ui(&receiver, Instant::now() + Duration::from_secs(5), stopping)
+            .unwrap_or(IpcResponse::ReloadResult {
+                ok: false,
+                error: Some("The Arem UI did not confirm the reload.".into()),
+            });
+    }
+    IpcResponse::ReloadResult {
+        ok: false,
+        error: Some("The Arem UI is unavailable.".into()),
     }
 }
 
@@ -1052,7 +1057,15 @@ fn handle_compat_ipc(
             }
             show_gpui(request_id, context, sample, bridge, stopping, load)
         }
-        // No tray, Studio, taskbar or configuration service in this process.
+        IpcRequest::ReloadConfig => reload_through_ui(bridge, stopping),
+        // An installer asks the compatibility renderer to exit gracefully. The
+        // UI thread owns teardown so the pipe is released only after the app quits.
+        IpcRequest::StopResident => {
+            stopping.store(true, Ordering::Release);
+            bridge.send(UiEvent::Tray(TrayEvent::Exit));
+            IpcResponse::Ack
+        }
+        // No tray, Studio or taskbar service in this process.
         _ => IpcResponse::Ack,
     }
 }
@@ -1061,6 +1074,7 @@ fn start_compat_services(
     service: &mut AppState,
     listener: arem_win::pipe::PipeListener,
 ) -> Result<mpsc::Receiver<UiEvent>, arem_win::WinError> {
+    service.owns_taskbar = false;
     let (sender, receiver) = mpsc::channel();
     let bridge = UiSender {
         graphics: Arc::default(),
@@ -1416,7 +1430,9 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{MenuPolicy, Settings, UiEvent, UiSender, handle_ipc, handle_ipc_with};
+    use super::{
+        MenuPolicy, Settings, UiEvent, UiSender, handle_compat_ipc, handle_ipc, handle_ipc_with,
+    };
     use arem_core::{
         EscapeKey, IpcRequest, IpcResponse, MenuContext, NativeRendererMode, TargetKind,
     };
@@ -1617,6 +1633,99 @@ mod tests {
         assert!(
             !stopping.load(std::sync::atomic::Ordering::Acquire),
             "teardown stays on the existing UI/tray exit path"
+        );
+    }
+
+    #[test]
+    fn compat_stop_resident_marks_stopping_and_queues_ui_teardown() {
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let policy = Mutex::new(MenuPolicy::new(&Settings::default(), 1));
+        let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        assert_eq!(
+            handle_compat_ipc(
+                IpcRequest::StopResident,
+                &bridge,
+                &policy,
+                &stopping,
+                &armed,
+                &mut |_| vec![],
+            ),
+            IpcResponse::Ack
+        );
+        assert!(stopping.load(std::sync::atomic::Ordering::Acquire));
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(1)),
+            Ok(UiEvent::Tray(TrayEvent::Exit))
+        ));
+    }
+
+    #[test]
+    fn compat_reload_round_trips_through_the_ui_and_preserves_failures() {
+        let (sender, events) = mpsc::channel();
+        let bridge = UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        };
+        let policy = Mutex::new(MenuPolicy::new(&Settings::default(), 1));
+        let stopping = AtomicBool::new(false);
+        let armed = std::sync::atomic::AtomicU64::new(0);
+        for expected in [
+            IpcResponse::ReloadResult {
+                ok: false,
+                error: Some("line 4: unknown key".into()),
+            },
+            IpcResponse::ReloadResult {
+                ok: true,
+                error: None,
+            },
+        ] {
+            std::thread::scope(|scope| {
+                let reply = expected.clone();
+                let client = scope.spawn(|| {
+                    handle_compat_ipc(
+                        IpcRequest::ReloadConfig,
+                        &bridge,
+                        &policy,
+                        &stopping,
+                        &armed,
+                        &mut |_| vec![],
+                    )
+                });
+                let UiEvent::Reload(reply_channel) =
+                    events.recv_timeout(Duration::from_secs(2)).unwrap()
+                else {
+                    panic!("expected a reload event");
+                };
+                reply_channel.send(reply).unwrap();
+                assert_eq!(client.join().unwrap(), expected);
+            });
+        }
+    }
+
+    #[test]
+    fn compat_state_never_starts_taskbar_listener_on_publish_enablement() {
+        let mut settings = Settings::default();
+        settings.core.enabled = true;
+        settings.core.behavior.taskbar_menu = arem_core::TaskbarMode::RightClick;
+        let mut state = super::AppState::new(settings);
+        state.owns_taskbar = false;
+        let (sender, _events) = mpsc::channel();
+        state.bridge = Some(UiSender {
+            graphics: Arc::default(),
+            sender,
+            waker: Arc::default(),
+        });
+        state.publish_enablement();
+        assert!(
+            state.taskbar.is_none(),
+            "compat server must never install a duplicate taskbar hook on reload"
         );
     }
 

@@ -5,12 +5,13 @@
 //! compatibility renderer lives in `arem-app.exe --compat-server`.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use arem_core::{
-    IpcRequest, IpcResponse, MenuContext, NativeRendererMode, PIPE_NAME, TaskbarMode, UiLocale,
+    COMPAT_PIPE_NAME, IpcRequest, IpcResponse, MenuContext, NativeRendererMode, PIPE_NAME,
+    TaskbarMode, UiLocale,
 };
 use arem_runtime::native_bridge::{self, NativeMenuBridge, NativeTrialRun, PendingCustomAction};
 use arem_runtime::service::{FolderScanner, RuntimeHost, RuntimeService, SettingsLoader};
@@ -25,6 +26,11 @@ const COMPAT_RESPONSE_TIMEOUT_MS: u32 = 110_000;
 const STOP_RESIDENT_CONNECT_TIMEOUT_MS: u32 = 400;
 const STOP_RESIDENT_RESPONSE_TIMEOUT_MS: u32 = 2_000;
 const STOP_RESIDENT_RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
+const COMPAT_STOP_CONNECT_TIMEOUT_MS: u32 = 120;
+const COMPAT_STOP_RESPONSE_TIMEOUT_MS: u32 = 400;
+const COMPAT_STOP_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
+const COMPAT_RELOAD_CONNECT_TIMEOUT_MS: u32 = 120;
+const COMPAT_RELOAD_RESPONSE_TIMEOUT_MS: u32 = 2_000;
 
 /// Zero-argument maintenance commands used by the installer and uninstaller.
 /// Every one of them runs against HKCU for the current user and never starts
@@ -218,7 +224,29 @@ fn restart_explorer() -> Result<(), String> {
 /// Asks the resident `arem-runtime.exe`/`arem-app.exe` to exit through the
 /// same graceful tray-exit path and waits for the named pipe to be released.
 fn stop_resident() -> Result<(), String> {
-    stop_resident_in(PIPE_NAME, STOP_RESIDENT_RELEASE_TIMEOUT)
+    stop_resident_for(PIPE_NAME, COMPAT_PIPE_NAME, STOP_RESIDENT_RELEASE_TIMEOUT)
+}
+
+fn stop_resident_for(
+    pipe_name: &str,
+    compat_pipe_name: &str,
+    release_timeout: Duration,
+) -> Result<(), String> {
+    let result = stop_resident_in(pipe_name, release_timeout);
+    // The compatibility renderer is a companion process on its own pipe. Stop
+    // it best-effort so `--stop-resident` cannot leave it behind.
+    if !stop_compat_server_in(
+        compat_pipe_name,
+        COMPAT_STOP_CONNECT_TIMEOUT_MS,
+        COMPAT_STOP_RESPONSE_TIMEOUT_MS,
+        COMPAT_STOP_RELEASE_TIMEOUT,
+    ) {
+        tracing::warn!(
+            pipe = compat_pipe_name,
+            "The Arem compatibility renderer did not release its named pipe in time"
+        );
+    }
+    result
 }
 
 fn stop_resident_in(pipe_name: &str, release_timeout: Duration) -> Result<(), String> {
@@ -264,6 +292,37 @@ fn wait_for_pipe_release(pipe_name: &str, timeout: Duration) -> bool {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Best-effort stop for an optional companion pipe server. Returns `true` when
+/// the pipe is absent, already released, or released within `release_timeout`.
+fn stop_compat_server_in(
+    pipe_name: &str,
+    connect_timeout_ms: u32,
+    response_timeout_ms: u32,
+    release_timeout: Duration,
+) -> bool {
+    if PipeClient::request(
+        pipe_name,
+        &IpcRequest::Ping { popup: None },
+        connect_timeout_ms,
+    )
+    .is_err()
+    {
+        return true;
+    }
+    let _ = PipeClient::request(pipe_name, &IpcRequest::StopResident, response_timeout_ms);
+    wait_for_pipe_release(pipe_name, release_timeout)
+}
+
+fn notify_compat_stop(pipe_name: &str) {
+    // Short bounded timeout: shutdown must never wait on a hung companion.
+    let _ = PipeClient::request_with_timeouts(
+        pipe_name,
+        &IpcRequest::StopResident,
+        COMPAT_STOP_CONNECT_TIMEOUT_MS,
+        Some(COMPAT_STOP_RESPONSE_TIMEOUT_MS),
+    );
 }
 
 fn main() {
@@ -330,6 +389,11 @@ fn main() {
         default_scanner(),
     ));
     host.attach_service(&service);
+    let (quit_sender, quit_receiver) = mpsc::channel();
+    host.set_quit_sender(quit_sender);
+    // Install the warm-hint listener before the tray or pipe can wake the main
+    // thread, so a very early `StopResident` or tray exit is never lost.
+    let warm_hint = PopupWarmHint::listen();
 
     let (tray, events) = match TrayHandle::spawn() {
         Ok((tray, events)) => (Some(tray), Some(events)),
@@ -355,51 +419,41 @@ fn main() {
         tracing::warn!("Using Nilesoft defaults because the configuration could not be read");
     }
 
-    let (quit_sender, quit_receiver) = mpsc::channel();
     if let Some(events) = events {
         let service = service.clone();
-        let quit_sender = quit_sender.clone();
+        let host = Arc::clone(&host);
         let _ = std::thread::Builder::new()
             .name("arem-runtime-tray".into())
             .spawn(move || {
                 for event in events {
                     if service.handle_tray(event) {
-                        let _ = quit_sender.send(());
+                        host.request_exit();
                         break;
                     }
                 }
             });
     }
 
-    // No GPUI loop owns this process. Block until the tray or a `StopResident`
-    // installer request asks us to exit; the pipe workers, tray and taskbar
-    // listener are joined on drop afterwards.
-    let mut warm_hint = PopupWarmHint::listen();
-    while let Some(hint) = warm_hint.as_ref() {
-        if hint.wait(100) {
-            drop(warm_hint.take());
-            service.try_early_prewarm();
-            break;
-        }
-        if !matches!(quit_receiver.try_recv(), Err(mpsc::TryRecvError::Empty))
-            || service.exit_requested()
-        {
-            service.shutdown();
-            drop(server);
-            return;
-        }
-        if service.prewarm_attempted() {
-            break;
-        }
+    // No GPUI loop owns this process. Wait without any periodic timer: either
+    // the one-shot menu warm hint or an exit request wakes the main thread.
+    // `StopResident` signals both the warm hint and `quit_sender`.
+    let mut prewarm_from_hint = false;
+    if !service.exit_requested()
+        && let Some(hint) = warm_hint.as_ref()
+    {
+        prewarm_from_hint = hint.wait(u32::MAX);
     }
     drop(warm_hint);
-    loop {
-        match quit_receiver.recv_timeout(Duration::from_millis(100)) {
-            Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) if service.exit_requested() => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-        }
+    if service.exit_requested() {
+        service.shutdown();
+        drop(server);
+        return;
     }
+    if prewarm_from_hint {
+        service.try_early_prewarm();
+    }
+    // Pure blocking wait: the idle resident consumes zero periodic wakeups.
+    let _ = quit_receiver.recv();
     service.shutdown();
     drop(server);
 }
@@ -513,6 +567,9 @@ struct RuntimeHostImpl {
     service: OnceLock<Weak<RuntimeService>>,
     app: Option<PathBuf>,
     compat_launch: Mutex<Option<Instant>>,
+    compat_pipe: String,
+    compat_shutdown_notified: AtomicBool,
+    quit_sender: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl RuntimeHostImpl {
@@ -523,6 +580,9 @@ impl RuntimeHostImpl {
             service: OnceLock::new(),
             app,
             compat_launch: Mutex::new(None),
+            compat_pipe: COMPAT_PIPE_NAME.to_owned(),
+            compat_shutdown_notified: AtomicBool::new(false),
+            quit_sender: Mutex::new(None),
         }
     }
 
@@ -532,6 +592,26 @@ impl RuntimeHostImpl {
 
     fn set_tray(&self, tray: Option<TrayHandle>) {
         *self.tray.lock().unwrap_or_else(|error| error.into_inner()) = tray;
+    }
+
+    fn set_quit_sender(&self, sender: mpsc::Sender<()>) {
+        *self
+            .quit_sender
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(sender);
+    }
+
+    fn wake_exit(&self) {
+        if let Some(sender) = self
+            .quit_sender
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_ref()
+        {
+            let _ = sender.send(());
+        }
+        // Also wake a main thread blocked on the prewarm hint event.
+        PopupWarmHint::signal();
     }
 
     fn apply_tray(&self, settings: &Settings, enabled: bool) {
@@ -589,7 +669,7 @@ impl RuntimeHostImpl {
         let probe_ms = budget.as_millis().clamp(1, 120) as u32;
         // A reachable compatibility server needs no extra process.
         if PipeClient::request(
-            arem_core::ipc::COMPAT_PIPE_NAME,
+            &self.compat_pipe,
             &IpcRequest::Ping { popup: None },
             probe_ms,
         )
@@ -647,7 +727,7 @@ impl RuntimeHost for RuntimeHostImpl {
             context: context.clone(),
         };
         PipeClient::request_popup_with_submenus(
-            arem_core::ipc::COMPAT_PIPE_NAME,
+            &self.compat_pipe,
             &request,
             first_ms,
             first_ms,
@@ -691,12 +771,38 @@ impl RuntimeHost for RuntimeHostImpl {
         self.apply_taskbar(settings, enabled);
     }
 
+    fn request_exit(&self) {
+        self.wake_exit();
+    }
+
+    fn notify_compat_reload(&self) {
+        let pipe = self.compat_pipe.clone();
+        let spawned = std::thread::Builder::new()
+            .name("arem-compat-reload".into())
+            .spawn(move || {
+                let _ = PipeClient::request_with_timeouts(
+                    &pipe,
+                    &IpcRequest::ReloadConfig,
+                    COMPAT_RELOAD_CONNECT_TIMEOUT_MS,
+                    Some(COMPAT_RELOAD_RESPONSE_TIMEOUT_MS),
+                );
+            });
+        if let Err(error) = spawned {
+            tracing::warn!(%error, "Could not notify the compatibility renderer about the reload");
+        }
+    }
+
     fn shutdown(&self) {
         *self
             .taskbar
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = None;
         *self.tray.lock().unwrap_or_else(|error| error.into_inner()) = None;
+        // Best-effort, bounded notification so a running compatibility renderer
+        // exits with the resident runtime instead of staying behind.
+        if !self.compat_shutdown_notified.swap(true, Ordering::AcqRel) {
+            notify_compat_stop(&self.compat_pipe);
+        }
         // The reusable native popup host owns a hidden window and a worker thread once
         // prewarmed or shown; tear both down so the process exits clean.
         arem_win::native_menu::shutdown_warm_popup_host();
@@ -841,5 +947,183 @@ mod tests {
             let result = client.join().unwrap();
             assert!(result.is_ok(), "{result:?}");
         });
+    }
+
+    fn unique_pipe(tag: &str) -> String {
+        format!(
+            r"\\.\pipe\arem-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        )
+    }
+
+    fn stop_server(pipe_name: &str, requested: Arc<AtomicBool>) -> PipeServer {
+        PipeServer::try_bind(pipe_name)
+            .unwrap()
+            .unwrap()
+            .serve(move |request| {
+                if request == IpcRequest::StopResident {
+                    requested.store(true, Ordering::Release);
+                }
+                IpcResponse::Ack
+            })
+            .unwrap()
+    }
+
+    fn wait_for_flag(flag: &AtomicBool, message: &str) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !flag.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(flag.load(Ordering::Acquire), "{message}");
+    }
+
+    #[test]
+    fn stop_resident_also_stops_an_absent_or_running_compat_server() {
+        assert!(stop_compat_server_in(
+            &unique_pipe("compat-absent"),
+            30,
+            30,
+            Duration::from_millis(50),
+        ));
+
+        let primary = unique_pipe("primary-present");
+        let compat = unique_pipe("compat-present");
+        let primary_requested = Arc::new(AtomicBool::new(false));
+        let compat_requested = Arc::new(AtomicBool::new(false));
+        let mut primary_server = stop_server(&primary, Arc::clone(&primary_requested));
+        let mut compat_server = stop_server(&compat, Arc::clone(&compat_requested));
+        std::thread::scope(|scope| {
+            let client =
+                scope.spawn(|| stop_resident_for(&primary, &compat, Duration::from_secs(5)));
+            wait_for_flag(
+                &primary_requested,
+                "the resident never received StopResident",
+            );
+            primary_server.shutdown();
+            wait_for_flag(
+                &compat_requested,
+                "the compatibility renderer never received StopResident",
+            );
+            compat_server.shutdown();
+            let result = client.join().unwrap();
+            assert!(result.is_ok(), "{result:?}");
+        });
+    }
+
+    #[test]
+    fn stop_resident_skips_absent_compat_pipe_without_error() {
+        let primary = unique_pipe("stop-primary-absent");
+        let compat = unique_pipe("stop-compat-absent");
+        assert!(stop_resident_for(&primary, &compat, Duration::from_millis(100)).is_ok());
+    }
+
+    #[test]
+    fn runtime_host_shutdown_notifies_running_compat_server() {
+        let compat = unique_pipe("compat-shutdown");
+        let requested = Arc::new(AtomicBool::new(false));
+        let _server = stop_server(&compat, Arc::clone(&requested));
+        let mut host = RuntimeHostImpl::new(None);
+        host.compat_pipe = compat;
+        let started = Instant::now();
+        host.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown must not block on the compatibility renderer"
+        );
+        assert!(
+            requested.load(Ordering::Acquire),
+            "shutdown must notify the compatibility renderer"
+        );
+    }
+
+    #[test]
+    fn runtime_host_shutdown_without_compat_server_is_bounded() {
+        let mut host = RuntimeHostImpl::new(None);
+        host.compat_pipe = unique_pipe("compat-shutdown-absent");
+        let started = Instant::now();
+        host.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "shutdown without a compatibility renderer must stay short"
+        );
+    }
+
+    #[test]
+    fn runtime_host_reload_notifies_compat_server_asynchronously() {
+        let compat = unique_pipe("compat-reload");
+        let requested = Arc::new(AtomicBool::new(false));
+        let _server = PipeServer::try_bind(&compat)
+            .unwrap()
+            .unwrap()
+            .serve({
+                let requested = Arc::clone(&requested);
+                move |request| {
+                    if request == IpcRequest::ReloadConfig {
+                        requested.store(true, Ordering::Release);
+                        // A synchronous notification would stall for this response.
+                        std::thread::sleep(Duration::from_millis(300));
+                        IpcResponse::ReloadResult {
+                            ok: true,
+                            error: None,
+                        }
+                    } else {
+                        IpcResponse::Ack
+                    }
+                }
+            })
+            .unwrap();
+        let mut host = RuntimeHostImpl::new(None);
+        host.compat_pipe = compat;
+        let started = Instant::now();
+        host.notify_compat_reload();
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "hot reload must not wait for the compatibility renderer"
+        );
+        wait_for_flag(
+            &requested,
+            "the compatibility renderer never received ReloadConfig",
+        );
+    }
+
+    #[test]
+    fn runtime_host_reload_without_compat_server_is_async() {
+        let mut host = RuntimeHostImpl::new(None);
+        host.compat_pipe = unique_pipe("compat-reload-absent");
+        let started = Instant::now();
+        host.notify_compat_reload();
+        assert!(
+            started.elapsed() < Duration::from_millis(150),
+            "hot reload must not wait for an absent compatibility renderer"
+        );
+    }
+
+    #[test]
+    fn stop_resident_wakes_the_quit_channel_immediately() {
+        let mut host = RuntimeHostImpl::new(None);
+        host.compat_pipe = unique_pipe("compat-exit");
+        let (quit_sender, quit_receiver) = mpsc::channel();
+        host.set_quit_sender(quit_sender);
+        let host: Arc<dyn RuntimeHost> = Arc::new(host);
+        let service = RuntimeService::with_parts(
+            Settings::default(),
+            host,
+            Arc::new(|| Ok(Settings::default())),
+            Arc::new(|_| arem_runtime::folders::Index::default()),
+        );
+        let mut loader = |_| vec![];
+        assert_eq!(
+            service.handle(IpcRequest::StopResident, &mut loader),
+            IpcResponse::Ack
+        );
+        assert!(service.exit_requested());
+        assert!(
+            quit_receiver.recv_timeout(Duration::from_secs(1)).is_ok(),
+            "StopResident must wake the main loop without polling"
+        );
     }
 }
