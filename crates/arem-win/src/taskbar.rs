@@ -185,6 +185,11 @@ const EXPLORER_PROBE_GAP: Duration = Duration::from_millis(50);
 // Once the pointer settles, probe Explorer once and retry a single miss.
 const EXPLORER_RETRY: Duration = Duration::from_millis(180);
 const EXPLORER_ATTEMPTS: u8 = 2;
+// Release cached Explorer COM resources and the probe apartment after the
+// foreground has stayed away from Explorer and taskbar hits.
+const EXPLORER_IDLE_RELEASE_GRACE: Duration = Duration::from_secs(5);
+// Poll slowly while no Explorer foreground needs custom-first probing.
+const AWAY_INTERVAL: Duration = Duration::from_millis(250);
 // Throttle empty disarm updates while a press may still be held.
 const DISARM_INTERVAL: Duration = Duration::from_millis(250);
 const DISARM_GRACE: Duration = Duration::from_secs(3);
@@ -291,14 +296,17 @@ fn cursor_moved(previous: Option<POINT>, current: Option<POINT>) -> bool {
 // Keep waits below a 16 ms Windows timer tick where possible. Only the
 // opted-in custom-first foreground Explorer view gets fast polling, and only
 // actual pointer movement gets the shortest wait. A stationary pointer backs
-// off to INTERVAL once the current target has finished probing.
+// off to INTERVAL once the current target has finished probing. Without
+// taskbar hit testing to service, time away from Explorer backs off further.
 fn wake_interval(
     custom_first: bool,
+    taskbar_on: bool,
     foreground_explorer: bool,
+    view_present: bool,
     moving: bool,
     probe_pending: bool,
 ) -> Duration {
-    if custom_first && foreground_explorer {
+    if custom_first && view_present {
         if moving {
             MOVING_INTERVAL
         } else if probe_pending {
@@ -306,9 +314,66 @@ fn wake_interval(
         } else {
             INTERVAL
         }
+    } else if custom_first && !taskbar_on && !foreground_explorer && !view_present {
+        AWAY_INTERVAL
     } else {
         INTERVAL
     }
+}
+
+#[derive(Debug, Default)]
+struct IdleProbePolicy {
+    last_active: Option<Instant>,
+    released: bool,
+}
+
+impl IdleProbePolicy {
+    /// Records activity and reports once when an idle stretch exceeds the
+    /// release grace period.
+    fn observe(&mut self, active: bool, now: Instant) -> bool {
+        if active {
+            self.last_active = Some(now);
+            self.released = false;
+            return false;
+        }
+        if self.released || !should_release_idle_com(self.last_active, now) {
+            return false;
+        }
+        self.released = true;
+        true
+    }
+}
+
+fn should_release_idle_com(last_active: Option<Instant>, now: Instant) -> bool {
+    last_active.is_some_and(|at| now.saturating_duration_since(at) > EXPLORER_IDLE_RELEASE_GRACE)
+}
+
+/// Releases the probe's COM references before dropping the shared apartment.
+/// When taskbar hit testing is enabled, its UIA client keeps the apartment
+/// alive and only the Explorer probe caches are released.
+fn release_idle_com<T>(taskbar_on: bool, com: &mut Option<T>, release_probe: impl FnOnce()) {
+    release_probe();
+    if !taskbar_on {
+        *com = None;
+    }
+}
+
+/// Ensures the worker COM apartment is live before handling a queued
+/// custom-first open request and re-arms the idle release timer.
+fn ensure_com_for_custom_open<T>(
+    com: &mut Option<T>,
+    idle_policy: &mut IdleProbePolicy,
+    now: Instant,
+    start: impl FnOnce() -> Option<T>,
+) -> bool {
+    if com.is_none() {
+        let Some(apartment) = start() else {
+            return false;
+        };
+        *com = Some(apartment);
+    }
+    idle_policy.observe(true, now);
+    true
 }
 
 fn disarm_post_due(
@@ -985,6 +1050,7 @@ impl TaskbarListener {
                         let mut view_cache = ViewCache::default();
                         let mut last_point = None;
                         let mut last_active = None;
+                        let mut idle_policy = IdleProbePolicy::default();
                         let mut schedule = ExplorerSchedule::default();
                         let mut explorer_hit: Option<CustomHit> = None;
                         let mut custom_rev = 0u64;
@@ -1005,26 +1071,43 @@ impl TaskbarListener {
                             };
                             let mut view: Option<ExplorerView> = None;
                             let mut moving = false;
+                            let mut explorer_foreground = false;
                             if custom_enabled {
-                                let target = point.and_then(target_identity);
-                                view = view_cache.update(point, target);
+                                explorer_foreground = explorer::foreground_is_explorer();
+                                let target = if explorer_foreground {
+                                    point.and_then(target_identity)
+                                } else {
+                                    None
+                                };
+                                view = if explorer_foreground {
+                                    view_cache.update(point, target)
+                                } else {
+                                    view_cache.update(None, None)
+                                };
                                 moving = cursor_moved(last_point, point);
                                 last_point = point;
-                                if !maintain_view(
-                                    view,
-                                    &mut com,
-                                    || match Apartment::start() {
-                                        Ok(apartment) => Some(apartment),
-                                        Err(_) => {
-                                            tracing::warn!("Cannot initialize taskbar COM worker");
-                                            None
-                                        }
-                                    },
-                                    |view| probe.maintain(view),
-                                ) {
+                                if explorer_foreground
+                                    && !maintain_view(
+                                        view,
+                                        &mut com,
+                                        || match Apartment::start() {
+                                            Ok(apartment) => Some(apartment),
+                                            Err(_) => {
+                                                tracing::warn!(
+                                                    "Cannot initialize taskbar COM worker"
+                                                );
+                                                None
+                                            }
+                                        },
+                                        |view| probe.maintain(view),
+                                    )
+                                {
                                     return;
                                 }
-                                let moved = schedule.observe(point, target);
+                                let moved = schedule.observe(
+                                    if explorer_foreground { point } else { None },
+                                    target,
+                                );
                                 if moved && explorer_hit.take().is_some() {
                                     custom_rev = custom_rev.wrapping_add(1);
                                 }
@@ -1044,6 +1127,17 @@ impl TaskbarListener {
                                         custom_rev = custom_rev.wrapping_add(1);
                                     }
                                     schedule.finish(Instant::now(), found);
+                                }
+                            }
+                            if custom_enabled {
+                                let active = view.is_some()
+                                    || explorer_hit.is_some()
+                                    || taskbar.is_some()
+                                    || explorer_foreground;
+                                if idle_policy.observe(active, now) {
+                                    release_idle_com(taskbar_on, &mut com, || {
+                                        probe.release_idle_resources()
+                                    });
                                 }
                             }
                             let active = taskbar.is_some() || explorer_hit.is_some();
@@ -1081,6 +1175,8 @@ impl TaskbarListener {
                             }
                             let interval = wake_interval(
                                 custom_enabled,
+                                taskbar_on,
+                                explorer_foreground,
                                 view.is_some(),
                                 moving,
                                 schedule.probe_pending(),
@@ -1099,6 +1195,23 @@ impl TaskbarListener {
                                     }
                                     Ok(CustomMessage::Open(request)) => {
                                         if closed.load(Ordering::Acquire) {
+                                            break;
+                                        }
+                                        if !ensure_com_for_custom_open(
+                                            &mut com,
+                                            &mut idle_policy,
+                                            Instant::now(),
+                                            || match Apartment::start() {
+                                                Ok(apartment) => Some(apartment),
+                                                Err(_) => {
+                                                    tracing::warn!(
+                                                        "Cannot initialize taskbar COM worker"
+                                                    );
+                                                    None
+                                                }
+                                            },
+                                        ) {
+                                            fallback_to_view(&request.hit, request.release);
                                             break;
                                         }
                                         handle_custom(&config, callback, request, &mut probe);
@@ -1206,26 +1319,278 @@ mod tests {
 
     #[test]
     fn wake_interval_keeps_fast_only_while_moving_or_probe_is_pending() {
-        assert_eq!(wake_interval(true, true, true, true), MOVING_INTERVAL);
-        assert_eq!(wake_interval(true, true, true, false), MOVING_INTERVAL);
-        assert_eq!(wake_interval(true, true, false, true), FAST_INTERVAL);
-        assert_eq!(wake_interval(true, true, false, false), INTERVAL);
-        assert_eq!(wake_interval(true, false, true, true), INTERVAL);
-        assert_eq!(wake_interval(true, false, false, true), INTERVAL);
-        assert_eq!(wake_interval(true, false, true, false), INTERVAL);
-        assert_eq!(wake_interval(true, false, false, false), INTERVAL);
-        assert_eq!(wake_interval(false, true, true, true), INTERVAL);
-        assert_eq!(wake_interval(false, true, false, true), INTERVAL);
-        assert_eq!(wake_interval(false, true, true, false), INTERVAL);
-        assert_eq!(wake_interval(false, true, false, false), INTERVAL);
+        assert_eq!(
+            wake_interval(true, false, true, true, true, true),
+            MOVING_INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, false, true, true, true, false),
+            MOVING_INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, false, true, true, false, true),
+            FAST_INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, false, true, true, false, false),
+            INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, false, false, false, true, true),
+            AWAY_INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, false, false, false, false, true),
+            AWAY_INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, false, false, false, true, false),
+            AWAY_INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, false, false, false, false, false),
+            AWAY_INTERVAL
+        );
+        // Foreground Explorer outside the shell view is not "away".
+        assert_eq!(
+            wake_interval(true, false, true, false, true, true),
+            INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, false, true, false, false, true),
+            INTERVAL
+        );
+        // Taskbar hit testing keeps the original cadence.
+        assert_eq!(
+            wake_interval(true, true, false, false, true, true),
+            INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, true, false, false, false, true),
+            INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, true, true, true, true, true),
+            MOVING_INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, true, true, true, false, true),
+            FAST_INTERVAL
+        );
+        assert_eq!(wake_interval(false, true, true, true, true, true), INTERVAL);
+        assert_eq!(
+            wake_interval(false, true, false, false, true, true),
+            INTERVAL
+        );
+        assert_eq!(
+            wake_interval(false, false, true, true, false, false),
+            INTERVAL
+        );
+        assert_eq!(
+            wake_interval(false, false, false, false, false, false),
+            INTERVAL
+        );
         assert_eq!(MOVING_INTERVAL, Duration::from_millis(8));
         assert_eq!(FAST_INTERVAL, Duration::from_millis(12));
         assert_eq!(INTERVAL, Duration::from_millis(65));
+        assert_eq!(AWAY_INTERVAL, Duration::from_millis(250));
+        assert_eq!(EXPLORER_IDLE_RELEASE_GRACE, Duration::from_secs(5));
 
         let point = POINT { x: 10, y: 20 };
         assert!(cursor_moved(None, Some(point)));
         assert!(!cursor_moved(Some(point), Some(point)));
         assert!(cursor_moved(Some(point), Some(POINT { x: 11, ..point })));
+    }
+
+    #[test]
+    fn wake_interval_matches_five_probe_scenarios() {
+        // Moving inside the foreground Explorer shell view.
+        assert_eq!(
+            wake_interval(true, false, true, true, true, false),
+            MOVING_INTERVAL
+        );
+        // Parked in the view while a probe or retry is pending.
+        assert_eq!(
+            wake_interval(true, false, true, true, false, true),
+            FAST_INTERVAL
+        );
+        // Parked in the view with nothing left to probe.
+        assert_eq!(
+            wake_interval(true, false, true, true, false, false),
+            INTERVAL
+        );
+        // Away from Explorer with no taskbar hit testing to service.
+        assert_eq!(
+            wake_interval(true, false, false, false, true, true),
+            AWAY_INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, false, false, false, false, false),
+            AWAY_INTERVAL
+        );
+        // Taskbar hit testing remains on the original cadence.
+        assert_eq!(
+            wake_interval(true, true, false, false, true, true),
+            INTERVAL
+        );
+        assert_eq!(
+            wake_interval(true, true, false, false, false, false),
+            INTERVAL
+        );
+    }
+
+    #[test]
+    fn idle_policy_releases_once_after_grace_and_rearms_on_activity() {
+        let start = Instant::now();
+        let mut policy = IdleProbePolicy::default();
+        assert!(!should_release_idle_com(None, start));
+        assert!(!policy.observe(false, start));
+        assert!(!policy.observe(true, start));
+
+        let grace_end = start + EXPLORER_IDLE_RELEASE_GRACE;
+        assert!(!should_release_idle_com(Some(start), grace_end));
+        assert!(!policy.observe(false, grace_end));
+        let after = grace_end + Duration::from_millis(1);
+        assert!(should_release_idle_com(Some(start), after));
+        assert!(policy.observe(false, after));
+        // Only release once per idle stretch.
+        assert!(!policy.observe(false, after + Duration::from_secs(30)));
+
+        // New activity re-arms tracking for the next idle stretch.
+        let active_at = after + Duration::from_secs(40);
+        assert!(!policy.observe(true, active_at));
+        assert!(!policy.observe(false, active_at + EXPLORER_IDLE_RELEASE_GRACE));
+        assert!(policy.observe(
+            false,
+            active_at + EXPLORER_IDLE_RELEASE_GRACE + Duration::from_millis(1)
+        ));
+    }
+
+    #[test]
+    fn idle_release_drops_probe_before_com_and_keeps_shared_com_for_taskbar() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        struct OrderedCom(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Drop for OrderedCom {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("com");
+            }
+        }
+
+        let start = Instant::now();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut policy = IdleProbePolicy::default();
+        let mut com = Some(OrderedCom(log.clone()));
+        assert!(!policy.observe(true, start));
+        assert!(!policy.observe(false, start + EXPLORER_IDLE_RELEASE_GRACE));
+        let due = policy.observe(
+            false,
+            start + EXPLORER_IDLE_RELEASE_GRACE + Duration::from_millis(1),
+        );
+        assert!(due);
+        if due {
+            release_idle_com(false, &mut com, || log.borrow_mut().push("probe"));
+        }
+        assert!(com.is_none());
+        assert_eq!(&*log.borrow(), &["probe", "com"]);
+        assert!(!policy.observe(false, start + Duration::from_secs(30)));
+        assert_eq!(&*log.borrow(), &["probe", "com"]);
+
+        // With taskbar hit testing enabled, the shared apartment stays alive.
+        log.borrow_mut().clear();
+        let mut com = Some(OrderedCom(log.clone()));
+        release_idle_com(true, &mut com, || log.borrow_mut().push("probe"));
+        assert!(com.is_some());
+        assert_eq!(&*log.borrow(), &["probe"]);
+        drop(com);
+        assert_eq!(&*log.borrow(), &["probe", "com"]);
+    }
+
+    #[test]
+    fn released_com_and_probe_reinitialize_when_explorer_view_returns() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        struct OrderedCom(Rc<RefCell<Vec<&'static str>>>);
+
+        impl Drop for OrderedCom {
+            fn drop(&mut self) {
+                self.0.borrow_mut().push("com");
+            }
+        }
+
+        let view = ExplorerView {
+            view: HWND(8 as _),
+            root: HWND(9 as _),
+            window: HWND(7 as _),
+            pid: 10,
+        };
+        let start = Instant::now();
+        let log = Rc::new(RefCell::new(Vec::new()));
+        let mut policy = IdleProbePolicy::default();
+        let mut com = Some(OrderedCom(log.clone()));
+        let mut probe = explorer::ExplorerProbe::default();
+        assert!(!policy.observe(true, start));
+        assert!(policy.observe(
+            false,
+            start + EXPLORER_IDLE_RELEASE_GRACE + Duration::from_millis(1)
+        ));
+        release_idle_com(false, &mut com, || {
+            probe.release_idle_resources();
+            log.borrow_mut().push("probe");
+        });
+        assert!(com.is_none());
+        assert_eq!(&*log.borrow(), &["probe", "com"]);
+
+        // Re-entering the Explorer view starts a fresh apartment before maintain.
+        let started = Cell::new(false);
+        let maintained = Cell::new(false);
+        assert!(maintain_view(
+            Some(view),
+            &mut com,
+            || {
+                assert!(!maintained.get());
+                started.set(true);
+                Some(OrderedCom(log.clone()))
+            },
+            |current| {
+                assert!(started.get());
+                assert_eq!(current, Some(view.view));
+                maintained.set(true);
+            },
+        ));
+        assert!(com.is_some());
+        assert!(maintained.get());
+        assert!(!policy.observe(true, start + Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn custom_open_reinitializes_released_com_and_rearms_idle_policy() {
+        let start = Instant::now();
+        let mut policy = IdleProbePolicy::default();
+        let mut com: Option<u8> = Some(1);
+        assert!(!policy.observe(true, start));
+        let released_at = start + EXPLORER_IDLE_RELEASE_GRACE + Duration::from_millis(1);
+        assert!(policy.observe(false, released_at));
+        release_idle_com(false, &mut com, || {});
+        assert!(com.is_none());
+
+        let open_at = released_at + Duration::from_secs(2);
+        assert!(ensure_com_for_custom_open(
+            &mut com,
+            &mut policy,
+            open_at,
+            || Some(2)
+        ));
+        assert_eq!(com, Some(2));
+        // The idle timer must be re-armed so this apartment will also release later.
+        assert!(!policy.observe(false, open_at + EXPLORER_IDLE_RELEASE_GRACE));
+        assert!(policy.observe(
+            false,
+            open_at + EXPLORER_IDLE_RELEASE_GRACE + Duration::from_millis(1)
+        ));
     }
 
     #[test]

@@ -112,6 +112,15 @@ fn explorer_process(pid: u32) -> bool {
     len <= path.len() && ascii_eq(file_name_component(&path[..len]), "explorer.exe", true)
 }
 
+/// Lightweight foreground check for the idle probe loop. It only reads the
+/// foreground window class, so a non-Explorer foreground performs no COM,
+/// process-handle, or point-hit work. Further verification of the process and
+/// shell view happens only when a custom-first probe actually runs.
+pub(super) fn foreground_is_explorer() -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    !foreground.is_invalid() && class_is(foreground, "CabinetWClass")
+}
+
 fn foreground_view(point: POINT) -> Option<ViewKey> {
     let foreground = unsafe { GetForegroundWindow() };
     if foreground.is_invalid() || !class_is(foreground, "CabinetWClass") {
@@ -839,6 +848,15 @@ pub(super) struct ExplorerProbe {
 }
 
 impl ExplorerProbe {
+    /// Releases every cached Explorer COM interface and view lease so an idle
+    /// worker holds no shell browser or accessibility objects. The probe keeps
+    /// no connection state; `maintain`/`probe` rebuild everything on demand.
+    pub(super) fn release_idle_resources(&mut self) {
+        self.viewed = None;
+        drop(self.cached.take());
+        drop(self.list_item.take());
+    }
+
     fn drop_expired(&mut self, now: Instant) {
         if self
             .cached
@@ -1257,6 +1275,26 @@ mod tests {
             cache_decision(None, view_key(1, 2, 3), Instant::now()),
             CacheDecision::Rediscover
         );
+    }
+
+    #[test]
+    fn release_idle_resources_clears_probe_state_and_is_idempotent() {
+        let mut probe = ExplorerProbe {
+            viewed: Some(view_key(1, 2, 3)),
+            ..ExplorerProbe::default()
+        };
+        probe.release_idle_resources();
+        assert!(probe.viewed.is_none());
+        assert!(probe.cached.is_none());
+        assert!(probe.list_item.is_none());
+
+        // Releasing an already clean probe is harmless, and later maintenance
+        // without a view keeps it clean.
+        probe.release_idle_resources();
+        probe.maintain(None);
+        assert!(probe.viewed.is_none());
+        assert!(probe.cached.is_none());
+        assert!(probe.list_item.is_none());
     }
 
     fn browser_identity(root: usize, view: usize, pid: u32) -> BrowserIdentity {
