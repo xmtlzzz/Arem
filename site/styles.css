@@ -4403,7 +4403,7 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
   }
   .compare-grid { grid-template-columns: minmax(0, 1fr); }
   .toml-card { position: static; }
-  .toml-tabs { grid-template-columns: repeat(3, 1fr); }
+  .toml-tabs { grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); }
   .toml-tab { border-bottom: 1px solid var(--stroke); border-radius: 5px 5px 0 0; text-align: center; }
   .toml-code { min-height: 230px; }
   .diff-table { min-width: 620px; }
@@ -4572,7 +4572,7 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
   .toml-tabs { grid-template-columns: 1fr; }
   .toml-tabs .toml-tab { border-bottom: 0; text-align: left; }
   .toml-tabs .toml-tab:last-child { border-bottom: 1px solid var(--stroke); }
-  .toml-code { min-height: 210px; }
+  .toml-code { min-height: 210px; font-size: 0.68rem; }
 
   .timeline { padding-left: 27px; }
   .release-marker { left: -27px; }
@@ -4713,7 +4713,7 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
   .diff-table thead th:first-child, .diff-table tbody th { padding-left: 13px; }
   .try-demo { display: flex; width: max-content; margin: 3px 0 0 20px; }
   .toml-card { padding: 15px; }
-  .toml-code { font-size: 0.53rem; }
+  .toml-code { font-size: 0.68rem; }
 
   .timeline { padding-left: 23px; }
   .release-marker { left: -23px; width: 13px; height: 13px; }
@@ -4774,7 +4774,7 @@ picture { display: contents; }
 }
 
 @media (max-width: 768px) {
-  .target-pill, .segment, .bypass-toggle, .file-row, .menu-item, .quick-action {
+  .target-pill, .segment, .bypass-toggle, .file-row, .menu-item, .quick-action, .toml-tab {
     min-height: 40px;
     font-size: 13px;
   }
@@ -4876,25 +4876,6 @@ picture { display: contents; }
   color: var(--accent-text);
 }
 
-.dev-badge {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px 7px;
-  border: 1px solid color-mix(in srgb, var(--accent) 36%, var(--stroke));
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  color: var(--accent-text);
-  font-family: var(--mono);
-  font-size: 0.54rem;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-}
-
-.release--dev .release-marker {
-  border-style: dashed;
-  border-color: var(--accent);
-}
-
 @media (max-width: 960px) {
   .verdict-grid {
     grid-template-columns: 1fr;
@@ -4906,8 +4887,7 @@ picture { display: contents; }
   .verdict-card {
     padding: 16px;
   }
-  .verdict-kicker,
-  .dev-badge {
+  .verdict-kicker {
     font-size: 12px;
   }
   .verdict-list {

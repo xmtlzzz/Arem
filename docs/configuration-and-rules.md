@@ -126,6 +126,8 @@ action = { type = "copy_text", template = "@sel.name | @sel.size B" }
 
 **UNC 与根路径**　`sel.is_unc` 表示所有选中路径均为 UNC，`sel.has_unc` 表示至少一项为 UNC；右键空白处时检查当前目录。`@sel.root` 取首项或当前目录的盘符根、共享根；映射盘按盘符处理。
 
+**脚本命令**　`shell_command` 会注入 `AREM_SEL_*` 环境变量，并提供 PowerShell 的 `@sel.path_ps` / `@sel.dir_ps` / `@sel.paths_ps` 与 cmd.exe 的 `@sel.path_cmd` / `@sel.dir_cmd` 安全引用模板；详见第 9 节「`shell_command`：安全模板与 `AREM_SEL_*` 环境变量」。
+
 ## 7. 分文件模块导入
 
 把可信的 TOML 文件放进 `%APPDATA%\Arem\imports`，再在主配置中引用：
@@ -212,9 +214,66 @@ action = { type = "open_url", url = "ms-settings:display" }
 
 ### 变量与排除项
 
-`@sel.path`、`@sel.paths`、`@sel.dir`、`@sel.count` 分别代表第一个选中路径、全部选中路径、当前目录和选择数量；`@sel.name`、`@sel.stem`、`@sel.ext` 等可用于标题和复制模板。更多内置写法见[预设规则](../crates/arem-core/src/presets.rs)。
+`@sel.path`、`@sel.paths`、`@sel.dir`、`@sel.count` 分别代表第一个选中路径、全部选中路径（Windows 引号参数列表）、当前目录和选择数量；`@sel.name`、`@sel.stem`、`@sel.ext` 等可用于标题和复制模板。需要把路径安全地拼进脚本命令时，请使用下面的 `@sel.path_ps` / `@sel.dir_ps` / `@sel.paths_ps` 或 `@sel.path_cmd` / `@sel.dir_cmd`。更多内置写法见[预设规则](../crates/arem-core/src/presets.rs)。
 
 需要排除特定窗口时，在 **系统集成** 填写进程文件名或顶层窗口类名，每行一项（对应 `[behavior] excluded_processes` / `excluded_window_classes`）。当前宿主只有 `explorer.exe`，排除它会放行所有菜单。
+
+### `shell_command`：安全模板与 `AREM_SEL_*` 环境变量
+
+`action = { type = "shell_command", ... }` 会先展开 `script` 中的 `@sel.*` 模板，再把以下环境变量注入子进程：
+
+| 环境变量 | 内容 |
+| --- | --- |
+| `AREM_SEL_PATH` | 首个选中项的完整路径（无选中项时为空） |
+| `AREM_SEL_DIR` | 当前目录（文件所在目录；空白处为当前目录） |
+| `AREM_SEL_NAME` | 首个选中项的文件名（含扩展名） |
+| `AREM_SEL_STEM` | 首个选中项的文件名（不含扩展名） |
+| `AREM_SEL_EXT` | 首个选中项的扩展名（不含前导点） |
+| `AREM_SEL_COUNT` | 选中项数量 |
+| `AREM_SEL_PATHS` | 全部选中路径，每行一个（换行分隔）；**仅在多选（选中项多于 1 个）时注入**，单选时该变量不存在 |
+
+- **只注入 `shell_command`**：`launch` 不注入 `AREM_SEL_*` 环境变量（`launch` 的 `program` / `args` / `working_dir` 仍会展开 `@sel.*` 模板，但子进程环境中没有这些变量）。多选脚本应使用 `@sel.paths_ps`，或先确认 `AREM_SEL_PATHS` 是否存在。
+- 环境变量保留原始路径字符串，不负责命令行引用；把不可信文件名拼进脚本时，请使用下表中的安全引用模板：
+
+| 模板 | 含义 |
+| --- | --- |
+| `@sel.path_ps` | 首个选中路径，PowerShell 单引号字面量（内部单引号自动双写） |
+| `@sel.dir_ps` | 当前目录，PowerShell 单引号字面量 |
+| `@sel.paths_ps` | 全部选中路径，空格分隔的 PowerShell 单引号字面量列表 |
+| `@sel.path_cmd` | 首个选中路径，cmd.exe 安全引用（处理引号、`%`、`!` 与控制字符） |
+| `@sel.dir_cmd` | 当前目录，cmd.exe 安全引用 |
+
+**不存在 `@sel.paths_cmd`**：Arem 没有为多选路径提供 cmd.exe 模板，请勿在配置或文档中自行拼造。多选请改用 PowerShell 的 `@sel.paths_ps`，或在脚本中读取 `AREM_SEL_PATHS` 逐行处理。
+
+PowerShell 示例（单选）：
+
+```toml
+[[items]]
+id = "show-in-powershell"
+title = "在 PowerShell 中显示选中文件"
+condition = { targets = ["file"], selection = "single" }
+action = { type = "shell_command", shell = "powershell", script = "Get-Item -LiteralPath @sel.path_ps | Select-Object FullName, Length" }
+```
+
+cmd.exe 示例（单选）：
+
+```toml
+[[items]]
+id = "open-dir-in-cmd"
+title = "在 cmd 中查看所在目录"
+condition = { targets = ["file"], selection = "single" }
+action = { type = "shell_command", shell = "cmd", script = "cd /d @sel.dir_cmd && dir @sel.path_cmd" }
+```
+
+PowerShell 多选示例：
+
+```toml
+[[items]]
+id = "list-selected-paths"
+title = "列出所有选中路径"
+condition = { targets = ["file"], selection = "multiple" }
+action = { type = "shell_command", shell = "powershell", script = "Write-Output @sel.paths_ps; Write-Host ('共 ' + $env:AREM_SEL_COUNT + ' 项')" }
+```
 
 ## 10. 键盘操作与排查
 

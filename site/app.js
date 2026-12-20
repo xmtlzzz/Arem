@@ -93,7 +93,7 @@
       nameKey: "demo.target.taskbar",
       path: "Shell_TrayWnd",
       icon: "windows",
-      renderer: "compat"
+      renderer: "runtime"
     }
   };
 
@@ -1665,7 +1665,7 @@
   }
 
   function setTomlTab(tab) {
-    if (!["hide", "filter", "taskbar", "fast"].includes(tab)) return;
+    if (!["hide", "filter", "taskbar", "fast", "shell"].includes(tab)) return;
     state.tomlTab = tab;
     renderToml();
   }
@@ -1825,6 +1825,8 @@
     state.lang = detectLanguage();
     state.themePref = detectThemePreference();
     state.accent = /^#[0-9a-f]{6}$/i.test(storage.get("arem-accent") || "") ? storage.get("arem-accent") : null;
+    const year = $("[data-year]");
+    if (year) year.textContent = String(new Date().getFullYear());
 
     applyTheme(false);
     applyStaticTranslations();

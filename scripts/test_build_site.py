@@ -21,6 +21,17 @@ class SiteTests(unittest.TestCase):
         self.assertIn("Arem 0.2.2", page)
         self.assertIn("<span>v0.2.3</span>", page)
 
+    def test_current_release_render(self):
+        page = site.render(self.html, "0.2.5")
+        self.assertIn('class="brand-version">0.2.5<', page)
+        self.assertEqual(page.count('class="latest-badge"'), 1)
+        self.assertEqual(page.count('class="release is-latest"'), 1)
+        self.assertIn('<span data-unsigned="0.2.5" data-i18n="trust.badge">', page)
+        self.assertIn('<p data-unsigned="0.2.5" data-i18n="trust.unsigned">', page)
+        self.assertNotIn("/releases/tag/v0.2.4", page)
+        self.assertIn("Arem 0.2.2", page)
+        self.assertIn("<span>v0.2.3</span>", page)
+
     def test_wrong_link_rejected(self):
         with self.assertRaises(ValueError):
             site.render(self.html.replace("-setup.exe", "-broken.exe", 1), "9.8.7")

@@ -2,11 +2,11 @@
 
 Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，确认布局和命令无误，再接入文件资源管理器。接入是可逆的：注册只写当前用户 `HKCU`，不改 `HKLM`，也不停用其他右键扩展。
 
-> 便携版的升级、回退与登录启动细节见 [PORTABLE.md](PORTABLE.md)。最新版本见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4)。
+> 便携版的升级、回退与登录启动细节见 [PORTABLE.md](PORTABLE.md)。最新版本见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.5)。
 
-## 1. 安装包安装（推荐，v0.2.4）
+## 1. 安装包安装（推荐，v0.2.5）
 
-1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4) 下载 `Arem-0.2.4-windows-x64-setup.exe` 和对应的 `.sha256` / `.sha256.sig`，先核对哈希与签名。
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.5) 下载 `Arem-0.2.5-windows-x64-setup.exe` 和对应的 `.sha256` / `.sha256.sig`，先核对哈希与签名。`v0.2.5` 未签 Windows Authenticode 证书，仍使用 ECDSA P-256 更新签名与 SHA-256 校验。
 2. 双击安装包。向导为**纯当前用户安装**（`PrivilegesRequired=lowest`），不会弹出 UAC；默认目录是 `%LOCALAPPDATA%\Programs\Arem`。
 3. 保持默认勾选 **注册右键菜单 Hook 并启用经典菜单** 与 **登录 Windows 时自动启动**；桌面快捷方式默认不勾选，可按需选择。
 4. 安装完成后可直接启动 Arem Studio。向导还会提供「立即重启资源管理器」选项，首次安装时建议勾选以立刻加载扩展。
@@ -15,9 +15,9 @@ Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，
 
 **Studio 内手动更新**：打开 **系统集成 → 软件更新**，点击「检查更新」才会访问 GitHub Releases。发现新版本后，Arem 下载安装包并在本地严格校验 SHA-256、ECDSA P-256 更新签名与 PE 头；已安装版通过静默模式原地同步升级，完成后自动重新打开新版 Studio，便携版则打开标准安装向导让你确认目录。Arem 不会在启动、切页或托盘运行时自动联网。
 
-## 2. 便携版安装（v0.2.4，可选）
+## 2. 便携版安装（v0.2.5，可选）
 
-1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.4) 下载 `Arem-0.2.4-windows-x64.zip` 和对应的 `.zip.sha256` / `.zip.sha256.sig`。
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.5) 下载 `Arem-0.2.5-windows-x64.zip` 和对应的 `.zip.sha256` / `.zip.sha256.sig`。
 2. 解压到固定目录，例如 `D:\Apps\Arem`。不要直接在压缩包里运行，也不要把不同构建的文件混在一起。
 3. 让下面三个文件保持同目录。`Update-Arem.ps1` 会按 `SHA256SUMS.txt` 联合核对它们及全部清单文件。
 
@@ -65,8 +65,8 @@ cargo build --locked --workspace
 | `arem-app.exe --edit` | 单独启动 Studio，保存时尝试通知常驻服务重载；不持有右键采集服务。 |
 | `arem-app.exe --menu-timings` | 查询常驻实例最近一次分段耗时及最近 128 次有效样本的中位数 / P95，不打开 Studio。 |
 | `arem-app.exe --check-config <config.toml>` | 离线解析主配置和已启用模块；退出码 `0` 成功、`1` 读取失败、`2` 参数错误。不执行命令，也不验证程序是否安装。 |
-| `arem-app.exe --compat-server` | 内部兼容渲染入口，由常驻运行时按需拉起，通常无需手动执行。 |
-| `arem-runtime.exe --stop-resident` | 向正在监听的常驻实例发送优雅退出请求并等待命名管道释放；未运行时幂等返回 `0`。安装/升级/卸载器使用。 |
+| `arem-app.exe --compat-server` | 内部兼容渲染入口，由常驻运行时按需拉起，通常无需手动执行；响应 `StopResident` / `ReloadConfig`，随常驻进程退出，空闲零轮询且不重复挂载任务栏 Hook。 |
+| `arem-runtime.exe --stop-resident` | 向正在监听的常驻实例发送优雅退出请求，同时停止按需拉起的 `--compat-server` 并等待命名管道释放；未运行时幂等返回 `0`。安装/升级/卸载器使用。 |
 | `arem-runtime.exe --register-hook` | 注册同目录 `arem_hook.dll`（仅 HKCU）。 |
 | `arem-runtime.exe --unregister-hook` | 注销 Hook，并按备份还原 Arem 拥有的经典菜单设置。 |
 | `arem-runtime.exe --enable-classic-menu` / `--disable-classic-menu` | 切换 Windows 11 经典右键菜单。 |
@@ -78,12 +78,14 @@ cargo build --locked --workspace
 .\target\debug\arem-app.exe --check-config "$env:APPDATA\Arem\config.toml"
 ```
 
+在自定义菜单里编写 `shell_command` 时，脚本会注入 `AREM_SEL_*` 环境变量，并可使用 `@sel.path_ps` / `@sel.dir_ps` / `@sel.paths_ps` / `@sel.path_cmd` / `@sel.dir_cmd` 安全引用模板；完整变量列表、与 `launch` 的差异及示例见 [配置与规则详解](configuration-and-rules.md)。
+
 ## 4. 接入文件资源管理器
 
 > **重启资源管理器前请先完成文件操作。** 重启会让任务栏短暂消失，也可能关闭已打开的文件夹窗口。
 
 1. 将同一次构建生成的 `arem-app.exe`、`arem-runtime.exe` 和 `arem_hook.dll` 放在同一个固定目录，从该目录打开 Arem Studio。
-2. 打开 **系统集成（System Integration）**，确认已检测到 DLL，且命名管道正在监听。
+2. 打开 **系统集成（System Integration）**，确认已检测到 DLL，且命名管道正在监听（管道使用仅当前用户可访问的 DACL）。
 3. 若 Windows 11 经典菜单尚未启用，点击 **启用经典菜单（Enable Classic Menu）**；再点击 **注册 Hook（Register Hook）**，确认 **启用 Arem（Enable Arem）** 已开启。
 4. 确认文件操作已经结束后，点击 **重启资源管理器（Restart Explorer）**。在文件资源管理器里右键一个文件，检查菜单和快捷栏。
 
@@ -103,7 +105,7 @@ cargo build --locked --workspace
 
 ## 5. 菜单渲染器：GPUI / Win32 试用 / Win32 原生
 
-> **v0.2.4 起**在找不到配置文件时默认选择 Win32 原生。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。手动删除配置文件后，下次加载会使用新默认值。在 Studio 选择恢复默认设置也会将草稿切换至 Win32 原生，保存后生效。
+> **自 v0.2.4 起**在找不到配置文件时默认选择 Win32 原生，v0.2.5 延续该默认。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。手动删除配置文件后，下次加载会使用新默认值。在 Studio 选择恢复默认设置也会将草稿切换至 Win32 原生，保存后生效。
 
 在 **系统集成 → 菜单渲染器** 可在三档之间切换，保存后在同一个常驻实例中生效：
 
@@ -111,7 +113,7 @@ cargo build --locked --workspace
 | --- | --- | --- |
 | GPUI（旧配置默认） | `off` | 始终使用 `arem-app.exe` 的 GPUI 渲染路径。 |
 | Win32 试用 | `trial_local_files` | 单个本地 `.txt`、单个本地文件夹及任务栏菜单。 |
-| Win32 原生（v0.2.4 新配置默认） | `enabled` | 任意后缀单文件、单个目录、本地多选（文件/目录/混合）、本地驱动器、文件夹空白处、桌面空白处及任务栏。 |
+| Win32 原生（自 v0.2.4 起新配置默认） | `enabled` | 任意后缀单文件、单个目录、本地多选（文件/目录/混合）、本地驱动器、文件夹空白处、桌面空白处及任务栏；实时响应 `WM_SETTINGCHANGE` 刷新系统字体。 |
 
 也可以直接编辑：
 
@@ -129,7 +131,31 @@ native_renderer = "enabled" # "off" | "trial_local_files" | "enabled"
 
 Win32 路径同样遵守快捷键、快捷栏、禁用项和主题；回退时由兼容渲染进程复用同一份 `MenuView` 解析树，命令语义不变。详见 [原生菜单架构](native-menu-architecture.md) 与 [渲染契约](native-menu-contract.md)。
 
-## 6. 可选：任务栏空白处菜单
+## 6. 文件菜单加速（可选）
+
+如果常用的是 Arem 自定义命令，可只对常用文件类型或文件夹启用「自定义优先」首屏，跳过每次右键等待 Explorer 构建完整系统菜单的过程。该功能默认关闭；显式启用后，完整系统菜单仍可按需展开。
+
+### 在 Studio 中配置
+
+1. 打开 **Studio → 系统集成 → 文件菜单加速**。
+2. 一键勾选内置分组：`:documents`（文档）、`:images`（图片）、`:archives`（压缩包）、`:folders`（普通本地文件夹）与 `:slow`（本会话慢菜单自动学习）；也可在输入框中填写自定义扩展名（支持逗号、分号、空格或换行分隔，保留 `:token`，大小写不敏感去重）。
+3. 下方高级区域默认折叠、可手动展开；通过 Studio 搜索跳转到该设置区时会自动展开，可继续配置 `fast_menu_extensions`（快速菜单）与 `light_icon_extensions`（轻量图标）。两者需要 Win32 原生渲染器（`native_renderer = "enabled"`）并启用系统原生菜单项（`show_native_items = true`）；同一扩展名同时出现在 `custom_first_extensions` 与 `fast_menu_extensions` 时，以 `custom_first_extensions` 为准。
+4. 保存配置后生效，无需重启资源管理器。
+
+也可以在 Studio 搜索框输入「文件菜单加速」「自定义优先」「快速菜单」「轻量图标」「custom_first」「fast_menu」「light_icon」「:folders」「:slow」等中英文关键词，直接跳转到该设置区。
+
+### 自定义优先首屏与 `:folders` 安全规则
+
+- 命中配置的单个本地文件或单个本地固定磁盘常规文件夹时，首屏只显示匹配的自定义命令与本地化的「**完整菜单 / Full menu**」入口；点击该入口或按住 `Shift` 再右键才会请求 Explorer 构建完整系统菜单，点击后的构建等待不计入首屏延迟。
+- 右键前指针需在目标上停稳；2026-12-20 实测使用 **220 ms** 悬停等待，自定义优先冷/热首屏 P50 为 **24.20 / 22.36 ms**（热开最慢一次 49.76 ms 保留披露）。首屏展示内容与完整菜单不同，常用系统操作会多一次点击，详见 [性能实测与口径](performance.md)。
+- `:folders` 只匹配**单个选中的本地固定磁盘常规文件夹**，且要求存在适用于文件夹的已启用自定义命令；它不会匹配文件，也不会被 `:images` 等文件组或逐个扩展名替代。空白处、桌面、盘符根目录、多选、混合选区、相对路径或带 `..` 的路径、UNC 路径、快捷方式（`.lnk` / `.url` / `.pif`）、重解析点/符号链接/联接、脱机项、设备与虚拟目录均跳过；不会为空白区域提前拦截或合成右键菜单。
+- 文件与文件夹分别匹配：配置 `:folders` 不会让 TXT、ZIP 等文件进入自定义首屏；配置 `:archives` 或逐个扩展名也不会让名为 `folder.zip`、`folder.txt` 的真实文件夹进入自定义首屏。
+- `:slow` 只在发现某扩展名的完整菜单等待达到 200 ms 后，于本次会话中记住该类型并优先展示自定义首屏；最多记住 16 个扩展名，不写入配置，成功重载配置或重启 Arem 后清空。
+- 多标签 Explorer 通过 **STA 活动视图匹配** 定位当前标签页，容忍 **±4 px** 指针抖动；COM 在首次探测 Explorer 视图时才懒初始化，空闲 **5 秒**后释放，指针离开 Explorer 后 **250 ms** 退避，后台空闲常驻降至 **2.23–2.27 MiB / 185 句柄**（v0.2.4 为 3.01 MiB / 240 句柄）。
+
+完整字段、各模式权衡与历史实测见 [文件菜单模式](file-menu-modes.md)；`fast_menu_extensions`、`light_icon_extensions` 与安全 `shell_command` 模板见 [配置与规则详解](configuration-and-rules.md)。
+
+## 7. 可选：任务栏空白处菜单
 
 该功能默认关闭，由常驻应用独立提供，不依赖 Explorer DLL，切换时**无需重启资源管理器**。
 
