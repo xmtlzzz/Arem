@@ -9,6 +9,7 @@ use arem_win::{ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSI
 use gpui_kit::Stateful;
 
 use super::*;
+use crate::i18n::FileMenuText;
 use crate::updater::AvailableUpdate;
 use arem_runtime::settings::{ImportConflict, ImportItemKind, ImportPreview, MenuModule};
 
@@ -31,6 +32,7 @@ pub(super) struct SystemPanel {
     pub(super) show_diagnostics: bool,
     pub(super) show_modules: bool,
     pub(super) show_import: bool,
+    pub(super) show_file_menu_advanced: bool,
     update: UpdateState,
     _monitor: Task<()>,
 }
@@ -100,6 +102,7 @@ impl SystemPanel {
             show_diagnostics: false,
             show_modules: false,
             show_import: false,
+            show_file_menu_advanced: false,
             update: UpdateState::Idle,
             _monitor: monitor,
         }
@@ -204,6 +207,18 @@ impl StudioView {
         let taskbar_mode = data.draft.core.behavior.taskbar_menu;
         let taskbar_modifier_groups = data.draft.core.behavior.taskbar_modifier_groups;
         let file_predicates = data.draft.core.behavior.file_predicates;
+        let custom_first = data.draft.core.behavior.custom_first_extensions.clone();
+        let fast_menu_extensions = data.draft.core.behavior.fast_menu_extensions.clone();
+        let light_icon_extensions = data.draft.core.behavior.light_icon_extensions.clone();
+        let menu_renderer = data.draft.core.behavior.native_renderer;
+        let can_undo = data.history.can_step(true);
+        let can_redo = data.history.can_step(false);
+        let draft_changes = data.draft.changes(&data.applied, locale);
+        let custom_first_input = custom_extension_input(&custom_first);
+        let fast_menu_input = popup_extension_input(&fast_menu_extensions);
+        let light_icon_input = popup_extension_input(&light_icon_extensions);
+        let fast_menu_count = fast_menu_extensions.len();
+        let light_icon_count = light_icon_extensions.len();
         let ipc = data.pipe.is_some();
         let tray = data.tray.is_some();
         let excluded_count = data.draft.core.behavior.excluded_processes.len()
@@ -484,7 +499,6 @@ impl StudioView {
         );
 
         // 2. Menu renderer: GPUI, Win32 trial, or Win32 native.
-        let menu_renderer = data.draft.core.behavior.native_renderer;
         let renderer_group = setting_group(
             t(Text::MenuRenderer),
             Some(t(Text::MenuRendererDesc).into()),
@@ -517,6 +531,171 @@ impl StudioView {
             ],
             cx,
         );
+
+        // 2b. File Menu Acceleration: custom-first tokens/extensions + advanced
+        // fast-menu / light-icon extension strategies.
+        let palette = StudioPalette::new(cx);
+        let mut builtin_chips = div().flex().flex_wrap().gap(px(6.));
+        for (index, (token, label, hint)) in CUSTOM_FIRST_BUILTINS.into_iter().enumerate() {
+            let selected = builtin_enabled(&custom_first, token);
+            builtin_chips = builtin_chips.child(
+                chip(
+                    ("custom-first-token", index),
+                    label.get(locale),
+                    selected,
+                    cx,
+                )
+                .tooltip(hint.get(locale))
+                .accessibility_label(hint.get(locale))
+                .on_click(cx.listener(move |studio, _, _, cx| {
+                    let current = studio
+                        .state
+                        .read(cx)
+                        .draft
+                        .core
+                        .behavior
+                        .custom_first_extensions
+                        .clone();
+                    let enabled = !builtin_enabled(&current, token);
+                    let next = toggle_builtin_token(&current, token, enabled);
+                    studio.edit(cx, |settings| {
+                        settings.core.behavior.custom_first_extensions = next;
+                    });
+                })),
+            );
+        }
+        let custom_extensions_field = self.form_input(
+            FieldSpec::new(
+                "custom-first-extensions",
+                FileMenuText::CustomExtensionsLabel.get(locale),
+                custom_first_input,
+            )
+            .placeholder("txt, md, json"),
+            window,
+            cx,
+            |studio, value, cx| {
+                studio.edit(cx, |settings| {
+                    let next = replace_custom_extensions(
+                        &settings.core.behavior.custom_first_extensions,
+                        &value,
+                    );
+                    settings.core.behavior.custom_first_extensions = next;
+                });
+            },
+        );
+        let custom_first_block = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
+                            .text_color(palette.text)
+                            .child(FileMenuText::CustomFirstTitle.get(locale)),
+                    )
+                    .child(status_badge(
+                        if custom_first.is_empty() {
+                            FileMenuText::CustomFirstOff.get(locale)
+                        } else {
+                            FileMenuText::CustomFirstOn.get(locale)
+                        },
+                        if custom_first.is_empty() {
+                            StatusTone::Muted
+                        } else {
+                            StatusTone::Success
+                        },
+                        cx,
+                    )),
+            )
+            .child(note(FileMenuText::CustomFirstHint.get(locale), cx))
+            .child(builtin_chips)
+            .child(custom_extensions_field)
+            .child(note(FileMenuText::CustomExtensionsNote.get(locale), cx));
+        let file_menu_group = setting_group(
+            FileMenuText::SectionTitle.get(locale),
+            Some(FileMenuText::SectionDescription.get(locale).into()),
+            vec![setting_block(custom_first_block).into_any_element()],
+            cx,
+        );
+
+        let advanced_open = self.system.show_file_menu_advanced;
+        let advanced_body = if advanced_open {
+            let fast_menu_field = self.form_input(
+                FieldSpec::new(
+                    "fast-menu-extensions",
+                    FileMenuText::FastMenuLabel.get(locale),
+                    fast_menu_input,
+                )
+                .placeholder("txt, md, pdf"),
+                window,
+                cx,
+                |studio, value, cx| {
+                    studio.edit(cx, |settings| {
+                        settings.core.behavior.fast_menu_extensions =
+                            parse_popup_extensions(&value);
+                    });
+                },
+            );
+            let light_icon_field = self.form_input(
+                FieldSpec::new(
+                    "light-icon-extensions",
+                    FileMenuText::LightIconLabel.get(locale),
+                    light_icon_input,
+                )
+                .placeholder("png, jpg, webp"),
+                window,
+                cx,
+                |studio, value, cx| {
+                    studio.edit(cx, |settings| {
+                        settings.core.behavior.light_icon_extensions =
+                            parse_popup_extensions(&value);
+                    });
+                },
+            );
+            Some(
+                setting_block(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_3()
+                        .child(note(FileMenuText::AdvancedRequirement.get(locale), cx))
+                        .child(note(FileMenuText::ExtensionInputHint.get(locale), cx))
+                        .child(fast_menu_field)
+                        .child(note(FileMenuText::FastMenuNote.get(locale), cx))
+                        .child(light_icon_field)
+                        .child(note(FileMenuText::LightIconNote.get(locale), cx)),
+                )
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
+        let file_menu_advanced = disclosure_group(
+            "toggle-file-menu-advanced",
+            FileMenuText::AdvancedTitle.get(locale),
+            Some(FileMenuText::AdvancedDescription.get(locale).into()),
+            Some(format!("{}", fast_menu_count + light_icon_count).into()),
+            |studio, _, _, cx| {
+                studio.system.show_file_menu_advanced = !studio.system.show_file_menu_advanced;
+                cx.notify();
+            },
+            advanced_body,
+            cx,
+        );
+        let file_menu_section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(file_menu_group)
+            .child(file_menu_advanced);
 
         // 3. Taskbar & Bypass Shortcuts
         let keys = [
@@ -697,7 +876,7 @@ impl StudioView {
                             .small()
                             .secondary()
                             .label(t(label))
-                            .disabled(!data.history.can_step(undo))
+                            .disabled(!if undo { can_undo } else { can_redo })
                             .on_click(cx.listener(move |studio, _, _, cx| {
                                 studio
                                     .state
@@ -738,7 +917,7 @@ impl StudioView {
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .child(note(data.draft.changes(&data.applied, locale), cx))
+                        .child(note(draft_changes, cx))
                         .child(history_actions),
                 )
                 .into_any_element(),
@@ -925,6 +1104,7 @@ impl StudioView {
             .gap_5()
             .child(self.search_section(SearchTarget::SystemIntegration, integration))
             .child(self.search_section(SearchTarget::SystemRenderer, renderer_group))
+            .child(self.search_section(SearchTarget::SystemFileMenu, file_menu_section))
             .child(self.search_section(SearchTarget::SystemTaskbar, taskbar_and_bypass))
             .child(self.search_section(SearchTarget::SystemConfig, config))
             .child(self.search_section(SearchTarget::SystemHistory, history))
@@ -1807,6 +1987,149 @@ fn toggle_import_selection(panel: &mut SystemPanel, kind: ImportItemKind, id: &s
     }
 }
 
+const CUSTOM_FIRST_BUILTINS: [(&str, FileMenuText, FileMenuText); 5] = [
+    (
+        ":documents",
+        FileMenuText::BuiltinDocuments,
+        FileMenuText::BuiltinDocumentsHint,
+    ),
+    (
+        ":images",
+        FileMenuText::BuiltinImages,
+        FileMenuText::BuiltinImagesHint,
+    ),
+    (
+        ":archives",
+        FileMenuText::BuiltinArchives,
+        FileMenuText::BuiltinArchivesHint,
+    ),
+    (
+        ":folders",
+        FileMenuText::BuiltinFolders,
+        FileMenuText::BuiltinFoldersHint,
+    ),
+    (
+        ":slow",
+        FileMenuText::BuiltinSlow,
+        FileMenuText::BuiltinSlowHint,
+    ),
+];
+
+fn canonical_builtin_token(token: &str) -> Option<&'static str> {
+    let trimmed = token.trim();
+    CUSTOM_FIRST_BUILTINS
+        .iter()
+        .map(|(candidate, _, _)| *candidate)
+        .find(|candidate| trimmed.eq_ignore_ascii_case(candidate))
+}
+
+fn builtin_enabled(entries: &[String], token: &str) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry.trim().eq_ignore_ascii_case(token.trim()))
+}
+
+fn preserve_custom_first_tokens(entries: &[String]) -> Vec<String> {
+    let mut tokens = Vec::new();
+    for entry in entries {
+        let trimmed = entry.trim();
+        if !trimmed.starts_with(':') {
+            continue;
+        }
+        let canonical = canonical_builtin_token(trimmed).unwrap_or(trimmed);
+        if !tokens
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(canonical))
+        {
+            tokens.push(canonical.to_owned());
+        }
+    }
+    tokens
+}
+
+fn toggle_builtin_token(entries: &[String], token: &str, enabled: bool) -> Vec<String> {
+    let canonical = canonical_builtin_token(token).unwrap_or(token.trim());
+    let mut next = preserve_custom_first_tokens(entries);
+    next.retain(|existing| !existing.eq_ignore_ascii_case(canonical));
+    if enabled {
+        next.push(canonical.to_owned());
+    }
+    let mut extensions: Vec<String> = Vec::new();
+    for entry in entries {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() || trimmed.starts_with(':') {
+            continue;
+        }
+        if !extensions
+            .iter()
+            .any(|existing: &String| existing.to_lowercase() == trimmed.to_lowercase())
+        {
+            extensions.push(trimmed.to_owned());
+        }
+    }
+    next.extend(extensions);
+    next
+}
+
+fn normalize_extension(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with(':') {
+        return None;
+    }
+    let without_dot = trimmed.trim_start_matches('.');
+    if without_dot.is_empty() || without_dot.contains(['*', '?', '/', '\\', '.', ':']) {
+        return None;
+    }
+    Some(without_dot.to_lowercase())
+}
+
+fn parse_extension_tokens(input: &str) -> Vec<String> {
+    let mut extensions = Vec::new();
+    for raw in input.split(|character: char| {
+        character.is_whitespace() || matches!(character, ',' | ';' | '，' | '；')
+    }) {
+        let Some(extension) = normalize_extension(raw) else {
+            continue;
+        };
+        if !extensions.contains(&extension) {
+            extensions.push(extension);
+        }
+    }
+    extensions
+}
+
+fn parse_popup_extensions(input: &str) -> Vec<String> {
+    let mut extensions = Vec::new();
+    for extension in parse_extension_tokens(input) {
+        if extension.len() > 16
+            || !extension
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            continue;
+        }
+        extensions.push(extension);
+        if extensions.len() == 32 {
+            break;
+        }
+    }
+    extensions
+}
+
+fn custom_extension_input(entries: &[String]) -> String {
+    parse_extension_tokens(&entries.join(", ")).join(", ")
+}
+
+fn popup_extension_input(entries: &[String]) -> String {
+    parse_popup_extensions(&entries.join(", ")).join(", ")
+}
+
+fn replace_custom_extensions(entries: &[String], input: &str) -> Vec<String> {
+    let mut next = preserve_custom_first_tokens(entries);
+    next.extend(parse_extension_tokens(input));
+    next
+}
+
 fn renderer_options(locale: UiLocale) -> [(NativeRendererMode, &'static str); 3] {
     [
         (NativeRendererMode::Off, Text::RendererGpui.get(locale)),
@@ -1884,7 +2207,15 @@ fn confirmation(
 
 #[cfg(test)]
 mod tests {
-    use super::{NativeRendererMode, Settings, Text, UiLocale, renderer_options};
+    use std::path::Path;
+
+    use arem_core::{AremConfig, BehaviorConfig};
+
+    use super::{
+        CUSTOM_FIRST_BUILTINS, NativeRendererMode, Settings, Text, UiLocale, builtin_enabled,
+        custom_extension_input, parse_extension_tokens, parse_popup_extensions,
+        popup_extension_input, renderer_options, replace_custom_extensions, toggle_builtin_token,
+    };
 
     #[test]
     fn renderer_options_are_bilingual_and_cover_every_mode() {
@@ -1925,5 +2256,161 @@ mod tests {
             let parsed = arem_core::AremConfig::from_toml_str(&text).unwrap();
             assert_eq!(parsed.behavior.native_renderer, mode);
         }
+    }
+
+    #[test]
+    fn builtin_tokens_detect_and_toggle_without_touching_custom_entries() {
+        assert_eq!(
+            CUSTOM_FIRST_BUILTINS
+                .iter()
+                .map(|(token, _, _)| *token)
+                .collect::<Vec<_>>(),
+            [":documents", ":images", ":archives", ":folders", ":slow"]
+        );
+
+        let mut entries: Vec<String> = Vec::new();
+        for (token, _, _) in CUSTOM_FIRST_BUILTINS {
+            assert!(!builtin_enabled(&entries, token));
+            entries = toggle_builtin_token(&entries, token, true);
+            assert!(builtin_enabled(&entries, token));
+        }
+        assert_eq!(entries.len(), 5);
+        for (token, _, _) in CUSTOM_FIRST_BUILTINS {
+            assert!(builtin_enabled(&entries, token), "{token}");
+        }
+
+        // Disabling one keeps the other built-ins plus hand-written extensions
+        // and unknown :tokens.
+        entries.push(" .TXT ".into());
+        entries.push("md".into());
+        entries.push(":Custom".into());
+        let next = toggle_builtin_token(&entries, ":images", false);
+        assert!(!builtin_enabled(&next, ":images"));
+        for token in [":documents", ":archives", ":folders", ":slow"] {
+            assert!(builtin_enabled(&next, token), "{token}");
+        }
+        assert!(next.iter().any(|entry| entry == ".TXT"));
+        assert!(next.iter().any(|entry| entry == "md"));
+        assert!(next.iter().any(|entry| entry == ":Custom"));
+
+        // Detection and canonical storage are trimmed and case-insensitive.
+        let mixed = vec![" :IMAGES ".into(), ".PNG".into(), ":custom".into()];
+        assert!(builtin_enabled(&mixed, ":images"));
+        let disabled = toggle_builtin_token(&mixed, ":IMAGES", false);
+        assert_eq!(disabled, [":custom", ".PNG"]);
+        let enabled = toggle_builtin_token(&disabled, ":IMAGES", true);
+        assert_eq!(enabled, [":custom", ":images", ".PNG"]);
+        let removed_unknown = toggle_builtin_token(&enabled, ":Custom", false);
+        assert_eq!(removed_unknown, [":images", ".PNG"]);
+    }
+
+    #[test]
+    fn custom_extensions_parse_and_dedupe_leading_dots_case_and_delimiters() {
+        assert_eq!(
+            parse_extension_tokens(" .TXT, txt; MD\nmd\tPng，.JPG；zip "),
+            ["txt", "md", "png", "jpg", "zip"]
+        );
+        assert_eq!(
+            parse_extension_tokens("..TXT; .Md ， PDF"),
+            ["txt", "md", "pdf"]
+        );
+        assert_eq!(parse_extension_tokens("Ä, ä, ß"), ["ä", "ß"]);
+        assert!(parse_extension_tokens(" , ; \n\t . ").is_empty());
+        assert!(parse_extension_tokens("*.exe, t?t, data.tar.gz, a/b").is_empty());
+        assert_eq!(
+            parse_popup_extensions(".PDF, PNG; 12345678901234567, bad*, ok_ext-2"),
+            ["pdf", "png", "ok_ext-2"]
+        );
+        assert_eq!(
+            custom_extension_input(&[
+                ":documents".into(),
+                ".TXT".into(),
+                ":custom".into(),
+                "MD".into(),
+                "txt".into(),
+            ]),
+            "txt, md"
+        );
+        assert_eq!(
+            popup_extension_input(&[".TXT".into(), "md".into(), "TXT".into()]),
+            "txt, md"
+        );
+    }
+
+    #[test]
+    fn editing_custom_extensions_preserves_builtin_and_unknown_tokens() {
+        let current = vec![
+            ":DOCUMENTS".to_owned(),
+            "old".to_owned(),
+            ":custom".to_owned(),
+            ".TXT".to_owned(),
+            ":Slow".to_owned(),
+        ];
+        let next = replace_custom_extensions(&current, ".MD, txt; .TXT\npdf");
+        assert_eq!(next, [":documents", ":custom", ":slow", "md", "txt", "pdf"]);
+        assert!(builtin_enabled(&next, ":documents"));
+        assert!(builtin_enabled(&next, ":slow"));
+
+        assert_eq!(
+            replace_custom_extensions(&current, "   "),
+            [":documents", ":custom", ":slow"]
+        );
+        assert!(replace_custom_extensions(&[".TXT".into()], "").is_empty());
+        assert!(replace_custom_extensions(&[], "").is_empty());
+    }
+
+    #[test]
+    fn file_menu_acceleration_lists_round_trip_through_behavior_toml() {
+        let mut config = AremConfig::default();
+        let mut custom = toggle_builtin_token(&[".TXT".into(), "md".into()], ":documents", true);
+        custom = toggle_builtin_token(&custom, ":folders", true);
+        custom = replace_custom_extensions(&custom, ".MD, txt, json");
+        assert_eq!(custom, [":documents", ":folders", "md", "txt", "json"]);
+        config.behavior.custom_first_extensions = custom;
+        config.behavior.fast_menu_extensions = parse_popup_extensions("TXT, .md, pdf");
+        config.behavior.light_icon_extensions = parse_popup_extensions("png; .JPG");
+
+        let text = config.to_toml_pretty().unwrap();
+        assert!(text.contains("custom_first_extensions"));
+        assert!(text.contains("fast_menu_extensions"));
+        assert!(text.contains("light_icon_extensions"));
+        let parsed = AremConfig::from_toml_str(&text).unwrap();
+        assert_eq!(parsed, config);
+        assert!(parsed.behavior.custom_first_matches(Path::new("notes.txt")));
+        assert!(
+            parsed
+                .behavior
+                .custom_first_matches(Path::new("readme.PDF"))
+        );
+        assert!(parsed.behavior.custom_first_matches(Path::new("data.JSON")));
+        assert!(!parsed.behavior.custom_first_matches(Path::new("photo.JPG")));
+        assert!(
+            !parsed
+                .behavior
+                .custom_first_matches(Path::new("archive.zip"))
+        );
+
+        // Empty lists stay omitted so legacy config round-trips remain byte-clean.
+        let defaults = AremConfig::default();
+        let default_text = defaults.to_toml_pretty().unwrap();
+        assert!(!default_text.contains("custom_first_extensions"));
+        assert!(!default_text.contains("fast_menu_extensions"));
+        assert!(!default_text.contains("light_icon_extensions"));
+
+        let empty = BehaviorConfig {
+            custom_first_extensions: toggle_builtin_token(&[":slow".into()], ":slow", false),
+            ..BehaviorConfig::default()
+        };
+        assert!(empty.custom_first_extensions.is_empty());
+        let empty_config = AremConfig {
+            behavior: empty,
+            ..AremConfig::default()
+        };
+        let empty_text = empty_config.to_toml_pretty().unwrap();
+        assert!(!empty_text.contains("custom_first_extensions"));
+        assert_eq!(
+            AremConfig::from_toml_str(&empty_text).unwrap(),
+            empty_config
+        );
     }
 }

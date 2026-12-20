@@ -517,6 +517,7 @@ impl StudioView {
             }
             SearchTarget::ItemsTemplates => self.quick_templates_open = true,
             SearchTarget::ItemsAdvanced => self.item_advanced = true,
+            SearchTarget::SystemFileMenu => self.system.show_file_menu_advanced = true,
             SearchTarget::SystemDiagnostics => self.system.show_diagnostics = true,
             SearchTarget::SystemModules => self.system.show_modules = true,
             SearchTarget::SystemImportToml => self.system.show_import = true,
