@@ -26,6 +26,16 @@ jobs:
           cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo test --workspace --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p arem-win --example menu_latency
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --locked -p arem-win --example native_popup
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Test site and benchmark scripts
+        shell: pwsh
+        run: |
+          python -m unittest discover -s scripts -p "test_*.py" -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Test installer contract
         shell: pwsh
         run: ./scripts/test-installer.ps1
