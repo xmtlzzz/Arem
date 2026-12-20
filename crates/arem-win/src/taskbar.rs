@@ -7,7 +7,8 @@ pub(crate) use commands::WindowCommand;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+    CLSCTX_INPROC_SERVER, COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
+    COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, UIA_AutomationIdPropertyId,
@@ -42,11 +43,28 @@ impl Drop for PhysicalPixels {
     }
 }
 
+/// Selects the worker's COM apartment model. Custom-first Explorer detection
+/// calls `IShellView::GetWindow()` (inherited from `IOleWindow`), which is
+/// `[input_sync]` in the COM IDL. Calling it cross-apartment from an MTA into
+/// Explorer's STA fails with `RPC_E_CANTCALLOUT_ININPUTSYNCCALL`, so
+/// custom-first requires an STA; taskbar-only UIA keeps the existing MTA.
+fn apartment_flags(custom_enabled: bool) -> COINIT {
+    if custom_enabled {
+        COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+    } else {
+        COINIT_MULTITHREADED
+    }
+}
+
 struct Apartment;
 
 impl Apartment {
-    fn start() -> windows_core::Result<Self> {
-        unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok()?;
+    /// Initializes COM on the calling worker thread. Custom-first probing
+    /// needs an STA because `IOleWindow::GetWindow()` is `[input_sync]` and
+    /// fails with `RPC_E_CANTCALLOUT_ININPUTSYNCCALL` when called
+    /// cross-apartment from an MTA into Explorer's STA.
+    fn start_for(custom_enabled: bool) -> windows_core::Result<Self> {
+        unsafe { CoInitializeEx(None, apartment_flags(custom_enabled)) }.ok()?;
         Ok(Self)
     }
 }
@@ -1022,7 +1040,7 @@ impl TaskbarListener {
                         }
                         let _pixels = PhysicalPixels::enter();
                         let mut com: Option<Apartment> = if taskbar_on {
-                            match Apartment::start() {
+                            match Apartment::start_for(custom_enabled) {
                                 Ok(apartment) => Some(apartment),
                                 Err(_) => {
                                     tracing::warn!("Cannot initialize taskbar COM worker");
@@ -1090,7 +1108,7 @@ impl TaskbarListener {
                                     && !maintain_view(
                                         view,
                                         &mut com,
-                                        || match Apartment::start() {
+                                        || match Apartment::start_for(custom_enabled) {
                                             Ok(apartment) => Some(apartment),
                                             Err(_) => {
                                                 tracing::warn!(
@@ -1201,7 +1219,7 @@ impl TaskbarListener {
                                             &mut com,
                                             &mut idle_policy,
                                             Instant::now(),
-                                            || match Apartment::start() {
+                                            || match Apartment::start_for(custom_enabled) {
                                                 Ok(apartment) => Some(apartment),
                                                 Err(_) => {
                                                     tracing::warn!(
@@ -1315,6 +1333,31 @@ mod tests {
         assert_send::<CustomMessage>();
         assert_send::<CustomQueue>();
         assert_send::<BehaviorConfig>();
+    }
+
+    #[test]
+    fn apartment_flags_require_sta_only_for_custom_first() {
+        assert_eq!(
+            apartment_flags(true),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE
+        );
+        assert_eq!(apartment_flags(false), COINIT_MULTITHREADED);
+    }
+
+    #[test]
+    fn sta_apartment_reinitializes_after_idle_release() {
+        thread::Builder::new()
+            .name("arem-taskbar-sta-test".into())
+            .spawn(|| {
+                let apartment = Apartment::start_for(true).expect("STA COM initialization");
+                drop(apartment);
+                let apartment =
+                    Apartment::start_for(true).expect("STA COM re-initialization after release");
+                drop(apartment);
+            })
+            .expect("spawn taskbar COM test thread")
+            .join()
+            .expect("taskbar COM test thread panicked");
     }
 
     #[test]
@@ -1822,7 +1865,7 @@ mod tests {
     #[ignore = "requires a visible Windows 11 taskbar"]
     fn inspect_taskbar_hit_types() {
         let _pixels = PhysicalPixels::enter();
-        let _apartment = Apartment::start().unwrap();
+        let _apartment = Apartment::start_for(false).unwrap();
         let automation = client().unwrap();
         let hwnd = unsafe { FindWindowW(w!("Shell_TrayWnd"), None) }.unwrap();
         let mut rect = RECT::default();

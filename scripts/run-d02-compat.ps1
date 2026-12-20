@@ -495,6 +495,7 @@ function Open-ExplorerAt([string] $TargetPath, [string] $WaitTitle = '') {
     if ($hwnd -eq [IntPtr]::Zero) { throw "Failed to open isolated Explorer for $TargetPath" }
     [A02Native]::ShowWindow($hwnd, 9) | Out-Null
     [A02Native]::MoveWindow($hwnd, 60, 60, 1280, 860, $true) | Out-Null
+    [D02Native]::BringToFront($hwnd)
     [A02Native]::SetForegroundWindow($hwnd) | Out-Null
     Start-Sleep -Milliseconds 350
     [pscustomobject]@{ Hwnd = $hwnd; Pid = $expPid }
@@ -533,6 +534,7 @@ try {
     Write-Host '=== [1/4] Context Matrix ==='
     # 1. Local TXT -> Win32 native
     $ptAlpha = Locate-Item $exp.Hwnd @('alpha.txt', 'alpha')
+    [D02Native]::BringToFront($exp.Hwnd)
     [A02Native]::SetForegroundWindow($exp.Hwnd) | Out-Null
     [D02Native]::SendLeftClick($ptAlpha.X, $ptAlpha.Y)
     Start-Sleep -Milliseconds 180
@@ -670,6 +672,7 @@ try {
     Add-Check 'context' 'unc_network_nonblocking' ($uncPop.Found -and $uncAppearMs -lt 4000 -and $uncSw.ElapsedMilliseconds -lt 6000 -and $null -ne $uncResp.type) "appear=${uncAppearMs}ms total=$($uncSw.ElapsedMilliseconds)ms class=$($uncPop.ClassName) response=$($uncResp.type) (zero SMB timeout hang)" '1/1'
 
     Write-Host '=== [2/4] Action & Semantic Parity ==='
+    [D02Native]::BringToFront($exp.Hwnd)
     [A02Native]::SetForegroundWindow($exp.Hwnd) | Out-Null
     Start-Sleep -Milliseconds 220
 
