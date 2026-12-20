@@ -31,8 +31,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, TranslateMessage, WA_INACTIVE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
     WM_DPICHANGED, WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_POPUP,
+    WM_NCDESTROY, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, w};
 
@@ -43,13 +43,23 @@ use crate::window::{
 };
 
 use super::layout::{dpi_scale, scale_px};
-use super::render::{LARGE_SURFACE_BYTES, NativeMenuRenderer, OffscreenSurface};
+use super::render::{
+    LARGE_SURFACE_BYTES, NativeMenuRenderer, OffscreenSurface, invalidate_system_menu_font_cache,
+    should_refresh_menu_font_on_setting_change,
+};
 use super::session::{
     ExpandDispatch, FocusRestorer, NativeBranchSession, NativeDispatchGuard, NativePopupOutcome,
     Win32FocusRestorer, finalize_popup_outcome,
 };
 use super::state::{MenuKey, NativeMenuState, StateOutcome};
 use super::theme::{Color, NativeMenuPalette, NativePaletteOverrides, is_system_high_contrast};
+
+impl PopupWindowAppearance {
+    /// Resolves the DWM/Acrylic appearance for a configured menu theme.
+    pub fn from_theme(theme: &ThemeConfig) -> Self {
+        NativeMenuPalette::resolve(theme, None).popup_appearance()
+    }
+}
 
 /// Custom Win32 message posted to the popup `HWND` when an async deferred submenu resolves.
 pub const WM_APP_BRANCH_READY: u32 = WM_APP + 1;
@@ -455,6 +465,13 @@ impl NativePopupWindow {
 
     fn renderer_surface(&self) -> Option<&OffscreenSurface> {
         self.renderer.as_ref().and_then(NativeMenuRenderer::surface)
+    }
+
+    fn invalidate_font_cache(&mut self) {
+        if let Some(renderer) = self.renderer.as_mut() {
+            renderer.invalidate_font_cache();
+        }
+        self.rendered_dpi = None;
     }
 
     fn take_renderer(&mut self) -> NativeMenuRenderer {
@@ -1693,6 +1710,13 @@ impl NativePopupWindow {
                 }
                 Some(LRESULT(0))
             }
+            WM_SETTINGCHANGE if should_refresh_menu_font_on_setting_change(wp.0) => {
+                invalidate_system_menu_font_cache();
+                self.invalidate_font_cache();
+                let _ = self.render_frame();
+                let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                Some(LRESULT(0))
+            }
             WM_CLOSE => {
                 tracing::debug!(
                     elapsed_ms = self.shown_at.map(|t| t.elapsed().as_millis()),
@@ -1800,6 +1824,20 @@ pub(super) struct WarmPopupHost {
     appearance_applications: usize,
 }
 
+/// Resolves the DPI the next popup is expected to use: the active cursor's monitor (matching
+/// the menu anchor), falling back to the hidden window DPI and never below 96.
+fn prewarm_target_dpi(hwnd: HWND) -> u32 {
+    let mut cursor = POINT::default();
+    if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
+        let (_, scale) = monitor_work_area(cursor);
+        let dpi = (scale * 96.0).round() as u32;
+        if dpi >= 96 {
+            return dpi;
+        }
+    }
+    unsafe { GetDpiForWindow(hwnd) }.max(96)
+}
+
 impl WarmPopupHost {
     pub(super) fn new() -> Self {
         Self {
@@ -1832,6 +1870,22 @@ impl WarmPopupHost {
 
     fn prewarm_fonts(&mut self, dpi: u32, font_size: f32) -> Result<(), WinError> {
         self.renderer.prewarm_fonts(dpi, font_size)
+    }
+
+    /// Precreates the hidden window, font cache, and DWM appearance for `theme` without
+    /// allocating the offscreen DIB. A matching first open then skips all of that work.
+    pub(super) fn prewarm_with_theme(&mut self, theme: &ThemeConfig) -> Result<(), WinError> {
+        let (hwnd, _) = self.ensure_window()?;
+        let dpi = prewarm_target_dpi(hwnd);
+        let font_size = NativeMenuPalette::from_theme(theme).font_size;
+        self.prewarm_fonts(dpi, font_size)?;
+        let appearance = PopupWindowAppearance::from_theme(theme);
+        if self.last_appearance != Some(appearance) {
+            apply_popup_window_appearance(hwnd.0 as isize, appearance)?;
+            self.last_appearance = Some(appearance);
+            self.appearance_applications += 1;
+        }
+        Ok(())
     }
 
     fn retains_large_surface(&self) -> bool {
@@ -1955,28 +2009,37 @@ impl Drop for WarmPopupHost {
 /// Starts the warm host thread ahead of the first interactive popup so its
 /// hidden window can be created while Explorer collects menu rows.
 pub fn prewarm_popup_host() {
-    let _ = warm_popup_host_sender_with(true);
+    prewarm_popup_host_with_theme(&ThemeConfig::default());
+}
+
+/// Starts the warm host thread ahead of the first interactive popup and preconfigures its
+/// hidden window, fonts, and appearance for the active [`ThemeConfig`].
+pub fn prewarm_popup_host_with_theme(theme: &ThemeConfig) {
+    let _ = warm_popup_host_sender_with(Some(theme));
 }
 
 /// Returns the warm host sender, spawning `"arem-native-popup-host"` on first use.
 fn warm_popup_host_sender() -> Option<mpsc::Sender<WarmCommand>> {
-    warm_popup_host_sender_with(false)
+    warm_popup_host_sender_with(None)
 }
 
-fn warm_popup_host_sender_with(prewarm: bool) -> Option<mpsc::Sender<WarmCommand>> {
+fn warm_popup_host_sender_with(
+    prewarm_theme: Option<&ThemeConfig>,
+) -> Option<mpsc::Sender<WarmCommand>> {
     let mut slot = WARM_POPUP_HOST
         .lock()
         .unwrap_or_else(|error| error.into_inner());
-    if prewarm && WARM_POPUP_HOST_CLOSED.load(Ordering::Acquire) {
+    if prewarm_theme.is_some() && WARM_POPUP_HOST_CLOSED.load(Ordering::Acquire) {
         return None;
     }
     if let Some(handle) = slot.as_ref() {
         return Some(handle.sender.clone());
     }
     let (sender, receiver) = mpsc::channel();
+    let prewarm_theme = prewarm_theme.cloned();
     let join = std::thread::Builder::new()
         .name("arem-native-popup-host".into())
-        .spawn(move || run_warm_popup_host(receiver, prewarm))
+        .spawn(move || run_warm_popup_host(receiver, prewarm_theme))
         .ok()?;
     *slot = Some(WarmHostHandle {
         sender: sender.clone(),
@@ -1985,22 +2048,13 @@ fn warm_popup_host_sender_with(prewarm: bool) -> Option<mpsc::Sender<WarmCommand
     Some(sender)
 }
 
-fn run_warm_popup_host(receiver: mpsc::Receiver<WarmCommand>, prewarm: bool) {
+fn run_warm_popup_host(receiver: mpsc::Receiver<WarmCommand>, prewarm_theme: Option<ThemeConfig>) {
     enable_per_monitor_dpi_v2();
     let mut host = WarmPopupHost::new();
-    if prewarm {
-        match host.ensure_window() {
-            Ok((hwnd, _)) => {
-                let dpi = unsafe { GetDpiForWindow(hwnd) };
-                let font_size = NativeMenuPalette::from_theme(&ThemeConfig::default()).font_size;
-                if let Err(error) = host.prewarm_fonts(dpi.max(96), font_size) {
-                    tracing::debug!(%error, "Could not prewarm native popup fonts");
-                }
-            }
-            Err(error) => {
-                tracing::debug!(%error, "Could not precreate the warm native popup window");
-            }
-        }
+    if let Some(theme) = prewarm_theme
+        && let Err(error) = host.prewarm_with_theme(&theme)
+    {
+        tracing::debug!(%error, "Could not prewarm the warm native popup host");
     }
     loop {
         let command = match host.wait_for_command(&receiver, LARGE_SURFACE_IDLE_TIMEOUT) {
@@ -2049,6 +2103,11 @@ unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: L
             && let Some(result) = popup.handle_message(hwnd, msg, wp, lp)
         {
             return result;
+        }
+        if msg == WM_SETTINGCHANGE && should_refresh_menu_font_on_setting_change(wp.0) {
+            // Idle hidden warm-host window: drop the process font face so renderers rebuild
+            // their FontCache from the refreshed system metric on the next open/render.
+            invalidate_system_menu_font_cache();
         }
         DefWindowProcW(hwnd, msg, wp, lp)
     }
@@ -2431,6 +2490,68 @@ mod tests {
             Some((144, 140)),
             "a matching first frame must reuse the prewarmed font cache"
         );
+    }
+
+    #[test]
+    fn prewarm_with_custom_theme_prefills_fonts_and_appearance_without_surface() {
+        enable_per_monitor_dpi_v2();
+        let mut theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        theme.background = "#F2F2F2".into();
+        theme.backdrop = BackdropStyle::Acrylic;
+        theme.rounded_corners = false;
+        theme.font_size = 17.0;
+        let mut host = WarmPopupHost::new();
+
+        host.prewarm_with_theme(&theme)
+            .expect("prewarm hidden host with theme");
+        assert!(
+            host.renderer.surface().is_none(),
+            "theme prewarm must not allocate an offscreen DIB"
+        );
+        let (dpi, tenths) = host
+            .renderer
+            .font_cache_key()
+            .expect("theme prewarm prepares the font cache");
+        assert!(dpi >= 96);
+        assert_eq!(tenths, 170, "theme font size must drive the font cache");
+
+        let expected_appearance = PopupWindowAppearance::from_theme(&theme);
+        assert_eq!(host.last_appearance(), Some(expected_appearance));
+        assert_eq!(host.appearance_applications(), 1);
+
+        let mut cursor = POINT::default();
+        assert!(unsafe { GetCursorPos(&mut cursor) }.is_ok());
+        let cursor = (cursor.x, cursor.y);
+        let view = test_view(4);
+        let open_options = || NativePopupOptions {
+            restorer: Box::new(NoopFocusRestorer),
+            on_shown: Some(Box::new(|| false)),
+            offscreen: true,
+            ..NativePopupOptions::default()
+        };
+        for _ in 0..2 {
+            let outcome = host
+                .open(WarmOpenRequest {
+                    view: view.clone(),
+                    theme: theme.clone(),
+                    cursor,
+                    options: open_options(),
+                    origin_hwnd: 0,
+                })
+                .expect("warm open after theme prewarm");
+            assert_eq!(outcome, NativePopupOutcome::Dismissed);
+            assert_eq!(
+                host.renderer.font_cache_key(),
+                Some((dpi, tenths)),
+                "a matching theme open must reuse the prewarmed font cache"
+            );
+            assert_eq!(host.last_appearance(), Some(expected_appearance));
+            assert_eq!(
+                host.appearance_applications(),
+                1,
+                "a matching theme open must not re-apply DWM appearance"
+            );
+        }
     }
 
     #[test]

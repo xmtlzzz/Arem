@@ -1,7 +1,8 @@
 //! Flicker-free offscreen 32-bit top-down BGRA `DIBSection` renderer with strict GDI RAII.
 
 use std::ptr::NonNull;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use arem_core::MenuViewItem;
 use windows::Win32::Foundation::{LPARAM, RECT, SIZE};
@@ -15,8 +16,8 @@ use windows::Win32::Graphics::Gdi::{
     SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SPI_SETNONCLIENTMETRICS,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
 use windows_core::PCWSTR;
 
@@ -94,19 +95,52 @@ impl OwnedFont {
     }
 }
 
-/// Resolves the shell menu font once per process. Non-Chinese Windows 11 may
-/// not have the CJK supplemental face, while the system menu metric always
-/// names a font that is actually installed.
-fn system_menu_font_face() -> &'static [u16] {
-    static FACE: OnceLock<Vec<u16>> = OnceLock::new();
-    FACE.get_or_init(|| {
-        let face = query_system_menu_font_face()
-            .or_else(|| {
-                font_family_installed("Microsoft YaHei UI").then(|| "Microsoft YaHei UI".to_owned())
-            })
-            .unwrap_or_else(|| "Segoe UI".to_owned());
-        face.encode_utf16().chain(std::iter::once(0)).collect()
-    })
+static SYSTEM_MENU_FONT_GENERATION: AtomicU64 = AtomicU64::new(1);
+static SYSTEM_MENU_FONT_CACHE: Mutex<Option<(u64, Arc<[u16]>)>> = Mutex::new(None);
+
+fn system_menu_font_generation() -> u64 {
+    SYSTEM_MENU_FONT_GENERATION.load(Ordering::Acquire)
+}
+
+/// Invalidates the cached shell menu font so the next resolution re-queries Windows and
+/// renderers rebuild their GDI font handles.
+pub(super) fn invalidate_system_menu_font_cache() {
+    SYSTEM_MENU_FONT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let mut cache = SYSTEM_MENU_FONT_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    *cache = None;
+}
+
+/// Whether a `WM_SETTINGCHANGE` `wParam` can affect the system menu font.
+pub(super) fn should_refresh_menu_font_on_setting_change(wp: usize) -> bool {
+    wp == 0 || wp == SPI_SETNONCLIENTMETRICS.0 as usize
+}
+
+/// Resolves the shell menu font through an invalidatable cache. Non-Chinese Windows 11 may
+/// not have the CJK supplemental face, while the system menu metric always names a font
+/// that is actually installed. Hot paths only acquire the cache lock, never Win32 APIs.
+fn system_menu_font_face() -> Arc<[u16]> {
+    let generation = system_menu_font_generation();
+    let mut cache = SYSTEM_MENU_FONT_CACHE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if let Some((cached_generation, face)) = cache.as_ref()
+        && *cached_generation == generation
+    {
+        return Arc::clone(face);
+    }
+    let face: Arc<[u16]> = query_system_menu_font_face()
+        .or_else(|| {
+            font_family_installed("Microsoft YaHei UI").then(|| "Microsoft YaHei UI".to_owned())
+        })
+        .unwrap_or_else(|| "Segoe UI".to_owned())
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect::<Vec<u16>>()
+        .into();
+    *cache = Some((generation, Arc::clone(&face)));
+    face
 }
 
 fn query_system_menu_font_face() -> Option<String> {
@@ -360,6 +394,7 @@ impl Drop for OffscreenSurface {
 struct FontCache {
     dpi: u32,
     font_size_tenths: u32,
+    face_generation: u64,
     normal: OwnedFont,
     small: OwnedFont,
 }
@@ -467,6 +502,11 @@ impl NativeMenuRenderer {
     /// cached fonts, icons, and the hidden window stay warm.
     pub(super) fn discard_surface(&mut self) {
         self.surface = None;
+    }
+
+    /// Drops cached GDI fonts so the next render rebuilds them from the current system font.
+    pub(super) fn invalidate_font_cache(&mut self) {
+        self.fonts = None;
     }
 
     /// Renders the complete menu frame into the internal offscreen `DIBSection` at `dpi`.
@@ -891,10 +931,10 @@ impl NativeMenuRenderer {
 
     fn ensure_fonts(&mut self, dpi: u32, font_size: f32) -> Result<(), WinError> {
         let tenths = (font_size * 10.0).round() as u32;
-        let recreate = self
-            .fonts
-            .as_ref()
-            .is_none_or(|f| f.dpi != dpi || f.font_size_tenths != tenths);
+        let face_generation = system_menu_font_generation();
+        let recreate = self.fonts.as_ref().is_none_or(|f| {
+            f.dpi != dpi || f.font_size_tenths != tenths || f.face_generation != face_generation
+        });
         if recreate {
             self.fonts = None;
             let normal_px = scale_px(font_size, dpi).max(10);
@@ -902,6 +942,7 @@ impl NativeMenuRenderer {
             self.fonts = Some(FontCache {
                 dpi,
                 font_size_tenths: tenths,
+                face_generation,
                 normal: OwnedFont::create(normal_px)?,
                 small: OwnedFont::create(small_px)?,
             });
@@ -1560,6 +1601,8 @@ fn fill_rounded_rect(
 mod tests {
     use super::*;
 
+    static FONT_CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn utf16_temp_slice_matches_full_encoding_for_short_and_long_text() {
         let capacity = STACK_UTF16_CAPACITY;
@@ -1619,19 +1662,76 @@ mod tests {
 
     #[test]
     fn system_menu_font_face_is_cached_non_empty_and_nul_terminated() {
+        let _guard = FONT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let face = system_menu_font_face();
         assert!(face.len() >= 2);
         assert_eq!(face.last(), Some(&0));
         assert!(!face[..face.len() - 1].contains(&0));
         let decoded = String::from_utf16(&face[..face.len() - 1]).expect("valid UTF-16 font name");
         assert!(!decoded.trim().is_empty());
-        assert_eq!(face.as_ptr(), system_menu_font_face().as_ptr());
+        assert!(
+            Arc::ptr_eq(&face, &system_menu_font_face()),
+            "unchanged generation must reuse the cached font face"
+        );
         if let Some(queried) = query_system_menu_font_face() {
             let expected: Vec<u16> = queried.encode_utf16().chain([0]).collect();
-            assert_eq!(face, expected.as_slice());
+            assert_eq!(face.as_ref(), expected.as_slice());
         }
         assert!(font_family_installed(&decoded));
         assert!(!font_family_installed("Arem-Nonexistent-Font-Face-XYZ"));
         assert!(OwnedFont::create(14).is_ok());
+    }
+
+    #[test]
+    fn invalidating_system_menu_font_cache_re_resolves_nul_terminated_utf16() {
+        let _guard = FONT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let previous = system_menu_font_face();
+        invalidate_system_menu_font_cache();
+        let refreshed = system_menu_font_face();
+        assert!(
+            !Arc::ptr_eq(&previous, &refreshed),
+            "invalidation must force a fresh font face resolution"
+        );
+        assert!(refreshed.len() >= 2);
+        assert_eq!(refreshed.last(), Some(&0));
+        assert!(!refreshed[..refreshed.len() - 1].contains(&0));
+        let decoded =
+            String::from_utf16(&refreshed[..refreshed.len() - 1]).expect("valid UTF-16 font name");
+        assert!(!decoded.trim().is_empty());
+        if let Some(queried) = query_system_menu_font_face() {
+            let expected: Vec<u16> = queried.encode_utf16().chain([0]).collect();
+            assert_eq!(refreshed.as_ref(), expected.as_slice());
+        }
+    }
+
+    #[test]
+    fn setting_change_filter_matches_nonclient_metrics_and_zero_only() {
+        assert!(should_refresh_menu_font_on_setting_change(0));
+        assert!(should_refresh_menu_font_on_setting_change(
+            SPI_SETNONCLIENTMETRICS.0 as usize
+        ));
+        assert!(!should_refresh_menu_font_on_setting_change(
+            SPI_GETNONCLIENTMETRICS.0 as usize
+        ));
+        assert!(!should_refresh_menu_font_on_setting_change(1));
+        assert!(!should_refresh_menu_font_on_setting_change(usize::MAX));
+    }
+
+    #[test]
+    fn invalidate_font_cache_drops_renderer_fonts_for_rebuild() {
+        let _guard = FONT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let mut renderer = NativeMenuRenderer::new();
+        renderer.prewarm_fonts(144, 14.0).expect("prewarm fonts");
+        assert_eq!(renderer.font_cache_key(), Some((144, 140)));
+        renderer.invalidate_font_cache();
+        assert_eq!(renderer.font_cache_key(), None);
+        renderer.prewarm_fonts(144, 14.0).expect("rebuild fonts");
+        assert_eq!(renderer.font_cache_key(), Some((144, 140)));
     }
 }

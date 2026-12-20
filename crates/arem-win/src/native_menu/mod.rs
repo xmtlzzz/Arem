@@ -46,6 +46,6 @@ pub use window::{
     NativePopupCancelHandle, NativePopupOptions, NativePopupWindow, NativeRendererFallbackReason,
     NativeRendererSupport, NoopFocusRestorer, OffscreenSmokeReport, WM_APP_BRANCH_READY,
     clamp_hover_expand_delay, enable_per_monitor_dpi_v2, is_screen_reader_active,
-    native_renderer_support, native_renderer_support_with, run_offscreen_smoke,
-    shutdown_warm_popup_host,
+    native_renderer_support, native_renderer_support_with, prewarm_popup_host,
+    prewarm_popup_host_with_theme, run_offscreen_smoke, shutdown_warm_popup_host,
 };
