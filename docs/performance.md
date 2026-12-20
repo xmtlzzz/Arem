@@ -75,6 +75,10 @@ Arem 内部时间如下（各列独立求中位数，采集与显示已包含在
 4. **自定义优先是可选模式。** 默认不启用任何扩展名/文件组；在 Studio → 系统集成 → 文件菜单加速可图形化勾选 `:documents` / `:images` / `:archives` / `:folders` / `:slow` 并填写自定义扩展名，或在 `[behavior]` 手写 `custom_first_extensions`。同时配置 `fast_menu_extensions` / `light_icon_extensions` 时需 Win32 原生渲染器且 `show_native_items = true`，命中 `custom_first_extensions` 的扩展名以自定义优先为准。
 5. **原始数据**：本轮报告与逐次样本位于 `output/pdf/Arem-0.2.4-Performance/`（本地归档目录）；下文为完整保留的 2026-12-14 Arem 0.2.2 D-01 历史归档，其口径与默认值仅对应当时构建。
 
+![v0.2.4 延迟实测：完整系统菜单三方对比与 Arem-only 自定义优先首屏 P50](images/benchmark-v024-latency.svg)
+
+![v0.2.4 内部阶段耗时、后台空闲常驻与隔离 Explorer 进程 CPU](images/benchmark-v024-residency.svg)
+
 ---
 
 # D-01 历史归档：Arem 0.2.2（2026-12-14）

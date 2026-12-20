@@ -64,6 +64,10 @@ Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中
 - **首样本长尾如实披露**：冷开第 1 次样本 `internal_total_ms = 115.28 ms`（`capture = 28.88 ms`、`icons = 28.43 ms`、`display = 83.78 ms`，199 句柄），其余 9 次为 27.71–32.76 ms；完整菜单冷/热内部 P50 为 32.48 / 18.37 ms。慢样本保留在原始数据中，不剔除。
 - **口径与边界**：我们**不会**宣称完整系统菜单冷启动 `< 150 ms`（实测 595.59 ms，同机 Windows 经典本身已是 593.79 ms）；只有显式启用 `custom_first_extensions` 的自定义优先模式达到 35.79 / 21.44 ms。v0.2.4 全新安装默认启用 `native_renderer = "enabled"`，已有配置保持原有值兼容。
 
+![v0.2.4 延迟实测：完整系统菜单与自定义优先 P50](docs/images/benchmark-v024-latency.svg)
+
+![v0.2.4 内部阶段、后台空闲常驻与隔离 Explorer CPU](docs/images/benchmark-v024-residency.svg)
+
 ### 在 Studio 中直接配置文件菜单加速
 
 无需手改 `config.toml`：打开 **Studio → 系统集成 → 文件菜单加速**，即可一键勾选内置分组 `:documents`（文档）、`:images`（图片）、`:archives`（压缩包）、`:folders`（普通本地文件夹）与 `:slow`（本会话慢菜单自动学习），并在输入框中填写自定义扩展名（支持逗号、分号、空格或换行分隔；保留 `:token`、大小写不敏感去重）；同一区域下方可展开配置 `fast_menu_extensions` 与 `light_icon_extensions`，界面会提示它们需要 Win32 原生渲染器且启用系统原生菜单项（`show_native_items = true`），命中 `custom_first_extensions` 时以自定义优先为准。Studio 搜索支持「文件菜单加速」「自定义优先」「快速菜单」「轻量图标」「custom_first」「:folders」「:slow」等中英文关键词直达该设置区。

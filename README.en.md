@@ -64,6 +64,10 @@ Single-machine three-way measurements of the official Arem v0.2.4 portable packa
 - **First-sample cold tail disclosed**: cold sample #1 had `internal_total_ms = 115.28 ms` (`capture = 28.88 ms`, `icons = 28.43 ms`, `display = 83.78 ms`, 199 handles); the other 9 samples were 27.71–32.76 ms. Full-menu internal P50 was 32.48 / 18.37 ms cold/warm. Slow samples stay in the raw data and are never removed.
 - **Limits and claims**: we do **not** claim full system menu cold `< 150 ms` (595.59 ms measured; stock Windows classic already takes 593.79 ms on the same machine); only opt-in `custom_first_extensions` reaches 35.79 / 21.44 ms. Fresh v0.2.4 installs default to `native_renderer = "enabled"` while existing configurations keep their prior values.
 
+![v0.2.4 latency: full system menu and custom-first P50](docs/images/benchmark-v024-latency.svg)
+
+![v0.2.4 internal stages, background idle residency and isolated Explorer CPU](docs/images/benchmark-v024-residency.svg)
+
 ### Configuring File Menu Acceleration in Studio
 
 No hand-editing `config.toml` required: open **Studio → System integration → File Menu Acceleration** to toggle the built-in tokens `:documents`, `:images`, `:archives`, `:folders`, and `:slow`, and edit custom extensions in a comma/semicolon/space/newline-separated field that preserves `:tokens` and deduplicates case-insensitively. Expand the adjacent section for `fast_menu_extensions` and `light_icon_extensions`; the UI explains that both require the Win32 native renderer with native shell items enabled (`show_native_items = true`), and that `custom_first_extensions` takes precedence for matching extensions. Studio search reaches this section with keywords such as “file menu acceleration”, “custom_first”, “fast_menu”, “light_icon”, `:folders`, and `:slow`.
