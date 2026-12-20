@@ -24,7 +24,7 @@ use arem_win::pipe::BranchLoader;
 
 use crate::diagnostics::BuildTime;
 use crate::settings::Settings;
-use crate::ticket::{MenuActivation, PopupReply};
+use crate::ticket::{MenuActivation, PopupReply, PopupTicket};
 
 /// Thread-safe receiver for one-shot inspection snapshots.
 ///
@@ -580,102 +580,108 @@ impl Drop for NativeMenuBridge {
     }
 }
 
-/// Runs one native Win32 popup and pumps lazy Explorer branches on the calling
-/// pipe thread until the popup closes or the shared request deadline expires.
-///
-/// The executor is injectable so integration tests can exercise timeout,
-/// initialization failure, and post-show terminal paths without real windows.
-#[allow(clippy::too_many_arguments)]
-pub fn run_native_trial_popup(
-    bridge: &mut NativeMenuBridge,
-    context: &MenuContext,
-    settings: &Settings,
-    reply: PopupReply,
-    receiver: mpsc::Receiver<IpcResponse>,
-    stopping: &AtomicBool,
-    load: &mut BranchLoader<'_>,
-    executor: NativePopupExecutor,
-) -> NativeTrialRun {
-    let ticket = Arc::clone(&reply.ticket);
-    let cancel_handle = NativePopupCancelHandle::new();
-    let session = bridge.session();
-    // One bridge serves one popup. The command bindings remain in BridgeState,
-    // so the popup thread can own the view without cloning rows and icons.
-    let view = std::mem::take(&mut bridge.initial_view);
-    let theme = settings.core.theme.clone();
-    let cursor = (context.cursor_x, context.cursor_y);
-    let palette_overrides = NativePaletteOverrides {
-        item_height: Some(settings.appearance.effective_item_height()),
-        max_width: Some(settings.appearance.menu_max_width),
-        icon_size: Some(f32::from(settings.appearance.icon_size)),
-        row_gap: Some(settings.appearance.effective_row_gap()),
-    };
-    let can_show_ticket = Arc::clone(&ticket);
-    let on_shown_ticket = Arc::clone(&ticket);
-    let options = NativePopupOptions {
-        session: Some(session.clone()),
-        restorer: Box::new(Win32FocusRestorer::new()),
-        cancel_handle: Some(cancel_handle.clone()),
-        palette_overrides,
-        hover_expand_delay_ms: Some(settings.appearance.effective_submenu_delay_ms()),
-        can_show: Some(Box::new(move || can_show_ticket.pending())),
-        on_shown: Some(Box::new(move || on_shown_ticket.acknowledge())),
-        offscreen: false,
-    };
+enum TrialPopupLaunch {
+    Executor(NativePopupExecutor),
+    CustomFirstWarm,
+}
 
-    let popup = match std::thread::Builder::new()
+type NativePopupThread = std::thread::JoinHandle<Result<NativePopupOutcome, WinError>>;
+
+/// Outcome source for a launched popup: either the injected/default executor
+/// thread or the asynchronous warm-host receiver.
+enum NativePopupWait {
+    Thread(NativePopupThread),
+    Warm {
+        receiver: mpsc::Receiver<Result<NativePopupOutcome, WinError>>,
+        received: Option<Result<NativePopupOutcome, WinError>>,
+    },
+}
+
+impl NativePopupWait {
+    fn is_finished(&mut self) -> bool {
+        match self {
+            Self::Thread(popup) => popup.is_finished(),
+            Self::Warm { receiver, received } => {
+                if received.is_some() {
+                    return true;
+                }
+                match receiver.try_recv() {
+                    Ok(result) => {
+                        *received = Some(result);
+                        true
+                    }
+                    Err(mpsc::TryRecvError::Empty) => false,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        *received = Some(Err(WinError::Unavailable(
+                            "warm native popup host disconnected",
+                        )));
+                        true
+                    }
+                }
+            }
+        }
+    }
+
+    fn join(self) -> Result<NativePopupOutcome, WinError> {
+        match self {
+            Self::Thread(popup) => popup
+                .join()
+                .unwrap_or_else(|_| Err(WinError::Unavailable("native popup worker panicked"))),
+            Self::Warm { receiver, received } => received.unwrap_or_else(|| {
+                receiver.recv().unwrap_or_else(|_| {
+                    Err(WinError::Unavailable("warm native popup host disconnected"))
+                })
+            }),
+        }
+    }
+}
+
+fn spawn_native_popup_thread(
+    executor: NativePopupExecutor,
+    view: MenuView,
+    theme: ThemeConfig,
+    cursor: (i32, i32),
+    options: NativePopupOptions,
+) -> std::io::Result<NativePopupThread> {
+    std::thread::Builder::new()
         .name("arem-native-popup".into())
         .spawn(move || executor(view, theme, cursor, options))
-    {
-        Ok(popup) => popup,
-        Err(_) => {
-            return if ticket.pending() && !stopping.load(Ordering::Acquire) {
-                NativeTrialRun::TryGpuiFallback {
-                    reason: NativeTrialFallbackReason::WindowInitFailed,
-                    context: context.clone(),
-                    reply,
-                    receiver,
-                }
-            } else {
-                NativeTrialRun::FallbackInstant {
-                    reason: "Arem menu did not appear in time",
-                }
-            };
-        }
-    };
+}
 
-    let mut timed_out = false;
-    {
-        let stop_ticket = Arc::clone(&ticket);
-        session.pump_with_loader(load, Duration::from_millis(5), || {
-            if stopping.load(Ordering::Acquire) || stop_ticket.cancelled() {
-                return true;
-            }
-            if stop_ticket.pending() {
-                if Instant::now() >= stop_ticket.first_deadline() {
-                    timed_out = true;
-                    return true;
-                }
-            } else if stop_ticket.shown_at().is_some() {
-                if Instant::now() >= stop_ticket.deadline() {
-                    timed_out = true;
-                    return true;
-                }
-            } else {
-                timed_out = true;
-                return true;
-            }
-            popup.is_finished()
-        });
+fn launch_native_popup_failed(
+    ticket: &Arc<PopupTicket>,
+    context: &MenuContext,
+    stopping: &AtomicBool,
+    reply: PopupReply,
+    receiver: mpsc::Receiver<IpcResponse>,
+) -> NativeTrialRun {
+    if ticket.pending() && !stopping.load(Ordering::Acquire) {
+        NativeTrialRun::TryGpuiFallback {
+            reason: NativeTrialFallbackReason::WindowInitFailed,
+            context: context.clone(),
+            reply,
+            receiver,
+        }
+    } else {
+        NativeTrialRun::FallbackInstant {
+            reason: "Arem menu did not appear in time",
+        }
     }
-    if timed_out || !popup.is_finished() {
-        cancel_handle.cancel();
-    }
-    let joined = popup.join();
+}
+
+fn finish_native_trial_popup(
+    bridge: &NativeMenuBridge,
+    context: &MenuContext,
+    ticket: Arc<PopupTicket>,
+    stopping: &AtomicBool,
+    reply: PopupReply,
+    receiver: mpsc::Receiver<IpcResponse>,
+    joined: Result<NativePopupOutcome, WinError>,
+) -> NativeTrialRun {
     if let Some(shown_at) = ticket.shown_at() {
         let outcome = match joined {
-            Ok(Ok(outcome)) => outcome,
-            _ => NativePopupOutcome::Dismissed,
+            Ok(outcome) => outcome,
+            Err(_) => NativePopupOutcome::Dismissed,
         };
         let cold = !NATIVE_TRIAL_DISPLAYED.swap(true, Ordering::AcqRel);
         return NativeTrialRun::Completed {
@@ -707,6 +713,170 @@ pub fn run_native_trial_popup(
         reply,
         receiver,
     }
+}
+
+/// Runs one native Win32 popup and pumps lazy Explorer branches on the calling
+/// pipe thread until the popup closes or the shared request deadline expires.
+///
+/// The executor is injectable so integration tests can exercise timeout,
+/// initialization failure, and post-show terminal paths without real windows.
+#[allow(clippy::too_many_arguments)]
+pub fn run_native_trial_popup(
+    bridge: &mut NativeMenuBridge,
+    context: &MenuContext,
+    settings: &Settings,
+    reply: PopupReply,
+    receiver: mpsc::Receiver<IpcResponse>,
+    stopping: &AtomicBool,
+    load: &mut BranchLoader<'_>,
+    executor: NativePopupExecutor,
+) -> NativeTrialRun {
+    run_native_trial_popup_with(
+        bridge,
+        context,
+        settings,
+        reply,
+        receiver,
+        stopping,
+        load,
+        TrialPopupLaunch::Executor(executor),
+    )
+}
+
+/// Production entry point for the runtime pipe worker.
+///
+/// Custom-first menus use the asynchronous warm host directly on the calling
+/// worker and pump the original lazy-branch session; every other menu keeps the
+/// dedicated executor thread. If the warm host cannot accept the popup, its
+/// returned inputs are run through the ordinary executor thread instead.
+#[allow(clippy::too_many_arguments)]
+pub fn run_default_native_trial_popup(
+    bridge: &mut NativeMenuBridge,
+    context: &MenuContext,
+    settings: &Settings,
+    reply: PopupReply,
+    receiver: mpsc::Receiver<IpcResponse>,
+    stopping: &AtomicBool,
+    load: &mut BranchLoader<'_>,
+) -> NativeTrialRun {
+    let custom_first_warm = !settings.core.behavior.show_native_items
+        && bridge
+            .initial_view
+            .find_by_action_id(crate::service::CUSTOM_FIRST_FULL_MENU_ID)
+            .is_some();
+    let launch = if custom_first_warm {
+        TrialPopupLaunch::CustomFirstWarm
+    } else {
+        TrialPopupLaunch::Executor(default_native_popup_executor())
+    };
+    run_native_trial_popup_with(
+        bridge, context, settings, reply, receiver, stopping, load, launch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_native_trial_popup_with(
+    bridge: &mut NativeMenuBridge,
+    context: &MenuContext,
+    settings: &Settings,
+    reply: PopupReply,
+    receiver: mpsc::Receiver<IpcResponse>,
+    stopping: &AtomicBool,
+    load: &mut BranchLoader<'_>,
+    launch: TrialPopupLaunch,
+) -> NativeTrialRun {
+    let ticket = Arc::clone(&reply.ticket);
+    let cancel_handle = NativePopupCancelHandle::new();
+    let session = bridge.session();
+    // One bridge serves one popup. The command bindings remain in BridgeState,
+    // so the popup thread can own the view without cloning rows and icons.
+    let view = std::mem::take(&mut bridge.initial_view);
+    let theme = settings.core.theme.clone();
+    let cursor = (context.cursor_x, context.cursor_y);
+    let palette_overrides = NativePaletteOverrides {
+        item_height: Some(settings.appearance.effective_item_height()),
+        max_width: Some(settings.appearance.menu_max_width),
+        icon_size: Some(f32::from(settings.appearance.icon_size)),
+        row_gap: Some(settings.appearance.effective_row_gap()),
+    };
+    let can_show_ticket = Arc::clone(&ticket);
+    let on_shown_ticket = Arc::clone(&ticket);
+    let options = NativePopupOptions {
+        session: Some(session.clone()),
+        restorer: Box::new(Win32FocusRestorer::new()),
+        cancel_handle: Some(cancel_handle.clone()),
+        palette_overrides,
+        hover_expand_delay_ms: Some(settings.appearance.effective_submenu_delay_ms()),
+        can_show: Some(Box::new(move || can_show_ticket.pending())),
+        on_shown: Some(Box::new(move || on_shown_ticket.acknowledge())),
+        offscreen: false,
+    };
+
+    let mut popup = match launch {
+        TrialPopupLaunch::Executor(executor) => {
+            match spawn_native_popup_thread(executor, view, theme, cursor, options) {
+                Ok(popup) => NativePopupWait::Thread(popup),
+                Err(_) => {
+                    return launch_native_popup_failed(&ticket, context, stopping, reply, receiver);
+                }
+            }
+        }
+        TrialPopupLaunch::CustomFirstWarm => {
+            match NativePopupWindow::try_enqueue_warm(view, theme, cursor, options) {
+                Ok(receiver) => NativePopupWait::Warm {
+                    receiver,
+                    received: None,
+                },
+                Err(inputs) => {
+                    let (view, theme, options) = *inputs;
+                    match spawn_native_popup_thread(
+                        default_native_popup_executor(),
+                        view,
+                        theme,
+                        cursor,
+                        options,
+                    ) {
+                        Ok(popup) => NativePopupWait::Thread(popup),
+                        Err(_) => {
+                            return launch_native_popup_failed(
+                                &ticket, context, stopping, reply, receiver,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    let mut timed_out = false;
+    {
+        let stop_ticket = Arc::clone(&ticket);
+        session.pump_with_loader(load, Duration::from_millis(5), || {
+            if stopping.load(Ordering::Acquire) || stop_ticket.cancelled() {
+                return true;
+            }
+            if stop_ticket.pending() {
+                if Instant::now() >= stop_ticket.first_deadline() {
+                    timed_out = true;
+                    return true;
+                }
+            } else if stop_ticket.shown_at().is_some() {
+                if Instant::now() >= stop_ticket.deadline() {
+                    timed_out = true;
+                    return true;
+                }
+            } else {
+                timed_out = true;
+                return true;
+            }
+            popup.is_finished()
+        });
+    }
+    if timed_out || !popup.is_finished() {
+        cancel_handle.cancel();
+    }
+    let joined = popup.join();
+    finish_native_trial_popup(bridge, context, ticket, stopping, reply, receiver, joined)
 }
 
 /// Renderer-neutral shell resolution shared by the GPUI model and this bridge.
@@ -1076,6 +1246,7 @@ fn find_enabled_custom(menu: &ResolvedMenu, target_rule_id: &str) -> Option<(Str
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -2109,5 +2280,216 @@ mod tests {
             &empty,
             ShellResolveMode::NativeMenu
         ));
+    }
+
+    #[test]
+    fn warm_popup_wait_handles_completion_and_receiver_disconnect() {
+        let (sender, receiver) = mpsc::channel();
+        let mut wait = NativePopupWait::Warm {
+            receiver,
+            received: None,
+        };
+        assert!(!wait.is_finished());
+        sender.send(Ok(NativePopupOutcome::Dismissed)).unwrap();
+        assert!(wait.is_finished());
+        assert_eq!(wait.join().unwrap(), NativePopupOutcome::Dismissed);
+
+        let (sender, receiver) = mpsc::channel::<Result<NativePopupOutcome, WinError>>();
+        let mut wait = NativePopupWait::Warm {
+            receiver,
+            received: None,
+        };
+        drop(sender);
+        assert!(wait.is_finished());
+        assert!(matches!(wait.join(), Err(WinError::Unavailable(_))));
+    }
+
+    #[test]
+    fn shown_warm_disconnect_is_terminal_dismissed_without_replay() {
+        let settings = trial_settings();
+        let context = local_txt_context();
+        let bridge = NativeMenuBridge::new(9601, settings, context.clone(), None);
+        let (reply, receiver) = PopupReply::with_timeout(9601, Duration::from_secs(30));
+        let ticket = Arc::clone(&reply.ticket);
+        assert!(ticket.acknowledge());
+        assert!(ticket.shown_at().is_some());
+
+        let run = finish_native_trial_popup(
+            &bridge,
+            &context,
+            ticket,
+            &AtomicBool::new(false),
+            reply,
+            receiver,
+            Err(WinError::Unavailable("warm native popup host disconnected")),
+        );
+        match run {
+            NativeTrialRun::Completed {
+                outcome,
+                shown_at,
+                build,
+            } => {
+                assert_eq!(outcome, NativePopupOutcome::Dismissed);
+                assert!(shown_at.is_some());
+                assert!(build.is_some());
+            }
+            _ => panic!("a shown menu must never fall back or replay"),
+        }
+    }
+
+    #[test]
+    fn pre_display_warm_disconnect_keeps_fallback_contract() {
+        let settings = trial_settings();
+        let context = local_txt_context();
+        let bridge = NativeMenuBridge::new(9602, settings, context.clone(), None);
+        let (reply, receiver) = PopupReply::with_timeout(9602, Duration::from_secs(30));
+        let ticket = Arc::clone(&reply.ticket);
+
+        let run = finish_native_trial_popup(
+            &bridge,
+            &context,
+            ticket,
+            &AtomicBool::new(false),
+            reply,
+            receiver,
+            Err(WinError::Unavailable("warm native popup host disconnected")),
+        );
+        match run {
+            NativeTrialRun::TryGpuiFallback {
+                reason,
+                context: returned_context,
+                reply,
+                receiver: _,
+            } => {
+                assert_eq!(reason, NativeTrialFallbackReason::WindowInitFailed);
+                assert_eq!(returned_context.paths, context.paths);
+                assert!(reply.ticket.pending());
+            }
+            _ => panic!("a disconnected pre-display popup must offer GPUI fallback"),
+        }
+    }
+
+    #[test]
+    fn native_trial_timeout_cancels_and_joins_worker_before_fallback() {
+        let settings = trial_settings();
+        let context = local_txt_context();
+        let mut bridge = NativeMenuBridge::new(9603, settings.clone(), context.clone(), None);
+        let (reply, receiver) = PopupReply::with_timeout(9603, Duration::from_millis(40));
+        let stopping = AtomicBool::new(false);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_worker = Arc::clone(&saw_cancel);
+        let mut load = |_index: usize| -> Vec<arem_core::NativeMenuItem> { Vec::new() };
+        let run = run_native_trial_popup(
+            &mut bridge,
+            &context,
+            &settings,
+            reply,
+            receiver,
+            &stopping,
+            &mut load,
+            Box::new(move |_view, _theme, _cursor, options| {
+                let cancel = options.cancel_handle.expect("cancel handle");
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                while !cancel.is_cancelled() && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                saw_cancel_worker.store(cancel.is_cancelled(), Ordering::Release);
+                Ok(NativePopupOutcome::Dismissed)
+            }),
+        );
+        assert!(
+            saw_cancel.load(Ordering::Acquire),
+            "timeout must cancel the popup handle"
+        );
+        match run {
+            NativeTrialRun::FallbackInstant { reason } => {
+                assert_eq!(reason, "Arem menu did not appear in time");
+            }
+            _ => panic!("a timed-out pre-display popup must not fall back to GPUI"),
+        }
+    }
+
+    #[test]
+    fn native_trial_stop_cancels_and_joins_as_terminal_dismissal() {
+        let settings = trial_settings();
+        let context = local_txt_context();
+        let mut bridge = NativeMenuBridge::new(9604, settings.clone(), context.clone(), None);
+        let (reply, receiver) = PopupReply::with_timeout(9604, Duration::from_secs(30));
+        let stopping = AtomicBool::new(true);
+        let saw_cancel = Arc::new(AtomicBool::new(false));
+        let saw_cancel_worker = Arc::clone(&saw_cancel);
+        let mut load = |_index: usize| -> Vec<arem_core::NativeMenuItem> { Vec::new() };
+        let run = run_native_trial_popup(
+            &mut bridge,
+            &context,
+            &settings,
+            reply,
+            receiver,
+            &stopping,
+            &mut load,
+            Box::new(move |_view, _theme, _cursor, options| {
+                let cancel = options.cancel_handle.expect("cancel handle");
+                let deadline = std::time::Instant::now() + Duration::from_secs(1);
+                while !cancel.is_cancelled() && std::time::Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                saw_cancel_worker.store(cancel.is_cancelled(), Ordering::Release);
+                Ok(NativePopupOutcome::Dismissed)
+            }),
+        );
+        assert!(
+            saw_cancel.load(Ordering::Acquire),
+            "stopping must cancel the popup handle"
+        );
+        match run {
+            NativeTrialRun::Completed {
+                outcome,
+                shown_at,
+                build,
+            } => {
+                assert_eq!(outcome, NativePopupOutcome::Dismissed);
+                assert!(shown_at.is_none());
+                assert!(build.is_none());
+            }
+            _ => panic!("a stopped pre-display popup must be terminal"),
+        }
+    }
+
+    #[test]
+    fn native_trial_post_show_panic_is_terminal_without_replay() {
+        let settings = trial_settings();
+        let context = local_txt_context();
+        let mut bridge = NativeMenuBridge::new(9605, settings.clone(), context.clone(), None);
+        let (reply, receiver) = PopupReply::with_timeout(9605, Duration::from_secs(30));
+        let stopping = AtomicBool::new(false);
+        let mut load = |_index: usize| -> Vec<arem_core::NativeMenuItem> { Vec::new() };
+        let run = run_native_trial_popup(
+            &mut bridge,
+            &context,
+            &settings,
+            reply,
+            receiver,
+            &stopping,
+            &mut load,
+            Box::new(
+                |_view, _theme, _cursor, mut options| -> Result<NativePopupOutcome, WinError> {
+                    assert!((options.can_show.take().expect("can_show"))());
+                    assert!((options.on_shown.take().expect("on_shown"))());
+                    panic!("injected post-show panic");
+                },
+            ),
+        );
+        match run {
+            NativeTrialRun::Completed {
+                outcome,
+                shown_at,
+                build,
+            } => {
+                assert_eq!(outcome, NativePopupOutcome::Dismissed);
+                assert!(shown_at.is_some());
+                assert!(build.is_some());
+            }
+            _ => panic!("a shown menu must never fall back or replay after panic"),
+        }
     }
 }

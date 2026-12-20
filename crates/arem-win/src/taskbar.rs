@@ -262,6 +262,26 @@ fn taskbar_enabled(behavior: &BehaviorConfig) -> bool {
     behavior.taskbar_menu != TaskbarMode::Off
 }
 
+/// Initializes the worker's COM apartment before maintaining a non-empty
+/// Explorer view, since maintenance may query Shell windows. An existing
+/// (eager taskbar) apartment is reused, and failed initialization fails closed
+/// without calling the maintainer.
+fn maintain_view<T>(
+    view: Option<ExplorerView>,
+    com: &mut Option<T>,
+    start: impl FnOnce() -> Option<T>,
+    maintain: impl FnOnce(Option<HWND>),
+) -> bool {
+    if view.is_some() && com.is_none() {
+        let Some(apartment) = start() else {
+            return false;
+        };
+        *com = Some(apartment);
+    }
+    maintain(view.map(|view| view.view));
+    true
+}
+
 fn cursor_moved(previous: Option<POINT>, current: Option<POINT>) -> bool {
     previous != current
 }
@@ -973,7 +993,20 @@ impl TaskbarListener {
                                 view = view_cache.update(point, target);
                                 moving = cursor_moved(last_point, point);
                                 last_point = point;
-                                probe.maintain(view.map(|v| v.view));
+                                if !maintain_view(
+                                    view,
+                                    &mut com,
+                                    || match Apartment::start() {
+                                        Ok(apartment) => Some(apartment),
+                                        Err(_) => {
+                                            tracing::warn!("Cannot initialize taskbar COM worker");
+                                            None
+                                        }
+                                    },
+                                    |view| probe.maintain(view),
+                                ) {
+                                    return;
+                                }
                                 let moved = schedule.observe(point, target);
                                 if moved && explorer_hit.take().is_some() {
                                     custom_rev = custom_rev.wrapping_add(1);
@@ -983,17 +1016,6 @@ impl TaskbarListener {
                                     && schedule.probe_allowed(now)
                                     && let Some(view) = view
                                 {
-                                    if com.is_none() {
-                                        match Apartment::start() {
-                                            Ok(apartment) => com = Some(apartment),
-                                            Err(_) => {
-                                                tracing::warn!(
-                                                    "Cannot initialize taskbar COM worker"
-                                                );
-                                                return;
-                                            }
-                                        }
-                                    }
                                     let started = Instant::now();
                                     schedule.begin(started);
                                     let hit = probe.probe(point, &config).and_then(|context| {
@@ -1544,6 +1566,86 @@ mod tests {
         assert!(!taskbar_enabled(&behavior));
         behavior.taskbar_menu = TaskbarMode::CtrlRightClick;
         assert!(taskbar_enabled(&behavior));
+    }
+
+    #[test]
+    fn view_maintenance_initializes_com_lazily_before_maintain() {
+        use std::cell::Cell;
+
+        let view = ExplorerView {
+            view: HWND(8 as _),
+            root: HWND(9 as _),
+            window: HWND(7 as _),
+            pid: 10,
+        };
+
+        // No view: do not initialize COM; maintenance still clears state.
+        let mut com: Option<u8> = None;
+        let started = Cell::new(false);
+        let maintained = Cell::new(false);
+        assert!(maintain_view(
+            None,
+            &mut com,
+            || {
+                started.set(true);
+                Some(0)
+            },
+            |current| {
+                assert!(current.is_none());
+                maintained.set(true);
+            },
+        ));
+        assert!(!started.get());
+        assert!(com.is_none());
+        assert!(maintained.get());
+
+        // A view initializes COM before maintain runs.
+        let mut com: Option<u8> = None;
+        let started = Cell::new(false);
+        let maintained = Cell::new(false);
+        assert!(maintain_view(
+            Some(view),
+            &mut com,
+            || {
+                assert!(!maintained.get());
+                started.set(true);
+                Some(42)
+            },
+            |current| {
+                assert!(started.get());
+                assert!(current == Some(view.view));
+                maintained.set(true);
+            },
+        ));
+        assert_eq!(com, Some(42));
+        assert!(maintained.get());
+
+        // An eager taskbar apartment is reused, never initialized twice.
+        let mut com: Option<u8> = Some(7);
+        let mut maintained = false;
+        assert!(maintain_view(
+            Some(view),
+            &mut com,
+            || panic!("existing COM apartment must be reused"),
+            |current| {
+                assert!(current == Some(view.view));
+                maintained = true;
+            },
+        ));
+        assert_eq!(com, Some(7));
+        assert!(maintained);
+
+        // Failed initialization fails closed and skips maintenance.
+        let mut com: Option<u8> = None;
+        let mut maintained = false;
+        assert!(!maintain_view(
+            Some(view),
+            &mut com,
+            || None,
+            |_| maintained = true,
+        ));
+        assert!(com.is_none());
+        assert!(!maintained);
     }
 
     #[test]

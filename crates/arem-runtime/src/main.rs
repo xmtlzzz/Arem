@@ -667,15 +667,8 @@ impl RuntimeHost for RuntimeHostImpl {
         stopping: &AtomicBool,
         load: &mut BranchLoader<'_>,
     ) -> NativeTrialRun {
-        native_bridge::run_native_trial_popup(
-            bridge,
-            context,
-            settings,
-            reply,
-            receiver,
-            stopping,
-            load,
-            native_bridge::default_native_popup_executor(),
+        native_bridge::run_default_native_trial_popup(
+            bridge, context, settings, reply, receiver, stopping, load,
         )
     }
 

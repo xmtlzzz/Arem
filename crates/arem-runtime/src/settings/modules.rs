@@ -139,6 +139,10 @@ impl MenuModule {
             .map_or((0, 0), |m| (m.items.len(), m.native_rules.len()))
     }
 
+    pub(crate) fn loaded_items(&self) -> Option<&[MenuItemRule]> {
+        self.data.as_ref().map(|fragment| fragment.items.as_slice())
+    }
+
     fn read(&self, root: &Path) -> Result<Fragment, String> {
         let text = self.source_text(root)?;
         let fragment: Fragment =

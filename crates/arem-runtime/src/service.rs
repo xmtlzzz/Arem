@@ -900,7 +900,7 @@ impl RuntimeService {
     }
 }
 
-const CUSTOM_FIRST_FULL_MENU_ID: &str = "arem.custom-first.full-menu";
+pub(crate) const CUSTOM_FIRST_FULL_MENU_ID: &str = "arem.custom-first.full-menu";
 const CUSTOM_FIRST_SLOW_TOKEN: &str = ":slow";
 const SLOW_MENU_PHASE_US: u64 = 200_000;
 const MAX_SLOW_EXTENSIONS: usize = 16;
@@ -961,12 +961,13 @@ fn safe_slow_extension(path: &std::path::Path) -> Option<String> {
 }
 
 fn custom_first_has_reserved_id(settings: &Settings) -> bool {
-    fn contains(items: &[MenuItemRule]) -> bool {
-        items
-            .iter()
-            .any(|item| item.id == CUSTOM_FIRST_FULL_MENU_ID || contains(&item.children))
-    }
-    contains(&settings.core.items)
+    menu_items_have_reserved_id(&settings.core.items)
+}
+
+fn menu_items_have_reserved_id(items: &[MenuItemRule]) -> bool {
+    items.iter().any(|item| {
+        item.id == CUSTOM_FIRST_FULL_MENU_ID || menu_items_have_reserved_id(&item.children)
+    })
 }
 
 fn custom_first_target(context: &MenuContext) -> Option<CustomFirstTarget> {
@@ -1020,29 +1021,36 @@ fn is_local_folder_path(path: &str) -> bool {
 }
 
 fn custom_first_menu_settings(settings: &Settings) -> Option<Settings> {
-    // Expand once so the reserved-id check and derived menu share one Cow.
-    let expanded = settings.expanded();
-    if custom_first_has_reserved_id(&expanded) {
+    if custom_first_has_reserved_id(settings) {
         return None;
     }
-    let mut derived = expanded.into_owned();
-    // Resolution is read-only and never saves or mutates persistent settings.
-    derived.core.enabled = true;
-    derived
-        .core
-        .quick_actions
-        .retain(|quick| matches!(&quick.target, QuickActionTarget::Custom(_)));
-    derived.core.native_rules.clear();
-    derived.core.behavior.show_quick_actions = !derived.core.quick_actions.is_empty();
-    derived.core.behavior.compact_quick_actions = false;
-    derived.core.behavior.show_native_items = false;
-    derived.core.behavior.menu_scene = MenuScene::Off;
-    derived.core.behavior.enable_search = false;
-    let title = match derived.core.behavior.locale {
+    // Derive the host menu directly from the reviewed in-memory module payload.
+    // Showing a popup never opens module files, and native-only modules are
+    // discarded by this host anyway.
+    let mut imported_item_count = 0usize;
+    let mut has_loaded_module = false;
+    for module in &settings.imports {
+        let Some(loaded_items) = module.loaded_items() else {
+            continue;
+        };
+        has_loaded_module = true;
+        if menu_items_have_reserved_id(loaded_items) {
+            return None;
+        }
+        imported_item_count += loaded_items.len();
+    }
+    let mut items = Vec::with_capacity(settings.core.items.len() + imported_item_count + 1);
+    items.extend(settings.core.items.iter().cloned());
+    for module in &settings.imports {
+        if let Some(loaded_items) = module.loaded_items() {
+            items.extend(loaded_items.iter().cloned());
+        }
+    }
+    let title = match settings.core.behavior.locale {
         UiLocale::ZhCn => "完整菜单",
         UiLocale::EnUs => "Full menu",
     };
-    derived.core.items.push(MenuItemRule {
+    items.push(MenuItemRule {
         id: CUSTOM_FIRST_FULL_MENU_ID.into(),
         title: title.into(),
         icon: Some("ellipsis".into()),
@@ -1055,7 +1063,38 @@ fn custom_first_menu_settings(settings: &Settings) -> Option<Settings> {
         }),
         children: Vec::new(),
     });
-    Some(derived)
+    let quick_actions: Vec<_> = settings
+        .core
+        .quick_actions
+        .iter()
+        .filter(|quick| matches!(&quick.target, QuickActionTarget::Custom(_)))
+        .cloned()
+        .collect();
+    let mut behavior = settings.core.behavior.clone();
+    behavior.show_quick_actions = !quick_actions.is_empty();
+    behavior.compact_quick_actions = false;
+    behavior.show_native_items = false;
+    behavior.menu_scene = MenuScene::Off;
+    behavior.enable_search = false;
+    Some(Settings {
+        folders: Arc::clone(&settings.folders),
+        // Materialized modules must not expand again when the host resolves it.
+        imports: if has_loaded_module {
+            Vec::new()
+        } else {
+            settings.imports.clone()
+        },
+        core: arem_core::AremConfig {
+            enabled: true,
+            behavior,
+            theme: settings.core.theme.clone(),
+            quick_actions,
+            items,
+            native_rules: Vec::new(),
+        },
+        appearance: settings.appearance.clone(),
+        subtitles: settings.subtitles.clone(),
+    })
 }
 
 fn custom_first_has_actions(menu: &ResolvedMenu) -> bool {
@@ -1415,6 +1454,168 @@ mod tests {
         settings
     }
 
+    fn attach_imported_modules(settings: Settings, modules: &[(&str, &str)]) -> Settings {
+        static NEXT_IMPORT_DIR: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "arem-service-custom-first-{}-{}",
+            std::process::id(),
+            NEXT_IMPORT_DIR.fetch_add(1, Ordering::Relaxed),
+        ));
+        let imports_dir = root.join("imports");
+        std::fs::create_dir_all(&imports_dir).unwrap();
+        for &(file, contents) in modules {
+            std::fs::write(imports_dir.join(file), contents).unwrap();
+        }
+        let manifest = modules
+            .iter()
+            .map(|(file, _)| format!("[[imports]]\nfile = \"{file}\"\n"))
+            .collect::<String>();
+        let preview = settings
+            .preview_import_toml_in(&manifest, &root)
+            .expect("preview imported modules");
+        let selected = modules
+            .iter()
+            .map(|(file, _)| (*file).to_owned())
+            .collect::<std::collections::HashSet<_>>();
+        let result = settings.apply_import_selection_in(
+            &preview,
+            &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
+            &selected,
+            &root,
+        );
+        assert!(
+            result.skipped_conflicts.is_empty(),
+            "{:?}",
+            result.skipped_conflicts
+        );
+        assert_eq!(result.added_modules, modules.len());
+        let next = result.next;
+        let _ = std::fs::remove_dir_all(&root);
+        next
+    }
+
+    fn mixed_imported_settings() -> Settings {
+        let mut settings = custom_first_settings(UiLocale::EnUs);
+        settings.core.enabled = false;
+        settings.core.behavior.compact_quick_actions = true;
+        settings.core.behavior.menu_scene = MenuScene::Development;
+        settings.core.behavior.enable_search = true;
+        settings.core.native_rules = vec![arem_core::NativeItemRule {
+            id: "local-rename".into(),
+            enabled: true,
+            verb: Some("open".into()),
+            title: None,
+            find: Vec::new(),
+            parent_path: None,
+            condition: MatchCondition::default(),
+            operation: arem_core::NativeOperation::Rename {
+                new_title: "Opened".into(),
+                new_icon: None,
+            },
+        }];
+        let custom_quick = |id: &str, enabled: bool| QuickAction {
+            id: id.into(),
+            title: format!("{id} title"),
+            icon: None,
+            enabled,
+            condition: MatchCondition::default(),
+            target: QuickActionTarget::Custom(ItemAction::CopyText {
+                template: "@sel.paths".into(),
+            }),
+        };
+        settings.core.quick_actions = vec![
+            QuickAction {
+                id: "native-open".into(),
+                title: "Open".into(),
+                icon: None,
+                enabled: true,
+                condition: MatchCondition::default(),
+                target: QuickActionTarget::NativeVerb("open".into()),
+            },
+            custom_quick("custom-quick", true),
+            custom_quick("custom-quick-disabled", false),
+        ];
+        settings.appearance.opacity = Some(0.82);
+        settings.appearance.item_height = 36.0;
+        settings.core.theme.background = "#123456".into();
+        settings.core.theme.font_size = 15.0;
+        settings
+            .subtitles
+            .insert("local-first".into(), "Local subtitle".into());
+        settings.folders = Arc::new(folders::Index::from([(
+            r"C:\Tools".to_owned(),
+            vec!["Arem".to_owned()],
+        )]));
+        attach_imported_modules(
+            settings,
+            &[
+                (
+                    "first.toml",
+                    r#"
+[[items]]
+id = "imported-first"
+title = "Imported first"
+condition = { targets = ["file"] }
+action = { type = "copy_text", template = "first" }
+
+[[native_rules]]
+id = "imported-native"
+title = "Imported native"
+operation = { type = "hide" }
+"#,
+                ),
+                (
+                    "second.toml",
+                    r#"
+[[items]]
+id = "imported-second"
+title = "Imported second"
+condition = { targets = ["file"] }
+action = { type = "copy_text", template = "second" }
+"#,
+                ),
+            ],
+        )
+    }
+
+    fn reference_custom_first_menu_settings(settings: &Settings) -> Option<Settings> {
+        let expanded = settings.expanded();
+        if custom_first_has_reserved_id(&expanded) {
+            return None;
+        }
+        let mut derived = expanded.into_owned();
+        derived.core.enabled = true;
+        derived
+            .core
+            .quick_actions
+            .retain(|quick| matches!(&quick.target, QuickActionTarget::Custom(_)));
+        derived.core.native_rules.clear();
+        derived.core.behavior.show_quick_actions = !derived.core.quick_actions.is_empty();
+        derived.core.behavior.compact_quick_actions = false;
+        derived.core.behavior.show_native_items = false;
+        derived.core.behavior.menu_scene = MenuScene::Off;
+        derived.core.behavior.enable_search = false;
+        let title = match derived.core.behavior.locale {
+            UiLocale::ZhCn => "完整菜单",
+            UiLocale::EnUs => "Full menu",
+        };
+        derived.core.items.push(MenuItemRule {
+            id: CUSTOM_FIRST_FULL_MENU_ID.into(),
+            title: title.into(),
+            icon: Some("ellipsis".into()),
+            enabled: true,
+            kind: RuleKind::Item,
+            position: MenuPosition::Bottom,
+            condition: MatchCondition::default(),
+            action: Some(ItemAction::Builtin {
+                command: BuiltinCommand::ReloadConfig,
+            }),
+            children: Vec::new(),
+        });
+        Some(derived)
+    }
+
     fn add_folder_rule(settings: &mut Settings) {
         settings.core.items.push(MenuItemRule {
             id: "custom-folder".into(),
@@ -1656,6 +1857,164 @@ mod tests {
             assert_eq!(counts.custom.load(Ordering::Relaxed), 0);
             assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
         }
+    }
+
+    #[test]
+    fn custom_first_menu_settings_matches_expanded_reference_with_mixed_imports() {
+        let settings = mixed_imported_settings();
+        let original = settings.clone();
+        let derived = custom_first_menu_settings(&settings).expect("derived settings");
+        let expected = reference_custom_first_menu_settings(&settings).expect("reference");
+        assert_eq!(derived, expected);
+        assert!(Arc::ptr_eq(&derived.folders, &settings.folders));
+        assert_eq!(derived.subtitles, settings.subtitles);
+        assert_eq!(derived.appearance, settings.appearance);
+        assert_eq!(derived.core.theme, settings.core.theme);
+        assert!(derived.core.enabled);
+        assert!(derived.imports.is_empty());
+        assert_eq!(
+            derived
+                .core
+                .items
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            [
+                "custom-txt",
+                "disabled",
+                "pdf-only",
+                "imported-first",
+                "imported-second",
+                CUSTOM_FIRST_FULL_MENU_ID,
+            ]
+        );
+        let full = derived.core.items.last().unwrap();
+        assert_eq!(full.title, "Full menu");
+        assert_eq!(full.position, MenuPosition::Bottom);
+        assert_eq!(
+            full.action,
+            Some(ItemAction::Builtin {
+                command: BuiltinCommand::ReloadConfig,
+            })
+        );
+        assert!(derived.core.native_rules.is_empty());
+        assert_eq!(
+            derived
+                .core
+                .quick_actions
+                .iter()
+                .map(|quick| quick.id.as_str())
+                .collect::<Vec<_>>(),
+            ["custom-quick", "custom-quick-disabled"]
+        );
+        let behavior = &derived.core.behavior;
+        assert!(behavior.show_quick_actions);
+        assert!(!behavior.compact_quick_actions);
+        assert!(!behavior.show_native_items);
+        assert_eq!(behavior.menu_scene, MenuScene::Off);
+        assert!(!behavior.enable_search);
+        assert_eq!(behavior.locale, UiLocale::EnUs);
+        assert_eq!(
+            behavior.custom_first_extensions,
+            settings.core.behavior.custom_first_extensions
+        );
+        assert_eq!(settings, original);
+    }
+
+    #[test]
+    fn custom_first_menu_settings_native_only_module_and_chinese_title_match_reference() {
+        let mut settings = custom_first_settings(UiLocale::ZhCn);
+        settings.core.quick_actions = vec![QuickAction {
+            id: "native-only".into(),
+            title: "Native".into(),
+            icon: None,
+            enabled: true,
+            condition: MatchCondition::default(),
+            target: QuickActionTarget::NativeVerb("open".into()),
+        }];
+        settings = attach_imported_modules(
+            settings,
+            &[(
+                "native-only.toml",
+                r#"
+[[native_rules]]
+id = "imported-native-only"
+title = "Imported native only"
+operation = { type = "hide" }
+"#,
+            )],
+        );
+        let derived = custom_first_menu_settings(&settings).expect("derived settings");
+        let expected = reference_custom_first_menu_settings(&settings).expect("reference");
+        assert_eq!(derived, expected);
+        assert!(derived.imports.is_empty());
+        assert!(derived.core.quick_actions.is_empty());
+        assert!(!derived.core.behavior.show_quick_actions);
+        assert!(derived.core.native_rules.is_empty());
+        assert_eq!(derived.core.items.len(), settings.core.items.len() + 1);
+        assert_eq!(derived.core.items.last().unwrap().title, "完整菜单");
+    }
+
+    #[test]
+    fn custom_first_imported_action_executes_and_full_menu_falls_back() {
+        let mut settings = mixed_imported_settings();
+        settings.core.enabled = true;
+        // The fixture's 0.82 opacity disallows native_taskbar_eligible.
+        settings.appearance.opacity = None;
+        let original = settings.clone();
+        let execute_imported: NativeFn = Arc::new(|bridge, _context, _reply, _receiver| {
+            let view = bridge.initial_view();
+            let ids = view
+                .actions
+                .iter()
+                .map(|action| action.id.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(ids.iter().filter(|id| **id == "imported-first").count(), 1);
+            assert_eq!(ids.iter().filter(|id| **id == "imported-second").count(), 1);
+            let second = ids
+                .iter()
+                .position(|id| *id == "imported-second")
+                .expect("imported second item");
+            let full = ids
+                .iter()
+                .position(|id| *id == CUSTOM_FIRST_FULL_MENU_ID)
+                .expect("full menu item");
+            assert!(second < full);
+            let binding = view
+                .find_by_action_id("imported-second")
+                .cloned()
+                .expect("imported action binding");
+            NativeTrialRun::Completed {
+                outcome: NativePopupOutcome::Activated(binding),
+                shown_at: Some(Instant::now()),
+                build: None,
+            }
+        });
+        let (service, counts) = self::service(settings.clone(), execute_imported);
+        assert!(service.show_custom_first(&txt_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.custom.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(service.settings().core, original.core);
+        assert_eq!(service.settings().imports, original.imports);
+
+        let select_full: NativeFn = Arc::new(|bridge, _context, _reply, _receiver| {
+            let binding = bridge
+                .initial_view()
+                .find_by_action_id(CUSTOM_FIRST_FULL_MENU_ID)
+                .cloned()
+                .expect("full menu binding");
+            NativeTrialRun::Completed {
+                outcome: NativePopupOutcome::Activated(binding),
+                shown_at: Some(Instant::now()),
+                build: None,
+            }
+        });
+        let (full, full_counts) = self::service(settings, select_full);
+        assert!(!full.show_custom_first(&txt_context()));
+        assert_eq!(full_counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(full_counts.custom.load(Ordering::Relaxed), 0);
+        assert_eq!(full_counts.compat.load(Ordering::Relaxed), 0);
     }
 
     #[test]

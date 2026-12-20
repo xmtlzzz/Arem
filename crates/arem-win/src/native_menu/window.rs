@@ -552,6 +552,62 @@ impl NativePopupWindow {
         Ok(popup.guard.outcome())
     }
 
+    /// Nonblocking variant of [`Self::show_with_options`] for interactive popups.
+    ///
+    /// Enqueues the popup on the reusable warm host thread and returns the receiver for its
+    /// outcome without waiting. Offscreen popups, an unavailable host, or a failed send return
+    /// the original inputs unchanged so the caller can fall back to the legacy launcher thread.
+    /// A send that was accepted by the host is never retried.
+    pub fn try_enqueue_warm(
+        view: MenuView,
+        theme: ThemeConfig,
+        cursor: (i32, i32),
+        options: NativePopupOptions,
+    ) -> WarmEnqueueResult {
+        if options.offscreen {
+            return Err(Box::new((view, theme, options)));
+        }
+        enable_per_monitor_dpi_v2();
+        let origin_hwnd = options.restorer.capture_origin();
+        let Some(sender) = warm_popup_host_sender() else {
+            return Err(Box::new((view, theme, options)));
+        };
+        Self::enqueue_warm(sender, view, theme, cursor, options, origin_hwnd)
+    }
+
+    fn enqueue_warm(
+        sender: mpsc::Sender<WarmCommand>,
+        view: MenuView,
+        theme: ThemeConfig,
+        cursor: (i32, i32),
+        options: NativePopupOptions,
+        origin_hwnd: isize,
+    ) -> WarmEnqueueResult {
+        let (reply, reply_rx) = mpsc::channel();
+        let request = Box::new(WarmOpenRequest {
+            view,
+            theme,
+            cursor,
+            options,
+            origin_hwnd,
+        });
+        match sender.send(WarmCommand::Open { request, reply }) {
+            Ok(()) => Ok(reply_rx),
+            Err(mpsc::SendError(WarmCommand::Open { request, .. })) => {
+                let WarmOpenRequest {
+                    view,
+                    theme,
+                    options,
+                    ..
+                } = *request;
+                Err(Box::new((view, theme, options)))
+            }
+            Err(mpsc::SendError(WarmCommand::Shutdown)) => {
+                unreachable!("send returns the original Open command")
+            }
+        }
+    }
+
     /// Dispatches one interactive popup to the reusable warm host thread and blocks until the
     /// modal loop finishes. Falls back to a fresh window on the calling thread if the host
     /// thread died between look-up and dispatch.
@@ -563,32 +619,17 @@ impl NativePopupWindow {
         options: NativePopupOptions,
         origin_hwnd: isize,
     ) -> Result<NativePopupOutcome, WinError> {
-        let (reply, reply_rx) = mpsc::channel();
-        let request = WarmOpenRequest {
-            view,
-            theme: theme.clone(),
-            cursor,
-            options,
-            origin_hwnd,
-        };
-        if let Err(mpsc::SendError(WarmCommand::Open { request, .. })) =
-            sender.send(WarmCommand::Open {
-                request: Box::new(request),
-                reply,
-            })
-        {
-            let WarmOpenRequest {
-                view,
-                theme,
-                cursor,
-                options,
-                origin_hwnd,
-            } = *request;
-            let renderer = NativeMenuRenderer::with_shared_icons();
-            let mut popup = Self::new(view, &theme, cursor, options, renderer, origin_hwnd);
-            popup.run_modal()?;
-            return Ok(popup.guard.outcome());
-        }
+        let reply_rx =
+            match Self::enqueue_warm(sender, view, theme.clone(), cursor, options, origin_hwnd) {
+                Ok(reply_rx) => reply_rx,
+                Err(inputs) => {
+                    let (view, theme, options) = *inputs;
+                    let renderer = NativeMenuRenderer::with_shared_icons();
+                    let mut popup = Self::new(view, &theme, cursor, options, renderer, origin_hwnd);
+                    popup.run_modal()?;
+                    return Ok(popup.guard.outcome());
+                }
+            };
         match reply_rx.recv() {
             Ok(result) => result,
             Err(_) => Err(WinError::Unavailable("warm native popup host stopped")),
@@ -1719,6 +1760,11 @@ pub(super) struct WarmOpenRequest {
     pub(super) origin_hwnd: isize,
 }
 
+type WarmEnqueueResult = Result<
+    mpsc::Receiver<Result<NativePopupOutcome, WinError>>,
+    Box<(MenuView, ThemeConfig, NativePopupOptions)>,
+>;
+
 enum WarmCommand {
     Open {
         request: Box<WarmOpenRequest>,
@@ -2226,6 +2272,83 @@ mod tests {
             options: NativePopupOptions::default(),
             origin_hwnd: 0,
         }
+    }
+
+    struct TrackingFocusRestorer {
+        captures: Arc<AtomicIsize>,
+        origin: isize,
+    }
+
+    impl FocusRestorer for TrackingFocusRestorer {
+        fn capture_origin(&self) -> isize {
+            self.captures.fetch_add(1, Ordering::AcqRel);
+            self.origin
+        }
+
+        fn hide_popup(&self, _popup_hwnd: isize) {}
+
+        fn restore_origin_focus(&self, _origin_hwnd: isize) {}
+    }
+
+    #[test]
+    fn try_enqueue_warm_offscreen_returns_original_inputs_without_capturing_origin() {
+        let view = test_view(3);
+        let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        let expected_background = theme.background.clone();
+        let expected_backdrop = theme.backdrop;
+        let captures = Arc::new(AtomicIsize::new(0));
+        let options = NativePopupOptions {
+            restorer: Box::new(TrackingFocusRestorer {
+                captures: Arc::clone(&captures),
+                origin: 4242,
+            }),
+            hover_expand_delay_ms: Some(321),
+            offscreen: true,
+            ..NativePopupOptions::default()
+        };
+
+        let Err(inputs) = NativePopupWindow::try_enqueue_warm(view, theme, (12, 34), options)
+        else {
+            panic!("offscreen popups must not use the warm host");
+        };
+        let (view, theme, options) = *inputs;
+        assert_eq!(view.items.len(), 3);
+        assert_eq!(theme.background, expected_background);
+        assert_eq!(theme.backdrop, expected_backdrop);
+        assert!(options.offscreen);
+        assert_eq!(options.hover_expand_delay_ms, Some(321));
+        assert_eq!(captures.load(Ordering::Acquire), 0);
+        assert_eq!(options.restorer.capture_origin(), 4242);
+        assert_eq!(captures.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn try_enqueue_warm_send_failure_returns_original_inputs() {
+        let view = test_view(2);
+        let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        let expected_background = theme.background.clone();
+        let expected_backdrop = theme.backdrop;
+        let options = NativePopupOptions {
+            restorer: Box::new(NoopFocusRestorer),
+            hover_expand_delay_ms: Some(75),
+            offscreen: false,
+            ..NativePopupOptions::default()
+        };
+        let (sender, receiver) = mpsc::channel::<WarmCommand>();
+        drop(receiver);
+
+        let Err(inputs) =
+            NativePopupWindow::enqueue_warm(sender, view, theme, (56, 78), options, 1234)
+        else {
+            panic!("send to a closed host channel must fail");
+        };
+        let (view, theme, options) = *inputs;
+        assert_eq!(view.items.len(), 2);
+        assert_eq!(theme.background, expected_background);
+        assert_eq!(theme.backdrop, expected_backdrop);
+        assert!(!options.offscreen);
+        assert_eq!(options.hover_expand_delay_ms, Some(75));
+        assert_eq!(options.restorer.capture_origin(), 0);
     }
 
     #[test]
