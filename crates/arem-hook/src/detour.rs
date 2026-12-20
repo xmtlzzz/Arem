@@ -1,6 +1,7 @@
 use std::mem::{MaybeUninit, align_of, size_of};
 use std::ops::Range;
 use std::ptr::null_mut;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -34,7 +35,7 @@ use windows_core::{BOOL, PCWSTR, s, w};
 
 use crate::catch_ffi;
 use crate::hmenu::capture_timed_with_file_options;
-use crate::state::{CapturedShellContext, HookGuard, matches_shell_menu, take_fresh_shell_context};
+use crate::state::{CapturedShellContext, HookGuard, take_shell_context_for_menu};
 
 const MODULE_NAMES: [PCWSTR; 5] = [
     w!("explorer.exe"),
@@ -44,10 +45,10 @@ const MODULE_NAMES: [PCWSTR; 5] = [
     w!("comctl32.dll"),
 ];
 const ALL_SCANNED: usize = (1 << MODULE_NAMES.len()) - 1;
-const SNAPSHOT_MAX_AGE: Duration = Duration::from_millis(2_500);
+const SNAPSHOT_MAX_AGE: Duration = Duration::from_millis(5_000);
 const IMAGE_FILE_MACHINE_AMD64: u16 = 0x8664;
 
-static INSTALLING: AtomicBool = AtomicBool::new(false);
+static INSTALL_LOCK: Mutex<()> = Mutex::new(());
 static SCANNED_MODULES: AtomicUsize = AtomicUsize::new(0);
 static PINNED: AtomicBool = AtomicBool::new(false);
 static PATCHES: AtomicPtr<PatchedSlot> = AtomicPtr::new(null_mut());
@@ -408,25 +409,19 @@ fn patch_import(image: &Image, rva: usize, import: PopupImport) -> bool {
     true
 }
 
-struct InstallGuard;
-
-impl Drop for InstallGuard {
-    fn drop(&mut self) {
-        INSTALLING.store(false, Ordering::Release);
-    }
-}
-
 // Called from IShellExtInit only after scoping to Explorer, outside the loader lock.
 pub(crate) fn ensure_hooks_installed() {
-    if !cfg!(target_arch = "x86_64")
-        || SCANNED_MODULES.load(Ordering::Acquire) == ALL_SCANNED
-        || INSTALLING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-    {
+    if !cfg!(target_arch = "x86_64") || SCANNED_MODULES.load(Ordering::Acquire) == ALL_SCANNED {
         return;
     }
-    let _guard = InstallGuard;
+    // Concurrent COM Initialize calls must wait for the active scan instead of
+    // entering TrackPopupMenuEx before every IAT slot has been patched.
+    let _installing = INSTALL_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if SCANNED_MODULES.load(Ordering::Acquire) == ALL_SCANNED {
+        return;
+    }
     let mut scanned = SCANNED_MODULES.load(Ordering::Relaxed);
     for (index, name) in MODULE_NAMES.into_iter().enumerate() {
         let bit = 1 << index;
@@ -632,11 +627,9 @@ fn source_view(owner: HWND, x: i32, y: i32) -> u64 {
 }
 
 fn intercept_popup(menu: HMENU, flags: u32, x: i32, y: i32, owner: HWND) -> Option<BOOL> {
-    let matches = matches_shell_menu(menu);
-    let snapshot = take_fresh_shell_context(SNAPSHOT_MAX_AGE)?;
-    if !matches {
-        return None;
-    }
+    // Only the menu bound to the captured shell context may consume it. An
+    // unrelated TrackPopupMenuEx must leave the fresh snapshot for our menu.
+    let snapshot = take_shell_context_for_menu(menu, SNAPSHOT_MAX_AGE)?;
     // Explorer may spend hundreds of milliseconds building the menu after
     // Shift+F10 or Shift+right-click. Preserve its original extended request.
     let mut modifiers = modifier_key_state();

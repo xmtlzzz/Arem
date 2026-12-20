@@ -1,6 +1,7 @@
 //! One framed request and response per connection on a local, byte-mode named pipe.
 
 use std::io::{self, Read, Write};
+use std::mem::size_of;
 use std::os::windows::io::OwnedHandle;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,7 +18,11 @@ use windows::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND,
     ERROR_IO_PENDING, ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
     ERROR_PIPE_NOT_CONNECTED, ERROR_SEM_TIMEOUT, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE,
-    SetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+    HLOCAL, LocalFree, SetLastError, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT, WIN32_ERROR,
+};
+use windows::Win32::Security::{
+    GetTokenInformation, PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_MODE,
@@ -31,15 +36,15 @@ use windows::Win32::System::Pipes::{
     PeekNamedPipe, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{
-    CreateEventW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, ResetEvent,
-    SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, EVENT_MODIFY_STATE, GetCurrentProcess, INFINITE, OpenEventW, OpenProcessToken,
+    ResetEvent, SYNCHRONIZATION_SYNCHRONIZE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     MSG, MWMO_NONE, MsgWaitForMultipleObjectsEx, PM_NOREMOVE, PeekMessageW, QS_MOUSEBUTTON,
     QS_SENDMESSAGE, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_NCLBUTTONDOWN, WM_NCMBUTTONDOWN,
     WM_NCRBUTTONDOWN, WM_RBUTTONDOWN,
 };
-use windows_core::{Error, PCWSTR};
+use windows_core::{BOOL, Error, PCWSTR, PWSTR};
 
 use crate::{WinError, raw_handle, take_handle, wide};
 
@@ -49,6 +54,20 @@ const BUFFER_BYTES: u32 = 64 * 1024;
 const INSTANCE_COUNT: u32 = 3;
 const POPUP_WARM_HINT_NAME: PCWSTR =
     windows_core::w!("Local\\Arem.PopupWarmHint.v1.{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}");
+
+windows_core::link!(
+    "advapi32.dll" "system" fn ConvertSidToStringSidW(sid: *mut core::ffi::c_void, string_sid: *mut PWSTR) -> BOOL
+);
+windows_core::link!(
+    "advapi32.dll" "system" fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        string_security_descriptor: PCWSTR,
+        string_sd_revision: u32,
+        security_descriptor: *mut PSECURITY_DESCRIPTOR,
+        security_descriptor_size: *mut u32,
+    ) -> BOOL
+);
+
+const SDDL_REVISION_1: u32 = 1;
 
 struct Stop {
     requested: AtomicBool,
@@ -66,11 +85,112 @@ pub struct PipeServer {
     _popup_watchdog: OwnedHandle,
 }
 
+struct LocalString(PWSTR);
+
+impl LocalString {
+    fn text(&self) -> io::Result<String> {
+        unsafe { self.0.to_string() }.map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+    }
+}
+
+impl Drop for LocalString {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0.cast()))) };
+        }
+    }
+}
+
+struct SecurityDescriptor(PSECURITY_DESCRIPTOR);
+
+impl Drop for SecurityDescriptor {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            let _ = unsafe { LocalFree(Some(HLOCAL(self.0.0))) };
+        }
+    }
+}
+
+fn current_user_sid_string() -> io::Result<LocalString> {
+    let mut token = HANDLE::default();
+    unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }
+        .map_err(win_io_error)?;
+    let token = unsafe { take_handle(token) };
+
+    let mut needed = 0;
+    let _ = unsafe { GetTokenInformation(raw_handle(&token), TokenUser, None, 0, &mut needed) };
+    if needed == 0 {
+        return Err(io::Error::other(
+            "GetTokenInformation returned no TokenUser size",
+        ));
+    }
+    // usize words keep the buffer aligned for TOKEN_USER and its embedded SID.
+    let mut buffer = vec![0usize; (needed as usize).div_ceil(size_of::<usize>())];
+    let mut returned = 0;
+    unsafe {
+        GetTokenInformation(
+            raw_handle(&token),
+            TokenUser,
+            Some(buffer.as_mut_ptr().cast()),
+            needed,
+            &mut returned,
+        )
+    }
+    .map_err(win_io_error)?;
+    if (returned as usize) < size_of::<TOKEN_USER>() {
+        return Err(io::Error::other(
+            "GetTokenInformation returned a short TokenUser",
+        ));
+    }
+    // SAFETY: the buffer is aligned and GetTokenInformation filled it with TOKEN_USER.
+    let user = unsafe { &*buffer.as_ptr().cast::<TOKEN_USER>() };
+    if user.User.Sid.is_invalid() {
+        return Err(io::Error::other("current process token has no user SID"));
+    }
+    let mut sid = PWSTR::null();
+    if !unsafe { ConvertSidToStringSidW(user.User.Sid.0, &mut sid) }.as_bool() {
+        return Err(last_io_error());
+    }
+    Ok(LocalString(sid))
+}
+
+fn current_user_security_descriptor() -> io::Result<SecurityDescriptor> {
+    let sid = current_user_sid_string()?.text()?;
+    let sddl = format!("D:P(A;;GA;;;{sid})");
+    let mut wide_sddl: Vec<u16> = sddl.encode_utf16().collect();
+    wide_sddl.push(0);
+    let mut descriptor = PSECURITY_DESCRIPTOR::default();
+    if !unsafe {
+        ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            PCWSTR(wide_sddl.as_ptr()),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        )
+    }
+    .as_bool()
+    {
+        return Err(last_io_error());
+    }
+    if descriptor.is_invalid() {
+        return Err(io::Error::other(
+            "ConvertStringSecurityDescriptorToSecurityDescriptorW returned null",
+        ));
+    }
+    Ok(SecurityDescriptor(descriptor))
+}
+
 fn create_instance(name: &[u16], first: bool) -> io::Result<OwnedHandle> {
     let mut flags = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
     if first {
         flags |= FILE_FLAG_FIRST_PIPE_INSTANCE;
     }
+    let descriptor = current_user_security_descriptor()?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: BOOL(0),
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -80,12 +200,16 @@ fn create_instance(name: &[u16], first: bool) -> io::Result<OwnedHandle> {
             BUFFER_BYTES,
             BUFFER_BYTES,
             0,
-            None,
+            Some(&attributes as *const SECURITY_ATTRIBUTES),
         )
     };
     if handle.is_invalid() {
-        return Err(last_io_error());
+        // Capture GetLastError before dropping the descriptor calls LocalFree.
+        let err = last_io_error();
+        drop(descriptor);
+        return Err(err);
     }
+    drop(descriptor);
     Ok(unsafe { take_handle(handle) })
 }
 
@@ -876,7 +1000,156 @@ fn timed_out() -> io::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::c_void;
     use std::sync::mpsc;
+    use windows::Win32::Foundation::GENERIC_ALL;
+    use windows::Win32::Security::{
+        ACCESS_ALLOWED_ACE, ACL, ACL_SIZE_INFORMATION, AclSizeInformation, GetAce,
+        GetAclInformation, GetSecurityDescriptorDacl, IsValidAcl, IsValidSecurityDescriptor,
+        IsValidSid, PSID,
+    };
+    use windows::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
+    use windows::Win32::System::SystemServices::ACCESS_ALLOWED_ACE_TYPE;
+    use windows::Win32::System::Threading::GetProcessHandleCount;
+
+    windows_core::link!(
+        "advapi32.dll" "system" fn GetSecurityInfo(
+            handle: HANDLE,
+            object_type: i32,
+            security_info: u32,
+            sid_owner: *mut PSID,
+            sid_group: *mut PSID,
+            dacl: *mut *mut ACL,
+            sacl: *mut *mut ACL,
+            security_descriptor: *mut PSECURITY_DESCRIPTOR,
+        ) -> u32
+    );
+
+    fn assert_single_current_user_ace(descriptor: PSECURITY_DESCRIPTOR) -> u32 {
+        assert!(!descriptor.is_invalid());
+        assert!(unsafe { IsValidSecurityDescriptor(descriptor) }.as_bool());
+        let mut present = BOOL(0);
+        let mut dacl: *mut ACL = std::ptr::null_mut();
+        let mut defaulted = BOOL(0);
+        unsafe { GetSecurityDescriptorDacl(descriptor, &mut present, &mut dacl, &mut defaulted) }
+            .unwrap();
+        assert!(present.as_bool());
+        assert!(!defaulted.as_bool());
+        assert!(!dacl.is_null());
+        assert!(unsafe { IsValidAcl(dacl) }.as_bool());
+        let mut info = ACL_SIZE_INFORMATION::default();
+        unsafe {
+            GetAclInformation(
+                dacl,
+                (&mut info as *mut ACL_SIZE_INFORMATION).cast(),
+                size_of::<ACL_SIZE_INFORMATION>() as u32,
+                AclSizeInformation,
+            )
+        }
+        .unwrap();
+        assert_eq!(info.AceCount, 1);
+        let mut ace = std::ptr::null_mut::<c_void>();
+        unsafe { GetAce(dacl, 0, &mut ace) }.unwrap();
+        // SAFETY: GetAce returns an ACCESS_ALLOWED_ACE inside the valid DACL.
+        let ace = unsafe { &*ace.cast::<ACCESS_ALLOWED_ACE>() };
+        assert_eq!(u32::from(ace.Header.AceType), ACCESS_ALLOWED_ACE_TYPE);
+        assert_eq!(ace.Header.AceFlags, 0);
+        let sid = PSID(std::ptr::addr_of!(ace.SidStart).cast_mut().cast());
+        assert!(unsafe { IsValidSid(sid) }.as_bool());
+        let mut sid_text = PWSTR::null();
+        assert!(unsafe { ConvertSidToStringSidW(sid.0, &mut sid_text) }.as_bool());
+        let sid_text = LocalString(sid_text);
+        let expected = current_user_sid_string().unwrap().text().unwrap();
+        assert_eq!(sid_text.text().unwrap(), expected);
+        ace.Mask
+    }
+
+    fn process_handle_count() -> u32 {
+        let mut count = 0;
+        unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) }.unwrap();
+        count
+    }
+
+    #[test]
+    fn pipe_security_descriptor_allows_only_current_user() {
+        let descriptor = current_user_security_descriptor().unwrap();
+        assert_eq!(assert_single_current_user_ace(descriptor.0), GENERIC_ALL.0);
+    }
+
+    #[test]
+    fn security_descriptor_construction_releases_handles_and_memory() {
+        let before = process_handle_count();
+        for _ in 0..2048 {
+            let descriptor = current_user_security_descriptor().unwrap();
+            assert!(unsafe { IsValidSecurityDescriptor(descriptor.0) }.as_bool());
+            drop(descriptor);
+        }
+        let after = process_handle_count();
+        assert!(
+            after <= before + 128,
+            "handle count grew from {before} to {after}"
+        );
+
+        let name = wide(format!(r"\\.\pipe\arem-test-{}-leak", std::process::id())).unwrap();
+        for _ in 0..64 {
+            let pipe = create_instance(&name, true).unwrap();
+            drop(pipe);
+        }
+        // A leaked instance would keep the name alive and reject first-instance creation.
+        let pipe = create_instance(&name, true).unwrap();
+        drop(pipe);
+    }
+
+    #[test]
+    fn created_pipe_uses_the_current_user_only_dacl() {
+        let name = format!(r"\\.\pipe\arem-test-{}-dacl", std::process::id());
+        let wide_name = wide(&name).unwrap();
+        let pipe = create_instance(&wide_name, true).unwrap();
+        let mut descriptor = PSECURITY_DESCRIPTOR::default();
+        let error = unsafe {
+            GetSecurityInfo(
+                raw_handle(&pipe),
+                6, // SE_KERNEL_OBJECT
+                4, // DACL_SECURITY_INFORMATION
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut descriptor,
+            )
+        };
+        assert_eq!(error, 0);
+        let descriptor = SecurityDescriptor(descriptor);
+        // Named pipes map generic all to the file-specific full control mask.
+        assert_eq!(
+            assert_single_current_user_ace(descriptor.0),
+            FILE_ALL_ACCESS.0
+        );
+        drop(pipe);
+    }
+
+    #[test]
+    fn restricted_pipe_round_trips_and_releases_its_name() {
+        let name = format!(r"\\.\pipe\arem-test-{}-dacl-ipc", std::process::id());
+        let mut server = PipeServer::start(&name, |request| match request {
+            IpcRequest::Ping { .. } => IpcResponse::Pong {
+                lazy_submenus: false,
+                version: "test".into(),
+                enabled: true,
+                icon_skip: None,
+                file_policy: None,
+            },
+            _ => IpcResponse::Ack,
+        })
+        .unwrap();
+        assert!(matches!(
+            PipeClient::request(&name, &IpcRequest::Ping { popup: None }, 1000),
+            Ok(IpcResponse::Pong { enabled: true, .. })
+        ));
+        server.shutdown();
+        let listener = PipeServer::try_bind(&name).unwrap();
+        assert!(listener.is_some());
+    }
 
     fn popup(request_id: u64) -> IpcRequest {
         IpcRequest::ShowContextMenu {

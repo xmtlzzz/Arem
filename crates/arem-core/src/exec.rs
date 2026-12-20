@@ -7,7 +7,9 @@ use thiserror::Error;
 
 use crate::config::{BuiltinCommand, ItemAction, ShellKind};
 use crate::context::MenuContext;
-use crate::eval::{Evaluation, expand_template, file_name, path_directory, selected_directory};
+use crate::eval::{
+    Evaluation, expand_template, extension, file_name, path_directory, selected_directory, stem,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CommandPlan {
@@ -17,9 +19,14 @@ pub struct CommandPlan {
     pub admin: bool,
     pub hidden: bool,
     cmd_script: bool,
+    env: Vec<(String, String)>,
 }
 
 impl CommandPlan {
+    pub fn env(&self) -> &[(String, String)] {
+        &self.env
+    }
+
     /// Formats the argument tail accepted by ShellExecuteW.
     pub fn windows_parameters(&self) -> String {
         if self.cmd_script
@@ -133,6 +140,7 @@ pub fn build_command_plan(
                     admin: *admin,
                     hidden: *hidden,
                     cmd_script: false,
+                    env: Vec::new(),
                 })
             };
             if *for_each && !ctx.paths.is_empty() {
@@ -161,16 +169,28 @@ pub fn build_command_plan(
             let script = expand_template(script, ctx, clipboard);
             let dir = selected_directory(ctx);
             let working_dir = (!dir.is_empty()).then(|| dir.to_owned());
-            Ok(vec![shell_plan(
-                script,
-                *shell,
-                *keep_open,
-                *admin,
-                working_dir,
-            )])
+            let mut plan = shell_plan(script, *shell, *keep_open, *admin, working_dir);
+            plan.env = shell_environment(ctx);
+            Ok(vec![plan])
         }
         _ => Ok(Vec::new()),
     }
+}
+
+fn shell_environment(ctx: &MenuContext) -> Vec<(String, String)> {
+    let path = ctx.paths.first().map_or("", String::as_str);
+    let mut env = vec![
+        ("AREM_SEL_PATH".into(), path.to_owned()),
+        ("AREM_SEL_DIR".into(), selected_directory(ctx).to_owned()),
+        ("AREM_SEL_NAME".into(), file_name(path).to_owned()),
+        ("AREM_SEL_STEM".into(), stem(path).to_owned()),
+        ("AREM_SEL_EXT".into(), extension(path).to_owned()),
+        ("AREM_SEL_COUNT".into(), ctx.selection_count().to_string()),
+    ];
+    if ctx.paths.len() > 1 {
+        env.push(("AREM_SEL_PATHS".into(), ctx.paths.join("\n")));
+    }
+    env
 }
 
 fn shell_plan(
@@ -218,6 +238,7 @@ fn shell_plan(
         admin,
         hidden: false,
         cmd_script: shell == ShellKind::Cmd,
+        env: Vec::new(),
     }
 }
 
@@ -349,6 +370,9 @@ pub fn launch_command(plan: &CommandPlan) -> Result<(), ExecutionError> {
 
     if let Some(dir) = &plan.working_dir {
         process.current_dir(dir);
+    }
+    for (key, value) in plan.env() {
+        process.env(key, value);
     }
     process
         .spawn()
@@ -492,6 +516,88 @@ mod tests {
             launched[1].args,
             ["--reuse-window", &ctx.paths[1], "--count=1"]
         );
+    }
+
+    #[test]
+    fn shell_command_plans_inject_safe_environment_for_untrusted_names() {
+        let hostile = r#"C:\Work\a & | ; $() ` %PATH% !X! 'quote'.txt"#;
+        let second = r#"D:\Other\b"&|;%TEMP%!.md"#;
+        let dir = r#"C:\Work\A&B|C;$(D) `E` "F" %PATH% !Z!"#;
+        let ctx = MenuContext {
+            paths: vec![hostile.into(), second.into()],
+            directory: Some(dir.into()),
+            ..MenuContext::default()
+        };
+        let action = ItemAction::ShellCommand {
+            script: "Write-Output @sel.path_ps".into(),
+            shell: ShellKind::PowerShell,
+            keep_open: false,
+            admin: false,
+        };
+        let plan = &build_command_plan(&action, &ctx, None).unwrap()[0];
+        assert_eq!(plan.working_dir.as_deref(), Some(dir));
+        assert_eq!(
+            plan.env(),
+            [
+                ("AREM_SEL_PATH".to_owned(), hostile.to_owned()),
+                ("AREM_SEL_DIR".to_owned(), dir.to_owned()),
+                (
+                    "AREM_SEL_NAME".to_owned(),
+                    r#"a & | ; $() ` %PATH% !X! 'quote'.txt"#.to_owned()
+                ),
+                (
+                    "AREM_SEL_STEM".to_owned(),
+                    r#"a & | ; $() ` %PATH% !X! 'quote'"#.to_owned()
+                ),
+                ("AREM_SEL_EXT".to_owned(), "txt".to_owned()),
+                ("AREM_SEL_COUNT".to_owned(), "2".to_owned()),
+                ("AREM_SEL_PATHS".to_owned(), format!("{hostile}\n{second}")),
+            ]
+        );
+
+        let cmd_action = ItemAction::ShellCommand {
+            script: "echo @sel.path_cmd".into(),
+            shell: ShellKind::Cmd,
+            keep_open: false,
+            admin: false,
+        };
+        let cmd_plan = &build_command_plan(&cmd_action, &ctx, None).unwrap()[0];
+        assert_eq!(cmd_plan.program, "cmd.exe");
+        assert_eq!(cmd_plan.env(), plan.env());
+
+        let single = MenuContext {
+            paths: vec![r"C:\Work\one.txt".into()],
+            ..MenuContext::default()
+        };
+        let single_plan = &build_command_plan(&action, &single, None).unwrap()[0];
+        assert_eq!(
+            single_plan.env(),
+            [
+                ("AREM_SEL_PATH".to_owned(), r"C:\Work\one.txt".to_owned()),
+                ("AREM_SEL_DIR".to_owned(), r"C:\Work".to_owned()),
+                ("AREM_SEL_NAME".to_owned(), "one.txt".to_owned()),
+                ("AREM_SEL_STEM".to_owned(), "one".to_owned()),
+                ("AREM_SEL_EXT".to_owned(), "txt".to_owned()),
+                ("AREM_SEL_COUNT".to_owned(), "1".to_owned()),
+            ]
+        );
+        assert!(
+            single_plan
+                .env()
+                .iter()
+                .all(|(key, _)| key != "AREM_SEL_PATHS")
+        );
+
+        let launch = ItemAction::Launch {
+            program: "tool.exe".into(),
+            args: vec!["@sel.path".into()],
+            working_dir: None,
+            admin: false,
+            hidden: false,
+            for_each: false,
+        };
+        let launch_plan = &build_command_plan(&launch, &ctx, None).unwrap()[0];
+        assert!(launch_plan.env().is_empty());
     }
 
     #[test]

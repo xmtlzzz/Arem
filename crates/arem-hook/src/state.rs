@@ -112,6 +112,17 @@ pub(crate) fn take_fresh_shell_context(max_age: Duration) -> Option<CapturedShel
         .filter(|snapshot| snapshot.captured_at.elapsed() < max_age)
 }
 
+/// Consumes the snapshot only when `menu` is the shell menu bound to it.
+/// Unrelated menus must never discard a fresh snapshot captured for Arem.
+pub(crate) fn take_shell_context_for_menu(
+    menu: HMENU,
+    max_age: Duration,
+) -> Option<CapturedShellContext> {
+    matches_shell_menu(menu)
+        .then(|| take_fresh_shell_context(max_age))
+        .flatten()
+}
+
 pub(crate) struct HookGuard(PhantomData<*const ()>);
 
 impl HookGuard {
@@ -260,6 +271,46 @@ mod tests {
         assert!(!matches_shell_menu(unrelated));
         assert!(!take_fresh_shell_context(MAX_AGE).unwrap().extended_verbs);
         assert!(!matches_shell_menu(shell_menu));
+    }
+
+    #[test]
+    fn unrelated_menu_preserves_a_fresh_snapshot() {
+        let shell_menu = HMENU(std::ptr::without_provenance_mut(1));
+        let unrelated = HMENU(std::ptr::without_provenance_mut(2));
+        let now = Instant::now();
+        save_shell_context(5, Some(snapshot(now)));
+        bind_shell_menu(5, shell_menu, true);
+
+        assert!(take_shell_context_for_menu(unrelated, MAX_AGE).is_none());
+        assert!(take_shell_context_for_menu(HMENU::default(), MAX_AGE).is_none());
+        assert!(matches_shell_menu(shell_menu));
+        let taken = take_shell_context_for_menu(shell_menu, MAX_AGE).unwrap();
+        assert_eq!(taken.captured_at, now);
+        assert_eq!(taken.paths, [r"C:\Example\file.txt"]);
+        assert!(taken.extended_verbs && taken.query_at.is_some());
+    }
+
+    #[test]
+    fn matching_menu_consumes_the_snapshot_once() {
+        let shell_menu = HMENU(std::ptr::without_provenance_mut(1));
+        save_shell_context(6, Some(snapshot(Instant::now())));
+        bind_shell_menu(6, shell_menu, false);
+
+        assert!(take_shell_context_for_menu(shell_menu, MAX_AGE).is_some());
+        assert!(take_shell_context_for_menu(shell_menu, MAX_AGE).is_none());
+        assert!(!matches_shell_menu(shell_menu));
+        assert!(take_fresh_shell_context(MAX_AGE).is_none());
+    }
+
+    #[test]
+    fn matching_menu_discards_an_expired_snapshot() {
+        let shell_menu = HMENU(std::ptr::without_provenance_mut(1));
+        save_shell_context(7, Some(snapshot(Instant::now() - MAX_AGE)));
+        bind_shell_menu(7, shell_menu, false);
+
+        assert!(take_shell_context_for_menu(shell_menu, MAX_AGE).is_none());
+        assert!(!matches_shell_menu(shell_menu));
+        assert!(take_shell_context_for_menu(shell_menu, MAX_AGE).is_none());
     }
 
     #[test]

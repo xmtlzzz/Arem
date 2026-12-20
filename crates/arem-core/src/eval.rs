@@ -101,6 +101,8 @@ impl<'a> Evaluation<'a> {
 
 /// Expands each variable once. Unknown variables are left intact for editing in the studio.
 /// `@sel.paths` is a Windows-quoted argument list, and `@sel.paths_lines` uses newlines.
+/// `@sel.path_ps`/`@sel.dir_ps`/`@sel.paths_ps` are PowerShell single-quoted literals, while
+/// `@sel.path_cmd`/`@sel.dir_cmd` are cmd.exe-safe literals for untrusted paths.
 /// `@sel.root` uses the first selection's drive or share root, or the background folder's.
 /// `@sel.parent` follows that same item, independently of Explorer's `@sel.dir`.
 /// Apart from the distinct folders in `@sel.dirs_lines`, line templates keep one line
@@ -151,6 +153,15 @@ fn expand(template: &str, evaluation: &Evaluation<'_>, clipboard: Option<&str>) 
                     .collect::<Vec<_>>()
                     .join(" "),
             ),
+            "sel.path_ps" => output.push_str(&quote_powershell_literal(selected_path(ctx))),
+            "sel.paths_ps" => output.push_str(
+                &ctx.paths
+                    .iter()
+                    .map(|path| quote_powershell_literal(path))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            ),
+            "sel.path_cmd" => output.push_str(&quote_cmd_literal(selected_path(ctx))),
             "sel.paths_lines" => output.push_str(&ctx.paths.join("\n")),
             "sel.dirs_lines" => output.push_str(&directory_lines(ctx)),
             "sel.names_lines" | "sel.stems_lines" | "sel.posix_lines" | "sel.exts_lines"
@@ -171,6 +182,8 @@ fn expand(template: &str, evaluation: &Evaluation<'_>, clipboard: Option<&str>) 
             }
             "sel.posix" => output.push_str(&selected_path(ctx).replace('\\', "/")),
             "sel.dir" => output.push_str(selected_directory(ctx)),
+            "sel.dir_ps" => output.push_str(&quote_powershell_literal(selected_directory(ctx))),
+            "sel.dir_cmd" => output.push_str(&quote_cmd_literal(selected_directory(ctx))),
             "sel.parent" => output.push_str(selected_parent(ctx)),
             "sel.uri" => output.push_str(&file_uri(selected_path(ctx))),
             "sel.root" => output.push_str(selected_root(ctx)),
@@ -207,6 +220,31 @@ fn selected_path(ctx: &MenuContext) -> &str {
     ctx.paths.first().map_or("", String::as_str)
 }
 
+fn quote_powershell_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn quote_cmd_literal(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('"');
+    for ch in value.chars() {
+        match ch {
+            // Doubling keeps the quote parity stable, so later metacharacters stay quoted.
+            '"' => quoted.push_str("\"\""),
+            // cmd expands %NAME% even inside quotes; end the quoted segment and emit a
+            // caret-escaped percent so no expansion or pairing can occur.
+            '%' => quoted.push_str("\"^%\""),
+            // Caret prevents delayed !NAME! expansion when /V:ON is active.
+            '!' => quoted.push_str("^!"),
+            // Never emit raw line breaks or NULs that could split a cmd.exe line.
+            '\r' | '\n' | '\0' => {}
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 fn push_markdown_link(output: &mut String, path: &str) {
     let uri = file_uri(path);
     if uri.is_empty() {
@@ -226,14 +264,14 @@ fn push_markdown_link(output: &mut String, path: &str) {
     output.push(')');
 }
 
-fn stem(path: &str) -> &str {
+pub(crate) fn stem(path: &str) -> &str {
     Path::new(file_name(path))
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
 }
 
-fn extension(path: &str) -> &str {
+pub(crate) fn extension(path: &str) -> &str {
     Path::new(file_name(path))
         .extension()
         .and_then(|ext| ext.to_str())
@@ -938,6 +976,56 @@ mod tests {
         assert_eq!(
             expand_template("@env.PATH", &ctx, None),
             std::env::var("PATH").unwrap_or_default()
+        );
+    }
+
+    #[test]
+    fn powershell_quoted_templates_escape_single_quotes_and_keep_metacharacters_literal() {
+        let ctx = MenuContext {
+            paths: vec![
+                r"C:\Work\evil & | ; $(calc) `tick` %PATH% !X! 'quote'.txt".into(),
+                r"D:\O'Brien\$(dir) & file.ps1".into(),
+            ],
+            directory: Some(r#"C:\Work\A&B|C;D$(E) `F` "G" %PATH% !X! 'dir'"#.into()),
+            ..MenuContext::default()
+        };
+        assert_eq!(
+            expand_template("@sel.path_ps", &ctx, None),
+            r"'C:\Work\evil & | ; $(calc) `tick` %PATH% !X! ''quote''.txt'"
+        );
+        assert_eq!(
+            expand_template("@sel.dir_ps", &ctx, None),
+            r#"'C:\Work\A&B|C;D$(E) `F` "G" %PATH% !X! ''dir'''"#
+        );
+        assert_eq!(
+            expand_template("@sel.paths_ps", &ctx, None),
+            r"'C:\Work\evil & | ; $(calc) `tick` %PATH% !X! ''quote''.txt' 'D:\O''Brien\$(dir) & file.ps1'"
+        );
+
+        let empty = MenuContext::default();
+        assert_eq!(expand_template("@sel.path_ps", &empty, None), "''");
+        assert_eq!(expand_template("@sel.dir_ps", &empty, None), "''");
+        assert_eq!(expand_template("@sel.paths_ps", &empty, None), "");
+    }
+
+    #[test]
+    fn cmd_quoted_templates_neutralize_metacharacters_expansion_and_quotes() {
+        let hostile = r#"C:\Work\a & b | c ; d $(e) `f "q" %PATH% !X! 's.txt"#;
+        let expected = r#""C:\Work\a & b | c ; d $(e) `f ""q"" "^%"PATH"^%" ^!X^! 's.txt""#;
+        assert_eq!(quote_cmd_literal(hostile), expected);
+
+        let dir = r#"C:\Work\A&B|C;D$(E) `F` "G" %TEMP% !Y! 'dir'"#;
+        let expected_dir = r#""C:\Work\A&B|C;D$(E) `F` ""G"" "^%"TEMP"^%" ^!Y^! 'dir'""#;
+        let ctx = MenuContext {
+            paths: vec![hostile.into(), r"C:\Other\a&b|c.txt".into()],
+            directory: Some(dir.into()),
+            ..MenuContext::default()
+        };
+        assert_eq!(expand_template("@sel.path_cmd", &ctx, None), expected);
+        assert_eq!(expand_template("@sel.dir_cmd", &ctx, None), expected_dir);
+        assert_eq!(
+            quote_cmd_literal(r#"C:\a%PATH%b!X!c"d&e|f;g$(h)"#),
+            r#""C:\a"^%"PATH"^%"b^!X^!c""d&e|f;g$(h)""#
         );
     }
 
