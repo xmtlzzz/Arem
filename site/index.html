@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Arem — A fast, visual context menu for Windows 11</title>
-  <meta name="description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. Fresh v0.2.4 installs default to lightweight Win32 native, with GPUI Studio on demand.">
+  <meta name="description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. Fresh v0.2.4 installs default to lightweight Win32 native, with graphical File Menu Acceleration in Studio and GPUI Studio on demand.">
   <meta name="theme-color" content="#0a0b0d">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Arem — A fast, visual context menu for Windows 11">
-  <meta property="og:description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. Fresh v0.2.4 installs default to lightweight Win32 native, with GPUI Studio on demand.">
+  <meta property="og:description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. Fresh v0.2.4 installs default to lightweight Win32 native, with graphical File Menu Acceleration in Studio and GPUI Studio on demand.">
   <link rel="canonical" href="https://xmtlzzz.github.io/Arem/">
   <link rel="alternate" hreflang="zh-CN" href="https://xmtlzzz.github.io/Arem/?lang=zh">
   <link rel="alternate" hreflang="en" href="https://xmtlzzz.github.io/Arem/?lang=en">
@@ -419,24 +419,24 @@
 
     <section class="stat-band site-wrap" aria-label="Arem key metrics" data-i18n-aria-label="stats.aria">
       <div class="stat">
-        <div class="stat-value"><span>1.98</span><span class="stat-unit">MiB</span></div>
-        <div class="stat-label" data-i18n="stats.ram.label">Win32 tray at idle</div>
-        <div class="stat-sub" data-i18n="stats.ram.sub">Optional · v0.2.2 private memory</div>
+        <div class="stat-value"><span>2.02</span><span class="stat-unit">MiB</span></div>
+        <div class="stat-label" data-i18n="stats.ram.label">Full-menu background idle</div>
+        <div class="stat-sub" data-i18n="stats.ram.sub">v0.2.4 · 195 handles; custom-first 3.01 MiB / 240</div>
       </div>
       <div class="stat">
-        <div class="stat-value"><span>4.16</span><span class="stat-unit">ms</span></div>
-        <div class="stat-label" data-i18n="stats.display.label">Warm Win32 display stage</div>
-        <div class="stat-sub" data-i18n="stats.display.sub">v0.2.2 · Layer 1 P50 of 17.42 ms total</div>
+        <div class="stat-value"><span>181.66</span><span class="stat-unit">ms</span></div>
+        <div class="stat-label" data-i18n="stats.display.label">Full-menu warm P50</div>
+        <div class="stat-sub" data-i18n="stats.display.sub">v0.2.4 · Windows classic 191.03 · Nilesoft 226.24 ms</div>
       </div>
       <div class="stat">
-        <div class="stat-value"><span>162.47</span><span class="stat-unit">ms</span></div>
-        <div class="stat-label" data-i18n="stats.nilesoft.label">Warm end to end</div>
-        <div class="stat-sub" data-i18n="stats.nilesoft.sub">v0.2.2 · Mouse-up to pixel P50</div>
+        <div class="stat-value"><span>595.59</span><span class="stat-unit">ms</span></div>
+        <div class="stat-label" data-i18n="stats.nilesoft.label">Full-menu cold P50</div>
+        <div class="stat-sub" data-i18n="stats.nilesoft.sub">v0.2.4 · Windows classic 593.79 · Nilesoft 798.53 ms</div>
       </div>
       <div class="stat">
-        <div class="stat-value"><span>20</span><span class="stat-unit">/ 20</span></div>
-        <div class="stat-label" data-i18n="stats.compat.label">Live desktop compatibility</div>
-        <div class="stat-sub" data-i18n="stats.compat.sub">v0.2.2 · 6 fallback drills passed</div>
+        <div class="stat-value"><span>35.79</span><span class="stat-unit">ms</span></div>
+        <div class="stat-label" data-i18n="stats.compat.label">Custom-first cold P50</div>
+        <div class="stat-sub" data-i18n="stats.compat.sub">v0.2.4 · warm 21.44 ms · opt-in</div>
       </div>
     </section>
 
@@ -448,7 +448,7 @@
       <header class="section-head">
         <p class="eyebrow" data-i18n="speed.eyebrow">#speed / measured, not vibes</p>
         <h2 data-i18n="speed.title">Fast enough to forget it is there.</h2>
-        <p class="section-lead" data-i18n-html="speed.lead">Measured with <strong>Arem v0.2.2 in optional Win32 mode</strong>. Layer 2 runs from mouse-up to a visible pixel change. In the standard scenario Arem took 18.07 ms longer than Windows cold and finished within 0.82 ms on warm reuse.</p>
+        <p class="section-lead" data-i18n-html="speed.lead">Latest measurements are from <strong>Arem v0.2.4 (9e0a8a6, 2026-12-19)</strong>: full system menu cold P50 <strong>595.59 ms</strong> (Windows classic 593.79 ms, Nilesoft 798.53 ms), warm <strong>181.66 ms</strong> (191.03 / 226.24 ms); custom-first cold/warm P50 <strong>35.79 / 21.44 ms</strong>. The bar chart below keeps the v0.2.2 D-01 historical baseline.</p>
       </header>
 
       <div class="bench-toolbar">
@@ -475,7 +475,7 @@
       <div class="bench-card cell">
         <div class="bench-card-head">
           <div>
-            <span class="bench-kicker"><span class="live-dot" aria-hidden="true"></span><span data-i18n="speed.card.kicker">D-01 · Layer 2 · P50</span></span>
+            <span class="bench-kicker"><span class="live-dot" aria-hidden="true"></span><span data-i18n="speed.card.kicker">D-01 · v0.2.2 historical baseline · Layer 2 · P50</span></span>
             <h3 data-i18n="speed.card.title">Mouse-up to screen-pixel change</h3>
           </div>
           <div class="bench-meta">
@@ -621,25 +621,25 @@
 
       <div class="layer-card layer-card--dev cell">
         <div class="layer-head">
-          <span class="layer-kicker" data-i18n="speed.dev.kicker">v0.2.4 · latest measurements (2026-12-18 / 12-19)</span>
-          <h3 data-i18n="speed.dev.title">New in v0.2.4: prewarm &amp; opt-in custom-first</h3>
-          <p data-i18n="speed.dev.note">Small single-machine cold runs in v0.2.4: overlapping hidden window prep narrows normal cold gap to ~2 ms vs native; opt-in custom-first skips Explorer's COM query for the first screen.</p>
+          <span class="layer-kicker" data-i18n="speed.dev.kicker">v0.2.4 · latest measurements (2026-12-19 · 9e0a8a6)</span>
+          <h3 data-i18n="speed.dev.title">Full system menu vs custom-first</h3>
+          <p data-i18n="speed.dev.note">Windows 11 26200 / Ryzen 7 9700X / RTX 5070 / 4K 160Hz, one local TXT, 10 cold + 10 warm runs (80 valid samples). Full-menu cold differs from Windows classic by 1.80 ms; custom-first shows a lightweight first screen and expands the full system menu on demand — different content and slightly higher idle residency.</p>
         </div>
         <div class="layer-metrics">
           <div class="layer-metric">
-            <span class="layer-metric-label" data-i18n="speed.dev.prewarm.label">Early prewarm · full menu cold</span>
-            <strong><span>505.73</span><em>ms</em></strong>
-            <p data-i18n="speed.dev.prewarm.detail">+2.03 ms vs Native (503.70) · −223.4 vs Nilesoft (729.14) · L1 25.27 ms</p>
+            <span class="layer-metric-label" data-i18n="speed.dev.full.label">Full system menu · cold / warm P50</span>
+            <strong><span>595.59</span><em>ms</em></strong>
+            <p data-i18n="speed.dev.full.detail">Cold 595.59 vs Windows 593.79 / Nilesoft 798.53 · warm 181.66 vs 191.03 / 226.24 ms</p>
           </div>
           <div class="layer-metric">
-            <span class="layer-metric-label" data-i18n="speed.dev.custom.label">Custom-first cold · opt-in</span>
-            <strong><span>23–35</span><em>ms</em></strong>
-            <p data-i18n="speed.dev.custom.detail">TXT 23.70 · ZIP 22.96 · PNG 22.87 ms · Full Menu 1 click away</p>
+            <span class="layer-metric-label" data-i18n="speed.dev.custom.label">Custom-first · cold / warm P50</span>
+            <strong><span>35.79</span><em>ms</em></strong>
+            <p data-i18n="speed.dev.custom.detail">Cold 35.79 · warm 21.44 ms (Arem only) · post-click Full Menu wait excluded</p>
           </div>
           <div class="layer-metric">
-            <span class="layer-metric-label" data-i18n="speed.dev.ime.label">IME suppression &amp; :slow</span>
-            <strong><span>3.61</span><em>MiB</em></strong>
-            <p data-i18n="speed.dev.ime.detail">Post-close RAM (was ~10 MiB) · :slow repeat PNG 18.95 ms</p>
+            <span class="layer-metric-label" data-i18n="speed.dev.idle.label">Background idle residency</span>
+            <strong><span>3.01</span><em>MiB</em></strong>
+            <p data-i18n="speed.dev.idle.detail">Full menu 2.02 MiB / 195 handles · custom-first 3.01 MiB / 240 handles</p>
           </div>
         </div>
       </div>
@@ -647,7 +647,7 @@
       <div class="bench-disclosure">
         <span class="disclosure-icon" aria-hidden="true"><svg class="icon"><use href="#i-info"></use></svg></span>
         <div>
-          <p data-i18n-html="speed.disclosure">D-01 audited 239/240 valid samples with zero outliers removed. Full-menu Layer 2 cold is bound by Windows' ~504–518 ms shell query and never claims &lt; 150 ms; only opt-in <code>custom_first_extensions</code> in v0.2.4 achieves 23–35 ms by showing custom commands before querying Explorer. Fresh v0.2.4 installs default to Win32 native (<code>native_renderer = "enabled"</code>), while existing configs keep their prior renderer.</p>
+          <p data-i18n-html="speed.disclosure">2026-12-19 Arem v0.2.4 (9e0a8a6) measured 80 valid samples with no slow samples removed: full system menu cold/warm P50 595.59 / 181.66 ms (Windows classic 593.79 / 191.03, Nilesoft 798.53 / 226.24); custom-first cold/warm 35.79 / 21.44 ms covers only the first screen showing lightweight custom commands, with the post-click Full Menu wait excluded. Cold sample #1 internal time was 115.28 ms (capture 28.88 / icons 28.43 / display 83.78, 199 handles); the other 9 samples were 27.71–32.76 ms. Full menus never claim &lt; 150 ms cold. Fresh v0.2.4 installs default to Win32 native (<code>native_renderer = "enabled"</code>), while existing configs keep their prior renderer; configure <code>custom_first_extensions</code> / <code>fast_menu_extensions</code> / <code>light_icon_extensions</code> graphically in Studio → System integration → File Menu Acceleration.</p>
           <div class="source-links">
             <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.method">Full methodology</a>
             <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/early-popup-prewarm.md" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.prewarm">Prewarm notes</a>
@@ -663,7 +663,7 @@
       <header class="section-head">
         <p class="eyebrow" data-i18n="architecture.eyebrow">#architecture / lean by construction</p>
         <h2 data-i18n="architecture.title">Three binaries. One quiet system.</h2>
-        <p class="section-lead" data-i18n="architecture.lead">Fresh v0.2.4 installs default to this lightweight Win32 native path (existing configs keep their prior renderer). Switch anytime in Studio → System integration → Menu renderer.</p>
+        <p class="section-lead" data-i18n="architecture.lead">Fresh v0.2.4 installs default to this lightweight Win32 native path (existing configs keep their prior renderer). Switch anytime in Studio → System integration → Menu renderer, and configure custom-first / fast menu / light icons graphically under File Menu Acceleration.</p>
       </header>
 
       <div class="bento">
@@ -839,7 +839,7 @@
                 </tr>
                 <tr>
                   <th scope="row" data-i18n="compare.row.footprint.label">Resident tray footprint</th>
-                  <td class="col-arem"><strong>1.98 MiB</strong><span class="table-sub" data-i18n="compare.row.footprint.aremSub">idle · 3.6–5.0 MiB active</span></td>
+                  <td class="col-arem"><strong>2.02 MiB</strong><span class="table-sub" data-i18n="compare.row.footprint.aremSub">v0.2.4 idle 2.02 MiB / 195 handles · custom-first 3.01 MiB / 240</span></td>
                   <td data-i18n="compare.row.footprint.native">Inside explorer.exe</td>
                   <td data-i18n="compare.row.footprint.nilesoft">Inside explorer.exe</td>
                 </tr>
@@ -850,20 +850,20 @@
                   <td><strong>+22.9 MB</strong></td>
                 </tr>
                 <tr>
-                  <th scope="row" data-i18n="compare.row.cold.label">Standard cold · P50</th>
-                  <td class="col-arem"><strong>536.39 / 505.73 ms</strong><span class="table-sub" data-i18n="compare.row.cold.arem">v0.2.2 (+18 ms) · v0.2.4 (+2 ms)</span></td>
-                  <td><strong>518.32 / 503.70 ms</strong></td>
-                  <td><strong>725.64 / 729.14 ms</strong></td>
+                  <th scope="row" data-i18n="compare.row.cold.label">Full system menu cold · P50</th>
+                  <td class="col-arem"><strong>595.59 ms</strong><span class="table-sub" data-i18n="compare.row.cold.arem">v0.2.4 full menu · +1.80 ms vs native · −202.94 ms vs Nilesoft</span></td>
+                  <td><strong>593.79 ms</strong></td>
+                  <td><strong>798.53 ms</strong></td>
                 </tr>
                 <tr>
-                  <th scope="row" data-i18n="compare.row.warm.label">Standard warm reuse · P50</th>
-                  <td class="col-arem"><strong>162.47 / 161.14 ms</strong><span class="table-sub" data-i18n="compare.row.warm.arem">matches / beats native</span></td>
-                  <td><strong>163.29 / 165.62 ms</strong></td>
-                  <td><strong>210.67 / 209.03 ms</strong></td>
+                  <th scope="row" data-i18n="compare.row.warm.label">Full system menu warm · P50</th>
+                  <td class="col-arem"><strong>181.66 ms</strong><span class="table-sub" data-i18n="compare.row.warm.arem">v0.2.4 full menu · −9.37 ms vs native · −44.58 ms vs Nilesoft</span></td>
+                  <td><strong>191.03 ms</strong></td>
+                  <td><strong>226.24 ms</strong></td>
                 </tr>
                 <tr>
                   <th scope="row" data-i18n="compare.row.customFirst.label">Custom-first fast path</th>
-                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><strong>23–35 ms</strong><span class="table-sub" data-i18n="compare.row.customFirst.aremSub">opt-in · :images/:archives/:slow</span></td>
+                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><strong>35.79 / 21.44 ms</strong><span class="table-sub" data-i18n="compare.row.customFirst.aremSub">opt-in · 35.79 cold / 21.44 warm ms · :documents/:images/:archives/:folders/:slow · Studio-configurable</span></td>
                   <td data-i18n="compare.row.customFirst.native">—</td>
                   <td data-i18n="compare.row.customFirst.nilesoft">—</td>
                 </tr>
@@ -943,7 +943,7 @@
           <h3 data-i18n="compare.verdict.arem.title">Choose Arem</h3>
           <ul class="verdict-list">
             <li data-i18n="compare.verdict.arem.p1">Want a visual Studio editor, live preview and Menu Inspector instead of hand-coding scripts</li>
-            <li data-i18n="compare.verdict.arem.p2">Need native-parity speed (and 23–35 ms opt-in custom-first on main) with lower Explorer RAM delta</li>
+            <li data-i18n="compare.verdict.arem.p2">Need native-parity speed (full menu cold/warm P50 595.59 / 181.66 ms; optional custom-first 35.79 / 21.44 ms) with lower Explorer RAM delta</li>
             <li data-i18n="compare.verdict.arem.p3">Require HKCU-only installation (no UAC), instant Ctrl+Shift bypass and fail-open crash safety</li>
           </ul>
         </article>
@@ -982,12 +982,12 @@
             <div class="release-version"><span>v0.2.4</span><span class="latest-badge" data-i18n="releases.latest">Latest</span></div>
             <time datetime="2026-12-19">2026-12-19</time>
           </div>
-          <p class="release-summary" data-i18n="releases.main.summary">Win32 native default for fresh installs, early popup prewarm, opt-in 23–35 ms custom-first menus, IME memory cuts and ECDSA P-256 update signing.</p>
+          <p class="release-summary" data-i18n="releases.main.summary">Win32 native default for fresh installs, graphical File Menu Acceleration in Studio, full-menu vs custom-first measurements, IME memory cuts and ECDSA P-256 update signing.</p>
           <ul class="release-list">
             <li data-i18n-html="releases.main.win32">Fresh configs default to <code>Win32 native</code> (existing configs keep their current choice)</li>
-            <li data-i18n-html="releases.main.prewarm">Early popup prewarm · <strong>25.27 ms</strong> L1 / <strong>505.73 ms</strong> cold (+2 ms vs native)</li>
-            <li data-i18n-html="releases.main.customFirst">Opt-in <code>custom_first_extensions</code> (<code>:images</code>, <code>:archives</code>, <code>:documents</code>, <code>:slow</code>) · <strong>23–35 ms</strong> cold</li>
-            <li data-i18n-html="releases.main.ime">Non-search IME suppression cuts custom-first post-close RAM from ~10 MiB to <strong>3.61–3.66 MiB</strong></li>
+            <li data-i18n-html="releases.main.prewarm">Full system menu cold/warm P50 <strong>595.59 / 181.66 ms</strong> (Windows classic 593.79 / 191.03 · Nilesoft 798.53 / 226.24)</li>
+            <li data-i18n-html="releases.main.customFirst">Opt-in <code>custom_first_extensions</code> (<code>:documents</code>, <code>:images</code>, <code>:archives</code>, <code>:folders</code>, <code>:slow</code>) · cold/warm <strong>35.79 / 21.44 ms</strong> · 3.01 MiB / 240 handles idle · <strong>configurable in Studio</strong></li>
+            <li data-i18n-html="releases.main.ime">Non-search IME suppression · custom-first post-close RAM 3.56–3.74 MiB · full-menu background idle <strong>2.02 MiB / 195 handles</strong></li>
             <li data-i18n-html="releases.main.signing">ECDSA P-256 signed updates (<code>.sha256.sig</code>) verified automatically by Studio &amp; portable updater</li>
           </ul>
           <div class="release-tags"><span data-i18n="releases.tag.installer">Installer</span><span>Custom-first</span><span>P-256</span></div>
@@ -1135,8 +1135,8 @@ Get-FileHash .\Arem-0.2.4-windows-x64.zip -Algorithm SHA256</code></pre>
           <div class="faq-answer" data-i18n-html="faq.a2"><p>Open Studio → System integration → Menu renderer and save your choice. Fresh v0.2.4 installs default to <code>Win32 native</code> (<code>enabled</code>), while existing configs keep their previous renderer. Win32 native covers local files, folders, drives, folder and desktop backgrounds, and local multi-selection; virtual folders, UNC paths, unsupported transparency, icon packs and screen readers fall back to GPUI.</p></div>
         </details>
         <details class="faq-item">
-          <summary><span data-i18n="faq.q3">Why is cold end-to-end 505–536 ms when native is 503–518 ms?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
-          <div class="faq-answer" data-i18n-html="faq.a3"><p>Full-menu Layer 2 includes Windows creating its own native menu and loading third-party COM handlers, which already costs ~504–518 ms on the same PC. v0.2.2 added ~18 ms (2.35 ms without third-party COM); v0.2.4 early prewarm narrows that gap to ~2 ms (505.73 vs 503.70 ms), and warm reuse matches or beats native. For 23–35 ms cold custom commands, opt into <code>custom_first_extensions</code> — full menus never claim sub-150 ms cold.</p></div>
+          <summary><span data-i18n="faq.q3">Why is full-menu cold about 595 ms while custom-first takes 35.79 ms?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer" data-i18n-html="faq.a3"><p>Full-menu Layer 2 includes Windows building its own native menu and loading third-party COM handlers, which already costs 593.79 ms for Windows classic on the same PC; Arem v0.2.4 measured 595.59 ms (only 1.80 ms apart). Warm: Arem 181.66 ms, Windows 191.03 ms, Nilesoft 226.24 ms. Only opt-in <code>custom_first_extensions</code> reaches 35.79 / 21.44 ms cold/warm, and it shows a lightweight custom first screen first; the wait after clicking Full Menu is excluded. Full menus never claim sub-150 ms cold. Configure it graphically in Studio → System integration → File Menu Acceleration.</p></div>
         </details>
         <details class="faq-item">
           <summary><span data-i18n="faq.q4">Can Arem import existing Nilesoft <code>.nss</code> scripts?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
@@ -1152,7 +1152,7 @@ Get-FileHash .\Arem-0.2.4-windows-x64.zip -Algorithm SHA256</code></pre>
         </details>
         <details class="faq-item">
           <summary><span data-i18n="faq.q7">What is Custom-First mode and <code>:slow</code> auto-switching in v0.2.4?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
-          <div class="faq-answer" data-i18n-html="faq.a7"><p>Introduced in v0.2.4 (off by default). Configuring <code>custom_first_extensions</code> (for example <code>["zip", ":images", ":slow"]</code>) shows matching Arem custom commands and a <strong>Full Menu</strong> button immediately without waiting for Explorer's third-party COM query — cutting cold first-frame time to 23–35 ms while keeping post-close runtime memory around 3.6 MiB via IME suppression. With <code>:slow</code>, Arem starts with normal menus and switches an extension to custom-first for the current session only if Explorer took ≥ 200 ms. Click <strong>Full Menu</strong> or hold <code>Shift</code>+Right-Click anytime for the complete native menu.</p></div>
+          <div class="faq-answer" data-i18n-html="faq.a7"><p>Introduced in v0.2.4 (off by default). In Studio → System integration → File Menu Acceleration you can toggle <code>:documents</code> / <code>:images</code> / <code>:archives</code> / <code>:folders</code> / <code>:slow</code> and edit custom extensions graphically, or configure <code>custom_first_extensions</code> in <code>[behavior]</code> (for example <code>["zip", ":images", ":slow"]</code>). Matching files show matching Arem custom commands and a <strong>Full Menu</strong> entry immediately without waiting for Explorer's third-party COM query; 2026-12-19 measurements on one local TXT were 35.79 / 21.44 ms cold/warm P50 (full menu 595.59 / 181.66 ms). The same section expands to <code>fast_menu_extensions</code> / <code>light_icon_extensions</code> (requiring the Win32 native renderer and <code>show_native_items = true</code>; custom-first takes precedence when an extension matches both). With <code>:slow</code>, Arem starts with normal menus and switches an extension to custom-first for the current session only if Explorer took ≥ 200 ms. Click <strong>Full Menu</strong> or hold <code>Shift</code>+Right-Click anytime for the complete native menu. Background idle residency: full menu 2.02 MiB / 195 handles, custom-first 3.01 MiB / 240 handles.</p></div>
         </details>
       </div>
     </section>

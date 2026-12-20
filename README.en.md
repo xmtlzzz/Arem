@@ -16,7 +16,7 @@
 
 Arem turns the Windows 11 context menu into a workspace you can compose: pin **Open in Terminal** to the top, tuck rarely used shell commands into a submenu, or show a tool only for the file types you care about. No `.nss` file to hand-write — arrange it in Studio, preview it live, and save.
 
-**v0.2.4** defaults fresh installations (when no `config.toml` exists) to the **Win32 native** renderer for low resident memory and near-native speed out of the box. Existing configurations retain their renderer (older files omitting `native_renderer` keep GPUI), and you can switch anytime in Studio → System integration → Menu renderer. In v0.2.2 the standalone tray process used **1.98 MiB** at idle; v0.2.4 suppresses IME startup on non-search popups so post-close memory stays at **3.61–3.66 MiB**. GPUI starts only when opening Studio or falling back for compatibility.
+**v0.2.4** defaults fresh installations (when no `config.toml` exists) to the **Win32 native** renderer for low resident memory and near-native speed out of the box. Existing configurations retain their renderer (older files omitting `native_renderer` keep GPUI), and you can switch anytime in Studio → System integration → Menu renderer. In the 2026-12-19 v0.2.4 measurements, the full system menu had a cold P50 of **595.59 ms** (Windows classic 593.79 ms, Nilesoft 798.53 ms) and a warm P50 of **181.66 ms**; custom-first was **35.79 / 21.44 ms** cold/warm; background idle residency was **2.02 MiB / 195 handles** for the full menu and **3.01 MiB / 240 handles** for custom-first (the historical v0.2.2 idle sample was 1.98 MiB). GPUI starts only when opening Studio or falling back for compatibility.
 
 ## Why Arem?
 
@@ -24,7 +24,7 @@ Arem turns the Windows 11 context menu into a workspace you can compose: pin **O
 | --- | --- |
 | **Visual GPUI Studio + live preview** | No hand-written `.nss` configuration. Compose menus, themes and layouts with instant feedback; Menu Inspector captures a real context menu and explains every **hit, shadowed rule, and miss**. |
 | **Optional lightweight tray** | In Win32 mode, `arem-runtime.exe` runs without Direct3D or GPUI. The v0.2.1 GPUI process used **94.31 MiB** of private memory after the first popup. Idle and first-popup samples measure different states and cannot establish a percentage saving. |
-| **On-demand submenus** | On warm reuse in v0.2.2 Win32, the internal display stage took **4.16 ms**. Median mouse-up to pixel change was **162.47 ms** in the standard scenario, compared with **163.29 ms** for Windows and **210.67 ms** for Nilesoft on the same machine. |
+| **On-demand submenus** | In v0.2.4, the full system menu had a warm P50 of **181.66 ms** (Windows classic 191.03 ms, Nilesoft 226.24 ms on the same machine) and a cold P50 of **595.59 ms**, effectively tied with native 593.79 ms. Opt-in custom-first brought the first screen to **35.79 / 21.44 ms** cold/warm while keeping the full system menu on demand. |
 | **Non-invasive and reversible in seconds** | Registry writes stay under the current user's `HKCU`; Arem never touches `HKLM` or disables third-party extensions. Bypass keys, paused takeover, a stopped process, or a missing DLL fall straight back to the Windows menu. A corrupt config is rejected on hot reload and degrades to defaults on cold start. |
 | **A complete, extensible rule engine** | Conditional expressions with read-only file predicates (zero SMB blocking on UNC), Menu apps, local icon packs, split TOML modules (conflict preview + one-click undo), virtual folders, and an empty-taskbar menu. |
 
@@ -37,6 +37,7 @@ Arem turns the Windows 11 context menu into a workspace you can compose: pin **O
 | **Find a command fast** | The quick-action bar covers cut, copy, paste, rename, delete and properties; type to search across submenus. |
 | **Fit long menus** | Lay out the fewest columns that fit the work area, preferring full expansion. Wheel, edge hover and keyboard paging remain when the list still overflows. |
 | **Make it yours** | Preview themes, Acrylic opacity, fonts, density and spacing in Studio. The UI ships in Simplified Chinese and English. |
+| **Accelerate file menus** | Configure `custom_first_extensions` in **Studio → System integration → File Menu Acceleration** with one-click built-in tokens (`:documents`, `:images`, `:archives`, `:folders`, `:slow`) plus custom extensions (comma, semicolon, space, or newline separated, preserving `:tokens`), and expand the adjacent section for `fast_menu_extensions` and `light_icon_extensions`. Studio search jumps straight to the section. |
 
 ## Real-world workflows
 
@@ -45,29 +46,29 @@ Arem turns the Windows 11 context menu into a workspace you can compose: pin **O
 - **Debug “why didn’t my rule apply?”** — capture one real menu, inspect hit order, which Hide rule shadowed it, and the exact reason a rule missed. Drag an item before a sibling to reorder it.
 - **Add your own taskbar entry** — enable `Ctrl + right-click` under **System Integration → Empty taskbar space**, then add commands with `targets = ["taskbar"]`. No Explorer restart required.
 
-## Benchmarks (vs Windows 11 native & Nilesoft Shell `1.9.18`)
+## Benchmarks (v0.2.4 · 2026-12-19)
 
-v0.2.4 adds [early popup prewarm](docs/early-popup-prewarm.md) (standard cold P50 down to **505.73 ms**, `+2.03 ms` vs native and `223.41 ms` faster than Nilesoft) and opt-in [custom-first menus & light icons](docs/file-menu-modes.md) (`:images`, `:archives`, `:documents`, and session `:slow` learning — **23–35 ms** cold first frame, off by default). The table below keeps the audited v0.2.2 D-01 (239/240-sample) baseline.
+Single-machine three-way measurements of the official Arem v0.2.4 portable package (commit `9e0a8a6`) on 2026-12-19: Windows 11 Pro Build 26200, AMD Ryzen 7 9700X (8 cores / 16 threads), NVIDIA GeForce RTX 5070, 3840×2160 @ 160 Hz, 47.1 GiB visible RAM, SSD; scene: one local `TXT` file in a temporary folder; Win32 native renderer enabled (`native_renderer = "enabled"`); 10 cold and 10 warm runs each for the full system menu and custom-first, 80 valid samples total. Controls: Windows 11 classic menu and Nilesoft Shell 1.9.18. Metric: P50 from right-button release to a pixel change in the menu area (hover dwell excluded), P50 = mean of sorted samples 5 and 6; no significance test, single-machine results only.
 
-Same machine, same isolated folder, same `sample.txt`; all three products sampled in alternating rotation. **Every sample is kept — no slow samples removed.** Latency is the P50 from right-button release to pixel change; memory and Explorer deltas come from the same environment.
-
-![Latency comparison](docs/images/benchmark-latency.svg)
-
-| Scenario (same-machine P50) | Arem | Windows 11 native | Nilesoft Shell 1.9.18 |
+| Scenario (same-machine P50) | Arem v0.2.4 | Windows 11 classic | Nilesoft Shell 1.9.18 |
 | --- | ---: | ---: | ---: |
-| Standard cold · release → pixel | **536.39 ms** | 518.32 ms | 725.64 ms |
-| Standard warm reuse · release → pixel | **162.47 ms** | 163.29 ms | 210.67 ms |
-| No third-party COM, cold · release → pixel | **412.71 ms** | 410.36 ms | 593.19 ms |
-| Resident tray private memory · cold | **1.98 MiB** (0 graphics DLLs) | — (lives in Explorer) | — (lives in Explorer) |
-| Explorer memory delta · first open | +8,256 KiB | +8,120 KiB | +11,936 KiB |
+| Full system menu · cold | **595.59 ms** | 593.79 ms | 798.53 ms |
+| Full system menu · warm | **181.66 ms** | 191.03 ms | 226.24 ms |
+| Custom-first · cold | **35.79 ms** | — | — |
+| Custom-first · warm | **21.44 ms** | — | — |
+| Background idle residency | Full menu **2.02 MiB / 195 handles**; custom-first **3.01 MiB / 240 handles** | Inside Explorer | Inside Explorer |
 
-![Memory and Wave 1–5 evolution](docs/images/benchmark-memory-evolution.svg)
+- **Full menu vs native**: cold differs by only **+1.80 ms** (about 0.3%); Arem was faster in 6 of 10 interleaved cold rounds, so neither side has a stable lead. Warm is **9.37 ms** (about 4.9%) lower than native, but Arem's slowest run (206.90 ms) was above native's 194.05 ms. Nilesoft is slower in both cold and warm and uses more Explorer CPU.
+- **Custom-first is a different path**: matching files show custom commands and a Full Menu entry first; clicking that entry (or Shift+right-click) requests the full system menu. The first screen differs from the full menu, and the post-click build wait is not included in 35.79 / 21.44 ms; users who rely on system commands pay one extra click. No Windows classic or Nilesoft fast-first-screen data was collected in this round, so it **cannot be compared across products**.
+- **Background idle residency**: median of 10 private-memory/handle readings before the first click, Arem runtime process only, excluding Explorer and Studio; custom-first costs about 0.99 MiB / 45 handles more at idle.
+- **First-sample cold tail disclosed**: cold sample #1 had `internal_total_ms = 115.28 ms` (`capture = 28.88 ms`, `icons = 28.43 ms`, `display = 83.78 ms`, 199 handles); the other 9 samples were 27.71–32.76 ms. Full-menu internal P50 was 32.48 / 18.37 ms cold/warm. Slow samples stay in the raw data and are never removed.
+- **Limits and claims**: we do **not** claim full system menu cold `< 150 ms` (595.59 ms measured; stock Windows classic already takes 593.79 ms on the same machine); only opt-in `custom_first_extensions` reaches 35.79 / 21.44 ms. Fresh v0.2.4 installs default to `native_renderer = "enabled"` while existing configurations keep their prior values.
 
-> **How to read these numbers.** Latencies are from the D-01 retest (commit `8bf761c`); Explorer deltas are from the A-02 baseline (`cedb8a7`) at first open. **Layer 1** is Arem-internal probe→visible time: **31.93 ms** cold (**25.27 ms** with v0.2.4 early prewarm) and **17.42 ms** warm reuse (display stage **4.16 ms**). **Layer 2** is the user-perceived release-to-pixel path and includes Windows' own native-menu initialization. Standard cold is **536.39 ms** (**505.73 ms** with v0.2.4 prewarm), while bare Windows already needs **518.32 ms** (**410.36 ms** with third-party COM blocked); Arem adds about **18.07 ms** (**2.35 ms** without third-party COM). Warm reuse matches native and beats Nilesoft by **48.20 ms**. We do **not** claim full-menu cold end-to-end `< 150 ms` (**23–35 ms** applies only to opt-in `custom_first_extensions`). Fresh v0.2.4 configs default to `native_renderer = "enabled"` while existing configs keep their prior setting. After 30 consecutive popups, resident private memory peaks at **5.027 MiB**. Full methodology, limits and raw samples: [performance report](docs/performance.md) (Chinese) and [Wave 1 baseline](docs/baselines/wave1-cedb8a7/).
+### Configuring File Menu Acceleration in Studio
 
-D-01 recorded **239/240** valid samples: 15/15 standard cold, 30/30 warm reuse, and 14/15 no-third-party-COM cold. Every slow sample remains in the raw CSV. Tests never modify `HKLM`; third-party COM was blocked temporarily under `HKCU` and restored.
+No hand-editing `config.toml` required: open **Studio → System integration → File Menu Acceleration** to toggle the built-in tokens `:documents`, `:images`, `:archives`, `:folders`, and `:slow`, and edit custom extensions in a comma/semicolon/space/newline-separated field that preserves `:tokens` and deduplicates case-insensitively. Expand the adjacent section for `fast_menu_extensions` and `light_icon_extensions`; the UI explains that both require the Win32 native renderer with native shell items enabled (`show_native_items = true`), and that `custom_first_extensions` takes precedence for matching extensions. Studio search reaches this section with keywords such as “file menu acceleration”, “custom_first”, “fast_menu”, “light_icon”, `:folders`, and `:slow`.
 
-Explorer deltas in the table are A-02 **first-open** values; the same baseline's 30-open cumulative deltas are Arem `+14,452 KiB`, native `+13,068 KiB`, and Nilesoft `+22,896 KiB`.
+> The earlier 2026-12-18 [early popup prewarm](docs/early-popup-prewarm.md) experiment and the [file menu modes](docs/file-menu-modes.md) notes remain in the documentation. The v0.2.2 D-01 historical baseline (commit `8bf761c`, 239/240 valid samples) is preserved in full in the [performance report](docs/performance.md) under the D-01 archive; its Explorer memory deltas come from the A-02 baseline (`cedb8a7`), with 30-open cumulative deltas of Arem `+14,452 KiB`, native `+13,068 KiB`, and Nilesoft `+22,896 KiB`.
 
 ## UI and architecture
 
