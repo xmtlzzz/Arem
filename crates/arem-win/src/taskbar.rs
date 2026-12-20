@@ -160,7 +160,7 @@ use crate::{ModifierState, WinError, modifier_key_state};
 use arem_core::{BehaviorConfig, EscapeKey, MenuContext, TargetKind, TaskbarMode};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::thread;
 use windows::Win32::Foundation::{HINSTANCE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -188,6 +188,8 @@ const EXPLORER_ATTEMPTS: u8 = 2;
 // Throttle empty disarm updates while a press may still be held.
 const DISARM_INTERVAL: Duration = Duration::from_millis(250);
 const DISARM_GRACE: Duration = Duration::from_secs(3);
+// Match the pointer jitter tolerance used to pair presses with releases.
+const POINTER_JITTER: i64 = 4;
 
 #[derive(Clone, Copy)]
 struct Hit {
@@ -288,13 +290,21 @@ fn cursor_moved(previous: Option<POINT>, current: Option<POINT>) -> bool {
 
 // Keep waits below a 16 ms Windows timer tick where possible. Only the
 // opted-in custom-first foreground Explorer view gets fast polling, and only
-// actual pointer movement gets the shortest wait.
-fn wake_interval(custom_first: bool, foreground_explorer: bool, moving: bool) -> Duration {
+// actual pointer movement gets the shortest wait. A stationary pointer backs
+// off to INTERVAL once the current target has finished probing.
+fn wake_interval(
+    custom_first: bool,
+    foreground_explorer: bool,
+    moving: bool,
+    probe_pending: bool,
+) -> Duration {
     if custom_first && foreground_explorer {
         if moving {
             MOVING_INTERVAL
-        } else {
+        } else if probe_pending {
             FAST_INTERVAL
+        } else {
+            INTERVAL
         }
     } else {
         INTERVAL
@@ -439,6 +449,10 @@ impl ExplorerSchedule {
         }
     }
 
+    fn probe_pending(&self) -> bool {
+        self.point.is_some() && !self.resolved && self.attempts < EXPLORER_ATTEMPTS
+    }
+
     fn probe_allowed(&self, now: Instant) -> bool {
         let Some((at, scope)) = self.last_probe else {
             return true;
@@ -514,7 +528,7 @@ impl CustomHit {
     }
 
     fn current(&self, point: POINT) -> bool {
-        self.point == point
+        within_jitter(self.point, point)
     }
 
     fn matches_view(&self, view: ExplorerView) -> bool {
@@ -581,10 +595,13 @@ impl CustomQueue {
     }
 }
 
+fn within_jitter(origin: POINT, point: POINT) -> bool {
+    (i64::from(point.x) - i64::from(origin.x)).abs() <= POINTER_JITTER
+        && (i64::from(point.y) - i64::from(origin.y)).abs() <= POINTER_JITTER
+}
+
 fn within_pair(hit_point: POINT, at: Instant, point: POINT, now: Instant) -> bool {
-    (i64::from(point.x) - i64::from(hit_point.x)).abs() <= 4
-        && (i64::from(point.y) - i64::from(hit_point.y)).abs() <= 4
-        && now.saturating_duration_since(at) < Duration::from_secs(3)
+    within_jitter(hit_point, point) && now.saturating_duration_since(at) < Duration::from_secs(3)
 }
 
 fn custom_release(
@@ -1044,7 +1061,7 @@ impl TaskbarListener {
                             if (taskbar_changed || custom_changed || disarm_due)
                                 && !closed.load(Ordering::Acquire)
                             {
-                                *found.lock().unwrap() = Hits {
+                                *found.lock().unwrap_or_else(PoisonError::into_inner) = Hits {
                                     taskbar,
                                     custom: explorer_hit.clone(),
                                 };
@@ -1062,7 +1079,12 @@ impl TaskbarListener {
                                     last_active = None;
                                 }
                             }
-                            let interval = wake_interval(custom_enabled, view.is_some(), moving);
+                            let interval = wake_interval(
+                                custom_enabled,
+                                view.is_some(),
+                                moving,
+                                schedule.probe_pending(),
+                            );
                             if let Some(callback) = custom.as_ref() {
                                 match request_rx.recv_timeout(interval) {
                                     Ok(CustomMessage::Prepare) => {
@@ -1117,7 +1139,10 @@ impl TaskbarListener {
                     if msg.message != UPDATE {
                         continue;
                     }
-                    let hits = latest.lock().unwrap().clone();
+                    let hits = latest
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .clone();
                     let armed =
                         INPUT.with(|cell| {
                             let mut borrow = cell.borrow_mut();
@@ -1180,13 +1205,19 @@ mod tests {
     }
 
     #[test]
-    fn fast_wake_is_limited_to_custom_first_foreground_explorer_view() {
-        assert_eq!(wake_interval(true, true, true), MOVING_INTERVAL);
-        assert_eq!(wake_interval(true, true, false), FAST_INTERVAL);
-        assert_eq!(wake_interval(true, false, true), INTERVAL);
-        assert_eq!(wake_interval(true, false, false), INTERVAL);
-        assert_eq!(wake_interval(false, true, true), INTERVAL);
-        assert_eq!(wake_interval(false, true, false), INTERVAL);
+    fn wake_interval_keeps_fast_only_while_moving_or_probe_is_pending() {
+        assert_eq!(wake_interval(true, true, true, true), MOVING_INTERVAL);
+        assert_eq!(wake_interval(true, true, true, false), MOVING_INTERVAL);
+        assert_eq!(wake_interval(true, true, false, true), FAST_INTERVAL);
+        assert_eq!(wake_interval(true, true, false, false), INTERVAL);
+        assert_eq!(wake_interval(true, false, true, true), INTERVAL);
+        assert_eq!(wake_interval(true, false, false, true), INTERVAL);
+        assert_eq!(wake_interval(true, false, true, false), INTERVAL);
+        assert_eq!(wake_interval(true, false, false, false), INTERVAL);
+        assert_eq!(wake_interval(false, true, true, true), INTERVAL);
+        assert_eq!(wake_interval(false, true, false, true), INTERVAL);
+        assert_eq!(wake_interval(false, true, true, false), INTERVAL);
+        assert_eq!(wake_interval(false, true, false, false), INTERVAL);
         assert_eq!(MOVING_INTERVAL, Duration::from_millis(8));
         assert_eq!(FAST_INTERVAL, Duration::from_millis(12));
         assert_eq!(INTERVAL, Duration::from_millis(65));
@@ -1290,6 +1321,42 @@ mod tests {
         assert!(!schedule.wants_probe(start + EXPLORER_PROBE_GAP));
         assert!(schedule.observe(Some(point), Some(target)));
         assert!(schedule.wants_probe(start + EXPLORER_PROBE_GAP));
+    }
+
+    #[test]
+    fn explorer_schedule_reports_probe_pending_until_resolved_or_attempts_exhausted() {
+        let start = Instant::now();
+        let point = POINT { x: 10, y: 20 };
+        let target = (1, 2, 3);
+        let mut schedule = ExplorerSchedule::default();
+        assert!(!schedule.probe_pending());
+
+        schedule.observe(Some(point), Some(target));
+        assert!(schedule.probe_pending());
+        schedule.begin(start);
+        assert!(schedule.probe_pending());
+        schedule.finish(start, false);
+        // Waiting for the single retry still needs the fast wake interval.
+        assert!(schedule.probe_pending());
+        assert!(!schedule.wants_probe(start + EXPLORER_RETRY - Duration::from_millis(1)));
+        assert!(schedule.wants_probe(start + EXPLORER_RETRY));
+        schedule.begin(start + EXPLORER_RETRY);
+        schedule.finish(start + EXPLORER_RETRY, false);
+        // Both attempts are exhausted: the stationary target is settled.
+        assert!(!schedule.probe_pending());
+        assert!(!schedule.wants_probe(start + EXPLORER_RETRY + Duration::from_secs(1)));
+
+        // A move resets the target back to pending.
+        assert!(schedule.observe(Some(POINT { x: 11, ..point }), Some(target)));
+        assert!(schedule.probe_pending());
+        schedule.begin(start + Duration::from_secs(2));
+        schedule.finish(start + Duration::from_secs(2), true);
+        assert!(!schedule.probe_pending());
+        assert!(!schedule.wants_probe(start + Duration::from_secs(3)));
+
+        assert!(schedule.observe(None, None));
+        assert!(!schedule.probe_pending());
+        assert!(!schedule.wants_probe(start + Duration::from_secs(4)));
     }
 
     #[test]
@@ -1710,10 +1777,54 @@ mod tests {
             context: custom_context(r"C:\demo\report.txt", 8, "CabinetWClass"),
         };
         assert!(hit.current(point));
-        assert!(!hit.current(POINT {
-            x: point.x + 1,
-            ..point
-        }));
+        for jittered in [
+            POINT {
+                x: point.x + 4,
+                y: point.y,
+            },
+            POINT {
+                x: point.x - 4,
+                y: point.y,
+            },
+            POINT {
+                x: point.x,
+                y: point.y + 4,
+            },
+            POINT {
+                x: point.x,
+                y: point.y - 4,
+            },
+            POINT {
+                x: point.x + 4,
+                y: point.y - 4,
+            },
+        ] {
+            assert!(hit.current(jittered), "{jittered:?}");
+        }
+        for jittered in [
+            POINT {
+                x: point.x + 5,
+                y: point.y,
+            },
+            POINT {
+                x: point.x - 5,
+                y: point.y,
+            },
+            POINT {
+                x: point.x,
+                y: point.y + 5,
+            },
+            POINT {
+                x: point.x,
+                y: point.y - 5,
+            },
+            POINT {
+                x: point.x + 4,
+                y: point.y + 5,
+            },
+        ] {
+            assert!(!hit.current(jittered), "{jittered:?}");
+        }
         assert!(within_pair(
             point,
             now,
@@ -1744,6 +1855,33 @@ mod tests {
             point,
             now + Duration::from_secs(3)
         ));
+    }
+
+    #[test]
+    fn custom_hit_jitter_tolerance_is_shared_and_overflow_safe() {
+        let min = POINT {
+            x: i32::MIN,
+            y: i32::MIN,
+        };
+        let max = POINT {
+            x: i32::MAX,
+            y: i32::MAX,
+        };
+        assert!(within_jitter(min, min));
+        assert!(within_jitter(max, max));
+        assert!(!within_jitter(min, max));
+        let hit = CustomHit {
+            point: min,
+            ..custom_hit(min)
+        };
+        assert!(hit.current(POINT {
+            x: i32::MIN + 4,
+            y: i32::MIN + 4,
+        }));
+        assert!(!hit.current(POINT {
+            x: i32::MIN + 5,
+            y: i32::MIN,
+        }));
     }
 
     #[test]

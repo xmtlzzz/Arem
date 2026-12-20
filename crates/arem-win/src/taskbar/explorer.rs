@@ -25,8 +25,8 @@ use windows::Win32::UI::Accessibility::{
     ROLE_SYSTEM_WINDOW,
 };
 use windows::Win32::UI::Shell::{
-    IFolderView2, IShellBrowser, IShellItemArray, IShellWindows, IWebBrowser2, IWebBrowserApp,
-    SID_STopLevelBrowser, SIGDN_FILESYSPATH, ShellWindows,
+    IFolderView2, IShellBrowser, IShellItem, IShellItemArray, IShellWindows, IWebBrowser2,
+    IWebBrowserApp, SID_STopLevelBrowser, SIGDN_FILESYSPATH, SIGDN_NORMALDISPLAY, ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, EnumChildWindows, GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow,
@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::{BOOL, BSTR, Interface, PCWSTR, PWSTR};
 
+use super::within_jitter;
 use crate::{raw_handle, take_handle};
 
 const DRIVE_FIXED: u32 = 3;
@@ -407,6 +408,7 @@ impl SelectedKind {
 struct SelectedItem {
     path: String,
     kind: SelectedKind,
+    display_name: Option<String>,
 }
 
 pub(super) fn custom_first_folders_enabled(behavior: &BehaviorConfig) -> bool {
@@ -478,6 +480,15 @@ fn query_file_attributes(path: &str) -> u32 {
     unsafe { GetFileAttributesW(PCWSTR(wide.as_ptr())) }
 }
 
+fn normal_display_name(item: &IShellItem) -> Option<String> {
+    let raw = ShellPath(unsafe { item.GetDisplayName(SIGDN_NORMALDISPLAY) }.ok()?);
+    if raw.0.is_null() {
+        return None;
+    }
+    let name = unsafe { raw.0.to_string() }.ok()?;
+    (!name.is_empty() && !name.contains('\0')).then_some(name)
+}
+
 fn selected_item(items: &IShellItemArray, behavior: &BehaviorConfig) -> Option<SelectedItem> {
     if unsafe { items.GetCount() }.ok()? != 1 {
         return None;
@@ -498,7 +509,17 @@ fn selected_item(items: &IShellItemArray, behavior: &BehaviorConfig) -> Option<S
     let kind = selected_kind_allowed(&path, behavior, attributes.0, || {
         query_file_attributes(&path)
     })?;
-    Some(SelectedItem { path, kind })
+    // Only a verified regular local folder may consult its shell display name
+    // (for localized desktop.ini names such as "文档"). Files never need it.
+    let display_name = match kind {
+        SelectedKind::Folder => normal_display_name(&item),
+        SelectedKind::File => None,
+    };
+    Some(SelectedItem {
+        path,
+        kind,
+        display_name,
+    })
 }
 
 struct DefViewScan {
@@ -561,12 +582,48 @@ fn dispatch_browser(dispatch: &IDispatch) -> Option<IShellBrowser> {
         .ok()
 }
 
+fn active_view_window(browser: &IShellBrowser) -> Option<HWND> {
+    let view = unsafe { browser.QueryActiveShellView() }.ok()?;
+    let window = unsafe { view.GetWindow() }.ok()?;
+    (!window.is_invalid()).then_some(window)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BrowserIdentity {
+    root: HWND,
+    view: HWND,
+    pid: u32,
+}
+
+impl BrowserIdentity {
+    fn matches(self, key: ViewKey) -> bool {
+        self.root == key.root && self.view == key.view && self.pid == key.pid
+    }
+}
+
+/// Selects the only candidate whose top-level root, process and active shell
+/// view all match `key`. Shared top-level windows with distinct tab views are
+/// allowed; the same exact view appearing twice is ambiguous and rejected.
+fn unique_browser_match(candidates: &[BrowserIdentity], key: ViewKey) -> Option<usize> {
+    let mut selected = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        if !candidate.matches(key) {
+            continue;
+        }
+        if selected.is_some() {
+            return None;
+        }
+        selected = Some(index);
+    }
+    selected
+}
+
 fn discover_browser(key: ViewKey) -> Option<IShellBrowser> {
     let shell_windows: IShellWindows =
         unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_LOCAL_SERVER) }.ok()?;
     let enumerator: IEnumVARIANT = unsafe { shell_windows._NewEnum() }.ok()?.cast().ok()?;
-    let mut matched = false;
-    let mut found = None;
+    let mut identities = Vec::new();
+    let mut browsers = Vec::new();
     for _ in 0..256 {
         let mut value = [VARIANT::default()];
         let mut fetched = 0u32;
@@ -580,22 +637,25 @@ fn discover_browser(key: ViewKey) -> Option<IShellBrowser> {
         let Some(window) = browser_hwnd(&dispatch) else {
             continue;
         };
-        if unsafe { GetAncestor(window, GA_ROOT) } != key.root {
+        let root = unsafe { GetAncestor(window, GA_ROOT) };
+        if root != key.root {
             continue;
         }
         let mut pid = 0u32;
         if unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) } == 0 || pid != key.pid {
             continue;
         }
-        if matched {
-            return None;
-        }
-        matched = true;
-        if let Some(browser) = dispatch_browser(&dispatch) {
-            found = Some(browser);
-        }
+        let Some(browser) = dispatch_browser(&dispatch) else {
+            continue;
+        };
+        let Some(view) = active_view_window(&browser) else {
+            continue;
+        };
+        identities.push(BrowserIdentity { root, view, pid });
+        browsers.push(browser);
     }
-    found
+    let selected = unique_browser_match(&identities, key)?;
+    Some(browsers.swap_remove(selected))
 }
 
 #[derive(Debug, PartialEq)]
@@ -676,7 +736,7 @@ impl ListItemLease {
     }
 
     fn usable(self, key: ViewKey, point: POINT, now: Instant) -> bool {
-        self.key == key && self.point == point && now < self.expires_at
+        self.key == key && within_jitter(self.point, point) && now < self.expires_at
     }
 
     fn expired(self, now: Instant) -> bool {
@@ -944,13 +1004,16 @@ impl ExplorerProbe {
         item_name: &BSTR,
         behavior: &BehaviorConfig,
     ) -> Option<MenuContext> {
-        let selected = self.shell_selection(key, now, behavior)?;
-        let path = selected.path;
-        if !matches_selected_name(item_name, &path, selected.kind) {
+        let SelectedItem {
+            path,
+            kind,
+            display_name,
+        } = self.shell_selection(key, now, behavior)?;
+        if !matches_selected_name(item_name, &path, kind, display_name.as_deref()) {
             return None;
         }
         let path_ref = Path::new(&path);
-        let configured = match selected.kind {
+        let configured = match kind {
             SelectedKind::File => behavior.custom_first_matches(path_ref),
             SelectedKind::Folder => custom_first_folders_enabled(behavior),
         };
@@ -960,7 +1023,7 @@ impl ExplorerProbe {
         let directory = selection_directory(&path)?;
         let keys = crate::modifier_key_state();
         let context = MenuContext {
-            targets: vec![selected.kind.target_kind()],
+            targets: vec![kind.target_kind()],
             paths: vec![path],
             directory: Some(directory),
             cursor_x: point.x,
@@ -1052,7 +1115,7 @@ impl ExplorerProbe {
 }
 
 fn name_matches_candidate(name: &[u16], candidate: &str) -> bool {
-    if name.is_empty() || candidate.is_empty() {
+    if name.is_empty() || candidate.is_empty() || name.contains(&0) || candidate.contains('\0') {
         return false;
     }
     if name.iter().copied().eq(candidate.encode_utf16()) {
@@ -1082,21 +1145,28 @@ fn matches_file_name(name: &[u16], path: &str) -> bool {
         .any(|candidate| name_matches_candidate(name, candidate))
 }
 
-fn matches_folder_name(name: &[u16], path: &str) -> bool {
-    Path::new(path)
+fn matches_folder_name(name: &[u16], path: &str, display_name: Option<&str>) -> bool {
+    let disk_match = Path::new(path)
         .file_name()
         .and_then(|value| value.to_str())
-        .is_some_and(|folder_name| name_matches_candidate(name, folder_name))
+        .is_some_and(|folder_name| name_matches_candidate(name, folder_name));
+    disk_match
+        || display_name.is_some_and(|display_name| name_matches_candidate(name, display_name))
 }
 
 fn selection_directory(path: &str) -> Option<String> {
     Path::new(path).parent()?.to_str().map(str::to_owned)
 }
 
-fn matches_selected_name(name: &[u16], path: &str, kind: SelectedKind) -> bool {
+fn matches_selected_name(
+    name: &[u16],
+    path: &str,
+    kind: SelectedKind,
+    display_name: Option<&str>,
+) -> bool {
     match kind {
         SelectedKind::File => matches_file_name(name, path),
-        SelectedKind::Folder => matches_folder_name(name, path),
+        SelectedKind::Folder => matches_folder_name(name, path, display_name),
     }
 }
 
@@ -1173,11 +1243,13 @@ mod tests {
             SelectionRead::Selected(SelectedItem {
                 path: r"C:\demo\a.txt".into(),
                 kind: SelectedKind::File,
+                display_name: None,
             })
             .cached(),
             Some(Some(SelectedItem {
                 path: r"C:\demo\a.txt".into(),
                 kind: SelectedKind::File,
+                display_name: None,
             }))
         );
         assert_eq!(SelectionRead::InvalidBrowser.cached(), None);
@@ -1185,6 +1257,76 @@ mod tests {
             cache_decision(None, view_key(1, 2, 3), Instant::now()),
             CacheDecision::Rediscover
         );
+    }
+
+    fn browser_identity(root: usize, view: usize, pid: u32) -> BrowserIdentity {
+        BrowserIdentity {
+            root: hwnd(root),
+            view: hwnd(view),
+            pid,
+        }
+    }
+
+    #[test]
+    fn browser_identity_requires_exact_root_pid_and_view() {
+        let key = view_key(1, 2, 3);
+        assert!(browser_identity(1, 2, 3).matches(key));
+        for candidate in [
+            browser_identity(9, 2, 3),
+            browser_identity(1, 9, 3),
+            browser_identity(1, 2, 9),
+        ] {
+            assert!(!candidate.matches(key), "{candidate:?}");
+        }
+    }
+
+    #[test]
+    fn browser_match_accepts_single_tab_and_unique_view_among_shared_root_tabs() {
+        let key = view_key(10, 20, 7);
+        let single = [browser_identity(10, 20, 7)];
+        assert_eq!(unique_browser_match(&single, key), Some(0));
+        assert_eq!(unique_browser_match(&[], key), None);
+
+        // Windows 11 tabs share one CabinetWClass root and process, but each
+        // tab's active shell view is a distinct SHELLDLL_DefView window.
+        let tabs = [
+            browser_identity(10, 21, 7),
+            browser_identity(10, 20, 7),
+            browser_identity(10, 22, 7),
+        ];
+        assert_eq!(unique_browser_match(&tabs, key), Some(1));
+        assert_eq!(unique_browser_match(&tabs, view_key(10, 22, 7)), Some(2));
+        assert_eq!(unique_browser_match(&tabs, view_key(10, 99, 7)), None);
+        let non_matching = [
+            browser_identity(11, 20, 7),
+            browser_identity(10, 20, 8),
+            browser_identity(10, 21, 7),
+        ];
+        assert_eq!(unique_browser_match(&non_matching, key), None);
+    }
+
+    #[test]
+    fn browser_match_rejects_duplicate_exact_view_ambiguity() {
+        let key = view_key(10, 20, 7);
+        let duplicated = [
+            browser_identity(10, 20, 7),
+            browser_identity(10, 21, 7),
+            browser_identity(10, 20, 7),
+        ];
+        assert_eq!(unique_browser_match(&duplicated, key), None);
+        // Duplicates of a different view never affect a unique exact hit.
+        assert_eq!(
+            unique_browser_match(&duplicated, view_key(10, 21, 7)),
+            Some(1)
+        );
+        // A matching view under a different root or process is not a match,
+        // and so cannot create ambiguity for the real candidate.
+        let cross_root = [
+            browser_identity(10, 20, 7),
+            browser_identity(11, 20, 7),
+            browser_identity(10, 20, 8),
+        ];
+        assert_eq!(unique_browser_match(&cross_root, key), Some(0));
     }
 
     #[test]
@@ -1300,27 +1442,112 @@ mod tests {
         assert!(matches_selected_name(
             &wide("Arem Studio"),
             r"C:\Projects\Arem Studio",
-            SelectedKind::Folder
+            SelectedKind::Folder,
+            None
         ));
         assert!(matches_selected_name(
             &wide("arem studio"),
             r"C:\Projects\Arem Studio",
-            SelectedKind::Folder
+            SelectedKind::Folder,
+            None
         ));
         assert!(!matches_selected_name(
             &wide("bundle"),
             r"C:\Projects\bundle.zip",
-            SelectedKind::Folder
+            SelectedKind::Folder,
+            None
         ));
         assert!(matches_selected_name(
             &wide("bundle.zip"),
             r"C:\Projects\bundle.zip",
-            SelectedKind::Folder
+            SelectedKind::Folder,
+            None
         ));
         assert!(matches_selected_name(
             &wide("bundle"),
             r"C:\Projects\bundle.zip",
-            SelectedKind::File
+            SelectedKind::File,
+            None
+        ));
+    }
+
+    #[test]
+    fn localized_folder_display_name_matches_without_weakening_file_rules() {
+        // A localized desktop.ini name (e.g. "文档") matches even though the
+        // on-disk directory name is still "Documents".
+        assert!(matches_selected_name(
+            &wide("文档"),
+            r"C:\Users\Alex\Documents",
+            SelectedKind::Folder,
+            Some("文档")
+        ));
+        assert!(matches_selected_name(
+            &wide("Documents"),
+            r"C:\Users\Alex\Documents",
+            SelectedKind::Folder,
+            Some("文档")
+        ));
+        assert!(matches_selected_name(
+            &wide("my downloads"),
+            r"C:\Users\Alex\Downloads",
+            SelectedKind::Folder,
+            Some("My Downloads")
+        ));
+        assert!(matches_selected_name(
+            &wide("MY DOWNLOADS"),
+            r"C:\Users\Alex\Downloads",
+            SelectedKind::Folder,
+            Some("My Downloads")
+        ));
+        assert!(!matches_selected_name(
+            &wide("下载"),
+            r"C:\Users\Alex\Documents",
+            SelectedKind::Folder,
+            Some("文档")
+        ));
+        // Empty and NUL-bearing names never match.
+        assert!(!matches_selected_name(
+            &wide("文档"),
+            r"C:\Users\Alex\Documents",
+            SelectedKind::Folder,
+            Some("")
+        ));
+        assert!(!matches_selected_name(
+            &[],
+            r"C:\Users\Alex\Documents",
+            SelectedKind::Folder,
+            Some("文档")
+        ));
+        assert!(!matches_selected_name(
+            &wide("文档\0"),
+            r"C:\Users\Alex\Documents",
+            SelectedKind::Folder,
+            Some("文档")
+        ));
+        assert!(!matches_selected_name(
+            &wide("文档"),
+            r"C:\Users\Alex\Documents",
+            SelectedKind::Folder,
+            Some("文档\0")
+        ));
+        // File matching is unchanged and never falls back to a display name.
+        assert!(matches_selected_name(
+            &wide("report"),
+            r"C:\demo\report.txt",
+            SelectedKind::File,
+            Some("报告")
+        ));
+        assert!(matches_selected_name(
+            &wide("report.txt"),
+            r"C:\demo\report.txt",
+            SelectedKind::File,
+            None
+        ));
+        assert!(!matches_selected_name(
+            &wide("报告"),
+            r"C:\demo\report.txt",
+            SelectedKind::File,
+            Some("报告")
         ));
     }
 
@@ -1400,10 +1627,13 @@ mod tests {
             i32::MAX,
             i32::MAX
         ));
+        // Jitter tolerance on the lease never bypasses the live item
+        // rectangle: a point four pixels past the edge is still outside.
+        assert!(!point_in_rect(POINT { x: 104, y: 20 }, 10, 20, 90, 10));
     }
 
     #[test]
-    fn list_item_lease_is_exact_view_point_and_expires_without_renewal() {
+    fn list_item_lease_tolerates_micro_jitter_and_expires_without_renewal() {
         assert!(!LIST_ITEM_TTL.is_zero());
         assert!(LIST_ITEM_TTL <= Duration::from_secs(1));
         let start = Instant::now();
@@ -1420,8 +1650,28 @@ mod tests {
         for switched in [view_key(9, 2, 3), view_key(1, 9, 3), view_key(1, 2, 9)] {
             assert!(!lease.usable(switched, point, start));
         }
-        assert!(!lease.usable(key, POINT { x: 101, y: 200 }, start));
-        assert!(!lease.usable(key, POINT { x: 100, y: 201 }, start));
+        // High-DPI press jitter of up to four pixels keeps the cached hover
+        // item; the release point is still checked against live MSAA bounds.
+        for jittered in [
+            POINT { x: 104, y: 200 },
+            POINT { x: 96, y: 200 },
+            POINT { x: 100, y: 204 },
+            POINT { x: 100, y: 196 },
+            POINT { x: 104, y: 196 },
+            POINT { x: 96, y: 204 },
+        ] {
+            assert!(lease.usable(key, jittered, start), "{jittered:?}");
+        }
+        for jittered in [
+            POINT { x: 105, y: 200 },
+            POINT { x: 95, y: 200 },
+            POINT { x: 100, y: 205 },
+            POINT { x: 100, y: 195 },
+            POINT { x: 104, y: 205 },
+            POINT { x: 105, y: 204 },
+        ] {
+            assert!(!lease.usable(key, jittered, start), "{jittered:?}");
+        }
     }
 
     #[test]
