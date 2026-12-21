@@ -653,3 +653,46 @@ file = "fresh.toml"
     assert!(result.next.imports[1].data.is_some());
     assert_eq!(before.imports.len(), 1);
 }
+
+#[test]
+fn converted_nss_fragment_passes_import_preview_and_can_be_applied() {
+    let conversion = arem_core::nss::convert_nss_to_toml(
+        r#"
+        menu(title='Tools' type='file' pos='top') {
+            item(title='Edit' cmd='notepad.exe' args='@sel.path' ext='.txt')
+        }
+        item(title='Copy' cmd='cmd.clip(@sel.paths)' type='file|dir' mode='multiple')
+        modify(find='Open with' title='Open using')
+        remove(find='Share')
+        "#,
+    )
+    .unwrap();
+    assert_eq!(conversion.warnings, []);
+    let settings = Settings::default();
+    let preview = settings
+        .preview_import_toml_in(&conversion.toml, &std::env::temp_dir())
+        .expect("converted .nss TOML must pass the import preview");
+    assert_eq!(preview.items.len(), 2);
+    assert_eq!(preview.native_rules.len(), 2);
+    assert!(preview.conflicts.is_empty());
+    let selected_items = preview.selectable_item_ids();
+    let selected_native = preview.selectable_native_ids();
+    let result = settings.apply_import_selection_in(
+        &preview,
+        &selected_items,
+        &selected_native,
+        &HashSet::new(),
+        &std::env::temp_dir(),
+    );
+    assert_eq!(result.added_items, 2);
+    assert_eq!(result.added_native_rules, 2);
+    assert!(result.skipped_conflicts.is_empty());
+    assert!(
+        result
+            .next
+            .core
+            .items
+            .iter()
+            .any(|item| item.id == "nss-menu-1")
+    );
+}

@@ -1,6 +1,8 @@
 use super::{
-    MenuPolicy, ResidentFlags, Settings, UiEvent, UiSender, app_should_delegate_to_runtime,
-    handle_compat_ipc, handle_ipc, handle_ipc_with, parse_resident_flags, runtime_delegation_args,
+    ConvertNssCliError, MenuPolicy, ResidentFlags, Settings, UiEvent, UiSender,
+    app_should_delegate_to_runtime, handle_compat_ipc, handle_ipc, handle_ipc_with,
+    nss_cli_summary, parse_convert_nss_args, parse_resident_flags, run_convert_nss,
+    runtime_delegation_args,
 };
 use arem_core::{EscapeKey, IpcRequest, IpcResponse, MenuContext, NativeRendererMode, TargetKind};
 use arem_win::native_menu::{NativePopupOutcome, NativeRendererSupport, native_renderer_support};
@@ -850,4 +852,63 @@ fn post_show_error_is_terminal_and_never_falls_back_or_replays() {
         events.try_recv().is_err(),
         "a shown menu must never fall back to GPUI or replay"
     );
+}
+
+fn temp_nss_path(label: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "arem-convert-nss-{label}-{}-{}.nss",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos())
+    ))
+}
+
+#[test]
+fn convert_nss_cli_parses_strict_arguments_and_exit_codes() {
+    assert_eq!(
+        parse_convert_nss_args(&resident_args(&["menu.nss"])),
+        Ok(std::path::PathBuf::from("menu.nss"))
+    );
+    for invalid in [&[][..], &["a.nss", "b.nss"][..]] {
+        let error = parse_convert_nss_args(&resident_args(invalid)).unwrap_err();
+        assert!(error.starts_with("Usage: arem-app.exe --convert-nss"));
+    }
+    assert_eq!(ConvertNssCliError::Usage("usage".into()).exit_code(), 2);
+    assert_eq!(ConvertNssCliError::TooLarge("large".into()).exit_code(), 2);
+    assert_eq!(ConvertNssCliError::Failure("failed".into()).exit_code(), 1);
+
+    let path = temp_nss_path("ok");
+    std::fs::write(
+        &path,
+        "item(title='Edit' cmd='notepad.exe' args='@sel.path')\n",
+    )
+    .unwrap();
+    let conversion = run_convert_nss(&path).unwrap();
+    assert_eq!(conversion.items.len(), 1);
+    assert!(conversion.warnings.is_empty());
+    assert!(conversion.toml.contains("[[items]]"));
+    let summary = nss_cli_summary(&conversion);
+    assert!(summary.contains("1 custom item(s)"), "{summary}");
+    assert!(summary.contains("0 warning(s)"), "{summary}");
+    std::fs::remove_file(&path).unwrap();
+
+    let malformed = temp_nss_path("bad");
+    std::fs::write(&malformed, "/* unterminated").unwrap();
+    let error = run_convert_nss(&malformed).unwrap_err();
+    assert!(matches!(error, ConvertNssCliError::Failure(_)));
+    assert_eq!(error.exit_code(), 1);
+    std::fs::remove_file(&malformed).unwrap();
+
+    let oversized = temp_nss_path("large");
+    std::fs::write(&oversized, " ".repeat(arem_core::nss::MAX_INPUT_BYTES + 1)).unwrap();
+    let error = run_convert_nss(&oversized).unwrap_err();
+    assert!(matches!(error, ConvertNssCliError::TooLarge(_)));
+    assert_eq!(error.exit_code(), 2);
+    std::fs::remove_file(&oversized).unwrap();
+
+    let missing = temp_nss_path("missing");
+    let error = run_convert_nss(&missing).unwrap_err();
+    assert!(matches!(error, ConvertNssCliError::Failure(_)));
+    assert_eq!(error.exit_code(), 1);
 }

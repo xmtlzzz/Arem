@@ -3,7 +3,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use arem_core::{
-    BuiltinCommand, EscapeKey, NativeRendererMode, PIPE_NAME, TaskbarMode, default_config_path,
+    BuiltinCommand, EscapeKey, NativeRendererMode, NssConversion, NssConvertError, NssWarning,
+    PIPE_NAME, TaskbarMode, default_config_path,
 };
 use arem_win::{ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSID};
 use gpui_kit::Stateful;
@@ -22,6 +23,7 @@ pub(super) struct SystemPanel {
     import: Option<Entity<TextareaState>>,
     import_error: Option<Message>,
     import_preview: Option<ImportPreview>,
+    nss_report: Option<NssReport>,
     selected_import_items: HashSet<String>,
     selected_import_native: HashSet<String>,
     selected_import_modules: HashSet<String>,
@@ -35,6 +37,22 @@ pub(super) struct SystemPanel {
     pub(super) show_file_menu_advanced: bool,
     update: UpdateState,
     _monitor: Task<()>,
+}
+
+struct NssReport {
+    items: usize,
+    native_rules: usize,
+    warnings: Vec<NssWarning>,
+}
+
+impl NssReport {
+    fn from_conversion(conversion: &NssConversion) -> Self {
+        Self {
+            items: conversion.item_count(),
+            native_rules: conversion.native_rules.len(),
+            warnings: conversion.warnings.clone(),
+        }
+    }
 }
 
 enum UpdateState {
@@ -92,6 +110,7 @@ impl SystemPanel {
             import: None,
             import_error: None,
             import_preview: None,
+            nss_report: None,
             selected_import_items: HashSet::new(),
             selected_import_native: HashSet::new(),
             selected_import_modules: HashSet::new(),
@@ -1064,6 +1083,15 @@ impl StudioView {
                                         })),
                                 )
                                 .child(
+                                    Button::new("convert-nss")
+                                        .small()
+                                        .secondary()
+                                        .label(t(Text::ConvertNss))
+                                        .on_click(cx.listener(|studio, _, window, cx| {
+                                            studio.convert_nss(window, cx)
+                                        })),
+                                )
+                                .child(
                                     Button::new("import-toml")
                                         .small()
                                         .primary()
@@ -1073,6 +1101,9 @@ impl StudioView {
                                         ),
                                 ),
                         )
+                        .when_some(self.system.nss_report.as_ref(), |col, report| {
+                            col.child(nss_report_card(report, locale, cx))
+                        })
                         .when_some(preview_card, |col, card| col.child(card))
                         .when_some(summary_card, |col, card| col.child(card)),
                 )
@@ -1424,6 +1455,7 @@ impl StudioView {
                     self.system.selected_import_items.clear();
                     self.system.selected_import_native.clear();
                     self.system.selected_import_modules.clear();
+                    self.system.nss_report = None;
                     cx.notify();
                 }
             }
@@ -1495,6 +1527,44 @@ impl StudioView {
         cx.notify();
     }
 
+    fn convert_nss(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.system.import.clone() else {
+            return;
+        };
+        let source = input.read(cx).value();
+        if source.trim().is_empty() {
+            self.system.import_preview = None;
+            self.system.nss_report = None;
+            self.system.import_error = Some(Message::bilingual(|locale| match locale {
+                UiLocale::ZhCn => "请先粘贴 Nilesoft Shell .nss 文本。".to_owned(),
+                UiLocale::EnUs => "Paste Nilesoft Shell .nss text first.".to_owned(),
+            }));
+            cx.notify();
+            return;
+        }
+        match convert_nss_source(&source) {
+            Ok(conversion) => {
+                let report = NssReport::from_conversion(&conversion);
+                let summary = nss_summary_text(self.locale(cx), &report);
+                let toml = conversion.toml;
+                input.update(cx, |input, cx| input.set_value(toml, window, cx));
+                self.system.nss_report = Some(report);
+                self.system.import_error = None;
+                self.preview_import(cx);
+                self.state.update(cx, |state, cx| {
+                    state.set_status(Text::NssConverted, summary, false, cx);
+                });
+                cx.notify();
+            }
+            Err(error) => {
+                self.system.nss_report = None;
+                self.system.import_preview = None;
+                self.system.import_error = Some(nss_error_message(&error));
+                cx.notify();
+            }
+        }
+    }
+
     fn apply_import(&mut self, cx: &mut Context<Self>) {
         let result = {
             let Some(preview) = self.system.import_preview.as_ref() else {
@@ -1541,6 +1611,7 @@ impl StudioView {
         self.system.last_import_summary = Some(summary);
         self.system.can_undo_last_import = changed;
         self.system.post_import_config = post_import_config;
+        self.system.nss_report = None;
         cx.notify();
     }
 
@@ -1976,6 +2047,92 @@ fn import_summary(
     }
 }
 
+fn convert_nss_source(source: &str) -> Result<NssConversion, NssConvertError> {
+    arem_core::nss::convert_nss_to_toml(source)
+}
+
+fn nss_summary_text(locale: UiLocale, report: &NssReport) -> String {
+    match locale {
+        UiLocale::ZhCn => format!(
+            "已转换 .nss：{} 个自定义菜单项、{} 条原生规则，{} 条警告。",
+            report.items,
+            report.native_rules,
+            report.warnings.len()
+        ),
+        UiLocale::EnUs => format!(
+            "Converted .nss: {} custom items, {} native rules, {} warnings.",
+            report.items,
+            report.native_rules,
+            report.warnings.len()
+        ),
+    }
+}
+
+fn nss_warning_text(locale: UiLocale, warning: &NssWarning) -> String {
+    match locale {
+        UiLocale::ZhCn => format!(
+            "第 {} 行 [{}]：{}",
+            warning.line, warning.code, warning.message
+        ),
+        UiLocale::EnUs => format!(
+            "Line {} [{}]: {}",
+            warning.line, warning.code, warning.message
+        ),
+    }
+}
+
+fn nss_error_message(error: &NssConvertError) -> Message {
+    Message::bilingual(|locale| match locale {
+        UiLocale::ZhCn => format!("无法转换 .nss：{error}"),
+        UiLocale::EnUs => format!("Could not convert .nss: {error}"),
+    })
+}
+
+fn nss_report_card(report: &NssReport, locale: UiLocale, cx: &Context<StudioView>) -> Div {
+    let palette = StudioPalette::new(cx);
+    let zh = locale == UiLocale::ZhCn;
+    let mut card = div()
+        .w_full()
+        .p(px(10.))
+        .rounded(px(8.))
+        .bg(palette.surface_subtle)
+        .border_1()
+        .border_color(palette.border)
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .text_xs()
+                .font_semibold()
+                .text_color(palette.text)
+                .child(nss_summary_text(locale, report)),
+        );
+    if !report.warnings.is_empty() {
+        let mut warnings = div().w_full().flex().flex_col().gap_1();
+        for warning in report.warnings.iter().take(3) {
+            warnings = warnings.child(
+                div()
+                    .text_size(px(10.))
+                    .text_color(palette.muted)
+                    .child(nss_warning_text(locale, warning)),
+            );
+        }
+        if report.warnings.len() > 3 {
+            let extra = report.warnings.len() - 3;
+            warnings = warnings.child(div().text_size(px(10.)).text_color(palette.muted).child(
+                if zh {
+                    format!("…另有 {extra} 条警告，请手动检查。")
+                } else {
+                    format!("...and {extra} more warning(s) for manual review.")
+                },
+            ));
+        }
+        card = card.child(warnings);
+    }
+    card
+}
+
 fn toggle_import_selection(panel: &mut SystemPanel, kind: ImportItemKind, id: &str) {
     let selected = match kind {
         ImportItemKind::CustomItem => &mut panel.selected_import_items,
@@ -1987,7 +2144,7 @@ fn toggle_import_selection(panel: &mut SystemPanel, kind: ImportItemKind, id: &s
     }
 }
 
-const CUSTOM_FIRST_BUILTINS: [(&str, FileMenuText, FileMenuText); 5] = [
+const CUSTOM_FIRST_BUILTINS: [(&str, FileMenuText, FileMenuText); 6] = [
     (
         ":documents",
         FileMenuText::BuiltinDocuments,
@@ -2007,6 +2164,11 @@ const CUSTOM_FIRST_BUILTINS: [(&str, FileMenuText, FileMenuText); 5] = [
         ":folders",
         FileMenuText::BuiltinFolders,
         FileMenuText::BuiltinFoldersHint,
+    ),
+    (
+        ":multi",
+        FileMenuText::BuiltinMulti,
+        FileMenuText::BuiltinMultiHint,
     ),
     (
         ":slow",

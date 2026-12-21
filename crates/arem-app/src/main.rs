@@ -1192,6 +1192,90 @@ fn parse_resident_flags(args: &[std::ffi::OsString]) -> ResidentFlags {
     flags
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ConvertNssCliError {
+    Usage(String),
+    TooLarge(String),
+    Failure(String),
+}
+
+impl ConvertNssCliError {
+    fn exit_code(&self) -> i32 {
+        match self {
+            Self::Usage(_) | Self::TooLarge(_) => 2,
+            Self::Failure(_) => 1,
+        }
+    }
+
+    fn message(&self) -> &str {
+        match self {
+            Self::Usage(message) | Self::TooLarge(message) | Self::Failure(message) => message,
+        }
+    }
+}
+
+fn parse_convert_nss_args(args: &[std::ffi::OsString]) -> Result<std::path::PathBuf, String> {
+    if args.len() != 1 {
+        return Err("Usage: arem-app.exe --convert-nss <file.nss>".into());
+    }
+    if args[0].is_empty() {
+        return Err("Usage: arem-app.exe --convert-nss <file.nss>".into());
+    }
+    Ok(std::path::PathBuf::from(&args[0]))
+}
+
+fn run_convert_nss(path: &std::path::Path) -> Result<arem_core::NssConversion, ConvertNssCliError> {
+    use std::io::Read;
+
+    let limit = arem_core::nss::MAX_INPUT_BYTES;
+    let metadata = std::fs::metadata(path)
+        .map_err(|error| ConvertNssCliError::Failure(format!("{}: {error}", path.display())))?;
+    if !metadata.is_file() {
+        return Err(ConvertNssCliError::Failure(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
+    }
+    if metadata.len() > limit as u64 {
+        return Err(ConvertNssCliError::TooLarge(format!(
+            "{} exceeds the {} byte .nss input limit",
+            path.display(),
+            limit
+        )));
+    }
+    let file = std::fs::File::open(path)
+        .map_err(|error| ConvertNssCliError::Failure(format!("{}: {error}", path.display())))?;
+    let mut bytes = Vec::new();
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| ConvertNssCliError::Failure(format!("{}: {error}", path.display())))?;
+    if bytes.len() > limit {
+        return Err(ConvertNssCliError::TooLarge(format!(
+            "{} exceeds the {} byte .nss input limit",
+            path.display(),
+            limit
+        )));
+    }
+    let source = String::from_utf8(bytes).map_err(|_| {
+        ConvertNssCliError::Failure(format!("{} is not valid UTF-8", path.display()))
+    })?;
+    arem_core::nss::convert_nss_to_toml(&source).map_err(|error| match error {
+        arem_core::nss::NssConvertError::TooLarge { .. } => {
+            ConvertNssCliError::TooLarge(error.to_string())
+        }
+        other => ConvertNssCliError::Failure(other.to_string()),
+    })
+}
+
+fn nss_cli_summary(conversion: &arem_core::NssConversion) -> String {
+    format!(
+        "Converted .nss -> Arem TOML: {} custom item(s), {} native rule(s), {} warning(s).",
+        conversion.item_count(),
+        conversion.native_rules.len(),
+        conversion.warnings.len()
+    )
+}
+
 /// Pure handoff policy for the public `arem-app.exe --runtime` entry point.
 /// Only a non-GPUI renderer mode hands off to the lightweight runtime; corrupt
 /// settings, a missing sibling, or the anti-loop guard keep GPUI resident.
@@ -1323,6 +1407,37 @@ fn main() {
             Err(error) => {
                 eprintln!("{}", error.get(arem_core::UiLocale::EnUs));
                 std::process::exit(1);
+            }
+        }
+    }
+    if first.as_deref() == Some(std::ffi::OsStr::new("--convert-nss")) {
+        let rest: Vec<std::ffi::OsString> = args.collect();
+        let path = match parse_convert_nss_args(&rest) {
+            Ok(path) => path,
+            Err(usage) => {
+                let error = ConvertNssCliError::Usage(usage);
+                eprintln!("{}", error.message());
+                std::process::exit(error.exit_code());
+            }
+        };
+        match run_convert_nss(&path) {
+            Ok(conversion) => {
+                print!("{}", conversion.toml);
+                if !conversion.toml.ends_with('\n') {
+                    println!();
+                }
+                eprintln!("{}", nss_cli_summary(&conversion));
+                for warning in &conversion.warnings {
+                    eprintln!(
+                        "warning: line {} [{}]: {}",
+                        warning.line, warning.code, warning.message
+                    );
+                }
+                return;
+            }
+            Err(error) => {
+                eprintln!("{}", error.message());
+                std::process::exit(error.exit_code());
             }
         }
     }

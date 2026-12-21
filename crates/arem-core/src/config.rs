@@ -279,6 +279,15 @@ impl BehaviorConfig {
         })
     }
 
+    /// Whether the opt-in `:multi` token is present. Multi-selection
+    /// custom-first is disabled by default and never makes `:multi` behave as
+    /// a file extension or enable single-file/single-folder custom-first.
+    pub fn custom_first_multi_enabled(&self) -> bool {
+        self.custom_first_extensions
+            .iter()
+            .any(|configured| configured.trim().eq_ignore_ascii_case(":multi"))
+    }
+
     /// Missing capture data (including older hooks) never matches an exclusion.
     pub fn excludes(&self, ctx: &crate::context::MenuContext) -> bool {
         fn listed(names: &[String], actual: &str) -> bool {
@@ -1075,6 +1084,44 @@ mod tests {
         };
         assert!(behavior.custom_first_matches(Path::new("a.images")));
         assert!(!behavior.custom_first_matches(Path::new("a.png")));
+    }
+
+    #[test]
+    fn custom_first_multi_is_an_explicit_opt_in_and_never_matches_extensions() {
+        let default = BehaviorConfig::default();
+        assert!(!default.custom_first_multi_enabled());
+        for (value, expected) in [
+            (":multi", true),
+            (" \t:MULTI ", true),
+            (":multi_unique", false),
+            (":mult", false),
+            ("multi", false),
+            (".multi", false),
+            (":multi.zip", false),
+            (":folders", false),
+            (":slow", false),
+            ("", false),
+        ] {
+            let behavior = BehaviorConfig {
+                custom_first_extensions: vec![value.into()],
+                ..BehaviorConfig::default()
+            };
+            assert_eq!(behavior.custom_first_multi_enabled(), expected, "{value:?}");
+        }
+        let behavior = BehaviorConfig {
+            custom_first_extensions: vec![":multi".into(), ".TXT".into()],
+            ..BehaviorConfig::default()
+        };
+        assert!(behavior.custom_first_multi_enabled());
+        assert!(behavior.custom_first_matches(Path::new(r"C:\notes.txt")));
+        assert!(!behavior.custom_first_matches(Path::new(r"C:\notes.multi")));
+        let only_multi = BehaviorConfig {
+            custom_first_extensions: vec![" :MULTI ".into()],
+            ..BehaviorConfig::default()
+        };
+        for name in ["notes.txt", "photo.png", "archive.zip", "data.multi"] {
+            assert!(!only_multi.custom_first_matches(Path::new(name)), "{name}");
+        }
     }
 
     #[test]

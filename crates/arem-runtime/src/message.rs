@@ -382,6 +382,8 @@ translations! {
     ResetHint => ("默认设置将替换当前草稿。点击保存配置后应用。", "Defaults replace the current draft. Save Settings to apply them."),
     CopyToml => ("复制 TOML", "Copy TOML"),
     ImportToml => ("TOML 导入", "Import TOML"),
+    ConvertNss => ("从 .nss 转换", "Convert .nss"),
+    NssConverted => ("已转换 .nss", ".nss converted"),
     TomlConfig => ("TOML 配置", "TOML configuration"),
     TomlPlaceholder => ("在这里粘贴 TOML，也可以载入当前草稿后编辑。", "Paste TOML here or load the current draft to edit it."),
     LoadDraft => ("载入当前草稿", "Load Current Draft"),

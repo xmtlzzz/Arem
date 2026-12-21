@@ -2482,3 +2482,252 @@ fn named_pipe_round_trip_arm_show_take_and_ping() {
     assert!(service.exit_requested());
     drop(server);
 }
+
+fn multi_context() -> MenuContext {
+    let mut context = txt_context();
+    context.paths = vec![
+        r"C:\Users\Alex\Projects\Arem Studio\one.txt".into(),
+        r"C:\Users\Alex\Projects\Arem Studio\two.txt".into(),
+    ];
+    context.directory = Some(r"C:\Users\Alex\Projects\Arem Studio".into());
+    context.targets = vec![TargetKind::File, TargetKind::Multiple];
+    context
+}
+
+fn multi_custom_first_settings(locale: UiLocale) -> Settings {
+    let mut settings = custom_first_settings(locale);
+    settings.core.behavior.custom_first_extensions = vec![":multi".into()];
+    settings.core.items.push(MenuItemRule {
+        id: "custom-multi".into(),
+        title: "Custom Multi".into(),
+        icon: None,
+        enabled: true,
+        kind: RuleKind::Item,
+        position: arem_core::MenuPosition::Middle,
+        condition: MatchCondition {
+            targets: vec![TargetKind::Multiple],
+            ..Default::default()
+        },
+        action: Some(ItemAction::CopyText {
+            template: "@sel.paths".into(),
+        }),
+        children: Vec::new(),
+    });
+    settings
+}
+
+#[test]
+fn custom_first_multi_menu_shows_custom_actions_and_localized_full_menu() {
+    for (locale, full_menu_title) in [(UiLocale::EnUs, "Full menu"), (UiLocale::ZhCn, "完整菜单")]
+    {
+        let native: NativeFn = Arc::new(move |bridge, context, reply, receiver| {
+            assert_eq!(context.targets, [TargetKind::File, TargetKind::Multiple]);
+            assert_eq!(context.paths.len(), 2);
+            let view = bridge.initial_view();
+            assert!(view.quick_actions.is_empty());
+            assert!(!view.search_enabled);
+            assert!(view.find_by_action_id("custom-multi").is_some());
+            assert!(view.find_by_action_id("custom-txt").is_some());
+            let full = view
+                .find_by_action_id(CUSTOM_FIRST_FULL_MENU_ID)
+                .expect("full menu entry");
+            assert_eq!(full.title, full_menu_title);
+            dismiss(bridge, context, reply, receiver)
+        });
+        let (service, counts) = service(multi_custom_first_settings(locale), native);
+        assert!(service.show_custom_first(&multi_context()));
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.custom.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.preview.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.studio.load(Ordering::Relaxed), 0);
+    }
+}
+
+#[test]
+fn custom_first_multi_executes_action_and_full_menu_restores_native_flow() {
+    let select_multi: NativeFn = Arc::new(|bridge, _context, _reply, _receiver| {
+        let binding = bridge
+            .initial_view()
+            .find_by_action_id("custom-multi")
+            .cloned()
+            .expect("custom multi action");
+        NativeTrialRun::Completed {
+            outcome: NativePopupOutcome::Activated(binding),
+            shown_at: Some(Instant::now()),
+            build: None,
+        }
+    });
+    let settings = multi_custom_first_settings(UiLocale::EnUs);
+    let (runtime_service, counts) = service(settings.clone(), select_multi);
+    assert!(runtime_service.show_custom_first(&multi_context()));
+    assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.custom.load(Ordering::Relaxed), 1);
+    assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+    assert_eq!(runtime_service.settings().core, settings.core);
+
+    let select_full: NativeFn = Arc::new(|bridge, _context, _reply, _receiver| {
+        let binding = bridge
+            .initial_view()
+            .find_by_action_id(CUSTOM_FIRST_FULL_MENU_ID)
+            .cloned()
+            .expect("full menu action");
+        NativeTrialRun::Completed {
+            outcome: NativePopupOutcome::Activated(binding),
+            shown_at: Some(Instant::now()),
+            build: None,
+        }
+    });
+    let (full, full_counts) = service(settings, select_full);
+    assert!(!full.show_custom_first(&multi_context()));
+    assert_eq!(full_counts.native.load(Ordering::Relaxed), 1);
+    assert_eq!(full_counts.custom.load(Ordering::Relaxed), 0);
+    assert_eq!(full_counts.compat.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn custom_first_multi_requires_opt_in_verified_targets_and_actions() {
+    let native: NativeFn = Arc::new(dismiss);
+
+    let mut no_opt_in = multi_custom_first_settings(UiLocale::EnUs);
+    no_opt_in.core.behavior.custom_first_extensions = vec![".txt".into()];
+    let (no_opt_in, no_counts) = self::service(no_opt_in, Arc::clone(&native));
+    assert!(!no_opt_in.show_custom_first(&multi_context()));
+    assert_eq!(no_counts.native.load(Ordering::Relaxed), 0);
+
+    let mut no_actions = multi_custom_first_settings(UiLocale::EnUs);
+    no_actions.core.items.clear();
+    let (no_actions, no_action_counts) = self::service(no_actions, Arc::clone(&native));
+    assert!(!no_actions.show_custom_first(&multi_context()));
+    assert_eq!(no_action_counts.native.load(Ordering::Relaxed), 0);
+
+    let (service, counts) = self::service(multi_custom_first_settings(UiLocale::EnUs), native);
+    let mut single_file = multi_context();
+    single_file.paths.truncate(1);
+    let single_folder = folder_context();
+    let mut blank_path = multi_context();
+    blank_path.paths[1] = " ".into();
+    let mut unc = multi_context();
+    unc.paths[0] = r"\\server\share\one.txt".into();
+    let mut relative = multi_context();
+    relative.paths[0] = r"C:one.txt".into();
+    let mut shortcut = multi_context();
+    shortcut.paths[0] = r"C:\Users\Alex\Projects\Arem Studio\one.lnk".into();
+    let mut duplicate = multi_context();
+    duplicate.paths[1] = duplicate.paths[0].clone();
+    let mut too_many = multi_context();
+    too_many.paths = (0..65)
+        .map(|index| format!(r"C:\Users\Alex\Projects\Arem Studio\f{index}.txt"))
+        .collect();
+    let mut different_dirs = multi_context();
+    different_dirs.paths[1] = r"C:\Users\Alex\Projects\Other\two.txt".into();
+    let mut missing_multiple = multi_context();
+    missing_multiple.targets = vec![TargetKind::File];
+    let mut unsupported_target = multi_context();
+    unsupported_target.targets = vec![
+        TargetKind::File,
+        TargetKind::Background,
+        TargetKind::Multiple,
+    ];
+    let mut duplicate_target = multi_context();
+    duplicate_target.targets = vec![TargetKind::File, TargetKind::File, TargetKind::Multiple];
+    let mut virtual_context = multi_context();
+    virtual_context.virtual_context = Some(VirtualContext {
+        id: VirtualFolder::ThisPc,
+        count: 2,
+    });
+    let mut shift = multi_context();
+    shift.shift_down = true;
+    let mut ctrl = multi_context();
+    ctrl.ctrl_down = true;
+    let mut alt = multi_context();
+    alt.alt_down = true;
+    let mut win = multi_context();
+    win.win_down = true;
+    let mut other_process = multi_context();
+    other_process.source_process = "notepad.exe".into();
+    let mut background = MenuContext::sample_background();
+    background.targets = vec![TargetKind::Background, TargetKind::Multiple];
+    background.paths = multi_context().paths;
+    for (name, context) in [
+        ("single-file", single_file),
+        ("single-folder", single_folder),
+        ("blank-path", blank_path),
+        ("unc", unc),
+        ("relative", relative),
+        ("shortcut", shortcut),
+        ("duplicate", duplicate),
+        ("too-many", too_many),
+        ("different-dirs", different_dirs),
+        ("missing-multiple", missing_multiple),
+        ("unsupported-target", unsupported_target),
+        ("duplicate-target", duplicate_target),
+        ("virtual", virtual_context),
+        ("shift", shift),
+        ("ctrl", ctrl),
+        ("alt", alt),
+        ("win", win),
+        ("other-process", other_process),
+        ("background", background),
+    ] {
+        assert!(!service.show_custom_first(&context), "{name}");
+    }
+    assert_eq!(counts.native.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.custom.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn slow_learning_never_learns_multi_selection_even_with_multi_opt_in() {
+    let mut settings = custom_first_settings(UiLocale::EnUs);
+    settings.core.behavior.custom_first_extensions =
+        vec![CUSTOM_FIRST_SLOW_TOKEN.into(), ":multi".into()];
+    settings.core.items.push(MenuItemRule {
+        id: "custom-multi".into(),
+        title: "Custom Multi".into(),
+        icon: None,
+        enabled: true,
+        kind: RuleKind::Item,
+        position: arem_core::MenuPosition::Middle,
+        condition: MatchCondition {
+            targets: vec![TargetKind::Multiple],
+            ..Default::default()
+        },
+        action: Some(ItemAction::CopyText {
+            template: "@sel.paths".into(),
+        }),
+        children: Vec::new(),
+    });
+    let (service, counts) = self::service(settings, Arc::new(dismiss));
+    let mut context = multi_context();
+    context.capture = Some(Box::new(arem_core::MenuCaptureStats {
+        shell_phases_us: Some([0, 0, 0, 500_000]),
+        ..Default::default()
+    }));
+    let _ = open_native(&service, 1500, context);
+    assert!(service.lock().slow_extensions.is_empty());
+    assert_eq!(counts.applied.load(Ordering::Relaxed), 0);
+    assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+    assert!(service.show_custom_first(&multi_context()));
+}
+
+#[test]
+fn custom_first_multi_display_failures_return_false_without_gpui_fallback() {
+    let (failed, failed_counts) = self::service(
+        multi_custom_first_settings(UiLocale::EnUs),
+        Arc::new(native_failure),
+    );
+    assert!(!failed.show_custom_first(&multi_context()));
+    assert_eq!(failed_counts.native.load(Ordering::Relaxed), 1);
+    assert_eq!(failed_counts.compat.load(Ordering::Relaxed), 0);
+    assert_eq!(failed_counts.custom.load(Ordering::Relaxed), 0);
+
+    let instant: NativeFn =
+        Arc::new(|_, _, _, _| NativeTrialRun::FallbackInstant { reason: "timeout" });
+    let (instant, instant_counts) =
+        self::service(multi_custom_first_settings(UiLocale::EnUs), instant);
+    assert!(!instant.show_custom_first(&multi_context()));
+    assert_eq!(instant_counts.native.load(Ordering::Relaxed), 1);
+    assert_eq!(instant_counts.compat.load(Ordering::Relaxed), 0);
+    assert_eq!(instant_counts.custom.load(Ordering::Relaxed), 0);
+}

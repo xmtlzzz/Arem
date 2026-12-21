@@ -907,6 +907,7 @@ mod tests {
             " :slow ".into(),
             ":images".into()
         ]));
+        assert!(custom_first_configured(&[" :multi ".into()]));
     }
 
     #[test]

@@ -3,8 +3,9 @@ use std::path::Path;
 use arem_core::{AremConfig, BehaviorConfig};
 
 use super::{
-    CUSTOM_FIRST_BUILTINS, NativeRendererMode, Settings, Text, UiLocale, builtin_enabled,
-    custom_extension_input, parse_extension_tokens, parse_popup_extensions, popup_extension_input,
+    CUSTOM_FIRST_BUILTINS, NativeRendererMode, NssReport, Settings, Text, UiLocale,
+    builtin_enabled, convert_nss_source, custom_extension_input, nss_summary_text,
+    nss_warning_text, parse_extension_tokens, parse_popup_extensions, popup_extension_input,
     renderer_options, replace_custom_extensions, toggle_builtin_token,
 };
 
@@ -56,7 +57,14 @@ fn builtin_tokens_detect_and_toggle_without_touching_custom_entries() {
             .iter()
             .map(|(token, _, _)| *token)
             .collect::<Vec<_>>(),
-        [":documents", ":images", ":archives", ":folders", ":slow"]
+        [
+            ":documents",
+            ":images",
+            ":archives",
+            ":folders",
+            ":multi",
+            ":slow"
+        ]
     );
 
     let mut entries: Vec<String> = Vec::new();
@@ -65,7 +73,7 @@ fn builtin_tokens_detect_and_toggle_without_touching_custom_entries() {
         entries = toggle_builtin_token(&entries, token, true);
         assert!(builtin_enabled(&entries, token));
     }
-    assert_eq!(entries.len(), 5);
+    assert_eq!(entries.len(), 6);
     for (token, _, _) in CUSTOM_FIRST_BUILTINS {
         assert!(builtin_enabled(&entries, token), "{token}");
     }
@@ -77,7 +85,7 @@ fn builtin_tokens_detect_and_toggle_without_touching_custom_entries() {
     entries.push(":Custom".into());
     let next = toggle_builtin_token(&entries, ":images", false);
     assert!(!builtin_enabled(&next, ":images"));
-    for token in [":documents", ":archives", ":folders", ":slow"] {
+    for token in [":documents", ":archives", ":folders", ":multi", ":slow"] {
         assert!(builtin_enabled(&next, token), "{token}");
     }
     assert!(next.iter().any(|entry| entry == ".TXT"));
@@ -115,6 +123,7 @@ fn custom_extensions_parse_and_dedupe_leading_dots_case_and_delimiters() {
     assert_eq!(
         custom_extension_input(&[
             ":documents".into(),
+            ":multi".into(),
             ".TXT".into(),
             ":custom".into(),
             "MD".into(),
@@ -135,16 +144,29 @@ fn editing_custom_extensions_preserves_builtin_and_unknown_tokens() {
         "old".to_owned(),
         ":custom".to_owned(),
         ".TXT".to_owned(),
+        ":multi".to_owned(),
         ":Slow".to_owned(),
     ];
     let next = replace_custom_extensions(&current, ".MD, txt; .TXT\npdf");
-    assert_eq!(next, [":documents", ":custom", ":slow", "md", "txt", "pdf"]);
+    assert_eq!(
+        next,
+        [
+            ":documents",
+            ":custom",
+            ":multi",
+            ":slow",
+            "md",
+            "txt",
+            "pdf"
+        ]
+    );
     assert!(builtin_enabled(&next, ":documents"));
+    assert!(builtin_enabled(&next, ":multi"));
     assert!(builtin_enabled(&next, ":slow"));
 
     assert_eq!(
         replace_custom_extensions(&current, "   "),
-        [":documents", ":custom", ":slow"]
+        [":documents", ":custom", ":multi", ":slow"]
     );
     assert!(replace_custom_extensions(&[".TXT".into()], "").is_empty());
     assert!(replace_custom_extensions(&[], "").is_empty());
@@ -155,8 +177,23 @@ fn file_menu_acceleration_lists_round_trip_through_behavior_toml() {
     let mut config = AremConfig::default();
     let mut custom = toggle_builtin_token(&[".TXT".into(), "md".into()], ":documents", true);
     custom = toggle_builtin_token(&custom, ":folders", true);
+    custom = toggle_builtin_token(&custom, ":multi", true);
     custom = replace_custom_extensions(&custom, ".MD, txt, json");
-    assert_eq!(custom, [":documents", ":folders", "md", "txt", "json"]);
+    assert_eq!(
+        custom,
+        [":documents", ":folders", ":multi", "md", "txt", "json"]
+    );
+    assert!(
+        AremConfig {
+            behavior: BehaviorConfig {
+                custom_first_extensions: custom.clone(),
+                ..BehaviorConfig::default()
+            },
+            ..AremConfig::default()
+        }
+        .behavior
+        .custom_first_multi_enabled()
+    );
     config.behavior.custom_first_extensions = custom;
     config.behavior.fast_menu_extensions = parse_popup_extensions("TXT, .md, pdf");
     config.behavior.light_icon_extensions = parse_popup_extensions("png; .JPG");
@@ -203,4 +240,39 @@ fn file_menu_acceleration_lists_round_trip_through_behavior_toml() {
         AremConfig::from_toml_str(&empty_text).unwrap(),
         empty_config
     );
+}
+
+#[test]
+fn nss_conversion_helper_builds_reviewable_toml_and_bilingual_summary() {
+    let conversion = convert_nss_source(
+        r#"
+        item(title='Edit' cmd='notepad.exe' args='@sel.path')
+        modify(find='Open' title='Opened')
+        theme { name = 'Dark' }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(conversion.items.len(), 1);
+    assert_eq!(conversion.native_rules.len(), 1);
+    assert_eq!(conversion.warnings.len(), 1);
+    assert!(conversion.toml.contains("[[items]]"));
+    assert!(conversion.toml.contains("[[native_rules]]"));
+    let parsed = AremConfig::from_toml_str(&conversion.toml).unwrap();
+    assert_eq!(parsed.items, conversion.items);
+    assert_eq!(parsed.native_rules, conversion.native_rules);
+
+    let report = NssReport::from_conversion(&conversion);
+    let zh = nss_summary_text(UiLocale::ZhCn, &report);
+    let en = nss_summary_text(UiLocale::EnUs, &report);
+    assert!(zh.contains("1 个自定义菜单项"));
+    assert!(zh.contains("1 条警告"));
+    assert!(en.contains("1 custom items"));
+    assert!(en.contains("1 warnings"));
+    assert_ne!(zh, en);
+    let warning = nss_warning_text(UiLocale::EnUs, &conversion.warnings[0]);
+    assert!(warning.contains("unsupported_statement"));
+    assert!(warning.contains("theme"));
+    assert!(warning.starts_with("Line "));
+
+    assert!(convert_nss_source("/* broken").is_err());
 }

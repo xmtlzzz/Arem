@@ -92,6 +92,8 @@ pub(crate) enum FileMenuText {
     BuiltinArchivesHint,
     BuiltinFolders,
     BuiltinFoldersHint,
+    BuiltinMulti,
+    BuiltinMultiHint,
     BuiltinSlow,
     BuiltinSlowHint,
     CustomFirstOff,
@@ -123,6 +125,8 @@ impl FileMenuText {
         Self::BuiltinArchivesHint,
         Self::BuiltinFolders,
         Self::BuiltinFoldersHint,
+        Self::BuiltinMulti,
+        Self::BuiltinMultiHint,
         Self::BuiltinSlow,
         Self::BuiltinSlowHint,
         Self::CustomFirstOff,
@@ -207,6 +211,18 @@ impl FileMenuText {
                 UiLocale::ZhCn => "普通本地文件夹：显式启用后单个常规本地文件夹走自定义首屏",
                 UiLocale::EnUs => {
                     "Local folders: opt in to show custom-first for a single regular local folder"
+                }
+            },
+            Self::BuiltinMulti => match locale {
+                UiLocale::ZhCn => ":multi · 多选",
+                UiLocale::EnUs => ":multi · Multi-select",
+            },
+            Self::BuiltinMultiHint => match locale {
+                UiLocale::ZhCn => {
+                    "多选优先：在资源管理器选中 2–64 个常规本地文件/文件夹时显示自定义菜单；跳过 UNC、链接、快捷方式、重解析点和未验证项目"
+                }
+                UiLocale::EnUs => {
+                    "Multi-select: show custom-first for 2–64 regular local files/folders in Explorer; skips UNC, links, shortcuts, reparse points and unverified items"
                 }
             },
             Self::BuiltinSlow => match locale {

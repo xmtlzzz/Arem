@@ -579,15 +579,40 @@ impl CustomHit {
         view: ExplorerView,
         context: MenuContext,
     ) -> Option<Self> {
-        if context.paths.len() != 1 || context.paths[0].trim().is_empty() {
+        if context.paths.is_empty() || context.paths.iter().any(|path| path.trim().is_empty()) {
             return None;
         }
-        let configured = match context.targets.as_slice() {
-            [TargetKind::File] => {
-                behavior.custom_first_matches(std::path::Path::new(&context.paths[0]))
+        let configured = if context.paths.len() == 1 {
+            match context.targets.as_slice() {
+                [TargetKind::File] => {
+                    behavior.custom_first_matches(std::path::Path::new(&context.paths[0]))
+                }
+                [TargetKind::Directory] => explorer::custom_first_folders_enabled(behavior),
+                _ => false,
             }
-            [TargetKind::Directory] => explorer::custom_first_folders_enabled(behavior),
-            _ => false,
+        } else if (explorer::MIN_MULTI_SELECTION..=explorer::MAX_MULTI_SELECTION)
+            .contains(&context.paths.len())
+        {
+            behavior.custom_first_multi_enabled()
+                && context.targets.contains(&TargetKind::Multiple)
+                && context
+                    .targets
+                    .iter()
+                    .any(|target| matches!(target, TargetKind::File | TargetKind::Directory))
+                && context.targets.iter().all(|target| {
+                    matches!(
+                        target,
+                        TargetKind::File | TargetKind::Directory | TargetKind::Multiple
+                    )
+                })
+                && arem_core::eval::common_directory(&context.paths).is_some()
+                && context.paths.iter().enumerate().all(|(index, path)| {
+                    !context.paths[..index]
+                        .iter()
+                        .any(|other| other.eq_ignore_ascii_case(path))
+                })
+        } else {
+            false
         };
         if !configured {
             return None;
@@ -707,10 +732,27 @@ fn custom_release(
 fn same_selection(expected: &MenuContext, actual: &MenuContext) -> bool {
     expected.source_process.eq_ignore_ascii_case("explorer.exe")
         && actual.source_process.eq_ignore_ascii_case("explorer.exe")
-        && expected.paths.len() == 1
-        && actual.paths.len() == 1
-        && expected.paths[0].eq_ignore_ascii_case(&actual.paths[0])
+        && !expected.paths.is_empty()
+        && expected.paths.len() == actual.paths.len()
+        && expected.paths.iter().all(|path| {
+            !path.trim().is_empty()
+                && actual
+                    .paths
+                    .iter()
+                    .any(|candidate| path.eq_ignore_ascii_case(candidate))
+        })
+        && actual.paths.iter().all(|path| {
+            !path.trim().is_empty()
+                && expected
+                    .paths
+                    .iter()
+                    .any(|candidate| path.eq_ignore_ascii_case(candidate))
+        })
         && expected.targets == actual.targets
+        && match (&expected.directory, &actual.directory) {
+            (Some(expected), Some(actual)) => expected.eq_ignore_ascii_case(actual),
+            _ => true,
+        }
         && (expected.window_class.is_empty()
             || expected
                 .window_class
@@ -766,6 +808,10 @@ fn handle_custom(
         return;
     };
     if !hit.matches_view(view) {
+        return;
+    }
+    if !accepts_custom(modifier_key_state()) {
+        fallback_to_view(&hit, release);
         return;
     }
     probe.maintain(Some(view.view));
@@ -2160,6 +2206,72 @@ mod tests {
     }
 
     #[test]
+    fn custom_hit_accepts_multi_only_with_explicit_opt_in_and_matching_targets() {
+        let point = POINT { x: 320, y: 240 };
+        let view = ExplorerView {
+            view: HWND(8 as _),
+            root: HWND(9 as _),
+            window: HWND(7 as _),
+            pid: 10,
+        };
+        let mut multi = custom_context(r"C:\demo\a.txt", 8, "CabinetWClass");
+        multi.paths = vec![r"C:\demo\a.txt".into(), r"C:\demo\b.txt".into()];
+        multi.targets = vec![TargetKind::File, TargetKind::Multiple];
+
+        let mut behavior = BehaviorConfig::default();
+        assert!(CustomHit::new(&behavior, point, view, multi.clone()).is_none());
+        behavior.custom_first_extensions = vec![":multi".into()];
+        assert!(CustomHit::new(&behavior, point, view, multi.clone()).is_some());
+
+        let mut folders = multi.clone();
+        folders.paths = vec![r"C:\demo\One".into(), r"C:\demo\Two".into()];
+        folders.targets = vec![TargetKind::Directory, TargetKind::Multiple];
+        assert!(CustomHit::new(&behavior, point, view, folders).is_some());
+
+        let mut mixed = multi.clone();
+        mixed.targets = vec![
+            TargetKind::File,
+            TargetKind::Directory,
+            TargetKind::Multiple,
+        ];
+        assert!(CustomHit::new(&behavior, point, view, mixed).is_some());
+
+        let mut missing_multiple = multi.clone();
+        missing_multiple.targets = vec![TargetKind::File];
+        assert!(CustomHit::new(&behavior, point, view, missing_multiple).is_none());
+
+        let mut unsupported_target = multi.clone();
+        unsupported_target.targets = vec![
+            TargetKind::File,
+            TargetKind::Background,
+            TargetKind::Multiple,
+        ];
+        assert!(CustomHit::new(&behavior, point, view, unsupported_target).is_none());
+
+        let mut blank_path = multi.clone();
+        blank_path.paths[1] = "  ".into();
+        assert!(CustomHit::new(&behavior, point, view, blank_path).is_none());
+
+        let mut too_many = multi.clone();
+        too_many.paths = (0..65)
+            .map(|index| format!(r"C:\demo\f{index}.txt"))
+            .collect();
+        assert!(CustomHit::new(&behavior, point, view, too_many).is_none());
+
+        let mut single_with_multi_targets = multi.clone();
+        single_with_multi_targets.paths.truncate(1);
+        assert!(CustomHit::new(&behavior, point, view, single_with_multi_targets).is_none());
+
+        let mut different_dirs = multi.clone();
+        different_dirs.paths[1] = r"C:\other\b.txt".into();
+        assert!(CustomHit::new(&behavior, point, view, different_dirs).is_none());
+
+        // `:multi` never enables the single-file custom-first path.
+        let single = custom_context(r"C:\demo\a.txt", 8, "CabinetWClass");
+        assert!(CustomHit::new(&behavior, point, view, single).is_none());
+    }
+
+    #[test]
     fn custom_first_accepts_only_unmodified_matching_hits() {
         let none = ModifierState::default();
         assert!(accepts_custom(none));
@@ -2318,6 +2430,43 @@ mod tests {
         let mut other_process = actual.clone();
         other_process.source_process = "other.exe".into();
         assert!(!same_selection(&expected, &other_process));
+    }
+
+    #[test]
+    fn custom_revalidation_requires_the_full_multi_selection_set() {
+        let mut expected = custom_context(r"C:\demo\a.txt", 21, "CabinetWClass");
+        expected.paths = vec![r"C:\Demo\A.TXT".into(), r"C:\Demo\b.md".into()];
+        expected.targets = vec![TargetKind::File, TargetKind::Multiple];
+        let mut actual = expected.clone();
+        actual.paths = vec![r"c:\demo\b.md".into(), r"c:\demo\a.txt".into()];
+        assert!(same_selection(&expected, &actual));
+
+        let mut missing = actual.clone();
+        missing.paths.pop();
+        assert!(!same_selection(&expected, &missing));
+
+        let mut changed = actual.clone();
+        changed.paths[1] = r"c:\demo\c.txt".into();
+        assert!(!same_selection(&expected, &changed));
+
+        let mut changed_targets = actual.clone();
+        changed_targets.targets = vec![
+            TargetKind::File,
+            TargetKind::Directory,
+            TargetKind::Multiple,
+        ];
+        assert!(!same_selection(&expected, &changed_targets));
+
+        let mut other_view = actual.clone();
+        other_view.capture = Some(Box::new(arem_core::MenuCaptureStats {
+            explorer_view: 22,
+            ..Default::default()
+        }));
+        assert!(!same_selection(&expected, &other_view));
+
+        let mut other_directory = actual.clone();
+        other_directory.directory = Some(r"C:\Other".into());
+        assert!(!same_selection(&expected, &other_directory));
     }
 
     #[test]

@@ -676,8 +676,9 @@ impl RuntimeService {
         );
     }
 
-    /// Shows a custom-first menu for a single local file, or for a single
-    /// regular local folder when `:folders` is explicitly configured. Returns
+    /// Shows a custom-first menu for a single local file, a single regular
+    /// local folder when `:folders` is explicitly configured, or a verified
+    /// local multi-selection when `:multi` is explicitly configured. Returns
     /// `true` when the gesture was handled (cancelled or a custom action was
     /// selected) and `false` when the caller should continue with the existing
     /// native flow.
@@ -702,6 +703,7 @@ impl RuntimeService {
             let configured = match target {
                 CustomFirstTarget::File => behavior.custom_first_matches(path),
                 CustomFirstTarget::Folder => custom_first_folders_enabled(behavior),
+                CustomFirstTarget::Multi => behavior.custom_first_multi_enabled(),
             };
             let adapted = target == CustomFirstTarget::File
                 && !configured
@@ -919,6 +921,7 @@ const MAX_SLOW_EXTENSION_BYTES: usize = 16;
 enum CustomFirstTarget {
     File,
     Folder,
+    Multi,
 }
 
 fn custom_first_folders_enabled(behavior: &BehaviorConfig) -> bool {
@@ -980,26 +983,69 @@ fn menu_items_have_reserved_id(items: &[MenuItemRule]) -> bool {
 }
 
 fn custom_first_target(context: &MenuContext) -> Option<CustomFirstTarget> {
-    let target = match context.targets.as_slice() {
-        [TargetKind::File] => CustomFirstTarget::File,
-        [TargetKind::Directory] => CustomFirstTarget::Folder,
-        _ => return None,
-    };
-    if context.paths.len() != 1
+    if context.paths.is_empty()
         || context.virtual_context.is_some()
         || context.shift_down
         || context.ctrl_down
         || context.alt_down
         || context.win_down
-        || (target == CustomFirstTarget::Folder && !is_explorer_process(&context.source_process))
     {
         return None;
     }
-    let local = match target {
-        CustomFirstTarget::File => native_bridge::is_local_drive_path(&context.paths[0]),
-        CustomFirstTarget::Folder => is_local_folder_path(&context.paths[0]),
+    let target = match context.targets.as_slice() {
+        [TargetKind::File] => CustomFirstTarget::File,
+        [TargetKind::Directory] => CustomFirstTarget::Folder,
+        targets if multi_first_targets_valid(targets) => CustomFirstTarget::Multi,
+        _ => return None,
     };
-    local.then_some(target)
+    match target {
+        CustomFirstTarget::File | CustomFirstTarget::Folder => {
+            if context.paths.len() != 1
+                || (target == CustomFirstTarget::Folder
+                    && !is_explorer_process(&context.source_process))
+            {
+                return None;
+            }
+            let local = match target {
+                CustomFirstTarget::File => native_bridge::is_local_drive_path(&context.paths[0]),
+                CustomFirstTarget::Folder => is_local_folder_path(&context.paths[0]),
+                CustomFirstTarget::Multi => unreachable!(),
+            };
+            local.then_some(target)
+        }
+        CustomFirstTarget::Multi => {
+            if !(2..=64).contains(&context.paths.len())
+                || !is_explorer_process(&context.source_process)
+                || context.paths.iter().any(|path| !is_local_folder_path(path))
+                || context.paths.iter().enumerate().any(|(index, path)| {
+                    context.paths[..index]
+                        .iter()
+                        .any(|other| other.eq_ignore_ascii_case(path))
+                })
+                || arem_core::eval::common_directory(&context.paths).is_none()
+            {
+                return None;
+            }
+            Some(CustomFirstTarget::Multi)
+        }
+    }
+}
+
+fn multi_first_targets_valid(targets: &[TargetKind]) -> bool {
+    targets.contains(&TargetKind::Multiple)
+        && targets
+            .iter()
+            .any(|target| matches!(target, TargetKind::File | TargetKind::Directory))
+        && targets.iter().all(|target| {
+            matches!(
+                target,
+                TargetKind::File | TargetKind::Directory | TargetKind::Multiple
+            )
+        })
+        && targets
+            .iter()
+            .enumerate()
+            .all(|(index, target)| !targets[..index].contains(target))
 }
 
 fn is_local_folder_path(path: &str) -> bool {

@@ -7,6 +7,7 @@ pub mod eval;
 pub mod exec;
 pub mod ipc;
 pub mod menu;
+pub mod nss;
 pub mod presets;
 
 pub use config::*;
@@ -34,4 +35,5 @@ pub use menu::{
     RuleMatchOutcome, RuleMissReason, explain_native_rules, is_builtin_icon_key,
     validate_native_find,
 };
+pub use nss::{NssConversion, NssConvertError, NssWarning, convert_nss_to_toml};
 pub use presets::{default_nilesoft_config, default_nilesoft_config_for, localize_builtin_items};

@@ -5,6 +5,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use arem_core::eval::common_directory;
 use arem_core::{BehaviorConfig, MenuCaptureStats, MenuContext, TargetKind, extension_in_group};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Storage::FileSystem::{
@@ -39,6 +40,8 @@ use super::within_jitter;
 use crate::{raw_handle, take_handle};
 
 const DRIVE_FIXED: u32 = 3;
+pub(super) const MIN_MULTI_SELECTION: usize = 2;
+pub(super) const MAX_MULTI_SELECTION: usize = 64;
 const MAX_ACCESSIBLE_PARENTS: usize = 16;
 const MAX_PROCESS_PATH: usize = 1024;
 const BROWSER_TTL: Duration = Duration::from_secs(1);
@@ -391,6 +394,13 @@ fn shortcut(path: &str) -> bool {
         })
 }
 
+/// Validates a local fixed-drive candidate path for multi-selection. Drive
+/// roots, UNC/device paths, traversal and shortcut files fail closed.
+fn multi_path_drive(path: &str) -> Option<char> {
+    let drive = local_file_drive(path)?;
+    (!shortcut(path)).then_some(drive)
+}
+
 fn archive_extension(path: &str) -> bool {
     Path::new(path)
         .extension()
@@ -413,7 +423,7 @@ impl SelectedKind {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct SelectedItem {
     path: String,
     kind: SelectedKind,
@@ -441,6 +451,48 @@ fn regular_folder_attributes(attributes: u32) -> bool {
     attributes != INVALID_FILE_ATTRIBUTES
         && attributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0
         && attributes & rejected == 0
+}
+
+/// Multi-selection classification always queries real attributes for every
+/// selected item. Any shell link, non-filesystem item, invalid attribute query,
+/// reparse point, offline/device item or mismatched kind fails closed.
+fn multi_selected_kind(
+    shell_attributes: u32,
+    query_attributes: impl FnOnce() -> u32,
+) -> Option<SelectedKind> {
+    if shell_attributes & SFGAO_FILESYSTEM.0 == 0 || shell_attributes & SFGAO_LINK.0 != 0 {
+        return None;
+    }
+    let actual = query_attributes();
+    if regular_folder_attributes(actual) {
+        Some(SelectedKind::Folder)
+    } else if regular_file_attributes(actual) {
+        Some(SelectedKind::File)
+    } else {
+        None
+    }
+}
+
+fn multi_selection_targets(items: &[SelectedItem]) -> Vec<TargetKind> {
+    let mut has_file = false;
+    let mut has_folder = false;
+    for item in items {
+        match item.kind {
+            SelectedKind::File => has_file = true,
+            SelectedKind::Folder => has_folder = true,
+        }
+    }
+    let mut targets = Vec::new();
+    if has_file {
+        targets.push(TargetKind::File);
+    }
+    if has_folder {
+        targets.push(TargetKind::Directory);
+    }
+    if !targets.is_empty() {
+        targets.push(TargetKind::Multiple);
+    }
+    targets
 }
 
 /// Classifies one selected shell item after its local path has been validated.
@@ -529,6 +581,47 @@ fn selected_item(items: &IShellItemArray, behavior: &BehaviorConfig) -> Option<S
         kind,
         display_name,
     })
+}
+
+fn multi_selected_items(items: &IShellItemArray) -> Option<Vec<SelectedItem>> {
+    let count = usize::try_from(unsafe { items.GetCount() }.ok()?).ok()?;
+    if !(MIN_MULTI_SELECTION..=MAX_MULTI_SELECTION).contains(&count) {
+        return None;
+    }
+    let mut selected = Vec::with_capacity(count);
+    let mut seen: Vec<String> = Vec::with_capacity(count);
+    for index in 0..count {
+        let item = unsafe { items.GetItemAt(index as u32) }.ok()?;
+        let raw = ShellPath(unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?);
+        if raw.0.is_null() {
+            return None;
+        }
+        let path = unsafe { raw.0.to_string() }.ok()?;
+        let drive = multi_path_drive(&path)?;
+        if !fixed_drive(drive) {
+            return None;
+        }
+        let key = path.to_lowercase();
+        if seen.iter().any(|existing| existing == &key) {
+            return None;
+        }
+        let attributes =
+            unsafe { item.GetAttributes(SFGAO_FOLDER | SFGAO_FILESYSTEM | SFGAO_LINK) }.ok()?;
+        let kind = multi_selected_kind(attributes.0, || query_file_attributes(&path))?;
+        let display_name = match kind {
+            SelectedKind::Folder => normal_display_name(&item),
+            SelectedKind::File => None,
+        };
+        seen.push(key);
+        selected.push(SelectedItem {
+            path,
+            kind,
+            display_name,
+        });
+    }
+    let paths: Vec<String> = selected.iter().map(|item| item.path.clone()).collect();
+    let _directory = common_directory(&paths)?;
+    Some(selected)
 }
 
 struct DefViewScan {
@@ -669,15 +762,17 @@ fn discover_browser(key: ViewKey) -> Option<IShellBrowser> {
 
 #[derive(Debug, PartialEq)]
 enum SelectionRead {
-    Selected(SelectedItem),
+    Single(SelectedItem),
+    Multiple(Vec<SelectedItem>),
     NoSelection,
     InvalidBrowser,
 }
 
 impl SelectionRead {
-    fn cached(self) -> Option<Option<SelectedItem>> {
+    fn cached(self) -> Option<Option<Vec<SelectedItem>>> {
         match self {
-            Self::Selected(path) => Some(Some(path)),
+            Self::Single(item) => Some(Some(vec![item])),
+            Self::Multiple(items) => Some(Some(items)),
             Self::NoSelection => Some(None),
             Self::InvalidBrowser => None,
         }
@@ -694,9 +789,21 @@ fn selection_from_browser(browser: &IShellBrowser, behavior: &BehaviorConfig) ->
     let Ok(items) = (unsafe { folder.GetSelection(false) }) else {
         return SelectionRead::InvalidBrowser;
     };
-    match selected_item(&items, behavior) {
-        Some(path) => SelectionRead::Selected(path),
-        None => SelectionRead::NoSelection,
+    let count = usize::try_from(unsafe { items.GetCount() }.unwrap_or(0)).unwrap_or(0);
+    if count == 1 {
+        match selected_item(&items, behavior) {
+            Some(item) => SelectionRead::Single(item),
+            None => SelectionRead::NoSelection,
+        }
+    } else if (MIN_MULTI_SELECTION..=MAX_MULTI_SELECTION).contains(&count)
+        && behavior.custom_first_multi_enabled()
+    {
+        match multi_selected_items(&items) {
+            Some(items) => SelectionRead::Multiple(items),
+            None => SelectionRead::NoSelection,
+        }
+    } else {
+        SelectionRead::NoSelection
     }
 }
 
@@ -976,12 +1083,12 @@ impl ExplorerProbe {
         key: ViewKey,
         now: Instant,
         behavior: &BehaviorConfig,
-    ) -> Option<SelectedItem> {
+    ) -> Option<Vec<SelectedItem>> {
         let browser = discover_browser(key)?;
         match selection_from_browser(&browser, behavior).cached() {
-            Some(path) => {
+            Some(selection) => {
                 self.remember(key, browser, now);
-                path
+                selection
             }
             None => None,
         }
@@ -992,7 +1099,7 @@ impl ExplorerProbe {
         key: ViewKey,
         now: Instant,
         behavior: &BehaviorConfig,
-    ) -> Option<SelectedItem> {
+    ) -> Option<Vec<SelectedItem>> {
         if key.root.is_invalid()
             || key.view.is_invalid()
             || !class_is(key.root, "CabinetWClass")
@@ -1006,9 +1113,9 @@ impl ExplorerProbe {
             return self.discover_selection(key, now, behavior);
         };
         match selection_from_browser(&cached.browser, behavior).cached() {
-            Some(path) => {
+            Some(selection) => {
                 self.cached = Some(cached);
-                path
+                selection
             }
             None => self.discover_selection(key, now, behavior),
         }
@@ -1022,27 +1129,47 @@ impl ExplorerProbe {
         item_name: &BSTR,
         behavior: &BehaviorConfig,
     ) -> Option<MenuContext> {
-        let SelectedItem {
-            path,
-            kind,
-            display_name,
-        } = self.shell_selection(key, now, behavior)?;
-        if !matches_selected_name(item_name, &path, kind, display_name.as_deref()) {
-            return None;
-        }
-        let path_ref = Path::new(&path);
-        let configured = match kind {
-            SelectedKind::File => behavior.custom_first_matches(path_ref),
-            SelectedKind::Folder => custom_first_folders_enabled(behavior),
+        let selection = self.shell_selection(key, now, behavior)?;
+        let (paths, targets, directory) = if selection.len() == 1 {
+            let SelectedItem {
+                path,
+                kind,
+                display_name,
+            } = &selection[0];
+            if !matches_selected_name(item_name, path, *kind, display_name.as_deref()) {
+                return None;
+            }
+            let configured = match kind {
+                SelectedKind::File => behavior.custom_first_matches(Path::new(path)),
+                SelectedKind::Folder => custom_first_folders_enabled(behavior),
+            };
+            if !configured {
+                return None;
+            }
+            let directory = selection_directory(path)?;
+            (vec![path.clone()], vec![(*kind).target_kind()], directory)
+        } else {
+            if !behavior.custom_first_multi_enabled() {
+                return None;
+            }
+            if !(MIN_MULTI_SELECTION..=MAX_MULTI_SELECTION).contains(&selection.len()) {
+                return None;
+            }
+            if !matches_any_selected_name(item_name, &selection) {
+                return None;
+            }
+            let paths: Vec<String> = selection.iter().map(|item| item.path.clone()).collect();
+            let directory = common_directory(&paths)?.to_owned();
+            let targets = multi_selection_targets(&selection);
+            if targets.is_empty() {
+                return None;
+            }
+            (paths, targets, directory)
         };
-        if !configured {
-            return None;
-        }
-        let directory = selection_directory(&path)?;
         let keys = crate::modifier_key_state();
         let context = MenuContext {
-            targets: vec![kind.target_kind()],
-            paths: vec![path],
+            targets,
+            paths,
             directory: Some(directory),
             cursor_x: point.x,
             cursor_y: point.y,
@@ -1064,9 +1191,10 @@ impl ExplorerProbe {
         Some(context)
     }
 
-    /// Returns a single selected local file or opted-in regular folder only
-    /// when the native custom-first menu should handle the gesture. Never
-    /// synthesizes input, writes state or intercepts blank background areas.
+    /// Returns a selected local file, opted-in regular folder, or verified
+    /// multi-selection when the native custom-first menu should handle the
+    /// gesture. Never synthesizes input, writes state or intercepts blank
+    /// background areas.
     pub(super) fn probe(&mut self, point: POINT, behavior: &BehaviorConfig) -> Option<MenuContext> {
         let Some(key) = foreground_view(point) else {
             self.list_item = None;
@@ -1188,6 +1316,14 @@ fn matches_selected_name(
     }
 }
 
+/// The cursor hit must be one of the currently selected items, never an
+/// unselected row or blank view space.
+fn matches_any_selected_name(name: &[u16], items: &[SelectedItem]) -> bool {
+    items.iter().any(|item| {
+        matches_selected_name(name, &item.path, item.kind, item.display_name.as_deref())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1258,17 +1394,34 @@ mod tests {
     fn invalid_browser_read_requests_full_rediscovery() {
         assert_eq!(SelectionRead::NoSelection.cached(), Some(None));
         assert_eq!(
-            SelectionRead::Selected(SelectedItem {
+            SelectionRead::Single(SelectedItem {
                 path: r"C:\demo\a.txt".into(),
                 kind: SelectedKind::File,
                 display_name: None,
             })
             .cached(),
-            Some(Some(SelectedItem {
+            Some(Some(vec![SelectedItem {
                 path: r"C:\demo\a.txt".into(),
                 kind: SelectedKind::File,
                 display_name: None,
-            }))
+            }]))
+        );
+        assert_eq!(
+            SelectionRead::Multiple(vec![
+                SelectedItem {
+                    path: r"C:\demo\a.txt".into(),
+                    kind: SelectedKind::File,
+                    display_name: None,
+                },
+                SelectedItem {
+                    path: r"C:\demo\b.txt".into(),
+                    kind: SelectedKind::File,
+                    display_name: None,
+                },
+            ])
+            .cached()
+            .map(|value| value.map(|items| items.len())),
+            Some(Some(2))
         );
         assert_eq!(SelectionRead::InvalidBrowser.cached(), None);
         assert_eq!(
@@ -2025,6 +2178,118 @@ mod tests {
         assert_eq!(local_file_drive(r"\\server\share\Projects"), None);
         assert!(shortcut(r"C:\Projects\folder.LNK"));
         assert!(!shortcut(r"C:\Projects\Arem Studio"));
+    }
+
+    #[test]
+    fn multi_selection_paths_and_targets_fail_closed() {
+        assert_eq!(multi_path_drive(r"C:\demo\a.txt"), Some('C'));
+        assert_eq!(multi_path_drive(r"C:\demo\Projects"), Some('C'));
+        for path in [
+            r"\\server\share\a.txt",
+            r"C:\",
+            r"C:\demo\",
+            r"C:\demo\..\a.txt",
+            r"C:\demo\link.lnk",
+            r"C:\demo\link.url",
+            r"C:\demo\link.pif",
+            r"C:relative.txt",
+            "",
+        ] {
+            assert_eq!(multi_path_drive(path), None, "{path}");
+        }
+
+        let files = vec![
+            SelectedItem {
+                path: r"C:\demo\a.txt".into(),
+                kind: SelectedKind::File,
+                display_name: None,
+            },
+            SelectedItem {
+                path: r"C:\demo\b.md".into(),
+                kind: SelectedKind::File,
+                display_name: None,
+            },
+        ];
+        assert_eq!(
+            multi_selection_targets(&files),
+            [TargetKind::File, TargetKind::Multiple]
+        );
+        let folders = vec![
+            SelectedItem {
+                path: r"C:\demo\One".into(),
+                kind: SelectedKind::Folder,
+                display_name: None,
+            },
+            SelectedItem {
+                path: r"C:\demo\Two".into(),
+                kind: SelectedKind::Folder,
+                display_name: None,
+            },
+        ];
+        assert_eq!(
+            multi_selection_targets(&folders),
+            [TargetKind::Directory, TargetKind::Multiple]
+        );
+        let mut mixed = files.clone();
+        mixed.push(folders[0].clone());
+        assert_eq!(
+            multi_selection_targets(&mixed),
+            [
+                TargetKind::File,
+                TargetKind::Directory,
+                TargetKind::Multiple
+            ]
+        );
+        assert!(matches_any_selected_name(&wide("b.md"), &files));
+        assert!(matches_any_selected_name(&wide("A"), &files));
+        assert!(!matches_any_selected_name(&wide("other.txt"), &files));
+        assert!(!matches_any_selected_name(&[], &files));
+    }
+
+    #[test]
+    fn multi_selection_requires_verified_regular_file_or_folder_attributes() {
+        use windows::Win32::Storage::FileSystem::FILE_ATTRIBUTE_ARCHIVE;
+
+        let file_flags = SFGAO_FILESYSTEM.0;
+        let folder_flags = SFGAO_FILESYSTEM.0 | SFGAO_FOLDER.0;
+        assert_eq!(
+            multi_selected_kind(file_flags, || FILE_ATTRIBUTE_ARCHIVE.0),
+            Some(SelectedKind::File)
+        );
+        assert_eq!(
+            multi_selected_kind(folder_flags, || FILE_ATTRIBUTE_DIRECTORY.0),
+            Some(SelectedKind::Folder)
+        );
+        for shell in [
+            SFGAO_FOLDER.0,
+            SFGAO_FILESYSTEM.0 | SFGAO_LINK.0,
+            SFGAO_LINK.0,
+        ] {
+            assert_eq!(
+                multi_selected_kind(shell, || panic!("rejected shell flags must not query disk")),
+                None
+            );
+        }
+        for attributes in [
+            INVALID_FILE_ATTRIBUTES,
+            FILE_ATTRIBUTE_REPARSE_POINT.0,
+            FILE_ATTRIBUTE_OFFLINE.0,
+            FILE_ATTRIBUTE_DEVICE.0,
+            FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_REPARSE_POINT.0,
+            FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_OFFLINE.0,
+            FILE_ATTRIBUTE_DIRECTORY.0 | FILE_ATTRIBUTE_DEVICE.0,
+        ] {
+            assert_eq!(
+                multi_selected_kind(file_flags, || attributes),
+                None,
+                "{attributes:#x}"
+            );
+            assert_eq!(
+                multi_selected_kind(folder_flags, || attributes),
+                None,
+                "{attributes:#x}"
+            );
+        }
     }
 
     #[test]
