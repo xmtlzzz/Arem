@@ -6,7 +6,8 @@ use std::time::Duration;
 use arem_core::{
     BackdropStyle, BuiltinCommand, IpcRequest, IpcResponse, ItemAction, MenuActionBinding,
     MenuCommandRef, MenuContext, MenuViewItem, NativeItemRule, NativeMenuItem, NativeOperation,
-    TargetKind, ThemeConfig, UiLocale, VirtualContext, VirtualFolder, default_nilesoft_config_for,
+    TargetKind, ThemeConfig, ThemePreset, UiLocale, VirtualContext, VirtualFolder,
+    default_nilesoft_config_for,
 };
 use arem_win::native_menu::{
     ActiveSelection, DeliverOutcome, ExpandDispatch, MenuKey, NativeMenuPalette, NativeMenuState,
@@ -96,7 +97,7 @@ fn native_trial_eligibility_covers_scene_theme_accessibility_and_config_gate() {
     icon_pack.appearance.icon_pack = "Ocean".into();
     assert_eq!(
         evaluate_native_trial_eligibility(&icon_pack, &txt, false, false, false),
-        Err(NativeTrialFallbackReason::IconPack)
+        Ok(())
     );
 
     let mut opacity = settings.clone();
@@ -184,7 +185,7 @@ fn native_trial_eligibility_covers_scene_theme_accessibility_and_config_gate() {
     assert!(!native_trial_config_eligible_with(
         &settings, true, false, false
     ));
-    assert!(!native_trial_config_eligible_with(
+    assert!(native_trial_config_eligible_with(
         &icon_pack, false, false, false
     ));
     assert!(!native_trial_config_eligible_with(
@@ -230,7 +231,10 @@ fn runtime_trial_allows_an_armed_inspector_and_taskbar_uses_the_renderer_gate() 
     assert!(!native_taskbar_eligible(&off));
     let mut icon_pack = settings.clone();
     icon_pack.appearance.icon_pack = "Ocean".into();
-    assert!(!native_taskbar_eligible(&icon_pack));
+    assert!(native_taskbar_eligible(&icon_pack));
+    let mut opacity = settings.clone();
+    opacity.appearance.opacity = Some(0.5);
+    assert!(!native_taskbar_eligible(&opacity));
     let mut transparent = settings.clone();
     transparent.core.theme.backdrop = BackdropStyle::Transparent;
     assert!(!native_taskbar_eligible(&transparent));
@@ -254,7 +258,7 @@ fn fresh_config_uses_native_with_default_theme_and_keeps_fallbacks() {
     ctx.paths[0] = r"\\server\share\lib.rs".into();
     assert_eq!(
         evaluate_native_trial_eligibility(&settings, &ctx, false, false, false),
-        Err(NativeTrialFallbackReason::UnsupportedScene)
+        Ok(())
     );
 }
 
@@ -336,26 +340,47 @@ fn enabled_mode_keeps_every_display_time_safety_fallback() {
         id: VirtualFolder::ThisPc,
         count: 1,
     });
-    assert_eq!(
-        eligible(&settings, &virtual_folder),
-        Err(NativeTrialFallbackReason::UnsupportedScene)
-    );
+    assert_eq!(eligible(&settings, &virtual_folder), Ok(()));
+    let virtual_sample = MenuContext::sample_virtual_for(UiLocale::EnUs);
+    assert!(virtual_sample.virtual_context.is_some());
+    assert_eq!(eligible(&settings, &virtual_sample), Ok(()));
     let mut unc = txt.clone();
     unc.paths[0] = r"\\server\share\notes.txt".into();
-    assert_eq!(
-        eligible(&settings, &unc),
-        Err(NativeTrialFallbackReason::UnsupportedScene)
-    );
+    assert_eq!(eligible(&settings, &unc), Ok(()));
+    let mut extended_unc = txt.clone();
+    extended_unc.paths[0] = r"\\?\UNC\server\share\dir\notes.txt".into();
+    assert_eq!(eligible(&settings, &extended_unc), Ok(()));
+    let mut unc_folder = txt.clone();
+    unc_folder.paths[0] = r"\\server\share\Projects".into();
+    unc_folder.targets = vec![TargetKind::Directory];
+    assert_eq!(eligible(&settings, &unc_folder), Ok(()));
     let mut unc_multi = txt.clone();
     unc_multi.paths = vec![
         r"C:\Users\Alex\Projects\Arem Studio\notes.txt".into(),
         r"\\server\share\other.txt".into(),
     ];
     unc_multi.targets = vec![TargetKind::File, TargetKind::Multiple];
-    assert_eq!(
-        eligible(&settings, &unc_multi),
-        Err(NativeTrialFallbackReason::UnsupportedScene)
-    );
+    assert_eq!(eligible(&settings, &unc_multi), Ok(()));
+    for malformed in [
+        r"\\server",
+        r"\\server\",
+        r"\\server\\share",
+        r"\\?\UNC\server",
+        r"\\?\UNC\server\",
+        r"\\.\pipe\notes.txt",
+        r"\\?\C:\notes.txt",
+        r"\\server\share\..\notes.txt",
+        r"\\server\share\bad:name",
+        r"\\server\share\\notes.txt",
+    ] {
+        let mut bad = txt.clone();
+        bad.paths[0] = malformed.into();
+        assert_eq!(
+            eligible(&settings, &bad),
+            Err(NativeTrialFallbackReason::UnsupportedScene),
+            "{malformed}"
+        );
+    }
     let mut relative = txt.clone();
     relative.paths[0] = r"notes.txt".into();
     assert_eq!(
@@ -370,10 +395,7 @@ fn enabled_mode_keeps_every_display_time_safety_fallback() {
     );
     let mut unc_background = MenuContext::sample_background();
     unc_background.directory = Some(r"\\server\share".into());
-    assert_eq!(
-        eligible(&settings, &unc_background),
-        Err(NativeTrialFallbackReason::UnsupportedScene)
-    );
+    assert_eq!(eligible(&settings, &unc_background), Ok(()));
     let mut no_folder = MenuContext::sample_background();
     no_folder.directory = None;
     assert_eq!(
@@ -391,10 +413,7 @@ fn enabled_mode_keeps_every_display_time_safety_fallback() {
     );
     let mut icon_pack = settings.clone();
     icon_pack.appearance.icon_pack = "Ocean".into();
-    assert_eq!(
-        eligible(&icon_pack, &txt),
-        Err(NativeTrialFallbackReason::IconPack)
-    );
+    assert_eq!(eligible(&icon_pack, &txt), Ok(()));
     let mut opacity = settings.clone();
     opacity.appearance.opacity = Some(0.75);
     assert_eq!(
@@ -434,7 +453,7 @@ fn enabled_mode_is_config_eligible_and_keeps_the_shared_gates() {
     ));
     let mut icon_pack = settings.clone();
     icon_pack.appearance.icon_pack = "Ocean".into();
-    assert!(!native_trial_config_eligible_with(
+    assert!(native_trial_config_eligible_with(
         &icon_pack, false, false, false
     ));
     let mut opacity = settings.clone();
@@ -456,6 +475,80 @@ fn enabled_mode_is_config_eligible_and_keeps_the_shared_gates() {
         &off, false, false, false
     ));
     assert!(native_taskbar_eligible(&settings));
+}
+
+#[test]
+fn native_icon_pack_config_maps_variant_theme_and_clamps_size() {
+    use crate::settings::IconVariant;
+
+    let mut settings = enabled_settings();
+    settings.core.theme = ThemeConfig::from_preset(ThemePreset::LightFluent);
+    settings.appearance.icon_pack = "  Ocean  ".into();
+    settings.appearance.icon_size = 99;
+    settings.appearance.icon_variant = IconVariant::Auto;
+    let config = native_icon_pack_config(&settings);
+    assert_eq!(config.name, "Ocean");
+    assert_eq!(config.icon_size, 20);
+    assert!(!config.dark);
+
+    settings.core.theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    assert!(native_icon_pack_config(&settings).dark);
+    settings.appearance.icon_size = 1;
+    settings.appearance.icon_variant = IconVariant::Light;
+    let config = native_icon_pack_config(&settings);
+    assert_eq!(config.icon_size, 12);
+    assert!(!config.dark);
+    settings.appearance.icon_variant = IconVariant::Dark;
+    assert!(native_icon_pack_config(&settings).dark);
+
+    let context = local_txt_context();
+    let bridge = NativeMenuBridge::new(9301, settings.clone(), context, None);
+    assert_eq!(
+        bridge.icon_pack_config(),
+        &native_icon_pack_config(&settings)
+    );
+}
+
+#[test]
+fn native_popup_options_receive_the_clamped_icon_pack_configuration() {
+    use crate::settings::IconVariant;
+
+    let mut settings = enabled_settings();
+    settings.appearance.icon_pack = "Ocean".into();
+    settings.appearance.icon_variant = IconVariant::Dark;
+    settings.appearance.icon_size = 250;
+    let context = local_txt_context();
+    let mut bridge = NativeMenuBridge::new(9302, settings.clone(), context.clone(), None);
+    let (reply, receiver) = PopupReply::with_timeout(9302, Duration::from_secs(30));
+    let stopping = AtomicBool::new(false);
+    let mut load = |_index: usize| -> Vec<arem_core::NativeMenuItem> { Vec::new() };
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&captured);
+    let _ = run_native_trial_popup(
+        &mut bridge,
+        &context,
+        &settings,
+        reply,
+        receiver,
+        &stopping,
+        &mut load,
+        Box::new(move |_view, _theme, _cursor, options| {
+            *seen.lock().expect("capture lock") = Some((
+                options.icon_pack.clone(),
+                options.palette_overrides.icon_size,
+            ));
+            Ok(NativePopupOutcome::Dismissed)
+        }),
+    );
+    let captured_value = (*captured.lock().expect("capture lock"))
+        .clone()
+        .expect("popup executor ran");
+    let (pack, palette_size) = captured_value;
+    assert_eq!(pack, native_icon_pack_config(&settings));
+    assert_eq!(pack.name, "Ocean");
+    assert_eq!(pack.icon_size, 20);
+    assert!(pack.dark);
+    assert_eq!(palette_size, Some(20.0));
 }
 
 #[test]

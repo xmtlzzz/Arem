@@ -3,14 +3,19 @@
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use arem_core::{IconSourceKind, MenuIconData, MenuIconRef};
 
+use super::icon_pack::{
+    MAX_ICON_PACK_BYTES, default_icon_pack_root, icon_pack_stamp, load_native_icon_pack_in,
+    valid_icon_pack_name,
+};
+pub use super::icon_pack::{NativeIconPack, NativeIconPackImages};
 use super::theme::Color;
-use crate::icon::{ExtractedIconRgba, extract_path_icon_raw_rgba};
+use crate::icon::{ExtractedIconRgba, extract_path_icon_raw_rgba, is_unc_network_path};
 
 /// Largest edge accepted for a decoded native/file icon bitmap.
 ///
@@ -157,7 +162,7 @@ const CUSTOM_ICON_FILE_RECHECK_TTL: Duration = Duration::from_millis(500);
 /// [`custom_icon_file_is_usable`].
 fn custom_icon_file_stamp(path: &str) -> Option<CustomFileStamp> {
     let trimmed = path.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || is_unc_network_path(trimmed) {
         return None;
     }
     let metadata = std::fs::metadata(Path::new(trimmed)).ok()?;
@@ -833,14 +838,20 @@ pub const SHARED_NATIVE_DECODED_BYTES: usize = 384 * 1024;
 pub const SHARED_PROGRAM_EXTRACTED_BYTES: usize = 192 * 1024;
 /// RGBA payload budget for rasterized glyphs.
 pub const SHARED_GLYPH_BYTES: usize = 128 * 1024;
+/// Entry cap for decoded local icon pack variants in the bounded shared cache.
+pub const SHARED_ICON_PACK_CAP: usize = 4;
+/// Pixel payload budget for decoded local icon pack variants.
+pub const SHARED_ICON_PACK_BYTES: usize = MAX_ICON_PACK_BYTES;
 
-/// Hard upper bound on RGBA payload retained by one shared icon cache (704 KiB), leaving
-/// ample room under the 1 MiB budget for hash-map and reference-count overhead.
+/// Hard upper bound on RGBA payload retained by one shared icon cache (704 KiB native,
+/// program, and glyph artifacts plus one 8 MiB icon pack variant budget).
 ///
 /// Entry counts alone cannot bound memory for large icons, so every bucket also enforces
 /// a byte budget and evicts in deterministic insertion (FIFO) order.
-pub const SHARED_ICON_CACHE_MAX_BYTES: usize =
-    SHARED_NATIVE_DECODED_BYTES + SHARED_PROGRAM_EXTRACTED_BYTES + SHARED_GLYPH_BYTES;
+pub const SHARED_ICON_CACHE_MAX_BYTES: usize = SHARED_NATIVE_DECODED_BYTES
+    + SHARED_PROGRAM_EXTRACTED_BYTES
+    + SHARED_GLYPH_BYTES
+    + SHARED_ICON_PACK_BYTES;
 
 /// Point-in-time occupancy of a [`SharedIconCache`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -848,13 +859,14 @@ pub struct IconCacheStats {
     pub native_decoded: usize,
     pub program_extracted: usize,
     pub glyphs: usize,
-    /// RGBA payload bytes retained across all three buckets (excluding map overhead).
+    pub icon_packs: usize,
+    /// RGBA payload bytes retained across all buckets (excluding map overhead).
     pub bytes: usize,
 }
 
 impl IconCacheStats {
     pub fn entries(self) -> usize {
-        self.native_decoded + self.program_extracted + self.glyphs
+        self.native_decoded + self.program_extracted + self.glyphs + self.icon_packs
     }
 }
 
@@ -1009,11 +1021,12 @@ where
     }
 }
 
-/// Three bounded buckets of pure CPU pixel artifacts (no GDI/USER/kernel handles).
+/// Four bounded buckets of pure CPU pixel artifacts (no GDI/USER/kernel handles).
 struct IconCacheStore {
     native_decoded: BoundedCache<(u32, u32, u32, u64), Option<Arc<DecodedRgba>>>,
     program_extracted: BoundedCache<(u64, u32, bool), ExtractedIcon>,
     glyphs: BoundedCache<(SemanticGlyph, u32, Color), Arc<DecodedRgba>>,
+    icon_packs: BoundedCache<PackCacheKey, CachedIconPack>,
 }
 
 impl IconCacheStore {
@@ -1028,6 +1041,7 @@ impl IconCacheStore {
                 SHARED_PROGRAM_EXTRACTED_BYTES,
             ),
             glyphs: BoundedCache::new(SHARED_GLYPH_CAP, SHARED_GLYPH_BYTES),
+            icon_packs: BoundedCache::new(SHARED_ICON_PACK_CAP, SHARED_ICON_PACK_BYTES),
         }
     }
 
@@ -1035,6 +1049,7 @@ impl IconCacheStore {
         self.native_decoded.clear();
         self.program_extracted.clear();
         self.glyphs.clear();
+        self.icon_packs.clear();
     }
 
     fn stats(&self) -> IconCacheStats {
@@ -1042,9 +1057,11 @@ impl IconCacheStore {
             native_decoded: self.native_decoded.len(),
             program_extracted: self.program_extracted.len(),
             glyphs: self.glyphs.len(),
+            icon_packs: self.icon_packs.len(),
             bytes: self.native_decoded.bytes()
                 + self.program_extracted.bytes()
-                + self.glyphs.bytes(),
+                + self.glyphs.bytes()
+                + self.icon_packs.bytes(),
         }
     }
 }
@@ -1093,6 +1110,26 @@ fn custom_file_key(path: &str, size: u32) -> (u64, u32, bool) {
     extracted_key(path, size, true)
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PackCacheKey {
+    root: PathBuf,
+    name: String,
+    dark: bool,
+}
+
+struct CachedIconPack {
+    stamp: u64,
+    images: Option<Arc<NativeIconPackImages>>,
+}
+
+impl CacheFootprint for CachedIconPack {
+    fn footprint_bytes(&self) -> usize {
+        self.images
+            .as_ref()
+            .map_or(0, |images| images.pixel_bytes())
+    }
+}
+
 /// Thread-safe, bounded cache for decoded native icons, extracted program/custom-file icons,
 /// and rasterized semantic glyphs.
 ///
@@ -1123,6 +1160,42 @@ impl SharedIconCache {
 
     pub fn stats(&self) -> IconCacheStats {
         self.lock().stats()
+    }
+
+    fn pack_images(&self, root: &Path, pack: &NativeIconPack) -> Option<Arc<NativeIconPackImages>> {
+        let name = pack.trimmed_name().to_owned();
+        if !valid_icon_pack_name(&name) {
+            return None;
+        }
+        let key = PackCacheKey {
+            root: root.to_path_buf(),
+            name: name.clone(),
+            dark: pack.dark,
+        };
+        let stamp = icon_pack_stamp(root, &name);
+        {
+            let store = self.lock();
+            if let Some(cached) = store.icon_packs.get(&key)
+                && cached.stamp == stamp
+            {
+                return cached.images.clone();
+            }
+        }
+        // File reads and image decoding happen outside the cache lock.
+        let loaded = load_native_icon_pack_in(root, &name, pack.dark);
+        let images = (!loaded.is_empty()).then(|| Arc::new(loaded));
+        self.lock().icon_packs.insert(
+            key,
+            CachedIconPack {
+                stamp,
+                images: images.clone(),
+            },
+        );
+        images
+    }
+
+    fn remove_icon_pack(&self, key: &PackCacheKey) {
+        let _ = self.lock().icon_packs.remove(key);
     }
 
     /// Resolves a `MenuIconRef` with the shared contract precedence:
@@ -1337,6 +1410,14 @@ pub fn shared_icon_cache() -> Arc<SharedIconCache> {
 /// [`Self::shared`] reuses the process-wide instance for warm popup opens.
 pub struct NativeIconCache {
     cache: Arc<SharedIconCache>,
+    pack: NativeIconPack,
+    pack_root: PathBuf,
+    loaded_pack: Option<LoadedIconPack>,
+}
+
+struct LoadedIconPack {
+    key: PackCacheKey,
+    images: Option<Arc<NativeIconPackImages>>,
 }
 
 impl Default for NativeIconCache {
@@ -1346,23 +1427,28 @@ impl Default for NativeIconCache {
 }
 
 impl NativeIconCache {
+    fn from_cache(cache: Arc<SharedIconCache>) -> Self {
+        Self {
+            cache,
+            pack: NativeIconPack::default(),
+            pack_root: default_icon_pack_root(),
+            loaded_pack: None,
+        }
+    }
+
     /// Isolated cache used by standalone renderers and deterministic tests.
     pub fn new() -> Self {
-        Self {
-            cache: Arc::new(SharedIconCache::new()),
-        }
+        Self::from_cache(Arc::new(SharedIconCache::new()))
     }
 
     /// Process-wide cache shared by every native popup warm open.
     pub fn shared() -> Self {
-        Self {
-            cache: shared_icon_cache(),
-        }
+        Self::from_cache(shared_icon_cache())
     }
 
     /// Wraps an explicit cache, for renderers and tests that need an isolated shared instance.
     pub fn from_shared(cache: Arc<SharedIconCache>) -> Self {
-        Self { cache }
+        Self::from_cache(cache)
     }
 
     pub fn stats(&self) -> IconCacheStats {
@@ -1371,11 +1457,82 @@ impl NativeIconCache {
 
     pub fn clear(&mut self) {
         self.cache.clear();
+        self.loaded_pack = None;
+    }
+
+    /// Configures the active local icon pack under the configured root
+    /// (`%APPDATA%\Arem\icons` unless [`Self::set_icon_pack_at`] was used).
+    ///
+    /// The next lookup revalidates the pack metadata, so a settings reload picks up
+    /// changed names, variants, dark mode, or edited pack files.
+    pub fn set_icon_pack(&mut self, pack: NativeIconPack) {
+        self.pack = pack;
+        self.loaded_pack = None;
+    }
+
+    /// Configures an explicit pack root (used by tests and embedded callers).
+    pub fn set_icon_pack_at(&mut self, root: impl AsRef<Path>, pack: NativeIconPack) {
+        self.pack_root = root.as_ref().to_path_buf();
+        self.pack = pack;
+        self.loaded_pack = None;
+    }
+
+    /// Active icon pack configuration.
+    pub fn icon_pack(&self) -> &NativeIconPack {
+        &self.pack
+    }
+
+    /// Forces the active pack variant to be decoded again from disk.
+    pub fn reload_icon_pack(&mut self) {
+        if let Some(key) = self.pack_cache_key() {
+            self.cache.remove_icon_pack(&key);
+        }
+        self.loaded_pack = None;
+    }
+
+    fn pack_cache_key(&self) -> Option<PackCacheKey> {
+        let name = self.pack.trimmed_name();
+        if !valid_icon_pack_name(name) {
+            return None;
+        }
+        Some(PackCacheKey {
+            root: self.pack_root.clone(),
+            name: name.to_owned(),
+            dark: self.pack.dark,
+        })
+    }
+
+    fn ensure_pack(&mut self) -> Option<Arc<NativeIconPackImages>> {
+        if !self.pack.is_active() {
+            return None;
+        }
+        let key = self.pack_cache_key()?;
+        if let Some(loaded) = &self.loaded_pack
+            && loaded.key == key
+        {
+            return loaded.images.clone();
+        }
+        let images = self.cache.pack_images(&self.pack_root, &self.pack);
+        self.loaded_pack = Some(LoadedIconPack {
+            key,
+            images: images.clone(),
+        });
+        images
+    }
+
+    /// Resolves one configured icon pack key (`"auto"` intentionally skips the pack).
+    pub fn pack_icon(&mut self, key: &str) -> Option<Arc<DecodedRgba>> {
+        let key = key.trim();
+        if key.is_empty() || key.eq_ignore_ascii_case("auto") {
+            return None;
+        }
+        let images = self.ensure_pack()?;
+        images.lookup(key).cloned()
     }
 
     /// Resolves a `MenuIconRef` with the shared contract precedence:
-    /// validated custom icon file -> `native` RGBA -> `launch_program` executable icon ->
-    /// semantic procedural glyph -> fallback.
+    /// icon pack key -> validated custom icon file -> `native` RGBA ->
+    /// `launch_program` executable icon -> semantic procedural glyph -> fallback.
     pub fn resolve(
         &mut self,
         icon: &MenuIconRef,
@@ -1383,6 +1540,11 @@ impl NativeIconCache {
         size: u32,
         tint: Color,
     ) -> Option<Arc<DecodedRgba>> {
+        if let Some(key) = icon.key.as_deref()
+            && let Some(decoded) = self.pack_icon(key)
+        {
+            return Some(decoded);
+        }
         self.cache.resolve(icon, fallback, size, tint)
     }
 

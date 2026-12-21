@@ -29,8 +29,8 @@ use windows::Win32::UI::Shell::{
     SIIGBF_ICONONLY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CopyImage, GetIconInfo, HBMMENU_CALLBACK, HBMMENU_POPUP_MINIMIZE, HICON, ICONINFO,
-    IMAGE_BITMAP, LR_CREATEDIBSECTION,
+    CopyImage, CreateIconFromResourceEx, GetIconInfo, HBMMENU_CALLBACK, HBMMENU_POPUP_MINIMIZE,
+    HICON, ICONINFO, IMAGE_BITMAP, LR_CREATEDIBSECTION, LR_DEFAULTCOLOR,
 };
 use windows_core::{Owned, PCWSTR, w};
 
@@ -119,7 +119,7 @@ pub(crate) fn extract_path_icon_raw_rgba(path: &str, size: u32) -> Option<Extrac
         })
 }
 
-fn is_unc_network_path(path: &str) -> bool {
+pub(crate) fn is_unc_network_path(path: &str) -> bool {
     // Forward-slash share paths (`//server/share`) and UNC/device paths (`\\`)
     // are network/device namespaces. `\\?\C:\...` is a local drive verbatim
     // path and stays eligible for normal icon extraction.
@@ -138,6 +138,31 @@ fn is_unc_network_path(path: &str) -> bool {
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/');
     !verbatim_local_drive
+}
+
+/// Converts one RT_ICON-format payload (DIB or PNG compressed) to straight RGBA8.
+///
+/// The `HICON` is wrapped in `Owned` so `DestroyIcon` runs on every success and
+/// early-return path, keeping GDI/USER handle counts flat across decodes.
+pub(crate) fn extract_icon_resource_raw_rgba(
+    payload: &[u8],
+    size: u32,
+) -> Option<ExtractedIconRgba> {
+    let desired = i32::try_from(size).ok()?.clamp(16, 256);
+    let icon = unsafe {
+        Owned::new(
+            CreateIconFromResourceEx(
+                payload,
+                true,
+                0x0003_0000,
+                desired,
+                desired,
+                LR_DEFAULTCOLOR,
+            )
+            .ok()?,
+        )
+    };
+    icon_to_rgba(*icon)
 }
 
 fn parse_app_exec_link(buffer: &[u8]) -> Option<(String, String)> {

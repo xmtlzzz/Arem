@@ -23,6 +23,7 @@ use windows_core::PCWSTR;
 
 use crate::WinError;
 
+use super::icon_pack::NativeIconPack;
 use super::icons::{NativeIconCache, SemanticGlyph, composite_rgba_icon_clipped};
 use super::layout::{RectF, dpi_scale, scale_px};
 use super::state::{ActiveSelection, NativeMenuState, column_divider_x};
@@ -454,6 +455,21 @@ impl NativeMenuRenderer {
             #[cfg(test)]
             paint_calls: 0,
         }
+    }
+
+    /// Applies the active local icon pack configuration under `%APPDATA%\Arem\icons`.
+    pub fn set_icon_pack(&mut self, pack: NativeIconPack) {
+        self.icons.set_icon_pack(pack);
+    }
+
+    /// Applies an explicit local icon pack root (used by tests and embedded callers).
+    pub fn set_icon_pack_at(&mut self, root: impl AsRef<std::path::Path>, pack: NativeIconPack) {
+        self.icons.set_icon_pack_at(root, pack);
+    }
+
+    /// Reloads the active icon pack variant from disk.
+    pub fn reload_icon_pack(&mut self) {
+        self.icons.reload_icon_pack();
     }
 
     pub fn surface(&self) -> Option<&OffscreenSurface> {

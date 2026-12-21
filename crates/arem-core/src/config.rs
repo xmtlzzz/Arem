@@ -176,10 +176,11 @@ pub enum NativeRendererMode {
     Off,
     /// Limited real right-click trial: single local `.txt` file or local folder.
     TrialLocalFiles,
-    /// Every local filesystem scene: any single file, folder, drive, blank
-    /// folder/desktop space, and local multi-selection. The same display-time
-    /// safety fallbacks (virtual folders, UNC paths, transparency, icon packs,
-    /// unsupported themes, and screen readers) still apply.
+    /// Local filesystem scenes (any single file, folder, drive, blank
+    /// folder/desktop space, and multi-selection), virtual folder contexts, and
+    /// lexically validated UNC network paths. Local icon packs render natively;
+    /// display-time safety fallbacks remain for transparency, opacity below 1,
+    /// unsupported themes, and screen readers.
     Enabled,
 }
 

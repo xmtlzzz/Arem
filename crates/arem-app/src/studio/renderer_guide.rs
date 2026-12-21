@@ -91,9 +91,9 @@ impl StudioView {
                             )
                             .child(
                                 div().text_xs().text_color(palette.muted).child(if zh {
-                                    "Win32 原生：本地文件和文件夹场景 · Win32 试用：仅限单个本地 TXT 文件或文件夹 · GPUI：透明、图标包、虚拟目录。不满足条件时自动回退到 GPUI；保存成功后生效并关闭本提示。"
+                                    "Win32 原生：本地文件与文件夹、虚拟目录、UNC 路径及本地图标包 · Win32 试用：仅限单个本地 TXT 文件或文件夹 · GPUI：透明主题、不透明度低于 1 或读屏软件。不满足条件时自动回退到 GPUI；保存成功后生效并关闭本提示。"
                                 } else {
-                                    "Win32 native: local file and folder scenes · Win32 trial: only a single local TXT file or folder · GPUI: transparency, icon packs, virtual folders. Falls back to GPUI automatically when conditions are not met; saving applies the choice and closes this tip."
+                                    "Win32 native: local files and folders, virtual folders, UNC paths and local icon packs · Win32 trial: only a single local TXT file or folder · GPUI: transparent themes, opacity below 1 or screen readers. Falls back to GPUI automatically when conditions are not met; saving applies the choice and closes this tip."
                                 }),
                             ),
                     )
@@ -199,7 +199,7 @@ fn preview_renderer_readiness_with(
     ) {
         Ok(()) => RendererReadiness::Eligible,
         // evaluate_native_trial_eligibility already checked theme, screen reader,
-        // high contrast, icon pack, and opacity, and Off returned early above.
+        // high contrast, and opacity, and Off returned early above.
         // Taskbar menus only skip the local-scene gate.
         Err(NativeTrialFallbackReason::UnsupportedScene) if context == PreviewContext::Taskbar => {
             RendererReadiness::Eligible
@@ -324,7 +324,6 @@ fn fallback_label(reason: NativeTrialFallbackReason, locale: UiLocale) -> &'stat
             text("Studio 检查器已就绪", "Studio inspector armed")
         }
         NativeTrialFallbackReason::ScreenReader => text("读屏软件已启用", "Screen reader active"),
-        NativeTrialFallbackReason::IconPack => text("自定义图标包", "Custom icon pack"),
         NativeTrialFallbackReason::UnsupportedTheme => text(
             "透明主题或不透明度需要 GPUI",
             "Transparency or opacity requires GPUI",
@@ -345,8 +344,10 @@ mod tests {
         RendererReadiness, fallback_label, preview_renderer_readiness_with, should_show_first_run,
     };
     use crate::studio::PreviewContext;
-    use arem_core::{NativeRendererMode, UiLocale};
-    use arem_runtime::native_bridge::NativeTrialFallbackReason;
+    use arem_core::{MenuContext, NativeRendererMode, TargetKind, UiLocale};
+    use arem_runtime::native_bridge::{
+        NativeTrialFallbackReason, evaluate_native_trial_eligibility,
+    };
     use arem_runtime::settings::Settings;
 
     #[test]
@@ -361,7 +362,6 @@ mod tests {
         for reason in [
             NativeTrialFallbackReason::InspectorArmed,
             NativeTrialFallbackReason::ScreenReader,
-            NativeTrialFallbackReason::IconPack,
             NativeTrialFallbackReason::UnsupportedTheme,
             NativeTrialFallbackReason::UnsupportedScene,
             NativeTrialFallbackReason::EmptyMenu,
@@ -405,7 +405,7 @@ mod tests {
         );
         assert_eq!(
             preview_renderer_readiness_with(&settings, PreviewContext::Virtual, false, false),
-            RendererReadiness::Fallback(NativeTrialFallbackReason::UnsupportedScene)
+            RendererReadiness::Eligible
         );
         assert_eq!(
             preview_renderer_readiness_with(&settings, PreviewContext::Taskbar, false, false),
@@ -419,13 +419,41 @@ mod tests {
         settings.appearance.icon_pack = "custom".into();
         assert_eq!(
             preview_renderer_readiness_with(&settings, PreviewContext::File, false, false),
-            RendererReadiness::Fallback(NativeTrialFallbackReason::IconPack)
+            RendererReadiness::Eligible
         );
         settings.appearance.icon_pack.clear();
         settings.appearance.opacity = Some(0.5);
         assert_eq!(
             preview_renderer_readiness_with(&settings, PreviewContext::File, false, false),
             RendererReadiness::Fallback(NativeTrialFallbackReason::UnsupportedTheme)
+        );
+    }
+
+    #[test]
+    fn native_mode_accepts_icon_pack_virtual_and_unc_while_keeping_gpui_fallbacks() {
+        let mut settings = Settings::default();
+        settings.core.behavior.native_renderer = NativeRendererMode::Enabled;
+        settings.appearance.icon_pack = "Ocean".into();
+        let mut unc = MenuContext::sample_file_for(UiLocale::EnUs);
+        unc.paths[0] = r"\\server\share\file.txt".into();
+        unc.targets = vec![TargetKind::File];
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &unc, false, false, false),
+            Ok(())
+        );
+        let virtual_context = MenuContext::sample_virtual_for(UiLocale::EnUs);
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &virtual_context, false, false, false),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &unc, false, true, false),
+            Err(NativeTrialFallbackReason::ScreenReader)
+        );
+        settings.appearance.opacity = Some(0.8);
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &unc, false, false, false),
+            Err(NativeTrialFallbackReason::UnsupportedTheme)
         );
     }
 }

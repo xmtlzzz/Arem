@@ -2009,7 +2009,7 @@ fn popup_ping_does_not_prewarm_when_unavailable() {
     let mut disabled = enabled_settings();
     disabled.core.enabled = false;
     let mut unsupported = enabled_settings();
-    unsupported.appearance.icon_pack = "Ocean".into();
+    unsupported.appearance.opacity = Some(0.5);
     for settings in [off, trial, disabled, unsupported] {
         let (service, counts) = service(settings, Arc::new(dismiss));
         let mut loader = |_| vec![];
@@ -2045,6 +2045,48 @@ fn popup_ping_does_not_prewarm_when_unavailable() {
         &mut loader,
     );
     assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+}
+
+#[test]
+fn runtime_routes_icon_pack_virtual_and_unc_scenes_to_native() {
+    use crate::settings::IconVariant;
+
+    let mut icon_pack = enabled_settings();
+    icon_pack.appearance.icon_pack = "Ocean".into();
+    icon_pack.appearance.icon_variant = IconVariant::Dark;
+    let mut virtual_context = txt_context();
+    virtual_context.virtual_context = Some(VirtualContext {
+        id: VirtualFolder::ThisPc,
+        count: 1,
+    });
+    let mut unc_txt = txt_context();
+    unc_txt.paths[0] = r"\\server\share\notes.txt".into();
+    let mut extended_unc = txt_context();
+    extended_unc.paths[0] = r"\\?\UNC\server\share\notes.txt".into();
+    let mut unc_background = MenuContext::sample_background();
+    unc_background.directory = Some(r"\\server\share".into());
+    for (index, (settings, context)) in [
+        (icon_pack, txt_context()),
+        (enabled_settings(), virtual_context),
+        (enabled_settings(), unc_txt),
+        (enabled_settings(), extended_unc),
+        (enabled_settings(), unc_background),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (service, counts) = self::service(settings, Arc::new(dismiss));
+        let request_id = 1500 + index as u64;
+        let response = open_native(&service, request_id, context);
+        assert_eq!(
+            response,
+            IpcResponse::Dismissed { request_id },
+            "scene {index} must use the Win32 native popup"
+        );
+        assert_eq!(counts.native.load(Ordering::Relaxed), 1);
+        assert_eq!(counts.compat.load(Ordering::Relaxed), 0);
+        assert_eq!(counts.custom.load(Ordering::Relaxed), 0);
+    }
 }
 
 #[test]

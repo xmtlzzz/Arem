@@ -42,6 +42,7 @@ use crate::window::{
     monitor_work_area,
 };
 
+use super::icon_pack::NativeIconPack;
 use super::layout::{dpi_scale, scale_px};
 use super::render::{
     LARGE_SURFACE_BYTES, NativeMenuRenderer, OffscreenSurface, invalidate_system_menu_font_cache,
@@ -324,6 +325,8 @@ pub struct NativePopupOptions {
     pub cancel_handle: Option<NativePopupCancelHandle>,
     /// Optional Studio appearance overrides.
     pub palette_overrides: NativePaletteOverrides,
+    /// Active local icon pack rendered before Explorer bitmaps and semantic glyphs.
+    pub icon_pack: NativeIconPack,
     /// Mouse-hover delay before a deferred submenu expands (`0..=600 ms`).
     ///
     /// `None` uses [`HOVER_EXPAND_DELAY_MS`] (`150 ms`). `Some(0)` expands immediately on hover
@@ -349,6 +352,7 @@ impl Default for NativePopupOptions {
             restorer: Box::new(Win32FocusRestorer::new()),
             cancel_handle: None,
             palette_overrides: NativePaletteOverrides::default(),
+            icon_pack: NativeIconPack::default(),
             hover_expand_delay_ms: None,
             can_show: None,
             on_shown: None,
@@ -658,7 +662,7 @@ impl NativePopupWindow {
         theme: &ThemeConfig,
         cursor: (i32, i32),
         options: NativePopupOptions,
-        renderer: NativeMenuRenderer,
+        mut renderer: NativeMenuRenderer,
         origin_hwnd: isize,
     ) -> Self {
         let NativePopupOptions {
@@ -666,11 +670,13 @@ impl NativePopupWindow {
             restorer,
             cancel_handle,
             palette_overrides,
+            icon_pack,
             hover_expand_delay_ms,
             can_show,
             on_shown,
             offscreen,
         } = options;
+        renderer.set_icon_pack(icon_pack.clone());
         let restorer: Box<dyn FocusRestorer> = if offscreen {
             Box::new(NoopFocusRestorer)
         } else {
@@ -688,6 +694,9 @@ impl NativePopupWindow {
         );
         let mut palette = NativeMenuPalette::resolve(theme, None);
         palette_overrides.apply(&mut palette);
+        if icon_pack.is_active() {
+            palette.icon_size = f32::from(icon_pack.icon_size_clamped());
+        }
         let hover_expand_delay_ms = clamp_hover_expand_delay(hover_expand_delay_ms);
         let state = NativeMenuState::new(view, palette, Some(work_logical));
         Self {

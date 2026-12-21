@@ -251,6 +251,8 @@ name = "arem-win"
 version = "0.2.5"
 dependencies = [
  "arem-core",
+ "png",
+ "resvg",
  "serde",
  "serde_json",
  "thiserror 2.0.21",

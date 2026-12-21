@@ -2661,7 +2661,10 @@ fn process_shared_icon_cache_is_a_singleton() {
     assert!(Arc::ptr_eq(&first, &second));
     assert!(
         first.stats().entries()
-            <= SHARED_NATIVE_DECODED_CAP + SHARED_PROGRAM_EXTRACTED_CAP + SHARED_GLYPH_CAP
+            <= SHARED_NATIVE_DECODED_CAP
+                + SHARED_PROGRAM_EXTRACTED_CAP
+                + SHARED_GLYPH_CAP
+                + SHARED_ICON_PACK_CAP
     );
 }
 
@@ -3251,4 +3254,201 @@ fn high_contrast_enforces_readable_minimum_metrics_and_keeps_crisp_palette() {
         Some(crisp.border),
         "the 2px border must not swallow the menu interior"
     );
+}
+
+#[test]
+fn icon_pack_overrides_semantic_glyphs_in_root_submenu_and_quick_slots() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock after the Unix epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "arem-native-render-pack-{}-{unique}",
+        std::process::id()
+    ));
+    let pack_dir = root.join("Ocean");
+    std::fs::create_dir_all(&pack_dir).expect("create temporary icon pack");
+    let svg = |color: &str| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48"><rect width="48" height="48" fill="{color}"/></svg>"#
+        )
+        .into_bytes()
+    };
+    std::fs::write(pack_dir.join("copy.light.svg"), svg("#FF0000")).expect("light copy svg");
+    std::fs::write(pack_dir.join("copy.dark.svg"), svg("#0000FF")).expect("dark copy svg");
+    std::fs::write(pack_dir.join("folder.svg"), svg("#00FF00")).expect("folder svg");
+
+    let mut actions = Vec::new();
+    let row = synthetic_action(
+        "copy-as-path",
+        "Copy as path",
+        true,
+        false,
+        MenuIconRef {
+            key: Some("CopyAsPath".into()),
+            native: Some(transparent_colored_native_icon()),
+            ..Default::default()
+        },
+        &mut actions,
+    );
+    let child = synthetic_action(
+        "child-copy",
+        "Child",
+        true,
+        false,
+        MenuIconRef {
+            key: Some("copy".into()),
+            ..Default::default()
+        },
+        &mut actions,
+    );
+    let submenu = MenuViewItem::SubMenu(MenuSubMenuRow {
+        id: "more".into(),
+        title: "More".into(),
+        icon: MenuIconRef {
+            key: Some("folder".into()),
+            ..Default::default()
+        },
+        enabled: true,
+        deferred_index: None,
+        children: vec![child],
+    });
+    let view = MenuView {
+        quick_actions: vec![MenuQuickButton {
+            id: "quick-copy".into(),
+            title: "Copy".into(),
+            icon: MenuIconRef {
+                key: Some("copy".into()),
+                ..Default::default()
+            },
+            enabled: true,
+            command: Some(MenuCommandRef::Native {
+                command_id: 1,
+                verb: Some("copy".into()),
+            }),
+            binding_index: None,
+        }],
+        items: vec![row, submenu],
+        search_enabled: false,
+        actions,
+    };
+    let palette =
+        NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::LightFluent));
+    let state = NativeMenuState::new(view, palette, Some((1280.0, 720.0)));
+    let red = Some(Color::rgb(255, 0, 0));
+    let blue = Some(Color::rgb(0, 0, 255));
+    let green = Some(Color::rgb(0, 255, 0));
+    let sample = |renderer: &mut NativeMenuRenderer| {
+        let surface = renderer.render(&state, 96).expect("render offscreen frame");
+        let (x, y, size) = icon_slot_region(&state, &palette, 96, 0);
+        let root_center = surface.pixel_rgb(x + size / 2, y + size / 2);
+        let (x, y, size) = icon_slot_region(&state, &palette, 96, 1);
+        let submenu_center = surface.pixel_rgb(x + size / 2, y + size / 2);
+        let scale = dpi_scale(96);
+        let qrect = state
+            .layout()
+            .quick_button_rect(0, 1)
+            .expect("quick action rect");
+        let left = (qrect.x * scale).round() as i32;
+        let top = (qrect.y * scale).round() as i32;
+        let right = (qrect.right() * scale).round() as i32;
+        let bottom = (qrect.bottom() * scale).round() as i32;
+        let icon_px = scale_px(palette.icon_size, 96).max(12);
+        let quick_center = surface.pixel_rgb(
+            left + ((right - left) - icon_px) / 2 + icon_px / 2,
+            top + ((bottom - top) - icon_px) / 2 + icon_px / 2,
+        );
+        (root_center, submenu_center, quick_center)
+    };
+
+    let mut renderer = NativeMenuRenderer::new();
+    let (root_center, submenu_center, quick_center) = sample(&mut renderer);
+    assert_ne!(root_center, red);
+    assert_ne!(submenu_center, green);
+    assert_ne!(quick_center, red);
+
+    renderer.set_icon_pack_at(&root, NativeIconPack::new("Ocean", false, 16));
+    let (root_center, submenu_center, quick_center) = sample(&mut renderer);
+    assert_eq!(root_center, red, "CopyAsPath alias uses copy.light.svg");
+    assert_eq!(submenu_center, green, "submenu uses shared folder.svg");
+    assert_eq!(quick_center, red, "quick action uses copy.light.svg");
+
+    renderer.set_icon_pack_at(&root, NativeIconPack::new("Ocean", true, 16));
+    let (root_center, submenu_center, quick_center) = sample(&mut renderer);
+    assert_eq!(root_center, blue, "dark variant copy");
+    assert_eq!(
+        submenu_center, green,
+        "shared folder unchanged in dark mode"
+    );
+    assert_eq!(quick_center, blue, "dark variant quick action copy");
+
+    renderer.set_icon_pack(NativeIconPack::default());
+    let (root_center, submenu_center, quick_center) = sample(&mut renderer);
+    assert_ne!(
+        root_center, blue,
+        "clearing the pack restores fallback icons"
+    );
+    assert_ne!(submenu_center, green);
+    assert_ne!(quick_center, blue);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn unc_launch_program_and_custom_icon_lookups_skip_without_network_io() {
+    let mut cache = NativeIconCache::new();
+    let tint = Color::rgb(200, 200, 200);
+    let start = std::time::Instant::now();
+    assert!(
+        cache
+            .resolve(
+                &MenuIconRef {
+                    launch_program: Some(r"\\server\share\app.exe".into()),
+                    ..Default::default()
+                },
+                None,
+                16,
+                tint,
+            )
+            .is_none()
+    );
+    assert!(
+        cache
+            .resolve(
+                &MenuIconRef {
+                    key: Some(r"\\server\share\tool.exe".into()),
+                    ..Default::default()
+                },
+                None,
+                16,
+                tint,
+            )
+            .is_none()
+    );
+    assert!(
+        cache
+            .resolve(
+                &MenuIconRef {
+                    key: Some("copy".into()),
+                    launch_program: Some(r"\\server\share\app.cmd".into()),
+                    ..Default::default()
+                },
+                None,
+                16,
+                tint,
+            )
+            .is_some(),
+        "UNC launch extraction is skipped and the semantic glyph still renders"
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(1),
+        "UNC lookups must reject lexically without touching SMB"
+    );
+    assert!(!custom_icon_file_is_usable(r"\\server\share\icon.ico"));
+    assert!(!custom_icon_file_is_usable("//server/share/icon.ico"));
+    assert!(!custom_icon_file_is_usable(
+        r"\\?\UNC\server\share\icon.ico"
+    ));
 }

@@ -15,15 +15,15 @@ use arem_core::{
 };
 use arem_win::WinError;
 use arem_win::native_menu::{
-    NativeBranchSession, NativeDispatchGuard, NativePaletteOverrides, NativePopupCancelHandle,
-    NativePopupOptions, NativePopupOutcome, NativePopupWindow, NativeRendererFallbackReason,
-    NativeRendererSupport, Win32FocusRestorer, native_renderer_support,
-    native_renderer_support_with,
+    NativeBranchSession, NativeDispatchGuard, NativeIconPack, NativeMenuPalette,
+    NativePaletteOverrides, NativePopupCancelHandle, NativePopupOptions, NativePopupOutcome,
+    NativePopupWindow, NativeRendererFallbackReason, NativeRendererSupport, Win32FocusRestorer,
+    native_renderer_support, native_renderer_support_with,
 };
 use arem_win::pipe::BranchLoader;
 
 use crate::diagnostics::BuildTime;
-use crate::settings::Settings;
+use crate::settings::{IconVariant, Settings};
 use crate::ticket::{MenuActivation, PopupReply, PopupTicket};
 
 /// Thread-safe receiver for one-shot inspection snapshots.
@@ -71,7 +71,6 @@ pub struct NativeBridgeResult {
 pub enum NativeTrialFallbackReason {
     InspectorArmed,
     ScreenReader,
-    IconPack,
     UnsupportedTheme,
     UnsupportedScene,
     EmptyMenu,
@@ -83,7 +82,6 @@ impl NativeTrialFallbackReason {
         match self {
             Self::InspectorArmed => "inspector_armed",
             Self::ScreenReader => "screen_reader",
-            Self::IconPack => "icon_pack",
             Self::UnsupportedTheme => "unsupported_theme",
             Self::UnsupportedScene => "unsupported_scene",
             Self::EmptyMenu => "empty_menu",
@@ -156,9 +154,6 @@ pub fn evaluate_native_trial_eligibility(
             return Err(NativeTrialFallbackReason::UnsupportedTheme);
         }
     }
-    if !settings.appearance.icon_pack.trim().is_empty() {
-        return Err(NativeTrialFallbackReason::IconPack);
-    }
     if settings
         .appearance
         .opacity
@@ -167,9 +162,6 @@ pub fn evaluate_native_trial_eligibility(
         return Err(NativeTrialFallbackReason::UnsupportedTheme);
     }
 
-    if context.virtual_context.is_some() {
-        return Err(NativeTrialFallbackReason::UnsupportedScene);
-    }
     let scene = match settings.core.behavior.native_renderer {
         NativeRendererMode::Off => false,
         NativeRendererMode::TrialLocalFiles => trial_scene_eligible(context),
@@ -185,7 +177,8 @@ pub fn evaluate_native_trial_eligibility(
 /// The original, deliberately narrow trial: one local `.txt` file or one local
 /// folder. Kept byte-for-byte compatible with D-01/D-02 acceptance.
 fn trial_scene_eligible(context: &MenuContext) -> bool {
-    if context.paths.len() != 1
+    if context.virtual_context.is_some()
+        || context.paths.len() != 1
         || context.targets.iter().any(|target| {
             matches!(
                 target,
@@ -210,11 +203,21 @@ fn trial_scene_eligible(context: &MenuContext) -> bool {
 
 /// `Enabled` covers every local filesystem scene: any single file extension,
 /// single folder, local drive, blank folder/desktop space, and local
-/// multi-selection. Blank folder and desktop captures carry no selected path,
-/// so locality is proven by the owning folder instead.
+/// multi-selection, plus virtual folder contexts and lexically validated UNC
+/// network paths. Blank folder and desktop captures carry no selected path, so
+/// locality is proven by the owning folder instead.
 fn enabled_scene_eligible(context: &MenuContext) -> bool {
-    if context.virtual_context.is_some()
-        || context.targets.is_empty()
+    if context
+        .targets
+        .iter()
+        .any(|target| matches!(target, TargetKind::Taskbar))
+    {
+        return false;
+    }
+    if context.virtual_context.is_some() {
+        return true;
+    }
+    if context.targets.is_empty()
         || context.targets.iter().any(|target| {
             !matches!(
                 target,
@@ -238,11 +241,42 @@ fn enabled_scene_eligible(context: &MenuContext) -> bool {
             && context
                 .directory
                 .as_deref()
-                .is_some_and(is_local_drive_path);
+                .is_some_and(is_enabled_scene_path);
     }
-    // Every selected path must be on a local drive. UNC shares, device
-    // namespaces and relative paths keep the GPUI renderer.
-    context.paths.iter().all(|path| is_local_drive_path(path))
+    // Every selected path must be a local drive path or a well-formed UNC
+    // share path. Device namespaces, relative and malformed paths keep GPUI.
+    context.paths.iter().all(|path| is_enabled_scene_path(path))
+}
+
+fn is_enabled_scene_path(path: &str) -> bool {
+    if is_local_drive_path(path) {
+        return true;
+    }
+    if path.contains('\0') {
+        return false;
+    }
+    let Some(root) = arem_core::eval::unc_root(path) else {
+        return false;
+    };
+    // Reject traversal segments, alternate data streams, and malformed tails
+    // without ever touching the network.
+    let Some(tail) = path.get(root.len()..) else {
+        return false;
+    };
+    if tail.is_empty() {
+        return true;
+    }
+    let Some(rest) = tail.strip_prefix(['\\', '/']) else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    let rest = rest.strip_suffix(['\\', '/']).unwrap_or(rest);
+    !rest.is_empty()
+        && rest
+            .split(['\\', '/'])
+            .all(|part| !part.is_empty() && !matches!(part, "." | "..") && !part.contains(':'))
 }
 
 /// Live wrapper querying screen-reader and high-contrast system settings.
@@ -265,7 +299,7 @@ pub fn check_native_trial_eligibility(
 /// Unlike the in-process GPUI trial, an armed inspector must not force a GPUI
 /// fallback: the runtime captures the menu it shows natively, including lazy
 /// branches, and publishes the one-shot snapshot over IPC. Theme, scene,
-/// accessibility and icon-pack gates still apply, and a rejection is forwarded
+/// accessibility, opacity, and scene gates still apply, and a rejection is forwarded
 /// to the compatibility renderer after the root context has been recorded.
 pub fn check_runtime_native_trial_eligibility(
     settings: &Settings,
@@ -276,15 +310,14 @@ pub fn check_runtime_native_trial_eligibility(
 }
 
 /// Taskbar menus have no selection and no Explorer lazy branches, so the
-/// local-file scene gate does not apply. Theme, accessibility and icon-pack
-/// gates still decide whether Win32 can render the menu.
+/// local-file scene gate does not apply. Theme, accessibility, opacity, and
+/// renderer-mode gates still decide whether Win32 can render the menu.
 pub fn native_taskbar_eligible(settings: &Settings) -> bool {
     settings.core.behavior.native_renderer != NativeRendererMode::Off
         && matches!(
             native_renderer_support(&settings.core.theme),
             NativeRendererSupport::Supported { .. }
         )
-        && settings.appearance.icon_pack.trim().is_empty()
         && !settings
             .appearance
             .opacity
@@ -318,7 +351,6 @@ pub fn native_trial_config_eligible_with(
             ),
             NativeRendererSupport::Supported { .. }
         )
-        && settings.appearance.icon_pack.trim().is_empty()
         && !settings
             .appearance
             .opacity
@@ -339,6 +371,24 @@ fn has_txt_extension(path: &str) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("txt"))
 }
 
+/// Resolves the active local icon pack configuration for Win32 native rendering.
+///
+/// Dark/light selection mirrors GPUI's `ParsedTheme::dark_icons`, and the icon
+/// size is clamped to the 12..=20 range used by both renderers.
+pub fn native_icon_pack_config(settings: &Settings) -> NativeIconPack {
+    let appearance = &settings.appearance;
+    let dark = match appearance.icon_variant {
+        IconVariant::Auto => NativeMenuPalette::from_theme(&settings.core.theme).is_dark,
+        IconVariant::Dark => true,
+        IconVariant::Light => false,
+    };
+    NativeIconPack {
+        name: appearance.icon_pack.trim().to_owned(),
+        dark,
+        icon_size: appearance.icon_size.clamp(12, 20),
+    }
+}
+
 /// Coordinates a Win32 native menu popup with `arem-app`'s `Settings`, `MenuEngine`,
 /// `NativeBranchSession`, a one-shot `InspectorHook`, and single-shot command dispatch.
 pub struct NativeMenuBridge {
@@ -348,6 +398,7 @@ pub struct NativeMenuBridge {
     dispatch_guard: NativeDispatchGuard,
     inspector: Option<InspectorHook>,
     initial_view: MenuView,
+    icon_pack: NativeIconPack,
     build_start: Instant,
     build_end: Instant,
 }
@@ -366,6 +417,7 @@ impl NativeMenuBridge {
         let context = context.into();
         let initial_resolved = resolve_shell_menu(&settings, &context);
         let initial_view = MenuView::from_resolved(&initial_resolved);
+        let icon_pack = native_icon_pack_config(&settings);
         let state = Arc::new(Mutex::new(BridgeState {
             context,
             resolved: initial_resolved,
@@ -412,6 +464,7 @@ impl NativeMenuBridge {
             dispatch_guard: NativeDispatchGuard::new(),
             inspector,
             initial_view,
+            icon_pack,
             build_start,
             build_end: Instant::now(),
         }
@@ -425,6 +478,11 @@ impl NativeMenuBridge {
     /// Cloned async submenu session handle passed to both `NativePopupWindow` and the pipe pump.
     pub fn session(&self) -> NativeBranchSession {
         self.session.clone()
+    }
+
+    /// Active local icon pack configuration captured from the bridge's settings.
+    pub fn icon_pack_config(&self) -> &NativeIconPack {
+        &self.icon_pack
     }
 
     /// Whether the initially resolved menu has no visible rows or enabled quick actions.
@@ -812,10 +870,11 @@ fn run_native_trial_popup_with(
     let view = std::mem::take(&mut bridge.initial_view);
     let theme = settings.core.theme.clone();
     let cursor = (context.cursor_x, context.cursor_y);
+    let icon_pack = native_icon_pack_config(settings);
     let palette_overrides = NativePaletteOverrides {
         item_height: Some(settings.appearance.effective_item_height()),
         max_width: Some(settings.appearance.menu_max_width),
-        icon_size: Some(f32::from(settings.appearance.icon_size)),
+        icon_size: Some(f32::from(icon_pack.icon_size)),
         row_gap: Some(settings.appearance.effective_row_gap()),
     };
     let can_show_ticket = Arc::clone(&ticket);
@@ -825,6 +884,7 @@ fn run_native_trial_popup_with(
         restorer: Box::new(Win32FocusRestorer::new()),
         cancel_handle: Some(cancel_handle.clone()),
         palette_overrides,
+        icon_pack,
         hover_expand_delay_ms: Some(settings.appearance.effective_submenu_delay_ms()),
         can_show: Some(Box::new(move || can_show_ticket.pending())),
         on_shown: Some(Box::new(move || on_shown_ticket.acknowledge())),

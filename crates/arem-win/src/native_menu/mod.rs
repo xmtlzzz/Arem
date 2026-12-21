@@ -2,6 +2,7 @@
 //!
 //! Architecture & design rationale: see `docs/native-menu-architecture.md`.
 
+pub mod icon_pack;
 pub mod icons;
 pub mod layout;
 pub mod render;
@@ -13,13 +14,21 @@ pub mod window;
 #[cfg(test)]
 mod tests;
 
+pub use icon_pack::{
+    DEFAULT_NATIVE_ICON_SIZE, ICON_PACK_SVG_SIZE, MAX_ICON_PACK_BYTES,
+    MAX_ICON_PACK_DIRECTORY_ENTRIES, MAX_ICON_PACK_FILE_BYTES, MAX_ICON_PACK_ICO_FRAMES,
+    MAX_ICON_PACK_KEYS, MAX_ICON_PACK_NAME_BYTES, MAX_ICON_PACK_PNG_DIMENSION,
+    MAX_NATIVE_ICON_SIZE, MIN_NATIVE_ICON_SIZE, NativeIconPack, NativeIconPackImages,
+    default_icon_pack_root, load_native_icon_pack, load_native_icon_pack_in, valid_icon_pack_name,
+};
 pub use icons::{
     CUSTOM_ICON_FILE_MAX_BYTES, DecodedRgba, IconCacheStats, MAX_DECODED_ICON_DIMENSION,
     NativeIconCache, ResolvedIconSource, SHARED_GLYPH_BYTES, SHARED_GLYPH_CAP,
-    SHARED_ICON_CACHE_MAX_BYTES, SHARED_NATIVE_DECODED_BYTES, SHARED_NATIVE_DECODED_CAP,
-    SHARED_PROGRAM_EXTRACTED_BYTES, SHARED_PROGRAM_EXTRACTED_CAP, SemanticGlyph, SharedIconCache,
-    classify_native_icon_resolution, composite_rgba_icon, composite_rgba_icon_clipped,
-    custom_icon_file_is_usable, rasterize_glyph, shared_icon_cache,
+    SHARED_ICON_CACHE_MAX_BYTES, SHARED_ICON_PACK_BYTES, SHARED_ICON_PACK_CAP,
+    SHARED_NATIVE_DECODED_BYTES, SHARED_NATIVE_DECODED_CAP, SHARED_PROGRAM_EXTRACTED_BYTES,
+    SHARED_PROGRAM_EXTRACTED_CAP, SemanticGlyph, SharedIconCache, classify_native_icon_resolution,
+    composite_rgba_icon, composite_rgba_icon_clipped, custom_icon_file_is_usable, rasterize_glyph,
+    shared_icon_cache,
 };
 pub use layout::{
     BREADCRUMB_HEIGHT, COLUMN_GAP, EDGE_SCROLL_STEP, EDGE_SCROLL_ZONE, LayoutSpec,
