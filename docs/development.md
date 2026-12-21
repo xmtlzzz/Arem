@@ -26,11 +26,13 @@ Arem 是一个 Rust 2024 工作区，目标平台为 **Windows 11 x64 MSVC**。�
 | --- | --- | --- |
 | [`arem-runtime`](../crates/arem-runtime) | GPUI-free 常驻托盘、Win32 原生菜单桥、IPC 服务、设置与模块、任务栏处理。 | 无 |
 | [`arem-app`](../crates/arem-app) | GPUI Studio 可视化编辑器、实时预览、菜单检查器、按需 `--compat-server`。 | `gpui-kit` |
-| [`arem-core`](../crates/arem-core) | TOML 配置、规则引擎、表达式与文件谓词、变量展开、共享 `MenuView` 契约。 | 无 |
+| [`arem-core`](../crates/arem-core) | TOML 配置、规则引擎、表达式与文件谓词、变量展开、共享 `MenuView` 契约与 Nilesoft `.nss` 迁移转换器。 | 无 |
 | [`arem-hook`](../crates/arem-hook) | Explorer Rust Shell 扩展、IAT 菜单 Hook、`HMENU` 与懒加载子菜单捕获。 | 无 |
-| [`arem-win`](../crates/arem-win) | Win32 原生弹出菜单渲染器与 `WarmPopupHost`、命名管道、注册表、图标、DWM Acrylic、托盘。 | 无 |
+| [`arem-win`](../crates/arem-win) | Win32 原生弹出菜单渲染器与 `WarmPopupHost`、本地图标包解码、命名管道、注册表、图标、DWM Acrylic/Mica、托盘。 | 无 |
 
 职责边界和依赖树见 [C-01 运行时边界报告](runtime-boundary-c01.md)；Win32 渲染方案见 [原生菜单架构](native-menu-architecture.md)；双渲染器能力差异见 [菜单视图契约](native-menu-contract.md)。
+
+关键子模块：`crates/arem-core/src/nss.rs` 提供离线、纯计算的 Nilesoft Shell `.nss` → Arem TOML 尽力迁移与结构化警告；`crates/arem-win/src/native_menu/icon_pack.rs` 实现 Win32 原生菜单的本地图标包（SVG/PNG/ICO、明暗变体、资源预算与重解析点拒绝）；`crates/arem-win/src/native_menu/` 与 `crates/arem-runtime/src/native_bridge.rs` 负责原生弹出、主题/透明表面、DPI、图标与按需回退。发布与分发脚本包括 `scripts/generate_manifests.py`（Winget/Scoop 清单）、`scripts/sign-release.ps1` 与 `scripts/build_site.py`，流程见[打包与分发](packaging.md)。
 
 ## 本地构建
 
@@ -41,7 +43,7 @@ cargo build --locked --workspace
 .\target\debug\arem-app.exe --preview-popup
 ```
 
-去掉 `--preview-popup` 打开 Studio；`--runtime`（或兼容别名 `--daemon`）只启动托盘服务；`--edit` 单独启动编辑器。已有常驻实例时，Studio 和预览请求会交给该实例。`arem-runtime.exe` 另外提供 `--stop-resident`、`--register-hook`、`--unregister-hook`、`--enable-classic-menu`、`--disable-classic-menu` 和 `--restart-explorer` 零图形栈维护命令，安装包与卸载器直接复用它们。完整命令表见[快速开始](getting-started.md)。
+去掉 `--preview-popup` 打开 Studio；`--runtime`（或兼容别名 `--daemon`）只启动托盘服务；`--edit` 单独启动编辑器。已有常驻实例时，Studio 和预览请求会交给该实例。`arem-app.exe --convert-nss <file.nss>` 与 `--check-config` 一样是离线 CLI（不启动 GUI、不执行命令、不改配置），把 `.nss` 尽力转换为 TOML 片段并输出警告。`arem-runtime.exe` 另外提供 `--stop-resident`、`--register-hook`、`--unregister-hook`、`--enable-classic-menu`、`--disable-classic-menu` 和 `--restart-explorer` 零图形栈维护命令，安装包与卸载器直接复用它们。完整命令表见[快速开始](getting-started.md)。
 
 ## 格式化、Clippy 与测试
 
@@ -55,6 +57,8 @@ cargo clippy --locked --workspace --all-targets --no-deps -- -D warnings
 
 CI 使用 `cargo fmt --all --check`。图形相关测试需要可用的 Windows 图形设备；它们创建隐藏窗口，不向桌面发送鼠标键盘事件。D-02 基线（`b93f960`）记录了 **416 项自动化测试全部通过**，覆盖配置与规则、IPC 管道所有权、模块导入冲突、任务栏修饰键分组、1,000 次建毁零泄漏、`WarmPopupHost` 连续复用、3 主题 × 4 DPI 离屏渲染及双渲染器等价校验；终版实机兼容矩阵 **20/20** 单次 52 秒通过。
 
+Python 脚本契约（站点渲染与发布校验、Winget/Scoop 清单生成等）由 CI 的 `python -m unittest discover -s scripts -p "test_*.py" -v` 统一发现并运行，无需额外安装第三方 Python 包。
+
 ## 便携包
 
 标准包：
@@ -63,7 +67,7 @@ CI 使用 `cargo fmt --all --check`。图形相关测试需要可用的 Windows 
 ./scripts/package-windows.ps1
 ```
 
-脚本执行 `cargo build --workspace --profile dist`，使用 `[profile.dist]` 的体积优先设置（`opt-level = "z"`、fat LTO、`strip = "debuginfo"`），校验 PE 类型并确认 `arem-runtime.exe` 没有图形 DLL 静态导入，生成经过解压和校验的便携 ZIP、`SHA256SUMS.txt` 和 `.zip.sha256`，输出位于 `target/dist`。当前标准包约 **8.23 MiB**（`8,627,511 B`）。
+脚本执行 `cargo build --workspace --profile dist`，使用 `[profile.dist]` 的体积优先设置（`opt-level = "z"`、fat LTO、`strip = "debuginfo"`），校验 PE 类型并确认 `arem-runtime.exe` 没有图形 DLL 静态导入，生成经过解压和校验的便携 ZIP、`SHA256SUMS.txt` 和 `.zip.sha256`，输出位于 `target/dist`。包体随版本与构建变化，v0.2.5 实测便携 ZIP 约 **8.49 MiB**，完整体积、内存与性能数据见[性能报告](performance.md)。
 
 精简包：
 
@@ -71,7 +75,7 @@ CI 使用 `cargo fmt --all --check`。图形相关测试需要可用的 Windows 
 ./scripts/package-lean.ps1 -Offline -Test
 ```
 
-`package-lean.ps1` 在 Cargo 输出目录的临时副本中，仅修改 `gpui-pre` / `gpui-pre-windows 0.3.16` 的图像解码特性，保留 BMP、GIF、ICO、JPEG、PNG、WebP，去掉 EXR、TIFF；工作区与 Cargo 缓存不被改动。`-Test` 会先跑后台检查，`-Offline` 使用缓存依赖，默认输出 `target/dist-lean`。当前精简包约 **7.99 MiB**（`8,381,269 B`），比标准包小约 0.24 MiB。两者都含完整 Wave 1–6 能力；发布时不要混用不同构建的 EXE 与 DLL。
+`package-lean.ps1` 在 Cargo 输出目录的临时副本中，仅修改 `gpui-pre` / `gpui-pre-windows 0.3.16` 的图像解码特性，保留 BMP、GIF、ICO、JPEG、PNG、WebP，去掉 EXR、TIFF；工作区与 Cargo 缓存不被改动。`-Test` 会先跑后台检查，`-Offline` 使用缓存依赖，默认输出 `target/dist-lean`。精简包略小于标准包，具体体积随版本变化，历史基线与实测口径见[性能报告](performance.md)。两者都含完整 Wave 1–6 能力；发布时不要混用不同构建的 EXE 与 DLL。
 
 ## 安装包
 
@@ -82,7 +86,7 @@ CI 使用 `cargo fmt --all --check`。图形相关测试需要可用的 Windows 
 ./scripts/package-installer.ps1 -Offline -DistDir target/dist
 ```
 
-`package-installer.ps1` 校验 ZIP 的 `.sha256`、解压后的 `SHA256SUMS.txt`、`AREM-VERSION.txt` 与三二进制 PE 头，然后调用 Inno Setup 6 的 `ISCC.exe` 编译 `installer/arem.iss`，产出 `target/installer/Arem-0.2.3-windows-x64-setup.exe` 与同名 `.sha256`。可用 `-Lean` 改为先调用 `package-lean.ps1`，或用 `-OutputDir` / `-IsccPath` 覆盖默认路径。
+`package-installer.ps1` 校验 ZIP 的 `.sha256`、解压后的 `SHA256SUMS.txt`、`AREM-VERSION.txt` 与三二进制 PE 头，然后调用 Inno Setup 6 的 `ISCC.exe` 编译 `installer/arem.iss`，产出 `target/installer/Arem-<version>-windows-x64-setup.exe` 与同名 `.sha256`。可用 `-Lean` 改为先调用 `package-lean.ps1`，或用 `-OutputDir` / `-IsccPath` 覆盖默认路径。
 
 安装脚本固定 `PrivilegesRequired=lowest`、`DefaultDirName={autopf}\Arem` 和 `x64compatible`，全程只写 HKCU；升级前调用 `--stop-resident`，卸载时调用 `--stop-resident` 与 `--unregister-hook`，并默认保留 `%APPDATA%\Arem`。中英双语向导依赖仓库自带的 `installer/ChineseSimplified.isl`（UTF-8 BOM），不依赖 GitHub Actions 上未安装的第三方语言包。
 
@@ -94,6 +98,8 @@ CI 使用 `cargo fmt --all --check`。图形相关测试需要可用的 Windows 
 ```
 
 前者检查 PowerShell AST、`.iss` 安全约束、任务/生命周期、双语自定义消息、ISL BOM 与版本号对齐；`-CompileSmoke` 在本机存在 `ISCC.exe` 时用临时 staging 做一次真实编译。
+
+发布后的 Winget / Scoop 清单生成、提交流程以及 Windows Authenticode 签名在发布流程中的位置见[打包与分发](packaging.md)；现有 ECDSA 更新签名与维护者核对步骤见[发布签名](release-signing.md)。
 
 ## 冷启动测量
 

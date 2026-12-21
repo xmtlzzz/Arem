@@ -66,6 +66,7 @@ cargo build --locked --workspace
 | `arem-app.exe --edit` | 单独启动 Studio，保存时尝试通知常驻服务重载；不持有右键采集服务。 |
 | `arem-app.exe --menu-timings` | 查询常驻实例最近一次分段耗时及最近 128 次有效样本的中位数 / P95，不打开 Studio。 |
 | `arem-app.exe --check-config <config.toml>` | 离线解析主配置和已启用模块；退出码 `0` 成功、`1` 读取失败、`2` 参数错误。不执行命令，也不验证程序是否安装。 |
+| `arem-app.exe --convert-nss <file.nss>` | 离线把 Nilesoft Shell `.nss` 尽力转换为 Arem TOML 片段：TOML 写到标准输出，摘要与结构化警告写到标准错误；退出码 `0` 成功、`1` 读取/解析失败、`2` 参数错误或输入超过 256 KiB。不启动 GUI、不执行命令、不改配置。 |
 | `arem-app.exe --compat-server` | 内部兼容渲染入口，由常驻运行时按需拉起，通常无需手动执行；响应 `StopResident` / `ReloadConfig`，随常驻进程退出，空闲零轮询且不重复挂载任务栏 Hook。 |
 | `arem-runtime.exe --stop-resident` | 向正在监听的常驻实例发送优雅退出请求，同时停止按需拉起的 `--compat-server` 并等待命名管道释放；未运行时幂等返回 `0`。安装/升级/卸载器使用。 |
 | `arem-runtime.exe --register-hook` | 注册同目录 `arem_hook.dll`（仅 HKCU）。 |
@@ -104,6 +105,12 @@ cargo build --locked --workspace
 
 注册、经典菜单开关和虚拟文件夹关联都只影响当前用户。Arem 只会还原**由它启用、有有效备份、且此后未被改动**的经典菜单设置；不会覆盖用户或其他工具后来做的修改。卸载时也可以执行随包的 `Update-Arem.ps1 -InstallDir <目录> -Uninstall`，脚本只移走清单内的程序文件，保留个人配置和其他文件。
 
+### 从 Nilesoft Shell `.nss` 迁移（尽力而为）
+
+在 **系统集成 → 导入** 面板把 `.nss` 文本粘贴到导入文本框，点击 **从 .nss 转换 / Convert .nss**。转换结果会写回文本框并进入片段导入预览；界面列出转换的自定义菜单项/原生规则数量与**结构化警告**（原文件行号、警告代码、说明；超过三条时提示剩余数量），冲突项自动跳过。核对预览并应用后，可使用 **一键撤销上次导入** 恢复转换前的草稿；转换本身不会执行 `.nss` 中的命令，也不会修改 Nilesoft 安装或磁盘配置。
+
+离线环境也可运行 `arem-app.exe --convert-nss <file.nss> > converted.toml`：TOML 输出到标准输出，摘要与警告输出到标准错误。输入必须是 UTF-8 普通文件且不超过 256 KiB，嵌套深度上限 8、最多 256 条规则。迁移只覆盖常见语法，无法映射的属性、条件、模板或图标会以警告列出，需人工核对后再保存；不要把它当作完整的 Nilesoft 兼容层。
+
 ## 5. 菜单渲染器：GPUI / Win32 试用 / Win32 原生
 
 > **自 v0.2.4 起**在找不到配置文件时默认选择 Win32 原生，v0.2.5 延续该默认。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。手动删除配置文件后，下次加载会使用新默认值。在 Studio 选择恢复默认设置也会将草稿切换至 Win32 原生，保存后生效。
@@ -113,8 +120,8 @@ cargo build --locked --workspace
 | 档位 | 配置值 | 覆盖范围 |
 | --- | --- | --- |
 | GPUI（旧配置默认） | `off` | 始终使用 `arem-app.exe` 的 GPUI 渲染路径。 |
-| Win32 试用 | `trial_local_files` | 单个本地 `.txt`、单个本地文件夹及任务栏菜单。 |
-| Win32 原生（自 v0.2.4 起新配置默认） | `enabled` | 任意后缀单文件、单个目录、本地多选（文件/目录/混合）、本地驱动器、文件夹空白处、桌面空白处及任务栏；实时响应 `WM_SETTINGCHANGE` 刷新系统字体。 |
+| Win32 试用 | `trial_local_files` | 单个本地 `.txt`、单个本地常规文件夹及任务栏菜单；其他场景展示前回退 GPUI。 |
+| Win32 原生（自 v0.2.4 起新配置默认） | `enabled` | 任意后缀单文件、单个目录、本地多选（文件/目录/混合）、本地驱动器、文件夹空白处、桌面空白处、任务栏、虚拟目录、词法校验的 UNC 路径、本地图标包、透明/Acrylic/Mica 主题与不透明度低于 1；实时响应 `WM_SETTINGCHANGE` 刷新系统字体。 |
 
 也可以直接编辑：
 
@@ -123,11 +130,11 @@ cargo build --locked --workspace
 native_renderer = "enabled" # "off" | "trial_local_files" | "enabled"
 ```
 
-`trial_local_files` 与 `enabled` 共用全部展示前安全门禁。Win32 原生渲染器支持本地图标包、透明背景、Acrylic/Mica/透明主题与不透明度低于 1；以下情况会自动回退到 `arem-app.exe --compat-server`，无需手动切换：
+`trial_local_files` 与 `enabled` 共用全部展示前安全门禁。Win32 原生渲染器支持本地图标包（SVG/PNG/ICO）、透明背景、Acrylic/Mica/透明主题与不透明度低于 1，也支持虚拟目录与经词法校验的 UNC 路径；这些能力都不会触发 `--compat-server` 回退。当前回退规则：
 
-- 虚拟目录，或任何 UNC / 非本地盘符 / 相对路径；
-- 屏幕阅读器开启，或系统主题无法由 Win32 路径正确呈现；
-- 进程内菜单检查器已武装，或常驻运行时无法确认原生绘制条件。
+- `enabled` 档仅在**屏幕阅读器激活**（`SPI_GETSCREENREADER`）时于展示前回退到 `arem-app.exe --compat-server`，由 GPUI + AccessKit 提供完整 UIA；
+- 设备路径、相对路径、格式错误的 UNC/路径等 `enabled` 不支持的场景保留 GPUI 回退；`trial_local_files` 仍只覆盖单个本地 `.txt`、单个本地常规文件夹与任务栏，其余场景按需回退；
+- 原生绘制初始化失败时在展示前回退并保留原首屏截止时间；超时则放行系统原生菜单；已经展示或已经执行的菜单不会重放，也不再把已展示的菜单改用 GPUI 重绘。
 
 Win32 路径同样遵守快捷键、快捷栏、禁用项和主题；回退时由兼容渲染进程复用同一份 `MenuView` 解析树，命令语义不变。详见 [原生菜单架构](native-menu-architecture.md) 与 [渲染契约](native-menu-contract.md)。
 
@@ -138,19 +145,20 @@ Win32 路径同样遵守快捷键、快捷栏、禁用项和主题；回退时�
 ### 在 Studio 中配置
 
 1. 打开 **Studio → 系统集成 → 文件菜单加速**。
-2. 一键勾选内置分组：`:documents`（文档）、`:images`（图片）、`:archives`（压缩包）、`:folders`（普通本地文件夹）与 `:slow`（本会话慢菜单自动学习）；也可在输入框中填写自定义扩展名（支持逗号、分号、空格或换行分隔，保留 `:token`，大小写不敏感去重）。
+2. 一键勾选内置分组：`:documents`（文档）、`:images`（图片）、`:archives`（压缩包）、`:folders`（普通本地文件夹）、`:multi`（多选）与 `:slow`（本会话慢菜单自动学习）；也可在输入框中填写自定义扩展名（支持逗号、分号、空格或换行分隔，保留 `:token`，大小写不敏感去重）。
 3. 下方高级区域默认折叠、可手动展开；通过 Studio 搜索跳转到该设置区时会自动展开，可继续配置 `fast_menu_extensions`（快速菜单）与 `light_icon_extensions`（轻量图标）。两者需要 Win32 原生渲染器（`native_renderer = "enabled"`）并启用系统原生菜单项（`show_native_items = true`）；同一扩展名同时出现在 `custom_first_extensions` 与 `fast_menu_extensions` 时，以 `custom_first_extensions` 为准。
 4. 保存配置后生效，无需重启资源管理器。
 
-也可以在 Studio 搜索框输入「文件菜单加速」「自定义优先」「快速菜单」「轻量图标」「custom_first」「fast_menu」「light_icon」「:folders」「:slow」等中英文关键词，直接跳转到该设置区。
+也可以在 Studio 搜索框输入「文件菜单加速」「自定义优先」「快速菜单」「轻量图标」「多选」「custom_first」「fast_menu」「light_icon」「:folders」「:multi」「:slow」等中英文关键词，直接跳转到该设置区。
 
-### 自定义优先首屏与 `:folders` 安全规则
+### 自定义优先首屏与 `:folders` / `:multi` 安全规则
 
 - 命中配置的单个本地文件或单个本地固定磁盘常规文件夹时，首屏只显示匹配的自定义命令与本地化的「**完整菜单 / Full menu**」入口；点击该入口或按住 `Shift` 再右键才会请求 Explorer 构建完整系统菜单，点击后的构建等待不计入首屏延迟。
 - 右键前指针需在目标上停稳；2026-12-20 实测使用 **220 ms** 悬停等待，自定义优先冷/热首屏 P50 为 **24.20 / 22.36 ms**（热开最慢一次 49.76 ms 保留披露）。首屏展示内容与完整菜单不同，常用系统操作会多一次点击，详见 [性能实测与口径](performance.md)。
 - `:folders` 只匹配**单个选中的本地固定磁盘常规文件夹**，且要求存在适用于文件夹的已启用自定义命令；它不会匹配文件，也不会被 `:images` 等文件组或逐个扩展名替代。空白处、桌面、盘符根目录、多选、混合选区、相对路径或带 `..` 的路径、UNC 路径、快捷方式（`.lnk` / `.url` / `.pif`）、重解析点/符号链接/联接、脱机项、设备与虚拟目录均跳过；不会为空白区域提前拦截或合成右键菜单。
 - 文件与文件夹分别匹配：配置 `:folders` 不会让 TXT、ZIP 等文件进入自定义首屏；配置 `:archives` 或逐个扩展名也不会让名为 `folder.zip`、`folder.txt` 的真实文件夹进入自定义首屏。
-- `:slow` 只在发现某扩展名的完整菜单等待达到 200 ms 后，于本次会话中记住该类型并优先展示自定义首屏；最多记住 16 个扩展名，不写入配置，成功重载配置或重启 Arem 后清空。
+- `:multi` 默认关闭，显式勾选/配置后仅对 **2–64 个经核实的同一父目录本地固定磁盘常规文件/文件夹**启用自定义首屏，要求存在适用于多选上下文的已启用自定义命令；跳过 UNC、相对/空白路径、快捷方式（`.lnk` / `.url` / `.pif`）、重解析点/符号链接/联接、脱机/设备项、不匹配的 Shell 属性/命中项以及混入非法项的选区。第一屏只显示匹配的自定义命令与本地化「完整菜单 / Full menu」入口，点击该入口或按住 `Shift` 右键回到原流程；自定义命令为空或显示失败时沿用原右键流程。`:slow` 永不学习多选，即使同时配置 `[":slow", ":multi"]` 也不会记录多选扩展名。
+- `:slow` 只在发现某扩展名的完整菜单等待达到 200 ms 后，于本次会话中记住该类型并优先展示自定义首屏；只学习单个文件操作，文件夹、多选与不合法目标不会被学习。最多记住 16 个扩展名，不写入配置，成功重载配置或重启 Arem 后清空。
 - 多标签 Explorer 通过 **STA 活动视图匹配** 定位当前标签页，容忍 **±4 px** 指针抖动；COM 在首次探测 Explorer 视图时才懒初始化，空闲 **5 秒**后释放，指针离开 Explorer 后 **250 ms** 退避，后台空闲常驻降至 **2.23–2.27 MiB / 185 句柄**（v0.2.4 为 3.01 MiB / 240 句柄）。
 
 完整字段、各模式权衡与历史实测见 [文件菜单模式](file-menu-modes.md)；`fast_menu_extensions`、`light_icon_extensions` 与安全 `shell_command` 模板见 [配置与规则详解](configuration-and-rules.md)。
@@ -190,3 +198,4 @@ action = { type = "open_url", url = "ms-settings:display" }
 - [性能实测与口径](performance.md)
 - [便携版升级与回退](PORTABLE.md)
 - [开发、测试与打包](development.md)
+- [打包与分发（Winget / Scoop / 签名）](packaging.md)

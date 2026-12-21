@@ -1,5 +1,7 @@
 # 在 Arem Studio 使用本地图标包
 
+本地图标包在 **Studio（GPUI）** 和 **Win32 原生弹出渲染器**（`arem-runtime.exe`，零图形 DLL）中均原生加载与绘制，两侧使用同一套包名、图标键、明暗变体与资源预算约定。启用本地图标包（SVG/PNG/ICO、自定义 12–20 px 尺寸）不会让 `native_renderer = "enabled"` 触发 `--compat-server` 回退；只有当前屏幕阅读器激活时 `enabled` 档才回退 GPUI，`trial_local_files` 的非覆盖场景仍按需回退。
+
 1. 在资源管理器地址栏输入 `%APPDATA%\Arem`，新建 `icons` 文件夹。将 [Ocean 示例文件夹](../examples/icons/Ocean) 整个复制进去，确认存在 `%APPDATA%\Arem\icons\Ocean\copy.dark.svg`。
 2. 打开 Studio 的 **外观与主题 → 菜单图标**，在「图标包文件夹名」输入 `Ocean`。示例应该显示两个图标。将鼠标移到图标上可以查看图标键。
 3. 切换浅色和深色主题，复制图标随背景变化，文件夹图标保持不变。也可以固定「图标版本」或修改图标大小。保存后应用到实际菜单。
