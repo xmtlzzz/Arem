@@ -435,8 +435,8 @@
       </div>
       <div class="stat">
         <div class="stat-value"><span>24.20</span><span class="stat-unit">ms</span></div>
-        <div class="stat-label" data-i18n="stats.compat.label">Custom-first cold P50</div>
-        <div class="stat-sub" data-i18n="stats.compat.sub">v0.2.5 · warm 22.36 ms · opt-in</div>
+        <div class="stat-label" data-i18n="stats.compat.label">Custom-first first-screen cold P50</div>
+        <div class="stat-sub" data-i18n="stats.compat.sub">v0.2.5 · opt-in · lightweight first screen only</div>
       </div>
     </section>
 
@@ -448,7 +448,7 @@
       <header class="section-head">
         <p class="eyebrow" data-i18n="speed.eyebrow">#speed / measured, not vibes</p>
         <h2 data-i18n="speed.title">Fast enough to forget it is there.</h2>
-        <p class="section-lead" data-i18n-html="speed.lead">Latest measurements are from <strong>Arem v0.2.5 (2026-12-20)</strong>: full system menu cold P50 <strong>552.41 ms</strong> (Windows classic 546.58 ms, Nilesoft 738.30 ms), warm <strong>176.12 ms</strong> (175.47 / 222.00 ms); custom-first cold/warm P50 <strong>24.20 / 22.36 ms</strong>. The bars below show the v0.2.5 full-menu run and a 2026-12-21 follow-up: Arem's lightweight custom-first screen vs the standard-menu first screen of Windows classic and Nilesoft under the same 220 ms dwell.</p>
+        <p class="section-lead" data-i18n-html="speed.lead">Latest measurements are from <strong>Arem v0.2.5 (2026-12-20)</strong>: full system menu cold P50 <strong>552.41 ms</strong> (Windows classic 546.58 ms, Nilesoft 738.30 ms), warm <strong>176.12 ms</strong> (175.47 / 222.00 ms); custom-first is an opt-in lightweight first screen with cold/warm P50 <strong>24.20 / 22.36 ms</strong>. The bars below show the v0.2.5 full-menu run and a 2026-12-21 follow-up: Arem's lightweight custom-first screen vs the standard-menu first screen of Windows classic and Nilesoft under the same 220 ms dwell.</p>
       </header>
 
       <div class="bench-toolbar">
@@ -598,6 +598,18 @@
         </div>
       </div>
 
+      <div class="bench-why cell">
+        <span class="bench-why-icon" aria-hidden="true"><svg class="icon"><use href="#i-info"></use></svg></span>
+        <div class="bench-why-copy">
+          <strong data-i18n="speed.why.title">Why is custom-first only 20-odd ms?</strong>
+          <ul class="bench-why-list" data-i18n-html="speed.why.body">
+            <li><strong>Not default — explicit config required:</strong> enable the Win32 native renderer (fresh v0.2.5 installs default to <code>enabled</code>) and explicitly set <code>custom_first_extensions</code> (for example <code>["txt"]</code>, or tick it in Studio → System integration → File Menu Acceleration). It applies only to a matching single local file (or a single regular folder via <code>:folders</code>), with a <strong>220 ms</strong> pointer dwell before right-click.</li>
+            <li><strong>The first screen only draws the lightweight custom menu:</strong> on a matching file, Arem first renders just the matched custom commands and the Full menu entry, skipping Explorer's third-party COM enumeration and full system-menu / native HMENU construction — hence roughly 20–24 ms.</li>
+            <li><strong>The full menu is counted separately:</strong> the full system menu is requested only after clicking Full menu or Shift+right-click, and that build wait is excluded from 24.20 / 22.36 ms. The full system menu cold/warm P50 remains <strong>552.41 / 176.12 ms</strong>.</li>
+          </ul>
+        </div>
+      </div>
+
       <div class="layer-card cell">
         <div class="layer-head">
           <span class="layer-kicker">Internal path · v0.2.5</span>
@@ -636,9 +648,9 @@
             <p data-i18n="speed.dev.full.detail">Cold 552.41 vs Windows 546.58 / Nilesoft 738.30 · warm 176.12 vs 175.47 / 222.00 ms</p>
           </div>
           <div class="layer-metric">
-            <span class="layer-metric-label" data-i18n="speed.dev.custom.label">Custom-first · cold / warm P50</span>
+            <span class="layer-metric-label" data-i18n="speed.dev.custom.label">Custom-first lightweight first screen · cold / warm P50</span>
             <strong><span>24.20</span><em>ms</em></strong>
-            <p data-i18n="speed.dev.custom.detail">Cold 24.20 · warm 22.36 ms (Arem custom-first only, 20/20 hits) · 220 ms dwell · post-click Full Menu wait excluded</p>
+            <p data-i18n="speed.dev.custom.detail">Cold 24.20 · warm 22.36 ms (Arem custom-first only, 20/20 hits) · matched custom commands + Full menu entry only · 220 ms dwell · full-menu build wait excluded</p>
           </div>
           <div class="layer-metric">
             <span class="layer-metric-label" data-i18n="speed.dev.idle.label">Background idle residency</span>
@@ -874,8 +886,8 @@
                   <td><strong>222.00 ms</strong></td>
                 </tr>
                 <tr>
-                  <th scope="row" data-i18n="compare.row.customFirst.label">Custom-first fast path</th>
-                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><strong>24.20 / 22.36 ms</strong><span class="table-sub" data-i18n="compare.row.customFirst.aremSub">opt-in · 24.20 cold / 22.36 warm ms (20/20 hits) · :documents/:images/:archives/:folders (single local folder)/:slow · Studio-configurable</span></td>
+                  <th scope="row" data-i18n="compare.row.customFirst.label">Custom-first fast path (lightweight first screen)</th>
+                  <td class="col-arem"><span class="yes-mark"><svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg></span><strong>24.20 / 22.36 ms</strong><span class="table-sub" data-i18n="compare.row.customFirst.aremSub">opt-in · first screen only (custom commands + Full menu entry) · 24.20 / 22.36 ms cold/warm · full-menu click wait excluded · :documents/:images/:archives/:folders/:slow</span></td>
                   <td data-i18n="compare.row.customFirst.native">—</td>
                   <td data-i18n="compare.row.customFirst.nilesoft">—</td>
                 </tr>

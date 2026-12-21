@@ -2649,6 +2649,57 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
   padding: 0;
 }
 
+.bench-why {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  margin-top: 16px;
+  padding: 15px 18px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, var(--stroke));
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--accent) 5%, var(--surface));
+}
+
+.bench-why-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 11%, transparent);
+  color: var(--accent-text);
+}
+
+.bench-why-icon .icon { width: 15px; height: 15px; }
+
+.bench-why-copy { min-width: 0; }
+
+.bench-why-copy > strong {
+  display: block;
+  color: var(--ink);
+  font-size: 0.74rem;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.bench-why-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin: 7px 0 0;
+  padding-left: 16px;
+  list-style: disc;
+  color: var(--ink-2);
+  font-size: 0.64rem;
+  line-height: 1.58;
+}
+
+.bench-why-list li::marker { color: var(--accent-text); }
+.bench-why-list strong { color: var(--ink); font-weight: 600; }
+.bench-why-list code { font-size: 0.88em; }
+
 .bench-card-head {
   display: flex;
   align-items: flex-start;
@@ -4570,6 +4621,8 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
   .layer-metric strong { grid-column: 2; grid-row: 1; margin-top: 0; }
   .layer-metric p { grid-column: 1 / -1; }
   .bench-disclosure { font-size: 0.58rem; padding-inline: 2px; }
+  .bench-why { gap: 10px; padding: 13px 14px; }
+  .bench-why-list { font-size: 0.68rem; }
 
   .bento { gap: 12px; }
   .bento-card { padding: 18px 16px; }

@@ -37,6 +37,8 @@ class SiteTests(unittest.TestCase):
         self.assertIn("120<span>/</span>120", page)
         self.assertIn("483.62", page)
         self.assertIn("706.57", page)
+        self.assertIn("Why is custom-first only 20-odd ms?", page)
+        self.assertIn("Not default — explicit config required", page)
         self.assertNotIn("v0.2.2 historical baseline", page)
         self.assertIn("<span>v0.2.3</span>", page)
 
