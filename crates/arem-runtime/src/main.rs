@@ -31,6 +31,7 @@ const COMPAT_STOP_RESPONSE_TIMEOUT_MS: u32 = 400;
 const COMPAT_STOP_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
 const COMPAT_RELOAD_CONNECT_TIMEOUT_MS: u32 = 120;
 const COMPAT_RELOAD_RESPONSE_TIMEOUT_MS: u32 = 2_000;
+const NO_DELEGATE_FLAG: &str = "--no-delegate";
 
 /// Zero-argument maintenance commands used by the installer and uninstaller.
 /// Every one of them runs against HKCU for the current user and never starts
@@ -105,6 +106,33 @@ fn parse_cli(args: &[std::ffi::OsString]) -> Result<Option<CliCommand>, String> 
         return Err(format!("Usage: arem-runtime.exe {}", command.flag()));
     }
     Ok(Some(CliCommand::ZeroArg(command)))
+}
+
+/// Resident-mode flags (as opposed to the maintenance commands parsed above).
+/// `--no-delegate` is the cross-binary anti-loop guard: neither resident
+/// process may hand off to the other one when it is present.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResidentFlags {
+    daemon: bool,
+    editor: bool,
+    preview: bool,
+    no_delegate: bool,
+}
+
+fn parse_resident_flags(args: &[std::ffi::OsString]) -> ResidentFlags {
+    let mut flags = ResidentFlags::default();
+    for arg in args {
+        if arg == "--daemon" || arg == "--runtime" {
+            flags.daemon = true;
+        } else if arg == "--edit" {
+            flags.editor = true;
+        } else if arg == "--preview-popup" {
+            flags.preview = true;
+        } else if arg == NO_DELEGATE_FLAG {
+            flags.no_delegate = true;
+        }
+    }
+    flags
 }
 
 fn run_cli(command: CliCommand) -> i32 {
@@ -336,20 +364,10 @@ fn main() {
         }
     }
 
-    let mut daemon = false;
-    let mut editor = false;
-    let mut preview = false;
-    for arg in std::env::args_os().skip(1) {
-        if arg == "--daemon" || arg == "--runtime" {
-            daemon = true;
-        }
-        if arg == "--edit" {
-            editor = true;
-        }
-        if arg == "--preview-popup" {
-            preview = true;
-        }
-    }
+    let resident = parse_resident_flags(&args);
+    let daemon = resident.daemon;
+    let editor = resident.editor;
+    let preview = resident.preview;
     // Editors and previews belong to arem-app.exe. Never bind the resident pipe
     // for a delegated one-shot process.
     if editor {
@@ -361,6 +379,12 @@ fn main() {
         return;
     }
     if daemon && !wait_for_previous() {
+        return;
+    }
+    // When the GPUI resident renderer is explicitly configured, hand the
+    // resident service to arem-app.exe. Corrupt settings, a missing sibling or
+    // the anti-loop guard leave this lightweight process resident instead.
+    if daemon && delegate_to_app(Settings::load().ok().as_ref(), resident.no_delegate) {
         return;
     }
 
@@ -479,6 +503,56 @@ fn default_scanner() -> FolderScanner {
 fn app_exe() -> Option<PathBuf> {
     let path = std::env::current_exe().ok()?.with_file_name("arem-app.exe");
     path.is_file().then_some(path)
+}
+
+/// Pure delegation policy for `arem-runtime.exe --runtime`/`--daemon`. Only an
+/// explicit GPUI resident choice (`native_renderer = "off"`) hands off to
+/// `arem-app.exe`; unreadable settings, a missing sibling or the anti-loop
+/// guard keep the lightweight runtime resident.
+fn should_delegate_to_app(
+    settings: Option<&Settings>,
+    no_delegate: bool,
+    app_exists: bool,
+) -> bool {
+    !no_delegate
+        && app_exists
+        && settings.is_some_and(|settings| settings.core.behavior.native_renderer.is_off())
+}
+
+fn app_delegation_args(pid: u32) -> [String; 3] {
+    [
+        "--runtime".into(),
+        format!("--after-pid={pid}"),
+        NO_DELEGATE_FLAG.into(),
+    ]
+}
+
+fn spawn_app_resident(path: &Path) -> bool {
+    let mut command = std::process::Command::new(path);
+    command.args(app_delegation_args(std::process::id()));
+    match command.spawn() {
+        Ok(_) => true,
+        Err(error) => {
+            tracing::warn!(%error, "Could not hand the resident service to arem-app.exe");
+            false
+        }
+    }
+}
+
+fn delegate_to_app(settings: Option<&Settings>, no_delegate: bool) -> bool {
+    let app = app_exe();
+    if !should_delegate_to_app(settings, no_delegate, app.is_some()) {
+        return false;
+    }
+    let Some(app) = app else {
+        return false;
+    };
+    match PipeServer::try_bind(PIPE_NAME) {
+        Ok(Some(listener)) => drop(listener),
+        // Another resident instance already owns the name and handles requests.
+        Ok(None) | Err(_) => return false,
+    }
+    spawn_app_resident(&app)
 }
 
 fn studio_running() -> bool {
@@ -871,6 +945,7 @@ mod tests {
             "--edit",
             "--preview-popup",
             "--after-pid=12",
+            "--no-delegate",
         ] {
             assert_eq!(parse_cli(&args(&[resident])), Ok(None), "{resident}");
         }
@@ -878,6 +953,84 @@ mod tests {
         assert_eq!(
             parse_cli(&[OsString::from("--daemon"), OsString::from("--after-pid=12")]),
             Ok(None)
+        );
+    }
+
+    #[test]
+    fn parses_resident_flags_and_anti_loop_guard() {
+        let flags = parse_resident_flags(&args(&["--runtime", "--after-pid=7", "--no-delegate"]));
+        assert!(flags.daemon);
+        assert!(flags.no_delegate);
+        assert!(!flags.editor);
+        assert!(!flags.preview);
+
+        let flags = parse_resident_flags(&args(&["--daemon"]));
+        assert!(flags.daemon);
+        assert!(!flags.no_delegate);
+
+        let flags = parse_resident_flags(&args(&["--edit", "--preview-popup"]));
+        assert!(flags.editor);
+        assert!(flags.preview);
+        assert!(!flags.daemon);
+
+        let flags = parse_resident_flags(&[]);
+        assert_eq!(flags, ResidentFlags::default());
+        assert!(!flags.daemon && !flags.editor && !flags.preview && !flags.no_delegate);
+    }
+
+    fn settings_with_renderer(mode: NativeRendererMode) -> Settings {
+        let mut settings = Settings::default();
+        settings.core.behavior.native_renderer = mode;
+        settings
+    }
+
+    #[test]
+    fn runtime_delegates_to_app_only_for_explicit_gpui_off() {
+        for mode in [
+            NativeRendererMode::Off,
+            NativeRendererMode::TrialLocalFiles,
+            NativeRendererMode::Enabled,
+        ] {
+            let settings = settings_with_renderer(mode);
+            assert_eq!(
+                should_delegate_to_app(Some(&settings), false, true),
+                mode.is_off(),
+                "{mode:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn corrupt_settings_or_missing_app_keep_runtime_resident() {
+        let off = settings_with_renderer(NativeRendererMode::Off);
+        let corrupt = Settings::from_toml("[behavior\nnative_renderer = \"off\"").ok();
+        assert!(corrupt.is_none(), "the fixture must be corrupt TOML");
+        assert!(
+            !should_delegate_to_app(corrupt.as_ref(), false, true),
+            "corrupt or unreadable settings must fail open to the runtime"
+        );
+        assert!(
+            !should_delegate_to_app(Some(&off), false, false),
+            "a missing arem-app.exe must keep the runtime resident"
+        );
+    }
+
+    #[test]
+    fn anti_loop_guard_stops_runtime_from_delegating_back_to_app() {
+        let off = settings_with_renderer(NativeRendererMode::Off);
+        assert!(!should_delegate_to_app(Some(&off), true, true));
+    }
+
+    #[test]
+    fn runtime_delegation_args_handoff_and_loop_guard() {
+        let args = app_delegation_args(42);
+        assert_eq!(
+            args,
+            [
+                "--runtime".to_owned(),
+                "--after-pid=42".to_owned(),
+                "--no-delegate".to_owned(),
+            ]
         );
     }
 

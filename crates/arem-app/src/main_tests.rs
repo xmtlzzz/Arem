@@ -1,11 +1,82 @@
 use super::{
-    MenuPolicy, Settings, UiEvent, UiSender, handle_compat_ipc, handle_ipc, handle_ipc_with,
+    MenuPolicy, ResidentFlags, Settings, UiEvent, UiSender, app_should_delegate_to_runtime,
+    handle_compat_ipc, handle_ipc, handle_ipc_with, parse_resident_flags, runtime_delegation_args,
 };
 use arem_core::{EscapeKey, IpcRequest, IpcResponse, MenuContext, NativeRendererMode, TargetKind};
 use arem_win::native_menu::{NativePopupOutcome, NativeRendererSupport, native_renderer_support};
 use arem_win::{PipeClient, PipeServer, TrayEvent, WinError};
 use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
 use std::time::Duration;
+
+fn resident_args(values: &[&str]) -> Vec<std::ffi::OsString> {
+    values.iter().map(std::ffi::OsString::from).collect()
+}
+
+#[test]
+fn parses_resident_flags_and_anti_loop_guard() {
+    let flags = parse_resident_flags(&resident_args(&[
+        "--runtime",
+        "--after-pid=12",
+        "--no-delegate",
+    ]));
+    assert!(flags.daemon);
+    assert!(flags.no_delegate);
+    assert!(!flags.editor && !flags.preview);
+
+    let flags = parse_resident_flags(&resident_args(&["--daemon", "--edit"]));
+    assert!(flags.daemon);
+    assert!(flags.editor);
+    assert!(flags.standalone_studio);
+    assert!(!flags.no_delegate);
+
+    let flags = parse_resident_flags(&resident_args(&[
+        "--compat-server",
+        "--in-process",
+        "--preview-popup",
+        "--standalone-studio",
+    ]));
+    assert!(flags.compat_server);
+    assert!(flags.in_process);
+    assert!(flags.preview);
+    assert!(flags.standalone_studio);
+    assert!(!flags.daemon);
+
+    assert_eq!(parse_resident_flags(&[]), ResidentFlags::default());
+}
+
+#[test]
+fn app_delegation_prefers_runtime_unless_gpui_resident_or_guarded() {
+    let mut settings = Settings::default();
+    for mode in [
+        NativeRendererMode::Off,
+        NativeRendererMode::TrialLocalFiles,
+        NativeRendererMode::Enabled,
+    ] {
+        settings.core.behavior.native_renderer = mode;
+        assert_eq!(
+            app_should_delegate_to_runtime(Some(&settings), false, true),
+            !mode.is_off(),
+            "{mode:?}"
+        );
+    }
+    let mut off = Settings::default();
+    off.core.behavior.native_renderer = NativeRendererMode::Off;
+    assert!(!app_should_delegate_to_runtime(Some(&off), true, true));
+    assert!(!app_should_delegate_to_runtime(None, false, true));
+    assert!(!app_should_delegate_to_runtime(Some(&off), false, false));
+}
+
+#[test]
+fn runtime_delegation_args_are_loop_guarded() {
+    assert_eq!(
+        runtime_delegation_args(42),
+        [
+            "--runtime".to_owned(),
+            "--after-pid=42".to_owned(),
+            "--no-delegate".to_owned(),
+        ]
+    );
+}
 
 #[test]
 fn reload_request_confirms_the_new_settings_or_reports_the_reason() {

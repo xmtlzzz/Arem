@@ -53,7 +53,38 @@ function Assert-Installation($Expected) {
     }
 }
 
+function Read-RunArem {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runKeyPath)
+    if ($null -eq $key) { return $null }
+    try {
+        return $key.GetValue('Arem', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+    } finally { $key.Dispose() }
+}
+
+function Set-RunArem([string] $Value) {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKeyPath)
+    try { $key.SetValue('Arem', $Value, [Microsoft.Win32.RegistryValueKind]::String) }
+    finally { $key.Dispose() }
+}
+
+function Clear-RunArem {
+    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runKeyPath, $true)
+    if ($null -eq $key) { return }
+    try { $key.DeleteValue('Arem', $false) }
+    finally { $key.Dispose() }
+}
+
 Add-Type -AssemblyName System.IO.Compression.FileSystem
+$runKeyPath = 'Software\Microsoft\Windows\CurrentVersion\Run'
+$savedAremExists = $false
+$savedAremValue = $null
+$existingRun = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($runKeyPath)
+if ($null -ne $existingRun) {
+    try {
+        $savedAremValue = $existingRun.GetValue('Arem', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+        $savedAremExists = $null -ne $savedAremValue
+    } finally { $existingRun.Dispose() }
+}
 $null = New-Item -ItemType Directory -Path $root
 try {
     $null = New-Item -ItemType Directory -Path $installPath, $source
@@ -339,9 +370,60 @@ try {
     if (Test-Path -LiteralPath $freshSplit) { throw 'Verify-only created the split installation' }
     $null = & $updater -InstallDir $freshSplit -Package $splitArchive -Install
     $splitStartup = & $updater -InstallDir $freshSplit -Startup Enable -VerifyOnly
-    if ($splitStartup.Enabled -or $splitStartup.Command -ne ('"' + $freshSplit + '\arem-app.exe" --runtime')) {
+    if ($splitStartup.Enabled -or $splitStartup.Command -ne ('"' + $freshSplit + '\arem-runtime.exe" --runtime')) {
         throw 'Wrong split startup command'
     }
+    $splitRuntimeStartup = '"' + (Join-Path $freshSplit 'arem-runtime.exe') + '" --runtime'
+    $splitLegacyStartup = '"' + (Join-Path $freshSplit 'arem-app.exe') + '" --runtime'
+    Clear-RunArem
+    $startup = & $updater -InstallDir $freshSplit -Startup Status
+    if ($startup.Enabled -or $startup.Command -ne $splitRuntimeStartup) {
+        throw 'Wrong disabled split startup status'
+    }
+    $startup = & $updater -InstallDir $freshSplit -Startup Enable
+    if (!$startup.Enabled -or $startup.Command -ne $splitRuntimeStartup -or
+        (Read-RunArem) -ne $splitRuntimeStartup) {
+        throw 'Wrong direct runtime startup enable'
+    }
+    $startup = & $updater -InstallDir $freshSplit -Startup Status
+    if (!$startup.Enabled -or $startup.Command -ne $splitRuntimeStartup) {
+        throw 'Wrong direct runtime startup status'
+    }
+    $startup = & $updater -InstallDir $freshSplit -Startup Disable
+    if ($startup.Enabled -or (Read-RunArem)) {
+        throw 'Wrong direct runtime startup disable'
+    }
+    # A legacy same-folder arem-app.exe --runtime entry is owned, reported as
+    # active, and migrated in place by Enable.
+    Set-RunArem $splitLegacyStartup
+    $startup = & $updater -InstallDir $freshSplit -Startup Status
+    if (!$startup.Enabled -or $startup.Command -ne $splitLegacyStartup) {
+        throw 'Legacy same-folder startup was not recognized'
+    }
+    $startup = & $updater -InstallDir $freshSplit -Startup Enable
+    if (!$startup.Enabled -or $startup.Command -ne $splitRuntimeStartup -or
+        (Read-RunArem) -ne $splitRuntimeStartup) {
+        throw 'Legacy startup was not migrated to the runtime'
+    }
+    Set-RunArem $splitLegacyStartup
+    $startup = & $updater -InstallDir $freshSplit -Startup Disable
+    if ($startup.Enabled -or (Read-RunArem)) {
+        throw 'Legacy same-folder startup was not disabled'
+    }
+    # Foreign-folder entries are rejected by both Enable and Disable.
+    $foreignStartup = '"' + (Join-Path $root 'Other Arem') + '\arem-runtime.exe" --runtime'
+    Set-RunArem $foreignStartup
+    Assert-Throws { & $updater -InstallDir $freshSplit -Startup Enable } 'another installation'
+    Assert-Throws { & $updater -InstallDir $freshSplit -Startup Disable } 'another installation'
+    if ((Read-RunArem) -ne $foreignStartup) { throw 'Foreign startup entry changed' }
+    $startup = & $updater -InstallDir $freshSplit -Startup Status
+    if ($startup.Enabled) { throw 'Foreign startup entry was reported enabled' }
+    # Uninstall must refuse either same-folder entry while it is active.
+    Set-RunArem $splitLegacyStartup
+    Assert-Throws { & $updater -InstallDir $freshSplit -Uninstall } 'Disable startup'
+    Set-RunArem $splitRuntimeStartup
+    Assert-Throws { & $updater -InstallDir $freshSplit -Uninstall } 'Disable startup'
+    Clear-RunArem
     [IO.File]::WriteAllText((Join-Path $freshSplit 'user note.txt'), 'keep me')
     $removedSplit = & $updater -InstallDir $freshSplit -Uninstall
     if (!(Test-Path -LiteralPath (Join-Path $removedSplit.Backup 'arem-runtime.exe')) -or
@@ -386,6 +468,16 @@ try {
     }
     Write-Output 'Portable verification, signing checks, upgrade, rollback, and restore passed.'
 } finally {
+    $restoreKey = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($runKeyPath)
+    if ($null -ne $restoreKey) {
+        try {
+            if ($savedAremExists) {
+                $restoreKey.SetValue('Arem', $savedAremValue, [Microsoft.Win32.RegistryValueKind]::String)
+            } else {
+                $restoreKey.DeleteValue('Arem', $false)
+            }
+        } finally { $restoreKey.Dispose() }
+    }
     $resolved = (Resolve-Path -LiteralPath $root).Path
     if ($resolved -eq $root -and [IO.Path]::GetFileName($resolved) -match '^Arem update [0-9a-f]{32}$') {
         Remove-Item -LiteralPath $resolved -Recurse -Force

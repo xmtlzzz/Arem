@@ -40,7 +40,7 @@ Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，
 .\Update-Arem.ps1 -InstallDir $PWD.Path -Startup Status
 ```
 
-把 `Status` 改为 `Enable` 或 `Disable`。脚本只使用当前用户的 Run 项，不会自动注册 Explorer 扩展；若同名启动项指向其他路径，脚本会拒绝覆盖。
+把 `Status` 改为 `Enable` 或 `Disable`。脚本只使用当前用户的 Run 项，不会自动注册 Explorer 扩展；三件套目录直接注册 `"<目录>\arem-runtime.exe" --runtime`（缺少 `arem-runtime.exe` 的旧单 EXE 目录回退为 `"<目录>\arem-app.exe" --runtime`），`Enable` 会把同一目录已有的旧 `arem-app.exe --runtime` 登录项无缝升级。若同名启动项指向其他路径，脚本会拒绝覆盖或删除；`native_renderer = "off"` 或旧 `arem-app.exe --runtime` 入口启动时仍会自动委托到对应的常驻进程。
 
 ## 3. 从源码构建与预览
 
@@ -60,7 +60,8 @@ cargo build --locked --workspace
 | 命令 | 用途 |
 | --- | --- |
 | `arem-app.exe --preview-popup` | 用示例内容打开一次弹出菜单预览。 |
-| `arem-app.exe --runtime` | 只启动托盘与菜单服务；首次探测时才准备图形窗口。启用原生渲染且同目录存在 `arem-runtime.exe` 时会委托给轻量运行时。 |
+| `arem-runtime.exe --runtime` | 轻量常驻服务入口，也是新的默认登录启动项；只启动托盘与菜单服务。配置为 `native_renderer = "off"` 且同目录存在 `arem-app.exe` 时会委托给 GPUI 常驻进程。 |
+| `arem-app.exe --runtime` | 兼容入口：只启动托盘与菜单服务；启用原生渲染且同目录存在 `arem-runtime.exe` 时会委托给轻量运行时，`native_renderer = "off"` 时留在本进程的 GPUI 常驻模式。 |
 | `arem-app.exe --daemon` | `--runtime` 的兼容别名。 |
 | `arem-app.exe --edit` | 单独启动 Studio，保存时尝试通知常驻服务重载；不持有右键采集服务。 |
 | `arem-app.exe --menu-timings` | 查询常驻实例最近一次分段耗时及最近 128 次有效样本的中位数 / P95，不打开 Studio。 |

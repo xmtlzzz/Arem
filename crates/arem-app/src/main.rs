@@ -39,6 +39,8 @@ use i18n::{Message, Text, sync_component_locale};
 use popup::PopupWindows;
 use studio::{StudioView, describe_activation, sample_context};
 
+const NO_DELEGATE_FLAG: &str = "--no-delegate";
+
 struct Status {
     title: Text,
     text: Message,
@@ -1155,20 +1157,71 @@ fn run_compat_server(listener: arem_win::pipe::PipeListener) {
     });
 }
 
+/// Resident-mode flags. `--no-delegate` is the cross-binary anti-loop guard.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ResidentFlags {
+    daemon: bool,
+    editor: bool,
+    preview: bool,
+    standalone_studio: bool,
+    compat_server: bool,
+    in_process: bool,
+    no_delegate: bool,
+}
+
+fn parse_resident_flags(args: &[std::ffi::OsString]) -> ResidentFlags {
+    let mut flags = ResidentFlags::default();
+    for arg in args {
+        if arg == "--daemon" || arg == "--runtime" {
+            flags.daemon = true;
+        } else if arg == "--edit" {
+            flags.standalone_studio = true;
+            flags.editor = true;
+        } else if arg == "--preview-popup" {
+            flags.preview = true;
+        } else if arg == "--standalone-studio" {
+            flags.standalone_studio = true;
+        } else if arg == "--compat-server" {
+            flags.compat_server = true;
+        } else if arg == "--in-process" {
+            flags.in_process = true;
+        } else if arg == NO_DELEGATE_FLAG {
+            flags.no_delegate = true;
+        }
+    }
+    flags
+}
+
+/// Pure handoff policy for the public `arem-app.exe --runtime` entry point.
+/// Only a non-GPUI renderer mode hands off to the lightweight runtime; corrupt
+/// settings, a missing sibling, or the anti-loop guard keep GPUI resident.
+fn app_should_delegate_to_runtime(
+    settings: Option<&Settings>,
+    no_delegate: bool,
+    runtime_exists: bool,
+) -> bool {
+    !no_delegate
+        && runtime_exists
+        && settings.is_some_and(|settings| !settings.core.behavior.native_renderer.is_off())
+}
+
+fn runtime_delegation_args(pid: u32) -> [String; 3] {
+    [
+        "--runtime".into(),
+        format!("--after-pid={pid}"),
+        NO_DELEGATE_FLAG.into(),
+    ]
+}
+
 /// Preserve the public `arem-app.exe --runtime` boot entry while letting a
 /// configured, installed runtime take ownership of the resident service.
-fn delegate_to_runtime() -> bool {
-    let Ok(settings) = Settings::load() else {
-        return false;
-    };
-    if settings.core.behavior.native_renderer.is_off() {
-        return false;
-    }
+fn delegate_to_runtime(no_delegate: bool) -> bool {
+    let settings = Settings::load().ok();
     let Ok(executable) = std::env::current_exe() else {
         return false;
     };
     let runtime = executable.with_file_name("arem-runtime.exe");
-    if !runtime.is_file() {
+    if !app_should_delegate_to_runtime(settings.as_ref(), no_delegate, runtime.is_file()) {
         return false;
     }
     match PipeServer::try_bind(PIPE_NAME) {
@@ -1176,11 +1229,9 @@ fn delegate_to_runtime() -> bool {
         // Another resident instance already owns the name and handles requests.
         Ok(None) | Err(_) => return false,
     }
-    match std::process::Command::new(runtime)
-        .arg("--runtime")
-        .arg(format!("--after-pid={}", std::process::id()))
-        .spawn()
-    {
+    let mut command = std::process::Command::new(runtime);
+    command.args(runtime_delegation_args(std::process::id()));
+    match command.spawn() {
         Ok(_) => true,
         Err(error) => {
             tracing::warn!(%error, "Could not hand the resident service to arem-runtime.exe");
@@ -1275,33 +1326,15 @@ fn main() {
             }
         }
     }
-    let mut daemon = false;
-    let mut editor = false;
-    let mut preview = false;
-    let mut standalone_studio = false;
-    let mut compat_server = false;
-    let mut in_process = false;
-    for arg in std::env::args_os().skip(1) {
-        if arg == "--daemon" || arg == "--runtime" {
-            daemon = true;
-        }
-        if arg == "--edit" {
-            standalone_studio = true;
-            editor = true;
-        }
-        if arg == "--preview-popup" {
-            preview = true;
-        }
-        if arg == "--standalone-studio" {
-            standalone_studio = true;
-        }
-        if arg == "--compat-server" {
-            compat_server = true;
-        }
-        if arg == "--in-process" {
-            in_process = true;
-        }
-    }
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let resident = parse_resident_flags(&raw_args);
+    let daemon = resident.daemon;
+    let editor = resident.editor;
+    let preview = resident.preview;
+    let standalone_studio = resident.standalone_studio;
+    let compat_server = resident.compat_server;
+    let in_process = resident.in_process;
+    let no_delegate = resident.no_delegate;
     init_tracing();
     if compat_server {
         // The compatibility renderer is a short-lived, pipe-only process. It
@@ -1314,7 +1347,13 @@ fn main() {
         }
         return;
     }
-    if daemon && !editor && !preview && !standalone_studio && !in_process && delegate_to_runtime() {
+    if daemon
+        && !editor
+        && !preview
+        && !standalone_studio
+        && !in_process
+        && delegate_to_runtime(no_delegate)
+    {
         return;
     }
     if daemon && !lifecycle::wait_for_previous() {

@@ -248,7 +248,30 @@ function Get-InstallOrder([string[]] $Files) {
 }
 
 function Get-StartupCommand([string] $Folder) {
-    '"' + (Join-Path $Folder 'arem-app.exe') + '" --runtime'
+    $runtime = Join-Path $Folder 'arem-runtime.exe'
+    if (Test-Path -LiteralPath $runtime -PathType Leaf) {
+        return '"' + $runtime + '" --runtime'
+    }
+    return '"' + (Join-Path $Folder 'arem-app.exe') + '" --runtime'
+}
+
+function Get-OwnedStartupCommands([string] $Folder) {
+    # Recognize the legacy arem-app.exe --runtime entry and the canonical
+    # arem-runtime.exe --runtime entry for this folder regardless of which
+    # binaries are currently present, so upgrades migrate in place and
+    # Disable/Uninstall never leave or remove a foreign installation's entry.
+    return @(
+        '"' + (Join-Path $Folder 'arem-runtime.exe') + '" --runtime'
+        '"' + (Join-Path $Folder 'arem-app.exe') + '" --runtime'
+    )
+}
+
+function Test-OwnedStartup([string] $Folder, $Command) {
+    if ($null -eq $Command) { return $false }
+    foreach ($owned in @(Get-OwnedStartupCommands $Folder)) {
+        if ($Command -eq $owned) { return $true }
+    }
+    return $false
 }
 
 function Read-Startup {
@@ -258,11 +281,13 @@ function Read-Startup {
     finally { $key.Dispose() }
 }
 
-function Set-StartupCommand([string] $Command, [string] $Mode) {
+function Set-StartupCommand([string] $Folder, [string] $Command, [string] $Mode) {
     $key = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Software\Microsoft\Windows\CurrentVersion\Run')
     try {
         $old = $key.GetValue('Arem', $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        if ($null -ne $old -and $old -ne $Command) { throw 'Startup belongs to another installation' }
+        if ($null -ne $old -and !(Test-OwnedStartup $Folder $old)) {
+            throw 'Startup belongs to another installation'
+        }
         if ($Mode -eq 'Enable') {
             $key.SetValue('Arem', $Command, [Microsoft.Win32.RegistryValueKind]::String)
         } else {
@@ -344,8 +369,13 @@ try {
     $current = Read-PortableDirectory $dir
     if ($Startup) {
         $command = Get-StartupCommand $dir
-        if ($Startup -ne 'Status' -and !$VerifyOnly) { Set-StartupCommand $command $Startup }
-        return [pscustomobject]@{ Enabled = ((Read-Startup) -eq $command); Command = $command }
+        if ($Startup -ne 'Status' -and !$VerifyOnly) {
+            Set-StartupCommand $dir $command $Startup
+        }
+        $startupValue = Read-Startup
+        $enabled = Test-OwnedStartup $dir $startupValue
+        if ($enabled) { $command = $startupValue }
+        return [pscustomobject]@{ Enabled = $enabled; Command = $command }
     }
     if ($Latest) {
         $release = Get-ReleaseInfo
@@ -360,7 +390,7 @@ try {
         if ($Uninstall) {
             $registered = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\CLSID\{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}\InprocServer32', '', '')
             if ($registered -eq (Join-Path $dir 'arem_hook.dll')) { throw 'Unregister the hook in Studio before removing Arem' }
-            if ((Read-Startup) -eq (Get-StartupCommand $dir)) { throw 'Disable startup before removing Arem' }
+            if (Test-OwnedStartup $dir (Read-Startup)) { throw 'Disable startup before removing Arem' }
             $next = [pscustomobject]@{ Files = @(); Version = 'removed' }
         } elseif ($PSCmdlet.ParameterSetName -eq 'Restore') {
             $source = (Get-Item -LiteralPath $RollbackFrom).FullName

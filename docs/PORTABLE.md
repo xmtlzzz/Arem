@@ -30,11 +30,11 @@
 
 ## 运行模式和登录启动
 
-双击主程序可打开带检查器的 Studio。`arem-app.exe --runtime` 只启动托盘和菜单服务，首次符合接管条件的探测才准备图形窗口；配置启用原生渲染且同目录存在 `arem-runtime.exe` 时，该命令会无缝委托给轻量运行时，登录启动项仍保持 `"<安装目录>\arem-app.exe" --runtime`。`arem-app.exe --edit` 单独启动编辑器，保存时尝试通知常驻服务重载。需要检查真实菜单和响应时间时请用常驻服务的托盘打开 Studio。同时编辑同一配置会以后一次保存为准。
+双击主程序可打开带检查器的 Studio。`arem-runtime.exe --runtime` 是轻量常驻服务入口，负责托盘、菜单和 IPC；登录启动项直接指向 `"<安装目录>\arem-runtime.exe" --runtime`。若配置显式选择 GPUI 常驻模式（`native_renderer = "off"`）且同目录存在 `arem-app.exe`，运行时会委托给 `arem-app.exe --runtime`，否则留在轻量运行时。旧版登录项或手动执行的 `arem-app.exe --runtime` 在配置启用原生渲染且同目录存在 `arem-runtime.exe` 时仍会无缝委托给轻量运行时。两个入口都带有防循环保护，配置在启动期间变化也不会来回委托。`arem-app.exe --edit` 单独启动编辑器，保存时尝试通知常驻服务重载。需要检查真实菜单和响应时间时请用常驻服务的托盘打开 Studio。同时编辑同一配置会以后一次保存为准。
 
 0.2.2 会按使用频率回收隐藏窗口。只预热、单次使用、连续使用的检查间隔分别为 4、12、30 秒。窗口全部关闭后会尝试释放图形设备，再空闲约 20 秒（连续使用时约 45 秒）后，常驻进程会交接给新的托盘实例，内存中的撤销历史和响应统计随之重置。存在未保存草稿、配置读取错误或执行中的文件任务时暂缓交接。交接期间右键可能短暂回到系统菜单。
 
-从已验证的便携目录运行以下命令。登录启动只使用当前用户的 Run 项，不会自动注册 Explorer 扩展。将 `Status` 改为 `Enable` 开启或 `Disable` 关闭，脚本拒绝覆盖其他路径的同名项。
+从已验证的便携目录运行以下命令。登录启动只使用当前用户的 Run 项，不会自动注册 Explorer 扩展。三件套目录使用 `"<安装目录>\arem-runtime.exe" --runtime` 作为启动项，只有缺少 `arem-runtime.exe` 的旧单 EXE 目录才回退到 `"<安装目录>\arem-app.exe" --runtime`。`Enable` 会把同一目录已有的旧 `arem-app.exe --runtime` 项升级为运行时入口，`Disable` 可移除同一目录的两种入口；脚本拒绝覆盖或删除其他路径的同名项。将 `Status` 改为 `Enable` 开启或 `Disable` 关闭。
 
 ```powershell
 .\Update-Arem.ps1 -InstallDir $PWD.Path -Startup Status

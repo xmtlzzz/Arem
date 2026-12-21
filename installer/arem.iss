@@ -99,7 +99,7 @@ Name: "{group}\{cm:UninstallShortcut}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\Arem Studio"; Filename: "{app}\{#MyAppExeName}"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Arem"; ValueData: """{app}\{#MyAppExeName}"" --runtime"; Tasks: startup; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Arem"; ValueData: """{app}\{#MyRuntimeExeName}"" --runtime"; Tasks: startup; Flags: uninsdeletevalue
 
 [Run]
 Filename: "{app}\{#MyRuntimeExeName}"; Parameters: "--enable-classic-menu"; Tasks: registerhook; Flags: runhidden waituntilterminated

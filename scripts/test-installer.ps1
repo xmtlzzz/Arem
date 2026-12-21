@@ -76,7 +76,9 @@ foreach ($relative in @(
         'scripts\package-installer.ps1',
         'scripts\test-installer.ps1',
         'scripts\package-windows.ps1',
-        'scripts\package-lean.ps1')) {
+        'scripts\package-lean.ps1',
+        'scripts\Update-Arem.ps1',
+        'scripts\test-portable-update.ps1')) {
     Assert-PowerShellSyntax (Join-Path $root $relative)
 }
 
@@ -133,7 +135,11 @@ $startupLine = @($issLines | Where-Object { $_ -match 'ValueName:\s*"Arem"' }) |
 Assert-True ($startupLine -and
     $startupLine -match 'Root:\s*HKCU' -and
     $startupLine -match '--runtime' -and
-    $startupLine -match 'uninsdeletevalue') 'arem.iss: startup Run entry must be HKCU, --runtime, uninsdeletevalue'
+    $startupLine -match 'uninsdeletevalue' -and
+    ($startupLine -match [regex]::Escape('{#MyRuntimeExeName}') -or $startupLine -match 'arem-runtime\.exe') -and
+    $startupLine -notmatch 'MyAppExeName' -and
+    $startupLine -notmatch 'arem-app\.exe') `
+    'arem.iss: startup Run entry must target arem-runtime.exe with HKCU, --runtime, uninsdeletevalue'
 
 # Lifecycle CLI calls and ordering.
 Assert-True ([regex]::Matches($iss, '--stop-resident').Count -ge 2) `
