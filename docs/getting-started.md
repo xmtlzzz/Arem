@@ -2,11 +2,11 @@
 
 Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，确认布局和命令无误，再接入文件资源管理器。接入是可逆的：注册只写当前用户 `HKCU`，不改 `HKLM`，也不停用其他右键扩展。
 
-> 便携版的升级、回退与登录启动细节见 [PORTABLE.md](PORTABLE.md)。最新版本见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.5)。
+> 便携版的升级、回退与登录启动细节见 [PORTABLE.md](PORTABLE.md)。最新版本见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.6)。
 
-## 1. 安装包安装（推荐，v0.2.5）
+## 1. 安装包安装（推荐，v0.2.6）
 
-1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.5) 下载 `Arem-0.2.5-windows-x64-setup.exe` 和对应的 `.sha256` / `.sha256.sig`，先核对哈希与签名。`v0.2.5` 未签 Windows Authenticode 证书，仍使用 ECDSA P-256 更新签名与 SHA-256 校验。
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.6) 下载 `Arem-0.2.6-windows-x64-setup.exe` 和对应的 `.sha256` / `.sha256.sig`，先核对哈希与签名。`v0.2.6` 未签 Windows Authenticode 证书，仍使用 ECDSA P-256 更新签名与 SHA-256 校验。
 2. 双击安装包。向导为**纯当前用户安装**（`PrivilegesRequired=lowest`），不会弹出 UAC；默认目录是 `%LOCALAPPDATA%\Programs\Arem`。
 3. 保持默认勾选 **注册右键菜单 Hook 并启用经典菜单** 与 **登录 Windows 时自动启动**；桌面快捷方式默认不勾选，可按需选择。
 4. 安装完成后可直接启动 Arem Studio。向导还会提供「立即重启资源管理器」选项，首次安装时建议勾选以立刻加载扩展。
@@ -15,9 +15,9 @@ Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，
 
 **Studio 内手动更新**：打开 **系统集成 → 软件更新**，点击「检查更新」才会访问 GitHub Releases。发现新版本后，Arem 下载安装包并在本地严格校验 SHA-256、ECDSA P-256 更新签名与 PE 头；已安装版通过静默模式原地同步升级，完成后自动重新打开新版 Studio，便携版则打开标准安装向导让你确认目录。Arem 不会在启动、切页或托盘运行时自动联网。
 
-## 2. 便携版安装（v0.2.5，可选）
+## 2. 便携版安装（v0.2.6，可选）
 
-1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.5) 下载 `Arem-0.2.5-windows-x64.zip` 和对应的 `.zip.sha256` / `.zip.sha256.sig`。
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.6) 下载 `Arem-0.2.6-windows-x64.zip` 和对应的 `.zip.sha256` / `.zip.sha256.sig`。
 2. 解压到固定目录，例如 `D:\Apps\Arem`。不要直接在压缩包里运行，也不要把不同构建的文件混在一起。
 3. 让下面三个文件保持同目录。`Update-Arem.ps1` 会按 `SHA256SUMS.txt` 联合核对它们及全部清单文件。
 
@@ -113,7 +113,7 @@ cargo build --locked --workspace
 
 ## 5. 菜单渲染器：GPUI / Win32 试用 / Win32 原生
 
-> **自 v0.2.4 起**在找不到配置文件时默认选择 Win32 原生，v0.2.5 延续该默认。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。手动删除配置文件后，下次加载会使用新默认值。在 Studio 选择恢复默认设置也会将草稿切换至 Win32 原生，保存后生效。
+> **自 v0.2.4 起**在找不到配置文件时默认选择 Win32 原生，v0.2.5 与 v0.2.6 延续该默认。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。手动删除配置文件后，下次加载会使用新默认值。在 Studio 选择恢复默认设置也会将草稿切换至 Win32 原生，保存后生效。
 
 在 **系统集成 → 菜单渲染器** 可在三档之间切换，保存后在同一个常驻实例中生效：
 
@@ -154,7 +154,7 @@ Win32 路径同样遵守快捷键、快捷栏、禁用项和主题；回退时�
 ### 自定义优先首屏与 `:folders` / `:multi` 安全规则
 
 - 命中配置的单个本地文件或单个本地固定磁盘常规文件夹时，首屏只显示匹配的自定义命令与本地化的「**完整菜单 / Full menu**」入口；点击该入口或按住 `Shift` 再右键才会请求 Explorer 构建完整系统菜单，点击后的构建等待不计入首屏延迟。
-- 右键前指针需在目标上停稳；2026-12-20 实测使用 **220 ms** 悬停等待，自定义优先冷/热首屏 P50 为 **24.20 / 22.36 ms**（热开最慢一次 49.76 ms 保留披露）。首屏展示内容与完整菜单不同，常用系统操作会多一次点击，详见 [性能实测与口径](performance.md)。
+- 右键前指针需在目标上停稳；v0.2.5 于 2026-12-20 实测使用 **220 ms** 悬停等待，自定义优先冷/热首屏 P50 为 **24.20 / 22.36 ms**（热开最慢一次 49.76 ms 保留披露）。首屏展示内容与完整菜单不同，常用系统操作会多一次点击，详见 [性能实测与口径](performance.md)。
 - `:folders` 只匹配**单个选中的本地固定磁盘常规文件夹**，且要求存在适用于文件夹的已启用自定义命令；它不会匹配文件，也不会被 `:images` 等文件组或逐个扩展名替代。空白处、桌面、盘符根目录、多选、混合选区、相对路径或带 `..` 的路径、UNC 路径、快捷方式（`.lnk` / `.url` / `.pif`）、重解析点/符号链接/联接、脱机项、设备与虚拟目录均跳过；不会为空白区域提前拦截或合成右键菜单。
 - 文件与文件夹分别匹配：配置 `:folders` 不会让 TXT、ZIP 等文件进入自定义首屏；配置 `:archives` 或逐个扩展名也不会让名为 `folder.zip`、`folder.txt` 的真实文件夹进入自定义首屏。
 - `:multi` 默认关闭，显式勾选/配置后仅对 **2–64 个经核实的同一父目录本地固定磁盘常规文件/文件夹**启用自定义首屏，要求存在适用于多选上下文的已启用自定义命令；跳过 UNC、相对/空白路径、快捷方式（`.lnk` / `.url` / `.pif`）、重解析点/符号链接/联接、脱机/设备项、不匹配的 Shell 属性/命中项以及混入非法项的选区。第一屏只显示匹配的自定义命令与本地化「完整菜单 / Full menu」入口，点击该入口或按住 `Shift` 右键回到原流程；自定义命令为空或显示失败时沿用原右键流程。`:slow` 永不学习多选，即使同时配置 `[":slow", ":multi"]` 也不会记录多选扩展名。
