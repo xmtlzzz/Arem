@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Arem 0.2.2 · Fluent Windows 11 landing page
+   Arem 0.2.5 · Fluent Windows 11 landing page
    Self-contained design system. No external assets, fonts, CSS or JS.
    ========================================================================== */
 
@@ -2884,6 +2884,10 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
 }
 
 .bar-row--arem .bar-read { color: var(--ink); font-weight: 600; }
+
+.bar-row--na .bar-label,
+.bar-row--na .bar-read { color: var(--ink-3); font-weight: 400; }
+.bar-row--na .bar-track { opacity: 0.45; }
 
 .bar-unit { color: var(--ink-3); font-size: 0.49rem; font-weight: 400; }
 

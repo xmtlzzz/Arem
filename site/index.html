@@ -421,7 +421,7 @@
       <div class="stat">
         <div class="stat-value"><span>2.16</span><span class="stat-unit">MiB</span></div>
         <div class="stat-label" data-i18n="stats.ram.label">Full-menu background idle</div>
-        <div class="stat-sub" data-i18n="stats.ram.sub">v0.2.5 · 180 handles; custom-first 2.23 MiB / 185</div>
+        <div class="stat-sub" data-i18n="stats.ram.sub">v0.2.5 · 180 handles; custom-first 2.23–2.27 MiB / 185</div>
       </div>
       <div class="stat">
         <div class="stat-value"><span>176.12</span><span class="stat-unit">ms</span></div>
@@ -448,23 +448,23 @@
       <header class="section-head">
         <p class="eyebrow" data-i18n="speed.eyebrow">#speed / measured, not vibes</p>
         <h2 data-i18n="speed.title">Fast enough to forget it is there.</h2>
-        <p class="section-lead" data-i18n-html="speed.lead">Latest measurements are from <strong>Arem v0.2.5 (2026-12-20)</strong>: full system menu cold P50 <strong>552.41 ms</strong> (Windows classic 546.58 ms, Nilesoft 738.30 ms), warm <strong>176.12 ms</strong> (175.47 / 222.00 ms); custom-first cold/warm P50 <strong>24.20 / 22.36 ms</strong>. The bar chart below keeps the v0.2.2 D-01 historical baseline.</p>
+        <p class="section-lead" data-i18n-html="speed.lead">Latest measurements are from <strong>Arem v0.2.5 (2026-12-20)</strong>: full system menu cold P50 <strong>552.41 ms</strong> (Windows classic 546.58 ms, Nilesoft 738.30 ms), warm <strong>176.12 ms</strong> (175.47 / 222.00 ms); custom-first cold/warm P50 <strong>24.20 / 22.36 ms</strong>. The bars below show the same v0.2.5 run for the full menu (three products) and custom-first (Arem only).</p>
       </header>
 
       <div class="bench-toolbar">
         <div class="scenario-picker">
           <span class="control-label" id="scenario-label" data-i18n="speed.scenario.label">Scenario</span>
           <div class="segmented segmented--large" role="group" aria-labelledby="scenario-label">
-            <button type="button" class="segment is-active" data-scenario="standard" aria-pressed="true">
-              <span class="segment-title" data-i18n="speed.scenario.standard">Standard</span>
-              <span class="segment-sub" data-i18n="speed.scenario.standard.note">9 third-party COM</span>
+            <button type="button" class="segment is-active" data-scenario="full" aria-pressed="true">
+              <span class="segment-title" data-i18n="speed.scenario.full">Full system menu</span>
+              <span class="segment-sub" data-i18n="speed.scenario.full.note">3 products · 10 cold + 10 warm</span>
             </button>
-            <button type="button" class="segment" data-scenario="nocom" aria-pressed="false">
-              <span class="segment-title" data-i18n="speed.scenario.nocom">No third-party COM</span>
-              <span class="segment-sub" data-i18n="speed.scenario.nocom.note">OS floor</span>
+            <button type="button" class="segment" data-scenario="custom" aria-pressed="false">
+              <span class="segment-title" data-i18n="speed.scenario.custom">Custom-first</span>
+              <span class="segment-sub" data-i18n="speed.scenario.custom.note">Arem only · opt-in · 220 ms dwell</span>
             </button>
           </div>
-          <p class="focus-note" data-i18n="speed.focusNote">Selected scenario gets focus; all four P50 groups remain visible for honest comparison.</p>
+          <p class="focus-note" data-i18n="speed.focusNote">Selected scenario gets focus; all four measured P50 groups stay visible for comparison.</p>
         </div>
         <button type="button" class="replay-button" data-replay>
           <svg class="icon" aria-hidden="true"><use href="#i-play"></use></svg>
@@ -475,120 +475,122 @@
       <div class="bench-card cell">
         <div class="bench-card-head">
           <div>
-            <span class="bench-kicker"><span class="live-dot" aria-hidden="true"></span><span data-i18n="speed.card.kicker">D-01 · v0.2.2 historical baseline · Layer 2 · P50</span></span>
+            <span class="bench-kicker"><span class="live-dot" aria-hidden="true"></span><span data-i18n="speed.card.kicker">v0.2.5 · 2026-12-20 single-machine run · P50</span></span>
             <h3 data-i18n="speed.card.title">Mouse-up to screen-pixel change</h3>
           </div>
           <div class="bench-meta">
-            <span class="sample-badge">239<span>/</span>240 <span data-i18n="speed.samples">valid samples</span></span>
-            <span class="bench-spec">Windows 11 26200 · 4K 150% · <span data-i18n="speed.realtimeHint">1 ms real time = 1 ms bar time</span></span>
+            <span class="sample-badge">80<span>/</span>80 <span data-i18n="speed.samples">valid samples</span></span>
+            <span class="bench-spec">Windows 11 26200 · Ryzen 7 9700X · RTX 5070 · 4K 160Hz · <span data-i18n="speed.realtimeHint">1 ms real time = 1 ms bar time</span></span>
           </div>
         </div>
         <div class="bench-legend" aria-hidden="true">
-          <span><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.legend.native">Windows 11 Native</span></span>
-          <span><i class="legend-swatch legend-swatch--arem"></i>Arem 0.2.2</span>
-          <span><i class="legend-swatch legend-swatch--nilesoft"></i>Nilesoft Shell 1.9.18</span>
+          <span><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.legend.native">Windows 11 classic</span></span>
+          <span><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.legend.arem">Arem v0.2.5</span></span>
+          <span><i class="legend-swatch legend-swatch--nilesoft"></i><span data-i18n="speed.legend.nilesoft">Nilesoft Shell 1.9.18</span></span>
         </div>
 
         <div class="bench-groups" data-bench-groups>
-          <article class="bench-group is-focused" data-scenario-group="standard" data-group="std-cold">
+          <article class="bench-group is-focused" data-scenario-group="full" data-group="full-cold">
             <header class="bench-group-head">
-              <h4 data-i18n="speed.group.stdCold">Standard cold · release → pixel</h4>
-              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=15</span>
+              <h4 data-i18n="speed.group.fullCold">Full system menu · cold · release → pixel</h4>
+              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=10</span>
             </header>
             <div class="bar-row bar-row--native">
-              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 Native</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="518.32" style="width:71.43%"></div></div>
-              <div class="bar-read"><span data-bar-ms>518.32</span><span class="bar-unit">ms</span></div>
+              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 classic</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="546.58" style="width:74.03%"></div></div>
+              <div class="bar-read"><span data-bar-ms>546.58</span><span class="bar-unit">ms</span></div>
             </div>
             <div class="bar-row bar-row--arem">
-              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem 0.2.2</span><span class="bar-version">Win32</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="536.39" style="width:73.92%"></div></div>
-              <div class="bar-read"><span data-bar-ms>536.39</span><span class="bar-unit">ms</span></div>
+              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem v0.2.5</span><span class="bar-version">Win32</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="552.41" style="width:74.82%"></div></div>
+              <div class="bar-read"><span data-bar-ms>552.41</span><span class="bar-unit">ms</span></div>
             </div>
             <div class="bar-row bar-row--nilesoft">
               <div class="bar-label"><i class="legend-swatch legend-swatch--nilesoft"></i><span data-i18n="speed.bar.nilesoft">Nilesoft Shell 1.9.18</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="725.64" style="width:100%"></div></div>
-              <div class="bar-read"><span data-bar-ms>725.64</span><span class="bar-unit">ms</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="738.30" style="width:100%"></div></div>
+              <div class="bar-read"><span data-bar-ms>738.30</span><span class="bar-unit">ms</span></div>
             </div>
             <footer class="group-deltas">
-              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.cold">−189.3 ms vs Nilesoft</span>
-              <span class="delta-pill" data-i18n="speed.delta.coldNative">+18.07 ms vs Native</span>
+              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.cold">−185.89 ms vs Nilesoft</span>
+              <span class="delta-pill" data-i18n="speed.delta.coldNative">+5.83 ms vs Windows classic</span>
             </footer>
           </article>
 
-          <article class="bench-group is-focused" data-scenario-group="standard" data-group="std-warm">
+          <article class="bench-group is-focused" data-scenario-group="full" data-group="full-warm">
             <header class="bench-group-head">
-              <h4 data-i18n="speed.group.stdWarm">Standard warm reuse (30×) · release → pixel</h4>
-              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=30</span>
+              <h4 data-i18n="speed.group.fullWarm">Full system menu · warm · release → pixel</h4>
+              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=10</span>
             </header>
             <div class="bar-row bar-row--native">
-              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 Native</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="163.29" style="width:22.50%"></div></div>
-              <div class="bar-read"><span data-bar-ms>163.29</span><span class="bar-unit">ms</span></div>
+              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 classic</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="175.47" style="width:23.77%"></div></div>
+              <div class="bar-read"><span data-bar-ms>175.47</span><span class="bar-unit">ms</span></div>
             </div>
             <div class="bar-row bar-row--arem">
-              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem 0.2.2</span><span class="bar-version">Win32</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="162.47" style="width:22.39%"></div></div>
-              <div class="bar-read"><span data-bar-ms>162.47</span><span class="bar-unit">ms</span></div>
+              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem v0.2.5</span><span class="bar-version">Win32</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="176.12" style="width:23.85%"></div></div>
+              <div class="bar-read"><span data-bar-ms>176.12</span><span class="bar-unit">ms</span></div>
             </div>
             <div class="bar-row bar-row--nilesoft">
               <div class="bar-label"><i class="legend-swatch legend-swatch--nilesoft"></i><span data-i18n="speed.bar.nilesoft">Nilesoft Shell 1.9.18</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="210.67" style="width:29.03%"></div></div>
-              <div class="bar-read"><span data-bar-ms>210.67</span><span class="bar-unit">ms</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="222.00" style="width:30.07%"></div></div>
+              <div class="bar-read"><span data-bar-ms>222.00</span><span class="bar-unit">ms</span></div>
             </div>
             <footer class="group-deltas">
-              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.warm">−0.82 ms vs Native · −48.2 ms vs Nilesoft</span>
+              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.warm">−45.88 ms vs Nilesoft</span>
+              <span class="delta-pill" data-i18n="speed.delta.warmNative">+0.65 ms vs Windows classic · P95 −13.70 ms</span>
             </footer>
           </article>
 
-          <article class="bench-group" data-scenario-group="nocom" data-group="nocom-cold">
+          <article class="bench-group" data-scenario-group="custom" data-group="custom-cold">
             <header class="bench-group-head">
-              <h4 data-i18n="speed.group.noCold">No 3rd-party COM · cold · release → pixel</h4>
-              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=14/15</span>
+              <h4 data-i18n="speed.group.customCold">Custom-first · cold · release → pixel</h4>
+              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=10</span>
             </header>
-            <div class="bar-row bar-row--native">
-              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 Native</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="410.36" style="width:56.55%"></div></div>
-              <div class="bar-read"><span data-bar-ms>410.36</span><span class="bar-unit">ms</span></div>
+            <div class="bar-row bar-row--native bar-row--na">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 classic</span></div>
+              <div class="bar-track"></div>
+              <div class="bar-read"><span data-i18n="speed.notMeasured">not run</span></div>
             </div>
             <div class="bar-row bar-row--arem">
-              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem 0.2.2</span><span class="bar-version">Win32</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="412.71" style="width:56.87%"></div></div>
-              <div class="bar-read"><span data-bar-ms>412.71</span><span class="bar-unit">ms</span></div>
+              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem v0.2.5</span><span class="bar-version">Win32</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="24.20" style="width:3.28%"></div></div>
+              <div class="bar-read"><span data-bar-ms>24.20</span><span class="bar-unit">ms</span></div>
             </div>
-            <div class="bar-row bar-row--nilesoft">
+            <div class="bar-row bar-row--nilesoft bar-row--na">
               <div class="bar-label"><i class="legend-swatch legend-swatch--nilesoft"></i><span data-i18n="speed.bar.nilesoft">Nilesoft Shell 1.9.18</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="593.19" style="width:81.75%"></div></div>
-              <div class="bar-read"><span data-bar-ms>593.19</span><span class="bar-unit">ms</span></div>
+              <div class="bar-track"></div>
+              <div class="bar-read"><span data-i18n="speed.notMeasured">not run</span></div>
             </div>
             <footer class="group-deltas">
-              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.noCold">−180.5 ms vs Nilesoft</span>
-              <span class="delta-pill" data-i18n="speed.delta.noColdNative">+2.35 ms vs Native</span>
+              <span class="delta-pill" data-i18n="speed.delta.customCold">Arem only · 220 ms dwell · 10/10 ≤ 60 ms</span>
+              <span class="delta-pill" data-i18n="speed.delta.customWait">Post-click Full Menu wait excluded</span>
             </footer>
           </article>
 
-          <article class="bench-group" data-scenario-group="nocom" data-group="nocom-warm">
+          <article class="bench-group" data-scenario-group="custom" data-group="custom-warm">
             <header class="bench-group-head">
-              <h4 data-i18n="speed.group.noWarm">No 3rd-party COM · warm reuse · release → pixel</h4>
-              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=30</span>
+              <h4 data-i18n="speed.group.customWarm">Custom-first · warm · release → pixel</h4>
+              <span class="group-meta"><span data-i18n="speed.p50">P50</span> · n=10</span>
             </header>
-            <div class="bar-row bar-row--native">
-              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 Native</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--native" data-ms="128.86" style="width:17.76%"></div></div>
-              <div class="bar-read"><span data-bar-ms>128.86</span><span class="bar-unit">ms</span></div>
+            <div class="bar-row bar-row--native bar-row--na">
+              <div class="bar-label"><i class="legend-swatch legend-swatch--native"></i><span data-i18n="speed.bar.native">Windows 11 classic</span></div>
+              <div class="bar-track"></div>
+              <div class="bar-read"><span data-i18n="speed.notMeasured">not run</span></div>
             </div>
             <div class="bar-row bar-row--arem">
-              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem 0.2.2</span><span class="bar-version">Win32</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="129.88" style="width:17.90%"></div></div>
-              <div class="bar-read"><span data-bar-ms>129.88</span><span class="bar-unit">ms</span></div>
+              <div class="bar-label"><i class="legend-swatch legend-swatch--arem"></i><span data-i18n="speed.bar.arem">Arem v0.2.5</span><span class="bar-version">Win32</span></div>
+              <div class="bar-track"><div class="bar-fill bar-fill--arem" data-ms="22.36" style="width:3.03%"></div></div>
+              <div class="bar-read"><span data-bar-ms>22.36</span><span class="bar-unit">ms</span></div>
             </div>
-            <div class="bar-row bar-row--nilesoft">
+            <div class="bar-row bar-row--nilesoft bar-row--na">
               <div class="bar-label"><i class="legend-swatch legend-swatch--nilesoft"></i><span data-i18n="speed.bar.nilesoft">Nilesoft Shell 1.9.18</span></div>
-              <div class="bar-track"><div class="bar-fill bar-fill--nilesoft" data-ms="176.03" style="width:24.26%"></div></div>
-              <div class="bar-read"><span data-bar-ms>176.03</span><span class="bar-unit">ms</span></div>
+              <div class="bar-track"></div>
+              <div class="bar-read"><span data-i18n="speed.notMeasured">not run</span></div>
             </div>
             <footer class="group-deltas">
-              <span class="delta-pill delta-pill--good" data-i18n="speed.delta.noWarm">−46.2 ms vs Nilesoft · +1.02 ms vs Native</span>
+              <span class="delta-pill" data-i18n="speed.delta.customWarm">Arem only · warm P95 49.76 ms · 10/10 ≤ 60 ms</span>
+              <span class="delta-pill" data-i18n="speed.delta.customWait">Post-click Full Menu wait excluded</span>
             </footer>
           </article>
         </div>
@@ -596,25 +598,25 @@
 
       <div class="layer-card cell">
         <div class="layer-head">
-          <span class="layer-kicker">Layer 1 · v0.2.2</span>
+          <span class="layer-kicker">Internal path · v0.2.5</span>
           <h3 data-i18n="speed.layer.title">Inside Arem's own path</h3>
-          <p data-i18n="speed.layer.note">Probe → visible, measured independently from Windows' native-menu initialization.</p>
+          <p data-i18n="speed.layer.note">Probe → visible P50, independent of Windows' native-menu initialization; WarmHost prewarm removes the v0.2.4 Cold #1 tail.</p>
         </div>
         <div class="layer-metrics">
           <div class="layer-metric">
-            <span class="layer-metric-label" data-i18n="speed.layer.cold.label">Cold</span>
-            <strong><span>31.93</span><em>ms</em></strong>
-            <p data-i18n="speed.layer.cold.detail">capture 10.36 · queue 0.68 · display 20.29</p>
+            <span class="layer-metric-label" data-i18n="speed.layer.cold.label">Cold P50</span>
+            <strong><span>26.05</span><em>ms</em></strong>
+            <p data-i18n="speed.layer.cold.detail">capture 10.04 (icons 9.66) · display 14.87</p>
           </div>
           <div class="layer-metric">
-            <span class="layer-metric-label" data-i18n="speed.layer.warm.label">Warm</span>
-            <strong><span>17.42</span><em>ms</em></strong>
-            <p data-i18n="speed.layer.warm.detail">display 4.16 ms</p>
+            <span class="layer-metric-label" data-i18n="speed.layer.warm.label">Warm P50</span>
+            <strong><span>15.35</span><em>ms</em></strong>
+            <p data-i18n="speed.layer.warm.detail">capture 10.64 · display 3.75</p>
           </div>
           <div class="layer-metric">
-            <span class="layer-metric-label" data-i18n="speed.layer.recycled.label">Recycled tray</span>
-            <strong><span>177.11</span><em>ms</em></strong>
-            <p data-i18n="speed.layer.recycled.detail">−44.6% vs GPUI</p>
+            <span class="layer-metric-label" data-i18n="speed.layer.coldFirst.label">WarmHost Cold #1</span>
+            <strong><span>25.83</span><em>ms</em></strong>
+            <p data-i18n="speed.layer.coldFirst.detail">−77.6% vs v0.2.4 (115.28 ms)</p>
           </div>
         </div>
       </div>
@@ -623,7 +625,7 @@
         <div class="layer-head">
           <span class="layer-kicker" data-i18n="speed.dev.kicker">v0.2.5 · latest measurements (2026-12-20)</span>
           <h3 data-i18n="speed.dev.title">Full system menu vs custom-first</h3>
-          <p data-i18n="speed.dev.note">Windows 11 26200 / Ryzen 7 9700X / RTX 5070 / 4K 160Hz, one local TXT with active third-party shell extensions: 10 cold + 10 warm runs per tool (60/60 valid), plus custom-first 20/20 valid and 20/20 hits (80 valid samples total). Full-menu cold is +5.83 ms vs Windows classic and warm +0.65 ms (P95 13.70 ms faster); custom-first shows a lightweight first screen and expands the full system menu on demand — different content and near-identical idle residency (2.23 vs 2.16 MiB, down from v0.2.4's 3.01 MiB).</p>
+          <p data-i18n="speed.dev.note">Windows 11 26200 / Ryzen 7 9700X / RTX 5070 / 4K 160Hz, one local TXT with active third-party shell extensions: 10 cold + 10 warm runs per product (60/60 valid), plus custom-first 20/20 valid and 20/20 hits (80 valid samples total). Full-menu cold is +5.83 ms vs Windows classic and warm +0.65 ms (P95 13.70 ms faster); custom-first shows a lightweight first screen and expands the full system menu on demand — different content, with 2.23–2.27 MiB custom-first idle vs 2.16 MiB full-menu idle (down from v0.2.4's 3.01 MiB).</p>
         </div>
         <div class="layer-metrics">
           <div class="layer-metric">
@@ -634,12 +636,12 @@
           <div class="layer-metric">
             <span class="layer-metric-label" data-i18n="speed.dev.custom.label">Custom-first · cold / warm P50</span>
             <strong><span>24.20</span><em>ms</em></strong>
-            <p data-i18n="speed.dev.custom.detail">Cold 24.20 · warm 22.36 ms (Arem only, 20/20 hits) · post-click Full Menu wait excluded</p>
+            <p data-i18n="speed.dev.custom.detail">Cold 24.20 · warm 22.36 ms (Arem only, 20/20 hits) · 220 ms dwell · post-click Full Menu wait excluded</p>
           </div>
           <div class="layer-metric">
             <span class="layer-metric-label" data-i18n="speed.dev.idle.label">Background idle residency</span>
             <strong><span>2.16</span><em>MiB</em></strong>
-            <p data-i18n="speed.dev.idle.detail">Full menu 2.16 MiB / 180 handles · custom-first 2.23 MiB / 185 handles</p>
+            <p data-i18n="speed.dev.idle.detail">Full menu 2.16 MiB / 180 handles · custom-first 2.23–2.27 MiB / 185 handles</p>
           </div>
         </div>
       </div>
@@ -650,10 +652,9 @@
           <p data-i18n-html="speed.disclosure">2026-12-20 Arem v0.2.5 measured 80 valid samples with no slow samples removed: full system menu cold/warm P50 552.41 / 176.12 ms (Windows classic 546.58 / 175.47, Nilesoft 738.30 / 222.00), n=10+10 per tool alternating (60/60 valid); warm P95 177.59 ms vs Windows 191.29 ms (13.70 ms faster). Custom-first cold/warm P50 24.20 / 22.36 ms (20/20 valid, 20/20 hits, 10/10 ≤ 60 ms each; warm P95/max 49.76 ms) covers only the first screen showing lightweight custom commands, with the post-click Full Menu wait excluded. Arem internal probe-to-visible was 26.05 ms cold (range 24.85–28.64 ms, capture 10.04 / display 14.87) and 15.35 ms warm (capture 10.64 / display 3.75); unified WarmHost theme/DPI/DWM prewarm cut Cold #1 from v0.2.4's 115.28 ms (display 83.78 ms) to 25.83 ms (display 15.31 ms, −77.6%). Full menus never claim &lt; 150 ms cold. Fresh v0.2.5 installs default to Win32 native (<code>native_renderer = "enabled"</code>), while existing configs keep their prior renderer; configure <code>custom_first_extensions</code> / <code>fast_menu_extensions</code> / <code>light_icon_extensions</code> graphically in Studio → System integration → File Menu Acceleration. Live D-02 compatibility passed 20/20 (UNC non-blocking 52.1 ms appear / 182 ms total, 0 SMB hangs).</p>
           <div class="source-links">
             <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.method">Full methodology</a>
-            <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/early-popup-prewarm.md" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.prewarm">Prewarm notes</a>
+            <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/images/benchmark-v025-latency.svg" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.latency">v0.2.5 latency chart</a>
+            <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/images/benchmark-v025-residency.svg" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.residency">v0.2.5 residency chart</a>
             <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/file-menu-modes.md" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.modes">Custom-first modes</a>
-            <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/baselines/wave1-cedb8a7/d01-retest-samples.csv" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.csv">Raw CSV</a>
-            <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/baselines/wave1-cedb8a7/d01-retest-report.json" target="_blank" rel="noopener noreferrer" data-i18n="speed.source.json">Raw JSON</a>
           </div>
         </div>
       </div>
@@ -691,18 +692,18 @@
           </div>
           <div class="memory-strip">
             <div class="memory-copy">
-              <span class="memory-label" data-i18n="architecture.memory.label">Historical private memory · GPUI first popup and Win32 idle</span>
+              <span class="memory-label" data-i18n="architecture.memory.label">Runtime private memory · GPUI first popup and v0.2.5 idle</span>
               <div class="memory-route">
                 <span class="memory-old">94.31 MiB <em>GPUI v0.2.1</em></span>
                 <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"></use></svg>
-                <strong>Win32 v0.2.2 · 1.98 MiB <em data-i18n="architecture.memory.idle">idle</em></strong>
-                <span class="memory-peak">/ 5.03 MiB <em data-i18n="architecture.memory.peak">30× warm peak</em></span>
+                <strong>Win32 v0.2.5 · 2.16 MiB <em data-i18n="architecture.memory.idle">idle</em></strong>
+                <span class="memory-peak">/ 5.53 MiB <em data-i18n="architecture.memory.peak">after warm close</em></span>
               </div>
             </div>
             <div class="explorer-delta">
-              <span data-i18n="architecture.memory.explorer">Explorer delta</span>
-              <strong>+14.5 MB</strong>
-              <span class="explorer-vs" data-i18n="architecture.memory.vsNilesoft">vs Nilesoft +22.9 MB</span>
+              <span data-i18n="architecture.memory.explorerCpu">Explorer CPU · warm P50</span>
+              <strong>148.44 ms</strong>
+              <span class="explorer-vs" data-i18n="architecture.memory.cpuVs">Windows 171.88 · Nilesoft 210.94 ms</span>
             </div>
           </div>
         </article>
@@ -816,7 +817,7 @@
       <header class="section-head">
         <p class="eyebrow" data-i18n="compare.eyebrow">#compare / no hand-waving</p>
         <h2 data-i18n="compare.title">Arem vs Windows 11 Native vs Nilesoft Shell.</h2>
-        <p class="section-lead" data-i18n="compare.lead">Full apples-to-apples comparison across architecture, measured speed, memory, disk footprint, editing workflow, security hardening and trade-offs — including where Nilesoft and stock Windows win.</p>
+        <p class="section-lead" data-i18n="compare.lead">Full apples-to-apples comparison across architecture, measured speed, memory and Explorer CPU, disk footprint, editing workflow, security hardening and trade-offs — including where Nilesoft and stock Windows win.</p>
       </header>
 
       <div class="compare-grid">
@@ -847,15 +848,15 @@
                 </tr>
                 <tr>
                   <th scope="row" data-i18n="compare.row.footprint.label">Resident tray footprint</th>
-                  <td class="col-arem"><strong>2.16 MiB</strong><span class="table-sub" data-i18n="compare.row.footprint.aremSub">v0.2.5 idle 2.16 MiB / 180 handles · custom-first 2.23 MiB / 185</span></td>
+                  <td class="col-arem"><strong>2.16 MiB</strong><span class="table-sub" data-i18n="compare.row.footprint.aremSub">v0.2.5 idle 2.16 MiB / 180 handles · custom-first 2.23–2.27 MiB / 185</span></td>
                   <td data-i18n="compare.row.footprint.native">Inside explorer.exe</td>
                   <td data-i18n="compare.row.footprint.nilesoft">Inside explorer.exe</td>
                 </tr>
                 <tr>
-                  <th scope="row" data-i18n="compare.row.explorer.label">Explorer RAM delta (30×)</th>
-                  <td class="col-arem"><strong>+14.5 MB</strong><span class="table-sub" data-i18n="compare.row.explorer.aremSub">−8.4 MB vs Nilesoft</span></td>
-                  <td><strong>+13.1 MB</strong></td>
-                  <td><strong>+22.9 MB</strong></td>
+                  <th scope="row" data-i18n="compare.row.explorerCpu.label">Explorer process CPU · warm P50</th>
+                  <td class="col-arem"><strong>148.44 ms</strong><span class="table-sub" data-i18n="compare.row.explorerCpu.aremSub">−23.44 ms vs Windows · −62.50 ms vs Nilesoft</span></td>
+                  <td><strong>171.88 ms</strong></td>
+                  <td><strong>210.94 ms</strong></td>
                 </tr>
                 <tr>
                   <th scope="row" data-i18n="compare.row.cold.label">Full system menu cold · P50</th>
@@ -958,7 +959,7 @@
           <h3 data-i18n="compare.verdict.arem.title">Choose Arem</h3>
           <ul class="verdict-list">
             <li data-i18n="compare.verdict.arem.p1">Want a visual Studio editor, live preview and Menu Inspector instead of hand-coding scripts</li>
-            <li data-i18n="compare.verdict.arem.p2">Need native-parity speed (full menu cold/warm P50 552.41 / 176.12 ms; optional custom-first 24.20 / 22.36 ms) with lower Explorer RAM delta</li>
+            <li data-i18n="compare.verdict.arem.p2">Need native-parity speed (full menu cold/warm P50 552.41 / 176.12 ms; optional custom-first 24.20 / 22.36 ms) with lower warm Explorer CPU (148.44 vs 171.88 / 210.94 ms)</li>
             <li data-i18n="compare.verdict.arem.p3">Require HKCU-only installation (no UAC), instant Ctrl+Shift bypass and fail-open crash safety</li>
           </ul>
         </article>
@@ -1251,9 +1252,9 @@ Get-FileHash .\Arem-0.2.5-windows-x64.zip -Algorithm SHA256</code></pre>
         <div class="footer-column">
           <h3 data-i18n="footer.col.bench">Benchmarks</h3>
           <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/performance.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.performance">Performance report</a>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/images/benchmark-v025-latency.svg" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.latency">v0.2.5 latency chart</a>
+          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/images/benchmark-v025-residency.svg" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.residency">v0.2.5 residency chart</a>
           <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/file-menu-modes.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.modes">Custom-first &amp; file modes</a>
-          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/baselines/wave1-cedb8a7/d01-retest-samples.csv" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.csv">D-01 samples CSV</a>
-          <a href="https://github.com/xmtlzzz/Arem/blob/main/docs/baselines/wave1-cedb8a7/d02-live-compat-report.json" target="_blank" rel="noopener noreferrer" data-i18n="footer.link.compat">D-02 compatibility</a>
         </div>
         <div class="footer-column">
           <h3 data-i18n="footer.col.project">Project</h3>

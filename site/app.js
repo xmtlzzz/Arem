@@ -27,7 +27,7 @@
     callout: 0,
     inspector: 0,
     tomlTab: "hide",
-    scenario: "standard",
+    scenario: "full",
     replaying: false,
     demo: {
       target: "main",
@@ -1477,8 +1477,10 @@
   }
 
   function setFinalBars() {
-    barElements().forEach(function (bar) {
-      bar.fill.style.width = (bar.milliseconds / 725.64 * 100).toFixed(5) + "%";
+    const bars = barElements();
+    const maxMs = Math.max.apply(null, bars.map(function (bar) { return bar.milliseconds; }));
+    bars.forEach(function (bar) {
+      bar.fill.style.width = (bar.milliseconds / maxMs * 100).toFixed(5) + "%";
       if (bar.readout) bar.readout.textContent = bar.milliseconds.toFixed(2);
       bar.row.classList.remove("is-live");
     });
@@ -1527,7 +1529,7 @@
   }
 
   function focusScenario(scenario) {
-    if (scenario !== "standard" && scenario !== "nocom") return;
+    if (scenario !== "full" && scenario !== "custom") return;
     state.scenario = scenario;
     $$("[data-scenario]").forEach(function (button) {
       const active = button.getAttribute("data-scenario") === scenario;

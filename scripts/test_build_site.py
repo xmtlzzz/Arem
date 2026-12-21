@@ -18,7 +18,8 @@ class SiteTests(unittest.TestCase):
             self.assertIn(f"Get-FileHash .\\{name} ", page)
         self.assertNotIn("data-unsigned=", page)
         self.assertNotIn('class="latest-badge"', page)
-        self.assertIn("Arem 0.2.2", page)
+        self.assertIn("Arem v0.2.5", page)
+        self.assertIn("Explorer process CPU", page)
         self.assertIn("<span>v0.2.3</span>", page)
 
     def test_current_release_render(self):
@@ -29,7 +30,9 @@ class SiteTests(unittest.TestCase):
         self.assertIn('<span data-unsigned="0.2.5" data-i18n="trust.badge">', page)
         self.assertIn('<p data-unsigned="0.2.5" data-i18n="trust.unsigned">', page)
         self.assertNotIn("/releases/tag/v0.2.4", page)
-        self.assertIn("Arem 0.2.2", page)
+        self.assertIn("Arem v0.2.5", page)
+        self.assertIn("Explorer process CPU", page)
+        self.assertNotIn("v0.2.2 historical baseline", page)
         self.assertIn("<span>v0.2.3</span>", page)
 
     def test_wrong_link_rejected(self):
