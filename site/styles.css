@@ -2826,6 +2826,11 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
   line-height: 1.5;
 }
 
+.bar-version--peer {
+  background: color-mix(in srgb, var(--series-native) 16%, transparent);
+  color: var(--ink-2);
+}
+
 .bar-track {
   height: 9px;
   overflow: hidden;
@@ -2884,10 +2889,6 @@ html[data-lang="en"] [data-lang-choice="en"] { color: var(--ink); font-weight: 6
 }
 
 .bar-row--arem .bar-read { color: var(--ink); font-weight: 600; }
-
-.bar-row--na .bar-label,
-.bar-row--na .bar-read { color: var(--ink-3); font-weight: 400; }
-.bar-row--na .bar-track { opacity: 0.45; }
 
 .bar-unit { color: var(--ink-3); font-size: 0.49rem; font-weight: 400; }
 

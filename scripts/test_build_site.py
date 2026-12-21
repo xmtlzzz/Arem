@@ -20,6 +20,8 @@ class SiteTests(unittest.TestCase):
         self.assertNotIn('class="latest-badge"', page)
         self.assertIn("Arem v0.2.5", page)
         self.assertIn("Explorer process CPU", page)
+        self.assertIn("483.62", page)
+        self.assertIn("706.57", page)
         self.assertIn("<span>v0.2.3</span>", page)
 
     def test_current_release_render(self):
@@ -32,6 +34,9 @@ class SiteTests(unittest.TestCase):
         self.assertNotIn("/releases/tag/v0.2.4", page)
         self.assertIn("Arem v0.2.5", page)
         self.assertIn("Explorer process CPU", page)
+        self.assertIn("120<span>/</span>120", page)
+        self.assertIn("483.62", page)
+        self.assertIn("706.57", page)
         self.assertNotIn("v0.2.2 historical baseline", page)
         self.assertIn("<span>v0.2.3</span>", page)
 
