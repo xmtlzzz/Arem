@@ -91,6 +91,21 @@ impl Color {
         [self.b, self.g, self.r, self.a]
     }
 
+    /// Converts to premultiplied top-down 32-bit DIBSection `[B, G, R, A]` byte order.
+    pub const fn to_premultiplied_bgra(self) -> [u8; 4] {
+        let a = self.a as u32;
+        [
+            ((self.b as u32 * a + 127) / 255) as u8,
+            ((self.g as u32 * a + 127) / 255) as u8,
+            ((self.r as u32 * a + 127) / 255) as u8,
+            self.a,
+        ]
+    }
+
+    pub const fn with_alpha(self, a: u8) -> Self {
+        Self { a, ..self }
+    }
+
     /// HSL lightness in `[0.0, 1.0]`, matching `arem-app/src/theme.rs::ParsedTheme::is_dark`.
     pub fn lightness(self) -> f32 {
         let max = self.r.max(self.g).max(self.b) as f32;
@@ -160,6 +175,10 @@ pub struct NativeMenuPalette {
     pub high_contrast: bool,
     pub rounded_corners: bool,
     pub backdrop: BackdropStyle,
+    /// Resolved surface opacity in `0.2..=1.0`, matching `arem-app`'s `ParsedTheme`.
+    ///
+    /// High-contrast palettes always keep opacity `1.0` and a fully opaque surface.
+    pub opacity: f32,
     pub font_size: f32,
     pub min_width: f32,
     pub max_width: f32,
@@ -182,13 +201,8 @@ impl NativeMenuPalette {
         };
 
         let raw_bg = parse(&theme.background, &preset.background, fallback_bg);
-        // Opaque DIBSection surface: flatten alpha against an appropriate base if a custom color has alpha.
-        let base_flatten = if raw_bg.is_dark() {
-            Color::rgb(0x18, 0x18, 0x18)
-        } else {
-            Color::rgb(0xF5, 0xF5, 0xF5)
-        };
-        let background = raw_bg.blend_over(base_flatten);
+        // Preserve the theme background's alpha; opaque preset colors stay byte-identical.
+        let background = raw_bg;
         let is_dark = match theme.preset {
             ThemePreset::LightFluent => background.is_dark(),
             ThemePreset::DarkFluent
@@ -281,6 +295,7 @@ impl NativeMenuPalette {
             high_contrast: false,
             rounded_corners: theme.rounded_corners,
             backdrop: theme.backdrop,
+            opacity: default_backdrop_opacity(theme.backdrop),
             font_size,
             min_width,
             max_width,
@@ -319,6 +334,7 @@ impl NativeMenuPalette {
             high_contrast: true,
             rounded_corners: false,
             backdrop: BackdropStyle::Solid,
+            opacity: 1.0,
             font_size,
             min_width,
             max_width,
@@ -378,6 +394,7 @@ impl NativeMenuPalette {
             high_contrast: true,
             rounded_corners: false,
             backdrop: BackdropStyle::Solid,
+            opacity: 1.0,
             font_size,
             min_width,
             max_width,
@@ -397,18 +414,77 @@ impl NativeMenuPalette {
         }
     }
 
+    /// Whether the surface uses the alpha-preserving premultiplied BGRA rendering path.
+    ///
+    /// High Contrast and an opaque `Solid` theme at full opacity keep the existing opaque
+    /// ClearType fast path; every configured DWM material and any effective transparency
+    /// uses premultiplied surface compositing.
+    pub fn is_translucent(&self) -> bool {
+        !self.is_opaque_surface()
+    }
+
+    fn is_opaque_surface(&self) -> bool {
+        self.high_contrast
+            || (self.backdrop == BackdropStyle::Solid
+                && self.background.a == 255
+                && self.opacity >= 0.999)
+    }
+
+    /// Effective 8-bit surface alpha combining `background.a`, `backdrop`, and `opacity`.
+    ///
+    /// Matches `arem-app/src/theme.rs::ParsedTheme::fill` quantization: alpha within
+    /// half an 8-bit step of opaque snaps to `255`.
+    pub fn surface_alpha(&self) -> u8 {
+        if self.high_contrast {
+            return 255;
+        }
+        let alpha = f32::from(self.background.a) / 255.0 * self.opacity;
+        if alpha >= 1.0 - 0.5 / 255.0 {
+            255
+        } else {
+            (alpha * 255.0).round().clamp(0.0, 255.0) as u8
+        }
+    }
+
+    /// Straight BGRA fill color painted as the base surface.
+    pub fn fill_color(&self) -> Color {
+        if self.is_translucent() {
+            Color::rgb(self.background.r, self.background.g, self.background.b)
+                .with_alpha(self.surface_alpha())
+        } else {
+            self.background.opaque()
+        }
+    }
+
     /// Maps the palette into DWM popup window appearance settings.
     ///
-    /// GDI `DrawTextW` clears alpha bytes on touched DIBSection pixels, so the native Win32 popup
-    /// keeps `BackdropStyle::Solid` while preserving Windows 11 rounded corners, dark-mode chrome,
-    /// and a palette-matched native DWM border.
+    /// Returns the configured material so DWM composites true translucency. A `Solid` backdrop
+    /// with a translucent background or `opacity < 1.0` switches to `BackdropStyle::Transparent`
+    /// so `DwmExtendFrameIntoClientArea(-1)` enables alpha compositing without forcing blur.
+    /// High Contrast always stays strictly opaque (`Solid`).
     pub fn popup_appearance(&self) -> PopupWindowAppearance {
+        let backdrop = if self.high_contrast {
+            BackdropStyle::Solid
+        } else if self.backdrop == BackdropStyle::Solid && self.is_translucent() {
+            BackdropStyle::Transparent
+        } else {
+            self.backdrop
+        };
         PopupWindowAppearance {
-            backdrop: BackdropStyle::Solid,
+            backdrop,
             rounded: self.rounded_corners && !self.high_contrast,
             dark_mode: self.is_dark,
             border_rgb: Some(self.border.to_rgb_u32()),
         }
+    }
+}
+
+fn default_backdrop_opacity(backdrop: BackdropStyle) -> f32 {
+    match backdrop {
+        BackdropStyle::Solid => 1.0,
+        BackdropStyle::Acrylic => 0.58,
+        BackdropStyle::Mica => 0.70,
+        BackdropStyle::Transparent => 0.78,
     }
 }
 
@@ -435,7 +511,7 @@ fn sanitize_metric(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
     finite.clamp(min, max)
 }
 
-/// Optional native-menu layout overrides sourced from Studio appearance settings.
+/// Optional native-menu layout and opacity overrides sourced from Studio appearance settings.
 ///
 /// Every field is optional and [`Default`] leaves the resolved palette untouched, so existing
 /// callers (including tests) need zero changes.
@@ -449,6 +525,8 @@ pub struct NativePaletteOverrides {
     pub icon_size: Option<f32>,
     /// Vertical gap between menu rows in logical pixels, clamped to `0.0..=8.0`.
     pub row_gap: Option<f32>,
+    /// Surface opacity in `0.2..=1.0`, matching `arem-app`'s `ParsedTheme`.
+    pub opacity: Option<f32>,
 }
 
 impl NativePaletteOverrides {
@@ -480,8 +558,18 @@ impl NativePaletteOverrides {
         if let Some(value) = self.row_gap.filter(|value| value.is_finite()) {
             palette.row_gap = value;
         }
+        if let Some(value) = self.opacity.filter(|value| value.is_finite()) {
+            palette.opacity = value;
+        }
+        palette.opacity = if palette.opacity.is_finite() {
+            palette.opacity.clamp(0.2, 1.0)
+        } else {
+            1.0
+        };
         palette.row_gap = palette.row_gap.clamp(MIN_ROW_GAP, MAX_ROW_GAP);
         if palette.high_contrast {
+            palette.opacity = 1.0;
+            palette.background = palette.background.opaque();
             palette.item_height = palette.item_height.max(HIGH_CONTRAST_MIN_ITEM_HEIGHT);
             palette.row_gap = palette.row_gap.max(HIGH_CONTRAST_MIN_ROW_GAP);
         }

@@ -342,7 +342,7 @@ translations! {
     RegistrationHint => ("仅影响当前用户。注销 Hook 时，Arem 只还原由它启用且此后未被更改的经典菜单设置。原先已启用或没有还原记录的设置会保留。", "Applies to the current user. Unregistering the hook restores the previous menu only if Arem enabled classic mode and the value still matches. Existing settings without an Arem backup are kept."),
     HookUpdateHint => ("更新或重新构建 arem_hook.dll 后，点击「重启资源管理器」加载新版 DLL。", "After updating or rebuilding arem_hook.dll, click Restart Explorer to load the new DLL."),
     MenuRenderer => ("菜单渲染器", "Menu renderer"),
-    MenuRendererDesc => ("新配置默认用 Win32 原生。试用仅覆盖单个本地 TXT 或文件夹。Win32 原生支持本地文件与文件夹、虚拟目录、UNC 路径及本地图标包；透明主题、不透明度低于 1 或读屏环境会回退 GPUI。", "New configurations use Win32 native. Trial covers one local TXT file or folder. Win32 native supports local files and folders, virtual folders, UNC paths and local icon packs; transparent themes, opacity below 1 and screen readers fall back to GPUI."),
+    MenuRendererDesc => ("新配置默认用 Win32 原生。试用仅覆盖单个本地 TXT 或文件夹。Win32 原生支持本地文件与文件夹、虚拟目录、UNC 路径、透明/Acrylic/Mica 主题、不透明度与本地图标包；仅读屏环境（以及试用档的非本地场景）会回退 GPUI。", "New configurations use Win32 native. Trial covers one local TXT file or folder. Win32 native supports local files and folders, virtual folders, UNC paths, transparent/Acrylic/Mica themes, opacity and local icon packs; only screen readers (and non-local scenes in trial mode) fall back to GPUI."),
     RendererGpui => ("GPUI 兼容", "GPUI compatibility"),
     RendererWin32Trial => ("Win32 试用", "Win32 trial"),
     RendererWin32Native => ("Win32 原生", "Win32 native"),

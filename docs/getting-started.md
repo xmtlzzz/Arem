@@ -122,10 +122,9 @@ cargo build --locked --workspace
 native_renderer = "enabled" # "off" | "trial_local_files" | "enabled"
 ```
 
-`trial_local_files` 与 `enabled` 共用全部展示前安全门禁。以下情况会自动回退到 `arem-app.exe --compat-server`，无需手动切换：
+`trial_local_files` 与 `enabled` 共用全部展示前安全门禁。Win32 原生渲染器支持本地图标包、透明背景、Acrylic/Mica/透明主题与不透明度低于 1；以下情况会自动回退到 `arem-app.exe --compat-server`，无需手动切换：
 
 - 虚拟目录，或任何 UNC / 非本地盘符 / 相对路径；
-- 本地图标包、透明背景或透明主题、非不透明窗口；
 - 屏幕阅读器开启，或系统主题无法由 Win32 路径正确呈现；
 - 进程内菜单检查器已武装，或常驻运行时无法确认原生绘制条件。
 

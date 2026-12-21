@@ -329,10 +329,11 @@ pub fn composite_rgba_icon_clipped(
                 let db = u16::from(dst_bgra[dst_idx]);
                 let dg = u16::from(dst_bgra[dst_idx + 1]);
                 let dr = u16::from(dst_bgra[dst_idx + 2]);
+                let da = u16::from(dst_bgra[dst_idx + 3]);
                 dst_bgra[dst_idx] = (u16::from(pb) + (db * inv_a + 127) / 255).min(255) as u8;
                 dst_bgra[dst_idx + 1] = (u16::from(pg) + (dg * inv_a + 127) / 255).min(255) as u8;
                 dst_bgra[dst_idx + 2] = (u16::from(pr) + (dr * inv_a + 127) / 255).min(255) as u8;
-                dst_bgra[dst_idx + 3] = 255;
+                dst_bgra[dst_idx + 3] = (u16::from(pa) + (da * inv_a + 127) / 255).min(255) as u8;
             }
         }
     }

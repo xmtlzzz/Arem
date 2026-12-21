@@ -179,8 +179,8 @@ pub enum NativeRendererMode {
     /// Local filesystem scenes (any single file, folder, drive, blank
     /// folder/desktop space, and multi-selection), virtual folder contexts, and
     /// lexically validated UNC network paths. Local icon packs render natively;
-    /// display-time safety fallbacks remain for transparency, opacity below 1,
-    /// unsupported themes, and screen readers.
+    /// transparent/Acrylic/Mica themes and opacity render natively; display-time
+    /// safety fallbacks remain for screen readers and unsupported scenes.
     Enabled,
 }
 

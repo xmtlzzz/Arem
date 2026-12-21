@@ -30,11 +30,11 @@ GPUI（`crates/arem-app/src/menu_view.rs`）与 Win32 原生渲染路径（`crat
 | 能力域 | GPUI 当前状态 | Win32 `native_menu` 当前状态 | 目标阶段 |
 | :--- | :--- | :--- | :--- |
 | 共享规则解析与动作 ID 映射 | 已接入 `MenuEngine` | 直接消费 `MenuView::from_resolved`，与 GPUI 契约完全一致 | **B-01 已完成** |
-| 主题与明暗/高对比度配色 | 完整支持（含 Acrylic/Mica/透明/圆角） | 已支持 5 套预设及系统高对比度（`SPI_GETHIGHCONTRAST` + `GetSysColor`）与 DWM 圆角/边框；透明背景与 `opacity < 1.0` 在展示前自动回退 GPUI | **B-02 / B-04 已完成** |
+| 主题与明暗/高对比度配色 | 完整支持（含 Acrylic/Mica/透明/圆角） | 已支持 5 套预设及系统高对比度（`SPI_GETHIGHCONTRAST` + `GetSysColor`）与 DWM 圆角/边框；Acrylic/Mica/透明、`#RRGGBBAA` 半透明背景与 `opacity < 1.0` 通过预乘 Alpha BGRA 表面与离屏文本覆盖率合成原生绘制 | **B-02 / B-04 / v0.2.6 已完成** |
 | 图标绘制（透明 RGBA / 内置 / 软件图标 / 图标包） | 完整支持（含本地图标包） | 已支持 32-bit 预乘 Alpha RGBA 合成（零黑框/光晕）、DPI 缩放语义矢量图标、`launch_program` 会话缓存及本地图标包（SVG/PNG/ICO、明暗变体与资源预算，优先于原生命令位图与内置图标） | **B-02 / B-04 / v0.2.6 已完成** |
 | 多屏与 Per-Monitor DPI 缩放（100%–200%） | 完整支持 | 已支持 Per-Monitor-V2 DPI（96/120/144/192）、`WM_DPICHANGED` 动态重绘与累计设备像素边界取整（零漂移/零裁切） | **B-02 已完成** |
 | 快捷操作栏（剪切/复制/粘贴/重命名/删除/属性） | 完整支持 | 已接入顶部快捷栏布局、绘制、悬浮/Tab 焦点、禁用跳过与 `MenuView::actions` 激活 | **B-02 已完成** |
 | 中英文键入搜索、超长菜单自动分栏与边缘滚动 | 完整支持 | 已接入中英文多词过滤+面包屑、IME 组合预览下划线、`Esc` 恢复原焦点、分隔线感知多列平衡与隐藏滚动条滚轮/14px 边缘滚动 | **B-02 已完成** |
 | 延迟子菜单按需展开、请求代次与关闭取消 | 完整支持（`Branches`） | 已实现 `NativeBranchSession` 请求代次与迟到丢弃、关闭/取消令牌（`Arc<AtomicBool>`）立即停发 `Expand`、会话缓存防重复拉取、`WM_APP + 1` 非阻塞窗口回注与悬停展开/移开取消 | **B-03 已完成** |
-| 真实右键小范围试用、故障回退与千次压测 | 完整支持 | 已接入 `behavior.native_renderer = "trial_local_files"`（默认 `off`），仅对本地单 `.txt` / 本地单文件夹零 GPUI 启动开放；读屏/透明主题/其他场景/初始化失败在展示前回退 GPUI 并保留原 `first_deadline`；超时放行系统原生菜单，已展示/已执行禁止重放；1,000 次真实 Win32 开关周期 GDI/USER/内核句柄零持续增长压测通过 | **B-04 已完成** |
+| 真实右键小范围试用、故障回退与千次压测 | 完整支持 | 已接入 `behavior.native_renderer = "trial_local_files"`（默认 `off`），仅对本地单 `.txt` / 本地单文件夹零 GPUI 启动开放；读屏/其他场景/初始化失败在展示前回退 GPUI 并保留原 `first_deadline`；超时放行系统原生菜单，已展示/已执行禁止重放；1,000 次真实 Win32 开关周期 GDI/USER/内核句柄零持续增长压测通过 | **B-04 已完成** |
 | 无障碍（UIA / 屏幕阅读器）与 IME 组合输入 | GPUI + AccessKit | 已完成 IME 组合输入（`WM_IME_COMPOSITION`）及显示前屏幕阅读器检测 `native_renderer_support`（读屏激活时展示前自动回退 GPUI 并记录 `screen_reader`） | **B-02 / B-04 已完成** |

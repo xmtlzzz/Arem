@@ -91,9 +91,9 @@ impl StudioView {
                             )
                             .child(
                                 div().text_xs().text_color(palette.muted).child(if zh {
-                                    "Win32 原生：本地文件与文件夹、虚拟目录、UNC 路径及本地图标包 · Win32 试用：仅限单个本地 TXT 文件或文件夹 · GPUI：透明主题、不透明度低于 1 或读屏软件。不满足条件时自动回退到 GPUI；保存成功后生效并关闭本提示。"
+                                    "Win32 原生：本地文件与文件夹、虚拟目录、UNC 路径、透明/Acrylic/Mica 主题、不透明度及本地图标包 · Win32 试用：仅限单个本地 TXT 文件或文件夹 · GPUI：读屏软件（及试用档的非本地场景）。不满足条件时自动回退到 GPUI；保存成功后生效并关闭本提示。"
                                 } else {
-                                    "Win32 native: local files and folders, virtual folders, UNC paths and local icon packs · Win32 trial: only a single local TXT file or folder · GPUI: transparent themes, opacity below 1 or screen readers. Falls back to GPUI automatically when conditions are not met; saving applies the choice and closes this tip."
+                                    "Win32 native: local files and folders, virtual folders, UNC paths, transparent/Acrylic/Mica themes, opacity and local icon packs · Win32 trial: only a single local TXT file or folder · GPUI: active screen readers (and non-local scenes in trial mode). Falls back to GPUI automatically when conditions are not met; saving applies the choice and closes this tip."
                                 }),
                             ),
                     )
@@ -198,8 +198,8 @@ fn preview_renderer_readiness_with(
         high_contrast_active,
     ) {
         Ok(()) => RendererReadiness::Eligible,
-        // evaluate_native_trial_eligibility already checked theme, screen reader,
-        // high contrast, and opacity, and Off returned early above.
+        // evaluate_native_trial_eligibility already checked active screen readers
+        // (and Off returned early above).
         // Taskbar menus only skip the local-scene gate.
         Err(NativeTrialFallbackReason::UnsupportedScene) if context == PreviewContext::Taskbar => {
             RendererReadiness::Eligible
@@ -324,10 +324,6 @@ fn fallback_label(reason: NativeTrialFallbackReason, locale: UiLocale) -> &'stat
             text("Studio 检查器已就绪", "Studio inspector armed")
         }
         NativeTrialFallbackReason::ScreenReader => text("读屏软件已启用", "Screen reader active"),
-        NativeTrialFallbackReason::UnsupportedTheme => text(
-            "透明主题或不透明度需要 GPUI",
-            "Transparency or opacity requires GPUI",
-        ),
         NativeTrialFallbackReason::UnsupportedScene => {
             text("场景不在 Win32 覆盖范围", "Scene outside Win32 coverage")
         }
@@ -362,7 +358,6 @@ mod tests {
         for reason in [
             NativeTrialFallbackReason::InspectorArmed,
             NativeTrialFallbackReason::ScreenReader,
-            NativeTrialFallbackReason::UnsupportedTheme,
             NativeTrialFallbackReason::UnsupportedScene,
             NativeTrialFallbackReason::EmptyMenu,
             NativeTrialFallbackReason::WindowInitFailed,
@@ -425,7 +420,16 @@ mod tests {
         settings.appearance.opacity = Some(0.5);
         assert_eq!(
             preview_renderer_readiness_with(&settings, PreviewContext::File, false, false),
-            RendererReadiness::Fallback(NativeTrialFallbackReason::UnsupportedTheme)
+            RendererReadiness::Eligible
+        );
+        settings.core.theme.backdrop = arem_core::BackdropStyle::Transparent;
+        assert_eq!(
+            preview_renderer_readiness_with(&settings, PreviewContext::File, false, false),
+            RendererReadiness::Eligible
+        );
+        assert_eq!(
+            preview_renderer_readiness_with(&settings, PreviewContext::File, true, false),
+            RendererReadiness::Fallback(NativeTrialFallbackReason::ScreenReader)
         );
     }
 
@@ -453,7 +457,16 @@ mod tests {
         settings.appearance.opacity = Some(0.8);
         assert_eq!(
             evaluate_native_trial_eligibility(&settings, &unc, false, false, false),
-            Err(NativeTrialFallbackReason::UnsupportedTheme)
+            Ok(())
+        );
+        settings.core.theme.backdrop = arem_core::BackdropStyle::Transparent;
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &unc, false, false, false),
+            Ok(())
+        );
+        assert_eq!(
+            evaluate_native_trial_eligibility(&settings, &unc, false, true, false),
+            Err(NativeTrialFallbackReason::ScreenReader)
         );
     }
 }

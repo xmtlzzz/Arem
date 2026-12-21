@@ -17,8 +17,8 @@ use arem_win::WinError;
 use arem_win::native_menu::{
     NativeBranchSession, NativeDispatchGuard, NativeIconPack, NativeMenuPalette,
     NativePaletteOverrides, NativePopupCancelHandle, NativePopupOptions, NativePopupOutcome,
-    NativePopupWindow, NativeRendererFallbackReason, NativeRendererSupport, Win32FocusRestorer,
-    native_renderer_support, native_renderer_support_with,
+    NativePopupWindow, NativeRendererSupport, Win32FocusRestorer, native_renderer_support,
+    native_renderer_support_with,
 };
 use arem_win::pipe::BranchLoader;
 
@@ -71,7 +71,6 @@ pub struct NativeBridgeResult {
 pub enum NativeTrialFallbackReason {
     InspectorArmed,
     ScreenReader,
-    UnsupportedTheme,
     UnsupportedScene,
     EmptyMenu,
     WindowInitFailed,
@@ -82,7 +81,6 @@ impl NativeTrialFallbackReason {
         match self {
             Self::InspectorArmed => "inspector_armed",
             Self::ScreenReader => "screen_reader",
-            Self::UnsupportedTheme => "unsupported_theme",
             Self::UnsupportedScene => "unsupported_scene",
             Self::EmptyMenu => "empty_menu",
             Self::WindowInitFailed => "window_init_failed",
@@ -141,25 +139,15 @@ pub fn evaluate_native_trial_eligibility(
     if inspector_armed {
         return Err(NativeTrialFallbackReason::InspectorArmed);
     }
-    match native_renderer_support_with(
-        &settings.core.theme,
-        screen_reader_active,
-        high_contrast_active,
+    if matches!(
+        native_renderer_support_with(
+            &settings.core.theme,
+            screen_reader_active,
+            high_contrast_active
+        ),
+        NativeRendererSupport::FallbackToGpui(_)
     ) {
-        NativeRendererSupport::Supported { .. } => {}
-        NativeRendererSupport::FallbackToGpui(NativeRendererFallbackReason::ScreenReaderActive) => {
-            return Err(NativeTrialFallbackReason::ScreenReader);
-        }
-        NativeRendererSupport::FallbackToGpui(NativeRendererFallbackReason::UnsupportedTheme) => {
-            return Err(NativeTrialFallbackReason::UnsupportedTheme);
-        }
-    }
-    if settings
-        .appearance
-        .opacity
-        .is_some_and(|opacity| opacity < 0.999)
-    {
-        return Err(NativeTrialFallbackReason::UnsupportedTheme);
+        return Err(NativeTrialFallbackReason::ScreenReader);
     }
 
     let scene = match settings.core.behavior.native_renderer {
@@ -298,9 +286,9 @@ pub fn check_native_trial_eligibility(
 ///
 /// Unlike the in-process GPUI trial, an armed inspector must not force a GPUI
 /// fallback: the runtime captures the menu it shows natively, including lazy
-/// branches, and publishes the one-shot snapshot over IPC. Theme, scene,
-/// accessibility, opacity, and scene gates still apply, and a rejection is forwarded
-/// to the compatibility renderer after the root context has been recorded.
+/// branches, and publishes the one-shot snapshot over IPC. Scene and
+/// accessibility gates still apply, and a rejection is forwarded to the
+/// compatibility renderer after the root context has been recorded.
 pub fn check_runtime_native_trial_eligibility(
     settings: &Settings,
     context: &MenuContext,
@@ -310,18 +298,14 @@ pub fn check_runtime_native_trial_eligibility(
 }
 
 /// Taskbar menus have no selection and no Explorer lazy branches, so the
-/// local-file scene gate does not apply. Theme, accessibility, opacity, and
-/// renderer-mode gates still decide whether Win32 can render the menu.
+/// local-file scene gate does not apply. Accessibility and renderer-mode gates
+/// still decide whether Win32 can render the menu.
 pub fn native_taskbar_eligible(settings: &Settings) -> bool {
     settings.core.behavior.native_renderer != NativeRendererMode::Off
         && matches!(
             native_renderer_support(&settings.core.theme),
             NativeRendererSupport::Supported { .. }
         )
-        && !settings
-            .appearance
-            .opacity
-            .is_some_and(|opacity| opacity < 0.999)
 }
 
 /// Configuration-only gate used by `Ping` to avoid prestarting GPUI at all.
@@ -351,10 +335,6 @@ pub fn native_trial_config_eligible_with(
             ),
             NativeRendererSupport::Supported { .. }
         )
-        && !settings
-            .appearance
-            .opacity
-            .is_some_and(|opacity| opacity < 0.999)
 }
 
 pub(crate) fn is_local_drive_path(path: &str) -> bool {
@@ -876,6 +856,7 @@ fn run_native_trial_popup_with(
         max_width: Some(settings.appearance.menu_max_width),
         icon_size: Some(f32::from(icon_pack.icon_size)),
         row_gap: Some(settings.appearance.effective_row_gap()),
+        opacity: settings.appearance.opacity,
     };
     let can_show_ticket = Arc::clone(&ticket);
     let on_shown_ticket = Arc::clone(&ticket);

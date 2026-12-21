@@ -27,7 +27,7 @@ Arem 的架构边界要求 **Explorer 进程内的 `arem-hook` 仅承担菜单�
 
 1. **严格维持进程职责边界**：Explorer 内的 `arem-hook` 仍只做 `HMENU` 捕获、延迟分支按需展开响应与目标 `command_id` 单次执行；所有主题解析、布局计算、图标合成、搜索过滤与绘制完全位于独立进程侧的 `crates/arem-win/src/native_menu/`。
 2. **单一契约输入，绝不复制规则引擎**：`native_menu` 直接消费 `arem_core::MenuView` 与 `arem_core::ThemeConfig`，不接触也不重复求值 `MenuItemRule` 或 `NativeItemRule`。
-3. **不透明 `DIBSection` + DWM 窗口外观**：使用 `WS_POPUP` + `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，复用 `arem_win::window::apply_popup_window_appearance`（启用 Windows 11 原生圆角 `DWMWCP_ROUND`、沉浸暗色标志与 `DWMWA_BORDER_COLOR` 边框色），客户端区始终由单次 `BitBlt` 提交 32-bit BGRA `DIBSection` 并以 `WM_ERASEBKGND => 1` 消除擦除闪烁；由于 GDI `DrawTextW` 会清零触及像素的高字节 Alpha，弹出窗口统一采用 `BackdropStyle::Solid` DWM 材质，确保 ClearType 字体在所有主题和高对比度下清晰锐利、不发虚透底。
+3. **32-bit BGRA `DIBSection` + DWM 窗口外观**：使用 `WS_POPUP` + `WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，复用 `arem_win::window::apply_popup_window_appearance`（启用 Windows 11 原生圆角 `DWMWCP_ROUND`、沉浸暗色标志与 `DWMWA_BORDER_COLOR` 边框色），客户端区始终由单次 `BitBlt` 提交 32-bit BGRA `DIBSection` 并以 `WM_ERASEBKGND => 1` 消除擦除闪烁。不透明纯色与高对比度保留 ClearType 快速路径；Acrylic/Mica/透明与 `opacity < 1.0` 使用预乘 Alpha 表面合成，文字经可复用黑色暂存 DIB 读取 `DrawTextW` 字形覆盖率后以 `source-over` 合成，避免 GDI 清零目标 Alpha 字节。
 4. **显示前无障碍回退门禁**：调用方（B-04 渲染器调度层）在显示 Win32 原生弹出窗口前调用 `native_renderer_support(&theme)`；当系统开启屏幕阅读器（`SPI_GETSCREENREADER`）时直接回退至 GPUI 路径，避免半残 UIA 影响读屏用户。
 
 ## 4. 模块划分（`crates/arem-win/src/native_menu/`）

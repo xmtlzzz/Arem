@@ -104,25 +104,33 @@ fn native_trial_eligibility_covers_scene_theme_accessibility_and_config_gate() {
     opacity.appearance.opacity = Some(0.75);
     assert_eq!(
         evaluate_native_trial_eligibility(&opacity, &txt, false, false, false),
-        Err(NativeTrialFallbackReason::UnsupportedTheme)
+        Ok(())
+    );
+    assert_eq!(
+        evaluate_native_trial_eligibility(&opacity, &txt, false, true, false),
+        Err(NativeTrialFallbackReason::ScreenReader),
+        "opacity themes still defer to GPUI for active screen readers"
     );
 
     let mut transparent_backdrop = settings.clone();
     transparent_backdrop.core.theme.backdrop = BackdropStyle::Transparent;
     assert_eq!(
         evaluate_native_trial_eligibility(&transparent_backdrop, &txt, false, false, false),
-        Err(NativeTrialFallbackReason::UnsupportedTheme)
+        Ok(())
     );
     let mut alpha_background = settings.clone();
     alpha_background.core.theme.background = "#20202080".into();
     assert_eq!(
         evaluate_native_trial_eligibility(&alpha_background, &txt, false, false, false),
-        Err(NativeTrialFallbackReason::UnsupportedTheme)
+        Ok(())
     );
-    // System high contrast deliberately bypasses the transparency gate.
     assert_eq!(
         evaluate_native_trial_eligibility(&transparent_backdrop, &txt, false, false, true),
         Ok(())
+    );
+    assert_eq!(
+        evaluate_native_trial_eligibility(&transparent_backdrop, &txt, false, true, false),
+        Err(NativeTrialFallbackReason::ScreenReader)
     );
 
     let mut markdown = txt.clone();
@@ -188,10 +196,10 @@ fn native_trial_eligibility_covers_scene_theme_accessibility_and_config_gate() {
     assert!(native_trial_config_eligible_with(
         &icon_pack, false, false, false
     ));
-    assert!(!native_trial_config_eligible_with(
+    assert!(native_trial_config_eligible_with(
         &opacity, false, false, false
     ));
-    assert!(!native_trial_config_eligible_with(
+    assert!(native_trial_config_eligible_with(
         &transparent_backdrop,
         false,
         false,
@@ -234,10 +242,10 @@ fn runtime_trial_allows_an_armed_inspector_and_taskbar_uses_the_renderer_gate() 
     assert!(native_taskbar_eligible(&icon_pack));
     let mut opacity = settings.clone();
     opacity.appearance.opacity = Some(0.5);
-    assert!(!native_taskbar_eligible(&opacity));
+    assert!(native_taskbar_eligible(&opacity));
     let mut transparent = settings.clone();
     transparent.core.theme.backdrop = BackdropStyle::Transparent;
-    assert!(!native_taskbar_eligible(&transparent));
+    assert!(native_taskbar_eligible(&transparent));
 }
 
 fn enabled_settings() -> Settings {
@@ -416,20 +424,17 @@ fn enabled_mode_keeps_every_display_time_safety_fallback() {
     assert_eq!(eligible(&icon_pack, &txt), Ok(()));
     let mut opacity = settings.clone();
     opacity.appearance.opacity = Some(0.75);
-    assert_eq!(
-        eligible(&opacity, &txt),
-        Err(NativeTrialFallbackReason::UnsupportedTheme)
-    );
+    assert_eq!(eligible(&opacity, &txt), Ok(()));
     let mut transparent = settings.clone();
     transparent.core.theme.backdrop = BackdropStyle::Transparent;
-    assert_eq!(
-        eligible(&transparent, &txt),
-        Err(NativeTrialFallbackReason::UnsupportedTheme)
-    );
-    // System high contrast deliberately bypasses the transparency gate.
+    assert_eq!(eligible(&transparent, &txt), Ok(()));
     assert_eq!(
         evaluate_native_trial_eligibility(&transparent, &txt, false, false, true),
         Ok(())
+    );
+    assert_eq!(
+        evaluate_native_trial_eligibility(&transparent, &txt, false, true, false),
+        Err(NativeTrialFallbackReason::ScreenReader)
     );
     let mut off = settings.clone();
     off.core.behavior.native_renderer = NativeRendererMode::Off;
@@ -458,12 +463,12 @@ fn enabled_mode_is_config_eligible_and_keeps_the_shared_gates() {
     ));
     let mut opacity = settings.clone();
     opacity.appearance.opacity = Some(0.5);
-    assert!(!native_trial_config_eligible_with(
+    assert!(native_trial_config_eligible_with(
         &opacity, false, false, false
     ));
     let mut transparent = settings.clone();
     transparent.core.theme.backdrop = BackdropStyle::Transparent;
-    assert!(!native_trial_config_eligible_with(
+    assert!(native_trial_config_eligible_with(
         &transparent,
         false,
         false,

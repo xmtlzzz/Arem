@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
-use arem_core::{BackdropStyle, MenuActionBinding, MenuView, ThemeConfig, ThemePreset};
+use arem_core::{MenuActionBinding, MenuView, ThemeConfig, ThemePreset};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, HMODULE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
@@ -53,7 +53,7 @@ use super::session::{
     Win32FocusRestorer, finalize_popup_outcome,
 };
 use super::state::{MenuKey, NativeMenuState, StateOutcome};
-use super::theme::{Color, NativeMenuPalette, NativePaletteOverrides, is_system_high_contrast};
+use super::theme::{NativeMenuPalette, NativePaletteOverrides, is_system_high_contrast};
 
 impl PopupWindowAppearance {
     /// Resolves the DWM/Acrylic appearance for a configured menu theme.
@@ -182,8 +182,6 @@ impl<A: PopupImeAssociator> Drop for ImeAssociationGuard<A> {
 pub enum NativeRendererFallbackReason {
     /// A screen reader is active (`SPI_GETSCREENREADER`); GPUI + AccessKit provides full UIA.
     ScreenReaderActive,
-    /// The configured backdrop/background needs real transparency that this GDI surface cannot draw.
-    UnsupportedTheme,
 }
 
 /// Pre-display eligibility result consulted by B-04 before presenting the Win32 native surface.
@@ -215,7 +213,7 @@ pub fn native_renderer_support(theme: &ThemeConfig) -> NativeRendererSupport {
 
 /// Deterministic variant of [`native_renderer_support`] for unit tests.
 pub fn native_renderer_support_with(
-    theme: &ThemeConfig,
+    _theme: &ThemeConfig,
     screen_reader_active: bool,
     high_contrast_active: bool,
 ) -> NativeRendererSupport {
@@ -223,16 +221,6 @@ pub fn native_renderer_support_with(
         return NativeRendererSupport::FallbackToGpui(
             NativeRendererFallbackReason::ScreenReaderActive,
         );
-    }
-    if !high_contrast_active {
-        let transparent_backdrop = theme.backdrop == BackdropStyle::Transparent;
-        let transparent_background =
-            Color::from_hex(&theme.background).is_some_and(|color| color.a < 255);
-        if transparent_backdrop || transparent_background {
-            return NativeRendererSupport::FallbackToGpui(
-                NativeRendererFallbackReason::UnsupportedTheme,
-            );
-        }
     }
     NativeRendererSupport::Supported {
         high_contrast: high_contrast_active,
@@ -2239,7 +2227,8 @@ pub fn run_offscreen_smoke(
             let corner_bg = surface
                 .pixel_rgb(surface.width() - 1 - bg_inset, bg_inset)
                 .ok_or(WinError::Unavailable("failed to sample rendered surface"))?;
-            if corner_bg != palette.background {
+            let [bg_b, bg_g, bg_r, _] = palette.fill_color().to_premultiplied_bgra();
+            if corner_bg.r != bg_r || corner_bg.g != bg_g || corner_bg.b != bg_b {
                 return Err(WinError::Unavailable(
                     "rendered background does not match theme palette",
                 ));
@@ -2506,7 +2495,7 @@ mod tests {
         enable_per_monitor_dpi_v2();
         let mut theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
         theme.background = "#F2F2F2".into();
-        theme.backdrop = BackdropStyle::Acrylic;
+        theme.backdrop = arem_core::BackdropStyle::Acrylic;
         theme.rounded_corners = false;
         theme.font_size = 17.0;
         let mut host = WarmPopupHost::new();

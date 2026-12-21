@@ -832,8 +832,6 @@ operation = { type = "hide" }
 fn custom_first_imported_action_executes_and_full_menu_falls_back() {
     let mut settings = mixed_imported_settings();
     settings.core.enabled = true;
-    // The fixture's 0.82 opacity disallows native_taskbar_eligible.
-    settings.appearance.opacity = None;
     let original = settings.clone();
     let execute_imported: NativeFn = Arc::new(|bridge, _context, _reply, _receiver| {
         let view = bridge.initial_view();
@@ -2008,9 +2006,7 @@ fn popup_ping_does_not_prewarm_when_unavailable() {
     trial.core.behavior.native_renderer = NativeRendererMode::TrialLocalFiles;
     let mut disabled = enabled_settings();
     disabled.core.enabled = false;
-    let mut unsupported = enabled_settings();
-    unsupported.appearance.opacity = Some(0.5);
-    for settings in [off, trial, disabled, unsupported] {
+    for settings in [off, trial, disabled] {
         let (service, counts) = service(settings, Arc::new(dismiss));
         let mut loader = |_| vec![];
         let _ = service.handle(
@@ -2020,6 +2016,24 @@ fn popup_ping_does_not_prewarm_when_unavailable() {
             &mut loader,
         );
         assert_eq!(counts.prewarm.load(Ordering::Relaxed), 0);
+    }
+
+    // Translucent themes are natively eligible and prewarm the Win32 host.
+    let mut opacity_settings = enabled_settings();
+    opacity_settings.appearance.opacity = Some(0.72);
+    let mut transparent_settings = enabled_settings();
+    transparent_settings.core.theme.backdrop = arem_core::BackdropStyle::Transparent;
+    transparent_settings.appearance.opacity = Some(0.72);
+    for translucent in [opacity_settings, transparent_settings] {
+        let (service, counts) = service(translucent, Arc::new(dismiss));
+        let mut loader = |_| vec![];
+        let _ = service.handle(
+            IpcRequest::Ping {
+                popup: Some(Default::default()),
+            },
+            &mut loader,
+        );
+        assert_eq!(counts.prewarm.load(Ordering::Relaxed), 1);
     }
 
     let (armed, counts) = service(enabled_settings(), Arc::new(dismiss));
@@ -2065,12 +2079,24 @@ fn runtime_routes_icon_pack_virtual_and_unc_scenes_to_native() {
     extended_unc.paths[0] = r"\\?\UNC\server\share\notes.txt".into();
     let mut unc_background = MenuContext::sample_background();
     unc_background.directory = Some(r"\\server\share".into());
+    let mut acrylic = enabled_settings();
+    acrylic.core.theme = arem_core::ThemeConfig::from_preset(arem_core::ThemePreset::DarkFluent);
+    let mut mica = enabled_settings();
+    mica.core.theme = arem_core::ThemeConfig::from_preset(arem_core::ThemePreset::LightFluent);
+    let mut transparent = enabled_settings();
+    transparent.core.theme.backdrop = arem_core::BackdropStyle::Transparent;
+    let mut opacity = enabled_settings();
+    opacity.appearance.opacity = Some(0.72);
     for (index, (settings, context)) in [
         (icon_pack, txt_context()),
         (enabled_settings(), virtual_context),
         (enabled_settings(), unc_txt),
         (enabled_settings(), extended_unc),
         (enabled_settings(), unc_background),
+        (acrylic, txt_context()),
+        (mica, txt_context()),
+        (transparent, txt_context()),
+        (opacity, txt_context()),
     ]
     .into_iter()
     .enumerate()

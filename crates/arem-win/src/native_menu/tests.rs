@@ -106,6 +106,21 @@ fn synthetic_rows_view(count: usize, separator_every: Option<usize>) -> MenuView
     }
 }
 
+fn expected_fill_rgb(palette: &NativeMenuPalette) -> Color {
+    let [b, g, r, _] = palette.fill_color().to_premultiplied_bgra();
+    Color::rgb(r, g, b)
+}
+
+fn assert_valid_premultiplied_bgra(pixels: &[u8], context: &str) {
+    for (index, px) in pixels.as_chunks::<4>().0.iter().enumerate() {
+        let (b, g, r, a) = (px[0], px[1], px[2], px[3]);
+        assert!(
+            b <= a && g <= a && r <= a,
+            "{context}: pixel {index} is not premultiplied BGRA: {px:?}"
+        );
+    }
+}
+
 #[test]
 fn palettes_cover_all_presets_high_contrast_and_offscreen_pixels() {
     for preset in [
@@ -167,7 +182,9 @@ fn palettes_cover_all_presets_high_contrast_and_offscreen_pixels() {
     transparent_backdrop.backdrop = BackdropStyle::Transparent;
     assert_eq!(
         native_renderer_support_with(&transparent_backdrop, false, false),
-        NativeRendererSupport::FallbackToGpui(NativeRendererFallbackReason::UnsupportedTheme)
+        NativeRendererSupport::Supported {
+            high_contrast: false
+        }
     );
     assert_eq!(
         native_renderer_support_with(&transparent_backdrop, false, true),
@@ -175,11 +192,17 @@ fn palettes_cover_all_presets_high_contrast_and_offscreen_pixels() {
             high_contrast: true
         }
     );
+    assert_eq!(
+        native_renderer_support_with(&transparent_backdrop, true, false),
+        NativeRendererSupport::FallbackToGpui(NativeRendererFallbackReason::ScreenReaderActive)
+    );
     let mut alpha_background = default_theme.clone();
     alpha_background.background = "#20202080".into();
     assert_eq!(
         native_renderer_support_with(&alpha_background, false, false),
-        NativeRendererSupport::FallbackToGpui(NativeRendererFallbackReason::UnsupportedTheme)
+        NativeRendererSupport::Supported {
+            high_contrast: false
+        }
     );
 
     // Cancellation before a window exists just flips the shared flag safely.
@@ -294,9 +317,10 @@ fn palettes_cover_all_presets_high_contrast_and_offscreen_pixels() {
 
         // Unselected row 2 (disabled) background interior matches palette.background.
         let row2_y = (content_y + state.layout().row * 2.5).round() as i32;
+        let expected_background = expected_fill_rgb(&palette);
         assert_eq!(
             surface.pixel_rgb(sample_x, row2_y),
-            Some(palette.background),
+            Some(expected_background),
             "disabled row background mismatch"
         );
 
@@ -417,10 +441,9 @@ fn rgba_alpha_compositing_blends_cleanly_over_dark_and_light_without_black_halo(
     let surface = renderer.render(&state, 96).unwrap();
     // Icon center is at x = PANEL_PADDING + 8 + 8 = 21, y = PANEL_PADDING + 16 = 21.
     let blended = surface.pixel_rgb(21, 21).unwrap();
+    let [bg_b, bg_g, bg_r, _] = light_palette.fill_color().to_premultiplied_bgra();
     assert!(
-        blended.r >= light_palette.background.r
-            && blended.g >= light_palette.background.g
-            && blended.b >= light_palette.background.b,
+        blended.r >= bg_r && blended.g >= bg_g && blended.b >= bg_b,
         "white semi-transparent icon on light surface must stay bright, got {blended:?}"
     );
 
@@ -2877,9 +2900,10 @@ fn missing_custom_icon_file_without_native_renders_exact_background_without_blac
     let surface = renderer.render(&state, 96).expect("render dark frame");
 
     let colors = icon_slot_colors(surface, &state, &palette, 96, 0);
+    let expected_background = expected_fill_rgb(&palette);
     for color in &colors {
         assert_eq!(
-            *color, palette.background,
+            *color, expected_background,
             "a missing custom icon without a native fallback must leave a clean transparent slot"
         );
     }
@@ -3451,4 +3475,403 @@ fn unc_launch_program_and_custom_icon_lookups_skip_without_network_io() {
     assert!(!custom_icon_file_is_usable(
         r"\\?\UNC\server\share\icon.ico"
     ));
+}
+
+fn translucent_probe_palettes() -> Vec<(&'static str, NativeMenuPalette)> {
+    let mut palettes = Vec::new();
+
+    let acrylic = NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::DarkFluent));
+    assert_eq!(acrylic.backdrop, BackdropStyle::Acrylic);
+    assert_eq!(acrylic.popup_appearance().backdrop, BackdropStyle::Acrylic);
+    palettes.push(("acrylic", acrylic));
+
+    let mica = NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::LightFluent));
+    assert_eq!(mica.backdrop, BackdropStyle::Mica);
+    assert_eq!(mica.popup_appearance().backdrop, BackdropStyle::Mica);
+    palettes.push(("mica", mica));
+
+    let mut transparent_theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    transparent_theme.backdrop = BackdropStyle::Transparent;
+    let transparent = NativeMenuPalette::from_theme(&transparent_theme);
+    assert_eq!(transparent.backdrop, BackdropStyle::Transparent);
+    assert_eq!(
+        transparent.popup_appearance().backdrop,
+        BackdropStyle::Transparent
+    );
+    palettes.push(("transparent", transparent));
+
+    let mut alpha_theme = ThemeConfig::from_preset(ThemePreset::NilesoftDark);
+    alpha_theme.background = "#20202080".into();
+    let alpha = NativeMenuPalette::from_theme(&alpha_theme);
+    assert_eq!(alpha.background.a, 0x80);
+    assert_eq!(alpha.surface_alpha(), 0x80);
+    assert_eq!(
+        alpha.popup_appearance().backdrop,
+        BackdropStyle::Transparent,
+        "a translucent Solid background uses DWM frame alpha without blur"
+    );
+    palettes.push(("rgba-background", alpha));
+
+    let mut opacity =
+        NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::NilesoftDark));
+    NativePaletteOverrides {
+        opacity: Some(0.72),
+        ..NativePaletteOverrides::default()
+    }
+    .apply(&mut opacity);
+    assert_eq!(opacity.surface_alpha(), 184);
+    assert_eq!(
+        opacity.popup_appearance().backdrop,
+        BackdropStyle::Transparent
+    );
+    palettes.push(("opacity-0.72-solid", opacity));
+
+    let mut acrylic_opacity =
+        NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::DarkFluent));
+    NativePaletteOverrides {
+        opacity: Some(0.72),
+        ..NativePaletteOverrides::default()
+    }
+    .apply(&mut acrylic_opacity);
+    assert_eq!(acrylic_opacity.surface_alpha(), 184);
+    palettes.push(("opacity-0.72-acrylic", acrylic_opacity));
+
+    palettes
+}
+
+#[test]
+fn translucent_surfaces_keep_premultiplied_alpha_across_materials_text_and_icons() {
+    let view = synthetic_rows_view(4, None);
+    let mut renderer = NativeMenuRenderer::new();
+
+    for (label, palette) in translucent_probe_palettes() {
+        assert!(
+            palette.is_translucent(),
+            "{label}: expected translucent path"
+        );
+        let expected_alpha = palette.surface_alpha();
+        assert!(
+            expected_alpha > 0 && expected_alpha < 255,
+            "{label}: expected translucent surface alpha, got {expected_alpha}"
+        );
+        assert_eq!(palette.fill_color().a, expected_alpha, "{label}");
+
+        let mut state = NativeMenuState::new(view.clone(), palette, Some((1280.0, 720.0)));
+        let _ = state.start_search();
+        state.set_selection(Some(ActiveSelection::Item(1)));
+        let surface = renderer
+            .render(&state, 96)
+            .expect("render translucent frame");
+        let pixels = surface.pixels();
+        assert_valid_premultiplied_bgra(pixels, label);
+
+        let stride = surface.width() as usize;
+        let layout = state.layout();
+        let sample_x = surface.width() - 14;
+        let row2_y = (layout.content_rect.y + layout.row * 2.5).round() as i32;
+        let bg_idx = (row2_y as usize * stride + sample_x as usize) * 4;
+        assert_eq!(
+            pixels[bg_idx + 3],
+            expected_alpha,
+            "{label}: unselected background alpha"
+        );
+        let mut bg = [0u8; 4];
+        bg.copy_from_slice(&pixels[bg_idx..bg_idx + 4]);
+        let expected_bg = palette.fill_color().to_premultiplied_bgra();
+        assert_eq!(
+            bg, expected_bg,
+            "{label}: background fill must be premultiplied"
+        );
+
+        // Row 0 is unselected: text pixels must have alpha strictly greater than background alpha,
+        // proving GDI text rasterization never wiped destination alpha bytes.
+        let (icon_x, icon_y, icon_px) = icon_slot_region(&state, &palette, 96, 0);
+        let bounds =
+            layout.row_device_bounds(state.visible_items(), 0..1, layout.content_rect.y, 0.0, 96);
+        let (_, top, bottom) = bounds[0];
+        let mut text_pixels_above_bg = 0usize;
+        for y in top..bottom {
+            for x in (icon_x + icon_px + 2)..(surface.width() - 20) {
+                let idx = (y as usize * stride + x as usize) * 4;
+                if pixels[idx + 3] > expected_alpha {
+                    text_pixels_above_bg += 1;
+                }
+            }
+        }
+        assert!(
+            text_pixels_above_bg > 0,
+            "{label}: text pixels must remain more opaque than the translucent background"
+        );
+
+        let mut icon_pixels_above_bg = 0usize;
+        for y in icon_y..icon_y + icon_px {
+            for x in icon_x..icon_x + icon_px {
+                let idx = (y as usize * stride + x as usize) * 4;
+                if pixels[idx + 3] > expected_alpha {
+                    icon_pixels_above_bg += 1;
+                }
+            }
+        }
+        assert!(
+            icon_pixels_above_bg > 0,
+            "{label}: icon pixels must composite above the translucent background alpha"
+        );
+    }
+}
+
+#[test]
+fn opaque_solid_and_high_contrast_frames_stay_fully_opaque() {
+    let view = synthetic_rows_view(4, None);
+    let solid = NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::NilesoftDark));
+    assert!(!solid.is_translucent());
+    assert_eq!(solid.surface_alpha(), 255);
+    assert_eq!(solid.popup_appearance().backdrop, BackdropStyle::Solid);
+
+    let high_contrast = NativeMenuPalette::high_contrast();
+    assert!(!high_contrast.is_translucent());
+    assert_eq!(high_contrast.surface_alpha(), 255);
+    assert_eq!(
+        high_contrast.popup_appearance().backdrop,
+        BackdropStyle::Solid
+    );
+
+    let mut hc_theme = ThemeConfig::from_preset(ThemePreset::NilesoftDark);
+    hc_theme.backdrop = BackdropStyle::Acrylic;
+    hc_theme.background = "#20202080".into();
+    let mut forced_hc = NativeMenuPalette::resolve(&hc_theme, Some(true));
+    NativePaletteOverrides {
+        opacity: Some(0.3),
+        ..NativePaletteOverrides::default()
+    }
+    .apply(&mut forced_hc);
+    assert!(forced_hc.high_contrast);
+    assert_eq!(forced_hc.background.a, 255);
+    assert_eq!(forced_hc.opacity, 1.0);
+    assert_eq!(forced_hc.surface_alpha(), 255);
+    assert!(!forced_hc.is_translucent());
+    assert_eq!(forced_hc.popup_appearance().backdrop, BackdropStyle::Solid);
+
+    let mut renderer = NativeMenuRenderer::new();
+    for (label, palette) in [
+        ("solid", solid),
+        ("high-contrast", high_contrast),
+        ("forced-high-contrast", forced_hc),
+    ] {
+        let mut state = NativeMenuState::new(view.clone(), palette, Some((1280.0, 720.0)));
+        let _ = state.start_search();
+        state.set_selection(Some(ActiveSelection::Item(1)));
+        let surface = renderer.render(&state, 96).expect("render opaque frame");
+        assert!(
+            surface
+                .pixels()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 255),
+            "{label}: opaque fast path must keep alpha 255 on every pixel"
+        );
+        assert!(
+            !renderer.has_translucent_text_cache(),
+            "{label}: opaque fast path must not allocate the translucent scratch DIB"
+        );
+        assert!(
+            palette_uses_clear_type_fast_path(&palette),
+            "{label}: high contrast and opaque Solid must keep the ClearType fast path"
+        );
+    }
+}
+
+fn palette_uses_clear_type_fast_path(palette: &NativeMenuPalette) -> bool {
+    palette.high_contrast
+        || (palette.backdrop == BackdropStyle::Solid
+            && palette.background.a == 255
+            && palette.opacity >= 0.999)
+}
+
+#[test]
+fn translucent_rendering_leaks_zero_gdi_and_user_objects_across_200_cycles() {
+    if !enter_isolated_handle_test(
+        "translucent_rendering_leaks_zero_gdi_and_user_objects_across_200_cycles",
+    ) {
+        return;
+    }
+    let _handle_guard = HANDLE_STRESS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let view = sample_rich_view();
+    let palettes: Vec<NativeMenuPalette> = translucent_probe_palettes()
+        .into_iter()
+        .map(|(_, p)| p)
+        .collect();
+    let dpis = [96u32, 120, 144, 192];
+
+    // Warm up GDI/font caches once before sampling process-wide handle counts.
+    {
+        let mut warm = NativeMenuRenderer::new();
+        for (index, palette) in palettes.iter().copied().enumerate() {
+            let dpi = dpis[index % dpis.len()];
+            let scale = dpi_scale(dpi);
+            let mut state = NativeMenuState::new(
+                view.clone(),
+                palette,
+                Some((1920.0 / scale, 1040.0 / scale)),
+            );
+            let _ = state.start_search();
+            warm.render(&state, dpi).expect("warm translucent render");
+        }
+    }
+
+    let process = unsafe { GetCurrentProcess() };
+    let before = (unsafe { GetGuiResources(process, GR_GDIOBJECTS) }, unsafe {
+        GetGuiResources(process, GR_USEROBJECTS)
+    });
+    let mut reused = NativeMenuRenderer::new();
+    for index in 0..200usize {
+        let palette = palettes[index % palettes.len()];
+        let dpi = dpis[index % dpis.len()];
+        let scale = dpi_scale(dpi);
+        let mut state = NativeMenuState::new(
+            view.clone(),
+            palette,
+            Some((1920.0 / scale, 1040.0 / scale)),
+        );
+        if index % 3 == 0 {
+            let _ = state.on_key(MenuKey::Down);
+            let _ = state.start_search();
+        } else if index % 3 == 1 {
+            let _ = state.push_str("复制");
+            let _ = state.set_ime_composition("fuzhi");
+        }
+        if index % 2 == 0 {
+            let surface = reused
+                .render(&state, dpi)
+                .expect("reused translucent render");
+            assert!(surface.width() > 0 && surface.height() > 0);
+        } else {
+            let mut fresh = NativeMenuRenderer::new();
+            let surface = fresh.render(&state, dpi).expect("fresh translucent render");
+            assert!(surface.width() > 0 && surface.height() > 0);
+        }
+    }
+    drop(reused);
+    let after = (unsafe { GetGuiResources(process, GR_GDIOBJECTS) }, unsafe {
+        GetGuiResources(process, GR_USEROBJECTS)
+    });
+    assert!(
+        after.0 <= before.0,
+        "GDI handle leak across 200 translucent cycles: before={before:?}, after={after:?}"
+    );
+    assert!(
+        after.1 <= before.1,
+        "USER handle leak across 200 translucent cycles: before={before:?}, after={after:?}"
+    );
+}
+
+#[test]
+fn warm_popup_host_reapplies_dwm_appearance_for_each_backdrop_and_opacity() {
+    enable_per_monitor_dpi_v2();
+    let view = synthetic_rows_view(4, None);
+    let solid = ThemeConfig::from_preset(ThemePreset::NilesoftDark);
+    let acrylic = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    let mica = ThemeConfig::from_preset(ThemePreset::LightFluent);
+    let mut transparent = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    transparent.backdrop = BackdropStyle::Transparent;
+
+    let open = |host: &mut WarmPopupHost,
+                theme: &ThemeConfig,
+                palette_overrides: NativePaletteOverrides| {
+        host.open(WarmOpenRequest {
+            view: view.clone(),
+            theme: theme.clone(),
+            cursor: (-32_000, -32_000),
+            options: NativePopupOptions {
+                restorer: Box::new(NoopFocusRestorer),
+                palette_overrides,
+                on_shown: Some(Box::new(|| false)),
+                offscreen: true,
+                ..NativePopupOptions::default()
+            },
+            origin_hwnd: 0,
+        })
+        .expect("warm popup open")
+    };
+
+    let opacity_72 = NativePaletteOverrides {
+        opacity: Some(0.72),
+        ..NativePaletteOverrides::default()
+    };
+    let cases = [
+        (
+            &solid,
+            NativePaletteOverrides::default(),
+            BackdropStyle::Solid,
+        ),
+        (
+            &acrylic,
+            NativePaletteOverrides::default(),
+            BackdropStyle::Acrylic,
+        ),
+        (
+            &mica,
+            NativePaletteOverrides::default(),
+            BackdropStyle::Mica,
+        ),
+        (
+            &transparent,
+            NativePaletteOverrides::default(),
+            BackdropStyle::Transparent,
+        ),
+        (&solid, opacity_72, BackdropStyle::Transparent),
+        (
+            &solid,
+            NativePaletteOverrides::default(),
+            BackdropStyle::Solid,
+        ),
+    ];
+    let mut host = WarmPopupHost::new();
+    let mut applications = 0usize;
+    for (index, (theme, overrides, expected_backdrop)) in cases.into_iter().enumerate() {
+        assert_eq!(
+            open(&mut host, theme, overrides),
+            NativePopupOutcome::Dismissed
+        );
+        applications += 1;
+        assert_eq!(
+            host.last_appearance().map(|appearance| appearance.backdrop),
+            Some(expected_backdrop),
+            "case {index}: appearance after switching backdrop/opacity"
+        );
+        assert_eq!(host.appearance_applications(), applications, "case {index}");
+    }
+    let hwnd = host.hwnd().expect("warm host hwnd");
+    // Repeating the unchanged appearance must reuse the HWND without another DWM roundtrip.
+    assert_eq!(
+        open(&mut host, &solid, NativePaletteOverrides::default()),
+        NativePopupOutcome::Dismissed
+    );
+    assert_eq!(host.hwnd(), Some(hwnd));
+    assert_eq!(host.appearance_applications(), applications);
+    drop(host);
+    assert!(
+        !unsafe { IsWindow(Some(hwnd)) }.as_bool(),
+        "dropping the warm host destroys its window"
+    );
+}
+
+#[test]
+fn icon_compositing_uses_exact_premultiplied_source_over_on_translucent_destination() {
+    let mut src = vec![0u8; 4];
+    src.copy_from_slice(&[255, 0, 0, 128]);
+    let mut dst = vec![0u8; 4];
+    // Premultiplied translucent background: B=20, G=30, R=40, A=120.
+    dst.copy_from_slice(&[20, 30, 40, 120]);
+    composite_rgba_icon(&mut dst, 1, 1, 0, 0, 1, &src, 1, 1, 1.0);
+    let inv = 255u16 - 128;
+    let expected_b = ((20u16 * inv + 127) / 255) as u8;
+    let expected_g = ((30u16 * inv + 127) / 255) as u8;
+    let expected_r = 128u8 + ((40u16 * inv + 127) / 255) as u8;
+    let expected_a = 128u8 + ((120u16 * inv + 127) / 255) as u8;
+    assert_eq!(
+        dst.as_slice(),
+        [expected_b, expected_g, expected_r, expected_a].as_slice()
+    );
+    assert!(dst[0] <= dst[3] && dst[1] <= dst[3] && dst[2] <= dst[3]);
 }

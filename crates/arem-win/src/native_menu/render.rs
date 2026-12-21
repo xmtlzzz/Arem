@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 use arem_core::MenuViewItem;
 use windows::Win32::Foundation::{LPARAM, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
-    BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS,
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteDC,
-    DeleteObject, DrawTextW, EnumFontFamiliesExW, FW_NORMAL, GdiFlush, GetDC,
+    ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET,
+    DIB_RGB_COLORS, DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DeleteDC, DeleteObject, DrawTextW, EnumFontFamiliesExW, FW_NORMAL, GdiFlush, GetDC,
     GetTextExtentPoint32W, HBITMAP, HDC, HFONT, HGDIOBJ, IntersectClipRect, LOGFONTW,
     OUT_DEFAULT_PRECIS, ReleaseDC, RestoreDC, SRCCOPY, SaveDC, SelectObject, SetBkMode,
     SetTextColor, TEXTMETRICW, TRANSPARENT,
@@ -81,6 +81,34 @@ impl OwnedFont {
                 OUT_DEFAULT_PRECIS,
                 CLIP_DEFAULT_PRECIS,
                 CLEARTYPE_QUALITY,
+                0,
+                PCWSTR(face.as_ptr()),
+            )
+        };
+        if font.is_invalid() {
+            return Err(WinError::Unavailable("CreateFontW failed"));
+        }
+        Ok(Self(font))
+    }
+
+    /// Grayscale-antialiased font used for the CPU-composited translucent text path.
+    fn create_antialiased(pixel_height: i32) -> Result<Self, WinError> {
+        let height = pixel_height.max(8);
+        let face = system_menu_font_face();
+        let font = unsafe {
+            CreateFontW(
+                -height,
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
                 0,
                 PCWSTR(face.as_ptr()),
             )
@@ -392,6 +420,224 @@ impl Drop for OffscreenSurface {
     }
 }
 
+/// Lazily created grayscale scratch surface and fonts for translucent text compositing.
+///
+/// GDI `DrawTextW` clears alpha bytes in the destination DIB, so translucent frames rasterize
+/// white glyph coverage onto this reusable zeroed black scratch DIB and source-over composite
+/// the foreground color onto the premultiplied menu surface. Opaque renders never allocate it.
+struct TranslucentTextCache {
+    dpi: u32,
+    font_size_tenths: u32,
+    face_generation: u64,
+    width: i32,
+    height: i32,
+    scratch: OffscreenSurface,
+    normal: OwnedFont,
+    small: OwnedFont,
+}
+
+impl TranslucentTextCache {
+    fn new(
+        dpi: u32,
+        font_size: f32,
+        font_size_tenths: u32,
+        face_generation: u64,
+        width: i32,
+        height: i32,
+    ) -> Result<Self, WinError> {
+        let normal_px = scale_px(font_size, dpi).max(10);
+        let small_px = scale_px((font_size - 2.0).max(10.0), dpi).max(9);
+        Ok(Self {
+            dpi,
+            font_size_tenths,
+            face_generation,
+            width,
+            height,
+            scratch: OffscreenSurface::new(width, height)?,
+            normal: OwnedFont::create_antialiased(normal_px)?,
+            small: OwnedFont::create_antialiased(small_px)?,
+        })
+    }
+
+    fn matches(&self, dpi: u32, font_size_tenths: u32, face_generation: u64) -> bool {
+        self.dpi == dpi
+            && self.font_size_tenths == font_size_tenths
+            && self.face_generation == face_generation
+    }
+
+    fn font(&self, small: bool) -> HGDIOBJ {
+        if small {
+            self.small.handle()
+        } else {
+            self.normal.handle()
+        }
+    }
+
+    fn measure_text(&self, text: &str, small: bool) -> i32 {
+        if text.is_empty() {
+            return 0;
+        }
+        let dc = self.scratch.dc();
+        let _font_guard = SelectedGdiObject::select(dc, self.font(small));
+        measure_text_px(dc, text)
+    }
+
+    /// Draws white text onto the zeroed scratch DIB, reads glyph coverage, and composites
+    /// `color` over the premultiplied destination with exact source-over alpha.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_composited(
+        &mut self,
+        dst: &mut [u8],
+        dst_width: usize,
+        dst_height: usize,
+        text: &str,
+        mut rect: RECT,
+        color: Color,
+        align_right: bool,
+        small: bool,
+        clip: (i32, i32, i32, i32),
+    ) {
+        if text.is_empty() || rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let left = rect.left.max(clip.0).max(0);
+        let top = rect.top.max(clip.1).max(0);
+        let right = rect.right.min(clip.2).min(dst_width as i32);
+        let bottom = rect.bottom.min(clip.3).min(dst_height as i32);
+        if left >= right || top >= bottom {
+            return;
+        }
+        let scratch_width = self.width as usize;
+        let clear_len = (right - left) as usize * 4;
+        {
+            let bits = self.scratch.pixels_mut();
+            for y in top..bottom {
+                let start = ((y as usize) * scratch_width + left as usize) * 4;
+                bits[start..start + clear_len].fill(0);
+            }
+        }
+        {
+            let dc = self.scratch.dc();
+            let _font_guard = SelectedGdiObject::select(dc, self.font(small));
+            unsafe {
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, Color::rgb(255, 255, 255).to_colorref());
+                let saved = SaveDC(dc);
+                if saved != 0 {
+                    IntersectClipRect(dc, clip.0, clip.1, clip.2, clip.3);
+                }
+                let mut flags = DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS;
+                flags |= if align_right { DT_RIGHT } else { DT_LEFT };
+                with_utf16(text, |wide| {
+                    let _ = DrawTextW(dc, wide, &mut rect, flags);
+                });
+                if saved != 0 {
+                    let _ = RestoreDC(dc, saved);
+                }
+            }
+        }
+        let scratch = self.scratch.pixels();
+        for y in top..bottom {
+            let scratch_row = (y as usize) * scratch_width;
+            let dst_row = (y as usize) * dst_width;
+            for x in left..right {
+                let src_idx = (scratch_row + x as usize) * 4;
+                let coverage = scratch[src_idx]
+                    .max(scratch[src_idx + 1])
+                    .max(scratch[src_idx + 2]);
+                if coverage == 0 {
+                    continue;
+                }
+                let dst_idx = (dst_row + x as usize) * 4;
+                composite_straight_pixel(dst, dst_idx, color, coverage);
+            }
+        }
+    }
+}
+
+/// Text rasterization backend: direct ClearType GDI for opaque frames or the scratch DIB
+/// source-over compositor for translucent frames.
+enum TextEngine<'a> {
+    Opaque {
+        dc: HDC,
+        fonts: &'a FontCache,
+    },
+    Translucent {
+        cache: &'a mut TranslucentTextCache,
+        pixels: &'a mut [u8],
+        width: usize,
+        height: usize,
+    },
+}
+
+impl TextEngine<'_> {
+    fn measure(&mut self, text: &str, small: bool) -> i32 {
+        match self {
+            Self::Opaque { dc, fonts } => {
+                let font = if small {
+                    fonts.small.handle()
+                } else {
+                    fonts.normal.handle()
+                };
+                let _font_guard = SelectedGdiObject::select(*dc, font);
+                measure_text_px(*dc, text)
+            }
+            Self::Translucent { cache, .. } => cache.measure_text(text, small),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        text: &str,
+        rect: RECT,
+        color: Color,
+        align_right: bool,
+        small: bool,
+        clip: (i32, i32, i32, i32),
+    ) {
+        match self {
+            Self::Opaque { dc, fonts } => {
+                let font = if small {
+                    fonts.small.handle()
+                } else {
+                    fonts.normal.handle()
+                };
+                let _font_guard = SelectedGdiObject::select(*dc, font);
+                unsafe {
+                    let saved = SaveDC(*dc);
+                    if saved != 0 {
+                        IntersectClipRect(*dc, clip.0, clip.1, clip.2, clip.3);
+                    }
+                    draw_text_line(*dc, text, rect, color, align_right);
+                    if saved != 0 {
+                        let _ = RestoreDC(*dc, saved);
+                    }
+                }
+            }
+            Self::Translucent {
+                cache,
+                pixels,
+                width,
+                height,
+            } => {
+                let pixels: &mut [u8] = pixels;
+                cache.draw_text_composited(
+                    pixels,
+                    *width,
+                    *height,
+                    text,
+                    rect,
+                    color,
+                    align_right,
+                    small,
+                    clip,
+                );
+            }
+        }
+    }
+}
+
 struct FontCache {
     dpi: u32,
     font_size_tenths: u32,
@@ -404,6 +650,7 @@ struct FontCache {
 pub struct NativeMenuRenderer {
     surface: Option<OffscreenSurface>,
     fonts: Option<FontCache>,
+    translucent_text: Option<TranslucentTextCache>,
     icons: NativeIconCache,
     #[cfg(test)]
     render_calls: usize,
@@ -422,6 +669,7 @@ impl NativeMenuRenderer {
         Self {
             surface: None,
             fonts: None,
+            translucent_text: None,
             icons: NativeIconCache::new(),
             #[cfg(test)]
             render_calls: 0,
@@ -436,6 +684,7 @@ impl NativeMenuRenderer {
         Self {
             surface: None,
             fonts: None,
+            translucent_text: None,
             icons: NativeIconCache::shared(),
             #[cfg(test)]
             render_calls: 0,
@@ -449,6 +698,7 @@ impl NativeMenuRenderer {
         Self {
             surface: None,
             fonts: None,
+            translucent_text: None,
             icons,
             #[cfg(test)]
             render_calls: 0,
@@ -514,15 +764,22 @@ impl NativeMenuRenderer {
             .map(|fonts| (fonts.dpi, fonts.font_size_tenths))
     }
 
-    /// Drops only the retained drawing DIB; cleanup runs through `OffscreenSurface::drop` and
-    /// cached fonts, icons, and the hidden window stay warm.
+    #[cfg(test)]
+    pub(super) fn has_translucent_text_cache(&self) -> bool {
+        self.translucent_text.is_some()
+    }
+
+    /// Drops the retained drawing and translucent scratch DIBs; cleanup runs through
+    /// `OffscreenSurface::drop` and cached opaque fonts, icons, and the hidden window stay warm.
     pub(super) fn discard_surface(&mut self) {
         self.surface = None;
+        self.translucent_text = None;
     }
 
     /// Drops cached GDI fonts so the next render rebuilds them from the current system font.
     pub(super) fn invalidate_font_cache(&mut self) {
         self.fonts = None;
+        self.translucent_text = None;
     }
 
     /// Renders the complete menu frame into the internal offscreen `DIBSection` at `dpi`.
@@ -541,15 +798,32 @@ impl NativeMenuRenderer {
 
         self.ensure_surface(width, height)?;
         self.ensure_fonts(dpi, palette.font_size)?;
+        let translucent = palette.is_translucent();
+        if translucent {
+            self.ensure_translucent_text(dpi, palette.font_size, width, height)?;
+        }
 
-        let surface = self.surface.as_mut().expect("surface ensured");
-        let fonts = self.fonts.as_ref().expect("fonts ensured");
+        let NativeMenuRenderer {
+            surface,
+            fonts,
+            translucent_text,
+            icons,
+            ..
+        } = self;
+        let surface = surface.as_mut().expect("surface ensured");
+        let fonts = fonts.as_ref().expect("fonts ensured");
         let full_clip = (0, 0, width, height);
 
         // Phase 1: Fill background, frame border, chrome shapes, hover pills, and alpha icons.
         {
             let pixels = surface.pixels_mut();
-            fill_solid(pixels, width as usize, height as usize, palette.background);
+            fill_solid(
+                pixels,
+                width as usize,
+                height as usize,
+                palette.fill_color(),
+                translucent,
+            );
             let border_px = if palette.high_contrast {
                 scale_px(2.0, dpi).max(2)
             } else {
@@ -561,6 +835,7 @@ impl NativeMenuRenderer {
                 height as usize,
                 border_px,
                 palette.border,
+                translucent,
             );
 
             // Quick-action toolbar shapes & icons.
@@ -589,16 +864,17 @@ impl NativeMenuRenderer {
                             pill_radius,
                             palette.quick_hover,
                             full_clip,
+                            translucent,
                         );
                         if palette.high_contrast {
                             stroke_rect_px(
                                 pixels,
-                                width as usize,
-                                height as usize,
+                                (width as usize, height as usize),
                                 px_rect,
                                 1,
                                 palette.border,
                                 full_clip,
+                                translucent,
                             );
                         }
                     }
@@ -612,8 +888,7 @@ impl NativeMenuRenderer {
                     };
                     let opacity = if quick.enabled { 1.0 } else { 0.42 };
                     if let Some(decoded) =
-                        self.icons
-                            .resolve(&quick.icon, Some(SemanticGlyph::File), icon_px, tint)
+                        icons.resolve(&quick.icon, Some(SemanticGlyph::File), icon_px, tint)
                     {
                         let ix = px_rect.0 + ((px_rect.2 - px_rect.0) - icon_px as i32) / 2;
                         let iy = px_rect.1 + ((px_rect.3 - px_rect.1) - icon_px as i32) / 2;
@@ -646,6 +921,7 @@ impl NativeMenuRenderer {
                     div_y,
                     palette.separator,
                     full_clip,
+                    translucent,
                 );
             }
 
@@ -665,6 +941,7 @@ impl NativeMenuRenderer {
                     radius,
                     palette.surface_elevated,
                     full_clip,
+                    translucent,
                 );
                 let border_color = if state.search_active() || !state.ime_composition().is_empty() {
                     palette.accent
@@ -673,17 +950,15 @@ impl NativeMenuRenderer {
                 };
                 stroke_rect_px(
                     pixels,
-                    width as usize,
-                    height as usize,
+                    (width as usize, height as usize),
                     srect,
                     if palette.high_contrast { 2 } else { 1 },
                     border_color,
                     full_clip,
+                    translucent,
                 );
                 let icon_px = scale_px((palette.icon_size - 2.0).max(12.0), dpi) as u32;
-                let glyph = self
-                    .icons
-                    .glyph(SemanticGlyph::Search, icon_px, palette.muted);
+                let glyph = icons.glyph(SemanticGlyph::Search, icon_px, palette.muted);
                 let ix = srect.0 + scale_px(7.0, dpi);
                 let iy = srect.1 + ((srect.3 - srect.1) - icon_px as i32) / 2;
                 composite_rgba_icon_clipped(
@@ -718,10 +993,11 @@ impl NativeMenuRenderer {
                         radius,
                         palette.hover,
                         full_clip,
+                        translucent,
                     );
                 }
                 let icon_px = scale_px(13.0, dpi).max(10) as u32;
-                let glyph = self.icons.glyph(
+                let glyph = icons.glyph(
                     SemanticGlyph::ChevronLeft,
                     icon_px,
                     if state.breadcrumb_hovered() {
@@ -755,6 +1031,7 @@ impl NativeMenuRenderer {
                     div_y,
                     palette.separator,
                     full_clip,
+                    translucent,
                 );
             }
 
@@ -772,6 +1049,7 @@ impl NativeMenuRenderer {
                         content_clip.3 - 2,
                         palette.separator,
                         content_clip,
+                        translucent,
                     );
                 }
             }
@@ -785,126 +1063,43 @@ impl NativeMenuRenderer {
                 &palette,
                 dpi,
                 content_clip,
-                &mut self.icons,
+                icons,
+                translucent,
             );
         }
 
-        // Phase 2: ClearType text via GDI DrawTextW on the same offscreen DC.
-        let mut ime_underline: Option<(i32, i32, i32, Color)> = None;
-        unsafe {
+        // Phase 2: ClearType text via GDI DrawTextW (opaque) or scratch DIB coverage
+        // compositing (translucent) so destination alpha bytes are never cleared by GDI.
+        let ime_underline: Option<(i32, i32, i32, Color)> = if translucent {
+            let cache = translucent_text
+                .as_mut()
+                .expect("translucent text cache ensured");
+            let pixels = surface.pixels_mut();
+            let mut text = TextEngine::Translucent {
+                cache,
+                pixels,
+                width: width as usize,
+                height: height as usize,
+            };
+            paint_text_phase(&mut text, state, &palette, dpi, full_clip)
+        } else {
             let dc = surface.dc();
-            SetBkMode(dc, TRANSPARENT);
-
-            // Search box text + IME composition preview.
-            if state.search_box_visible() {
-                let srect = rect_to_px(layout.search_bar_rect, scale);
-                let text_left = srect.0 + scale_px(26.0, dpi);
-                let text_right = srect.2 - scale_px(6.0, dpi);
-                let text_top = srect.1 + 1;
-                let text_bottom = srect.3 - 1;
-                let _font_guard = SelectedGdiObject::select(dc, fonts.normal.handle());
-
-                if state.query().is_empty() && state.ime_composition().is_empty() {
-                    let placeholder = "搜索菜单…";
-                    draw_text_line(
-                        dc,
-                        placeholder,
-                        RECT {
-                            left: text_left,
-                            top: text_top,
-                            right: text_right,
-                            bottom: text_bottom,
-                        },
-                        palette.muted,
-                        false,
-                    );
-                } else {
-                    let mut cursor_x = text_left;
-                    if !state.query().is_empty() {
-                        let query_w = measure_text_px(dc, state.query());
-                        draw_text_line(
-                            dc,
-                            state.query(),
-                            RECT {
-                                left: cursor_x,
-                                top: text_top,
-                                right: text_right,
-                                bottom: text_bottom,
-                            },
-                            palette.foreground,
-                            false,
-                        );
-                        cursor_x = (cursor_x + query_w).min(text_right);
-                    }
-                    if !state.ime_composition().is_empty() && cursor_x < text_right {
-                        let comp_w = measure_text_px(dc, state.ime_composition());
-                        let comp_color = palette.accent;
-                        draw_text_line(
-                            dc,
-                            state.ime_composition(),
-                            RECT {
-                                left: cursor_x,
-                                top: text_top,
-                                right: text_right,
-                                bottom: text_bottom,
-                            },
-                            comp_color,
-                            false,
-                        );
-                        let end_x = (cursor_x + comp_w).min(text_right);
-                        let line_y = text_bottom - scale_px(3.0, dpi).max(2);
-                        ime_underline = Some((cursor_x, end_x, line_y, comp_color));
-                    }
-                }
+            unsafe {
+                SetBkMode(dc, TRANSPARENT);
             }
-
-            // Submenu breadcrumb text.
-            if state.breadcrumb_visible() {
-                let brect = rect_to_px(layout.breadcrumb_rect, scale);
-                let _font_guard = SelectedGdiObject::select(dc, fonts.small.handle());
-                let trail: Vec<&str> = state
-                    .submenu_stack()
-                    .iter()
-                    .map(|l| l.title.as_str())
-                    .collect();
-                let label = format!("返回  {}", trail.join(" › "));
-                let color = if state.breadcrumb_hovered() {
-                    palette.hover_foreground
-                } else {
-                    palette.muted
-                };
-                draw_text_line(
-                    dc,
-                    &label,
-                    RECT {
-                        left: brect.0 + scale_px(20.0, dpi),
-                        top: brect.1,
-                        right: brect.2 - scale_px(6.0, dpi),
-                        bottom: brect.3,
-                    },
-                    color,
-                    false,
-                );
-            }
-
-            // Menu items text clipped strictly to content_rect.
-            let saved_dc = SaveDC(dc);
-            let content_clip = rect_to_px(layout.content_rect, scale);
-            IntersectClipRect(
-                dc,
-                content_clip.0,
-                content_clip.1,
-                content_clip.2,
-                content_clip.3,
-            );
-            paint_rows_text(dc, state, &palette, dpi, fonts);
-            if saved_dc != 0 {
-                let _ = RestoreDC(dc, saved_dc);
-            }
+            let mut text = TextEngine::Opaque { dc, fonts };
+            let ime_underline = paint_text_phase(&mut text, state, &palette, dpi, full_clip);
             // Publish the batched ClearType text into the DIB before the frame is sampled or
             // blitted (including from another thread), matching the pre-cache behavior.
-            let _ = GdiFlush();
-        }
+            let _ = unsafe { GdiFlush() };
+            // GDI text writes do not preserve the alpha byte of opaque DIB pixels; restore the
+            // opaque fast-path invariant after all glyphs have been submitted.
+            let pixels = surface.pixels_mut();
+            for px in pixels.as_chunks_mut::<4>().0 {
+                px[3] = 255;
+            }
+            ime_underline
+        };
 
         // Phase 3: IME composition underline drawn cleanly on top of the ClearType text.
         // `pixels_mut` also flushes before the CPU touches the DIB bits.
@@ -921,6 +1116,7 @@ impl NativeMenuRenderer {
                     y + dy,
                     color,
                     full_clip,
+                    translucent,
                 );
             }
         }
@@ -965,6 +1161,35 @@ impl NativeMenuRenderer {
         }
         Ok(())
     }
+
+    fn ensure_translucent_text(
+        &mut self,
+        dpi: u32,
+        font_size: f32,
+        width: i32,
+        height: i32,
+    ) -> Result<(), WinError> {
+        let tenths = (font_size * 10.0).round() as u32;
+        let face_generation = system_menu_font_generation();
+        let recreate = self.translucent_text.as_ref().is_none_or(|cache| {
+            !cache.matches(dpi, tenths, face_generation)
+                || cache.width != width
+                || cache.height != height
+        });
+        if recreate {
+            // Drop cached GDI objects before rebuilding the scratch surface and fonts.
+            self.translucent_text = None;
+            self.translucent_text = Some(TranslucentTextCache::new(
+                dpi,
+                font_size,
+                tenths,
+                face_generation,
+                width,
+                height,
+            )?);
+        }
+        Ok(())
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -977,6 +1202,7 @@ fn paint_rows_pixels(
     dpi: u32,
     content_clip: (i32, i32, i32, i32),
     icons: &mut NativeIconCache,
+    translucent: bool,
 ) {
     let layout = state.layout();
     let items = state.visible_items();
@@ -1020,6 +1246,7 @@ fn paint_rows_pixels(
                         mid_y,
                         palette.separator,
                         content_clip,
+                        translucent,
                     );
                 }
                 MenuViewItem::Action(row) => {
@@ -1036,6 +1263,7 @@ fn paint_rows_pixels(
                             palette,
                             dpi,
                             content_clip,
+                            translucent,
                         );
                     }
 
@@ -1102,6 +1330,7 @@ fn paint_rows_pixels(
                             palette,
                             dpi,
                             content_clip,
+                            translucent,
                         );
                     }
 
@@ -1173,6 +1402,7 @@ fn paint_selection_pill(
     palette: &NativeMenuPalette,
     dpi: u32,
     clip: (i32, i32, i32, i32),
+    translucent: bool,
 ) {
     let inset_y = scale_px(1.0, dpi).max(1);
     let pill = (
@@ -1181,7 +1411,16 @@ fn paint_selection_pill(
         row_rect.2 - 1,
         (row_rect.3 - inset_y).max(row_rect.1 + inset_y + 1),
     );
-    fill_rounded_rect(pixels, width, height, pill, radius, palette.selection, clip);
+    fill_rounded_rect(
+        pixels,
+        width,
+        height,
+        pill,
+        radius,
+        palette.selection,
+        clip,
+        translucent,
+    );
     if !palette.high_contrast {
         // Subtle 3px Fluent accent indicator bar on the left edge of the selected row.
         let bar_w = scale_px(3.0, dpi).max(2);
@@ -1200,16 +1439,128 @@ fn paint_selection_pill(
             bar_w as f32 * 0.5,
             palette.accent,
             clip,
+            translucent,
         );
     }
 }
 
-fn paint_rows_text(
-    dc: HDC,
+fn paint_text_phase(
+    text: &mut TextEngine<'_>,
     state: &NativeMenuState,
     palette: &NativeMenuPalette,
     dpi: u32,
-    fonts: &FontCache,
+    full_clip: (i32, i32, i32, i32),
+) -> Option<(i32, i32, i32, Color)> {
+    let layout = state.layout();
+    let scale = dpi_scale(dpi);
+    let mut ime_underline = None;
+
+    // Search box text + IME composition preview.
+    if state.search_box_visible() {
+        let srect = rect_to_px(layout.search_bar_rect, scale);
+        let text_left = srect.0 + scale_px(26.0, dpi);
+        let text_right = srect.2 - scale_px(6.0, dpi);
+        let text_top = srect.1 + 1;
+        let text_bottom = srect.3 - 1;
+
+        if state.query().is_empty() && state.ime_composition().is_empty() {
+            let placeholder = "搜索菜单…";
+            text.draw(
+                placeholder,
+                RECT {
+                    left: text_left,
+                    top: text_top,
+                    right: text_right,
+                    bottom: text_bottom,
+                },
+                palette.muted,
+                false,
+                false,
+                full_clip,
+            );
+        } else {
+            let mut cursor_x = text_left;
+            if !state.query().is_empty() {
+                let query_w = text.measure(state.query(), false);
+                text.draw(
+                    state.query(),
+                    RECT {
+                        left: cursor_x,
+                        top: text_top,
+                        right: text_right,
+                        bottom: text_bottom,
+                    },
+                    palette.foreground,
+                    false,
+                    false,
+                    full_clip,
+                );
+                cursor_x = (cursor_x + query_w).min(text_right);
+            }
+            if !state.ime_composition().is_empty() && cursor_x < text_right {
+                let comp_w = text.measure(state.ime_composition(), false);
+                let comp_color = palette.accent;
+                text.draw(
+                    state.ime_composition(),
+                    RECT {
+                        left: cursor_x,
+                        top: text_top,
+                        right: text_right,
+                        bottom: text_bottom,
+                    },
+                    comp_color,
+                    false,
+                    false,
+                    full_clip,
+                );
+                let end_x = (cursor_x + comp_w).min(text_right);
+                let line_y = text_bottom - scale_px(3.0, dpi).max(2);
+                ime_underline = Some((cursor_x, end_x, line_y, comp_color));
+            }
+        }
+    }
+
+    // Submenu breadcrumb text.
+    if state.breadcrumb_visible() {
+        let brect = rect_to_px(layout.breadcrumb_rect, scale);
+        let trail: Vec<&str> = state
+            .submenu_stack()
+            .iter()
+            .map(|l| l.title.as_str())
+            .collect();
+        let label = format!("返回  {}", trail.join(" › "));
+        let color = if state.breadcrumb_hovered() {
+            palette.hover_foreground
+        } else {
+            palette.muted
+        };
+        text.draw(
+            &label,
+            RECT {
+                left: brect.0 + scale_px(20.0, dpi),
+                top: brect.1,
+                right: brect.2 - scale_px(6.0, dpi),
+                bottom: brect.3,
+            },
+            color,
+            false,
+            true,
+            full_clip,
+        );
+    }
+
+    // Menu items text clipped strictly to content_rect.
+    let content_clip = rect_to_px(layout.content_rect, scale);
+    paint_rows_text(text, state, palette, dpi, content_clip);
+    ime_underline
+}
+
+fn paint_rows_text(
+    text: &mut TextEngine<'_>,
+    state: &NativeMenuState,
+    palette: &NativeMenuPalette,
+    dpi: u32,
+    clip: (i32, i32, i32, i32),
 ) {
     let layout = state.layout();
     let items = state.visible_items();
@@ -1217,7 +1568,6 @@ fn paint_rows_text(
     let content_px = rect_to_px(layout.content_rect, scale);
 
     if items.is_empty() {
-        let _font_guard = SelectedGdiObject::select(dc, fonts.normal.handle());
         let label = if state.pending_expand().is_some() {
             "正在加载…"
         } else if state.filtering() {
@@ -1225,8 +1575,7 @@ fn paint_rows_text(
         } else {
             "空菜单"
         };
-        draw_text_line(
-            dc,
+        text.draw(
             label,
             RECT {
                 left: content_px.0 + scale_px(10.0, dpi),
@@ -1236,6 +1585,8 @@ fn paint_rows_text(
             },
             palette.muted,
             false,
+            false,
+            clip,
         );
         return;
     }
@@ -1276,9 +1627,8 @@ fn paint_rows_text(
                         && !crumb.is_empty()
                     {
                         let crumb_text = crumb.join(" › ");
-                        let _small_guard = SelectedGdiObject::select(dc, fonts.small.handle());
                         let max_crumb = ((col_rect.2 - col_rect.0) / 3).max(scale_px(40.0, dpi));
-                        let crumb_w = measure_text_px(dc, &crumb_text).min(max_crumb);
+                        let crumb_w = text.measure(&crumb_text, true).min(max_crumb);
                         let crumb_left =
                             (title_right - crumb_w).max(col_rect.0 + text_left_pad + 30);
                         let crumb_color = if selected && palette.high_contrast {
@@ -1286,8 +1636,7 @@ fn paint_rows_text(
                         } else {
                             palette.muted
                         };
-                        draw_text_line(
-                            dc,
+                        text.draw(
                             &crumb_text,
                             RECT {
                                 left: crumb_left,
@@ -1297,14 +1646,14 @@ fn paint_rows_text(
                             },
                             crumb_color,
                             true,
+                            true,
+                            clip,
                         );
                         title_right =
                             (crumb_left - scale_px(6.0, dpi)).max(col_rect.0 + text_left_pad);
                     }
 
-                    let _normal_guard = SelectedGdiObject::select(dc, fonts.normal.handle());
-                    draw_text_line(
-                        dc,
+                    text.draw(
                         &row.title,
                         RECT {
                             left: col_rect.0 + text_left_pad,
@@ -1314,6 +1663,8 @@ fn paint_rows_text(
                         },
                         color,
                         false,
+                        false,
+                        clip,
                     );
                 }
                 MenuViewItem::SubMenu(sub) => {
@@ -1326,9 +1677,7 @@ fn paint_rows_text(
                     } else {
                         palette.foreground
                     };
-                    let _normal_guard = SelectedGdiObject::select(dc, fonts.normal.handle());
-                    draw_text_line(
-                        dc,
+                    text.draw(
                         &sub.title,
                         RECT {
                             left: col_rect.0 + text_left_pad,
@@ -1338,6 +1687,8 @@ fn paint_rows_text(
                         },
                         color,
                         false,
+                        false,
+                        clip,
                     );
                 }
             }
@@ -1406,11 +1757,35 @@ fn rect_to_px(rect: RectF, scale: f32) -> (i32, i32, i32, i32) {
     (left, top, right, bottom)
 }
 
-fn fill_solid(pixels: &mut [u8], width: usize, height: usize, color: Color) {
+#[inline]
+fn composite_straight_pixel(pixels: &mut [u8], idx: usize, color: Color, coverage: u8) {
+    let sa = (u16::from(color.a) * u16::from(coverage) + 127) / 255;
+    if sa == 0 {
+        return;
+    }
+    let inv = 255 - sa;
+    let sr = (u16::from(color.r) * sa + 127) / 255;
+    let sg = (u16::from(color.g) * sa + 127) / 255;
+    let sb = (u16::from(color.b) * sa + 127) / 255;
+    let db = u16::from(pixels[idx]);
+    let dg = u16::from(pixels[idx + 1]);
+    let dr = u16::from(pixels[idx + 2]);
+    let da = u16::from(pixels[idx + 3]);
+    pixels[idx] = (sb + (db * inv + 127) / 255) as u8;
+    pixels[idx + 1] = (sg + (dg * inv + 127) / 255) as u8;
+    pixels[idx + 2] = (sr + (dr * inv + 127) / 255) as u8;
+    pixels[idx + 3] = (sa + (da * inv + 127) / 255) as u8;
+}
+
+fn fill_solid(pixels: &mut [u8], width: usize, height: usize, color: Color, translucent: bool) {
     if width == 0 || height == 0 {
         return;
     }
-    let bgra = color.opaque().to_bgra();
+    let bgra = if translucent {
+        color.to_premultiplied_bgra()
+    } else {
+        color.opaque().to_bgra()
+    };
     let stride = width * 4;
     let Some(len) = stride.checked_mul(height) else {
         return;
@@ -1434,19 +1809,34 @@ fn fill_solid(pixels: &mut [u8], width: usize, height: usize, color: Color) {
     }
 }
 
-fn draw_frame_border(pixels: &mut [u8], width: usize, height: usize, thickness: i32, color: Color) {
+fn draw_frame_border(
+    pixels: &mut [u8],
+    width: usize,
+    height: usize,
+    thickness: i32,
+    color: Color,
+    translucent: bool,
+) {
     let clip = (0, 0, width as i32, height as i32);
-    stroke_rect_px(pixels, width, height, clip, thickness, color, clip);
+    stroke_rect_px(
+        pixels,
+        (width, height),
+        clip,
+        thickness,
+        color,
+        clip,
+        translucent,
+    );
 }
 
 fn stroke_rect_px(
     pixels: &mut [u8],
-    width: usize,
-    height: usize,
+    (width, height): (usize, usize),
     rect: (i32, i32, i32, i32),
     thickness: i32,
     color: Color,
     clip: (i32, i32, i32, i32),
+    translucent: bool,
 ) {
     let t = thickness.max(1);
     for i in 0..t {
@@ -1459,6 +1849,7 @@ fn stroke_rect_px(
             rect.1 + i,
             color,
             clip,
+            translucent,
         );
         draw_hline(
             pixels,
@@ -1469,6 +1860,7 @@ fn stroke_rect_px(
             rect.3 - 1 - i,
             color,
             clip,
+            translucent,
         );
         draw_vline(
             pixels,
@@ -1479,6 +1871,7 @@ fn stroke_rect_px(
             rect.3,
             color,
             clip,
+            translucent,
         );
         draw_vline(
             pixels,
@@ -1489,6 +1882,7 @@ fn stroke_rect_px(
             rect.3,
             color,
             clip,
+            translucent,
         );
     }
 }
@@ -1503,6 +1897,7 @@ fn draw_hline(
     y: i32,
     color: Color,
     clip: (i32, i32, i32, i32),
+    translucent: bool,
 ) {
     let top = clip.1.max(0);
     let bottom = clip.3.min(height as i32);
@@ -1514,10 +1909,17 @@ fn draw_hline(
     if left >= right {
         return;
     }
-    let bgra = color.opaque().to_bgra();
-    for x in left..right {
-        let idx = ((y as usize) * width + (x as usize)) * 4;
-        pixels[idx..idx + 4].copy_from_slice(&bgra);
+    if translucent {
+        for x in left..right {
+            let idx = ((y as usize) * width + (x as usize)) * 4;
+            composite_straight_pixel(pixels, idx, color, 255);
+        }
+    } else {
+        let bgra = color.opaque().to_bgra();
+        for x in left..right {
+            let idx = ((y as usize) * width + (x as usize)) * 4;
+            pixels[idx..idx + 4].copy_from_slice(&bgra);
+        }
     }
 }
 
@@ -1531,6 +1933,7 @@ fn draw_vline(
     y1: i32,
     color: Color,
     clip: (i32, i32, i32, i32),
+    translucent: bool,
 ) {
     let left = clip.0.max(0);
     let right = clip.2.min(width as i32);
@@ -1542,10 +1945,17 @@ fn draw_vline(
     if top >= bottom {
         return;
     }
-    let bgra = color.opaque().to_bgra();
-    for y in top..bottom {
-        let idx = ((y as usize) * width + (x as usize)) * 4;
-        pixels[idx..idx + 4].copy_from_slice(&bgra);
+    if translucent {
+        for y in top..bottom {
+            let idx = ((y as usize) * width + (x as usize)) * 4;
+            composite_straight_pixel(pixels, idx, color, 255);
+        }
+    } else {
+        let bgra = color.opaque().to_bgra();
+        for y in top..bottom {
+            let idx = ((y as usize) * width + (x as usize)) * 4;
+            pixels[idx..idx + 4].copy_from_slice(&bgra);
+        }
     }
 }
 
@@ -1558,6 +1968,7 @@ fn fill_rounded_rect(
     radius: f32,
     color: Color,
     clip: (i32, i32, i32, i32),
+    translucent: bool,
 ) {
     let left = rect.0.max(clip.0).max(0);
     let top = rect.1.max(clip.1).max(0);
@@ -1566,16 +1977,26 @@ fn fill_rounded_rect(
     if left >= right || top >= bottom {
         return;
     }
-    let bgra = color.opaque().to_bgra();
     if radius <= 0.5 {
-        for y in top..bottom {
-            for x in left..right {
-                let idx = ((y as usize) * width + (x as usize)) * 4;
-                pixels[idx..idx + 4].copy_from_slice(&bgra);
+        if translucent {
+            for y in top..bottom {
+                for x in left..right {
+                    let idx = ((y as usize) * width + (x as usize)) * 4;
+                    composite_straight_pixel(pixels, idx, color, 255);
+                }
+            }
+        } else {
+            let bgra = color.opaque().to_bgra();
+            for y in top..bottom {
+                for x in left..right {
+                    let idx = ((y as usize) * width + (x as usize)) * 4;
+                    pixels[idx..idx + 4].copy_from_slice(&bgra);
+                }
             }
         }
         return;
     }
+    let opaque_bgra = color.opaque().to_bgra();
     let rw = (rect.2 - rect.0) as f32;
     let rh = (rect.3 - rect.1) as f32;
     let r = radius.min(rw * 0.5).min(rh * 0.5);
@@ -1596,8 +2017,15 @@ fn fill_rounded_rect(
                 continue;
             }
             let idx = ((y as usize) * width + (x as usize)) * 4;
-            if cov >= 0.999 {
-                pixels[idx..idx + 4].copy_from_slice(&bgra);
+            if translucent {
+                let coverage = if cov >= 0.999 {
+                    255
+                } else {
+                    (cov * 255.0).round() as u8
+                };
+                composite_straight_pixel(pixels, idx, color, coverage);
+            } else if cov >= 0.999 {
+                pixels[idx..idx + 4].copy_from_slice(&opaque_bgra);
             } else {
                 let a = (cov * 255.0).round() as u16;
                 let inv = 255 - a;
