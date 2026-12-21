@@ -2,12 +2,12 @@ use std::path::Path;
 
 use arem_core::{AremConfig, BehaviorConfig};
 
-use super::{
-    CUSTOM_FIRST_BUILTINS, NativeRendererMode, NssReport, Settings, Text, UiLocale,
-    builtin_enabled, convert_nss_source, custom_extension_input, nss_summary_text,
-    nss_warning_text, parse_extension_tokens, parse_popup_extensions, popup_extension_input,
-    renderer_options, replace_custom_extensions, toggle_builtin_token,
+use super::acceleration::{
+    CUSTOM_FIRST_BUILTINS, builtin_enabled, custom_extension_input, parse_extension_tokens,
+    parse_popup_extensions, popup_extension_input, replace_custom_extensions, toggle_builtin_token,
 };
+use super::import::{convert_nss_source, nss_summary_text, nss_warning_text};
+use super::{NativeRendererMode, NssReport, Settings, Text, UiLocale, renderer_options};
 
 #[test]
 fn renderer_options_are_bilingual_and_cover_every_mode() {
