@@ -4,11 +4,11 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Arem — A fast, visual context menu for Windows 11</title>
-  <meta name="description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. Fresh v0.2.7 installs default to lightweight Win32 native — local icon packs, virtual folders, UNC paths and alpha acrylic — with a 5-space Studio redesign, 4-step Onboarding Wizard, spring-physics motion, graphical File Menu Acceleration and GPUI Studio on demand.">
+  <meta name="description" content="Organize your Windows 11 context menu with Arem. In v0.2.8, hover to expand nested menus and compare Win32 and GPUI popups in Studio.">
   <meta name="theme-color" content="#0a0b0d">
   <meta property="og:type" content="website">
   <meta property="og:title" content="Arem — A fast, visual context menu for Windows 11">
-  <meta property="og:description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. Fresh v0.2.7 installs default to lightweight Win32 native — local icon packs, virtual folders, UNC paths and alpha acrylic — with a 5-space Studio redesign, 4-step Onboarding Wizard, spring-physics motion, graphical File Menu Acceleration and GPUI Studio on demand.">
+  <meta property="og:description" content="Organize your Windows 11 context menu with Arem. In v0.2.8, hover to expand nested menus and compare Win32 and GPUI popups in Studio.">
   <link rel="canonical" href="https://xmtlzzz.github.io/Arem/">
   <link rel="alternate" hreflang="zh-CN" href="https://xmtlzzz.github.io/Arem/?lang=zh">
   <link rel="alternate" hreflang="en" href="https://xmtlzzz.github.io/Arem/?lang=en">
@@ -21,7 +21,7 @@
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:image" content="https://xmtlzzz.github.io/Arem/assets/share.png">
   <meta name="twitter:title" content="Arem — A fast, visual context menu for Windows 11">
-  <meta name="twitter:description" content="Organize your Windows 11 context menu with Arem. Preview rules, hide clutter and switch back to Windows anytime. Fresh v0.2.7 installs default to lightweight Win32 native — local icon packs, virtual folders, UNC paths and alpha acrylic — with a 5-space Studio redesign, 4-step Onboarding Wizard, spring-physics motion, graphical File Menu Acceleration and GPUI Studio on demand.">
+  <meta name="twitter:description" content="Organize your Windows 11 context menu with Arem. In v0.2.8, hover to expand nested menus and compare Win32 and GPUI popups in Studio.">
   <link rel="icon" href="./assets/arem-icon-256.png" type="image/png">
   <script>
     (function () {
@@ -109,7 +109,7 @@
       <a class="brand" href="#top" aria-label="Arem home">
         <img src="./assets/arem-icon-256.png" width="26" height="26" alt="">
         <span class="brand-name">Arem</span>
-        <span data-current class="brand-version">0.2.7</span>
+        <span data-current class="brand-version">0.2.8</span>
       </a>
       <nav class="mast-nav" id="mast-nav" data-mast-nav aria-label="Primary navigation" data-i18n-aria-label="a11y.nav">
         <a href="#demo" data-nav="demo" data-i18n="nav.demo">Demo</a>
@@ -132,7 +132,7 @@
         <button class="lang-button" type="button" data-lang-toggle aria-label="Switch language" data-i18n-aria-label="a11y.lang">
           <span data-lang-choice="zh">中文</span><span class="lang-divider">/</span><span data-lang-choice="en">EN</span>
         </button>
-        <a data-current class="download-button download-button--compact dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.7/Arem-0.2.7-windows-x64-setup.exe" data-i18n="nav.download">Download</a>
+        <a data-current class="download-button download-button--compact dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.8/Arem-0.2.8-windows-x64-setup.exe" data-i18n="nav.download">Download</a>
         <button class="icon-button nav-toggle" type="button" data-nav-toggle aria-expanded="false" aria-controls="mast-nav" aria-label="Open navigation" data-i18n-aria-label="a11y.menu">
           <svg class="icon nav-toggle-open" aria-hidden="true"><use href="#i-menu"></use></svg>
           <svg class="icon nav-toggle-close" aria-hidden="true"><use href="#i-close"></use></svg>
@@ -147,7 +147,7 @@
       <div class="hero-copy">
         <p class="eyebrow hero-eyebrow">
           <span class="live-dot" aria-hidden="true"></span>
-          <span data-current data-i18n="hero.eyebrow">Windows 11 · Rust + GPUI · v0.2.7</span>
+          <span data-current data-i18n="hero.eyebrow">Windows 11 · Rust + GPUI · v0.2.8</span>
         </p>
         <h1 data-i18n="hero.title">A fast, visual context menu for Windows 11</h1>
         <div class="shortcut-strip">
@@ -157,21 +157,21 @@
         </div>
         <p class="hero-lead" data-i18n-html="hero.lead">Pin frequent commands, hide clutter and preview changes before saving. Switch back to the Windows menu anytime.</p>
         <div class="hero-actions">
-          <a data-current class="download-button dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.7/Arem-0.2.7-windows-x64-setup.exe">
+          <a data-current class="download-button dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.8/Arem-0.2.8-windows-x64-setup.exe">
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
-            <span data-current data-i18n="hero.download">Download Installer v0.2.7</span>
+            <span data-current data-i18n="hero.download">Download Installer v0.2.8</span>
           </a>
-          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.7/Arem-0.2.7-windows-x64.zip">
-            <span data-current data-i18n="hero.portable">Download Portable ZIP v0.2.7</span>
+          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.8/Arem-0.2.8-windows-x64.zip">
+            <span data-current data-i18n="hero.portable">Download Portable ZIP v0.2.8</span>
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
           </a>
-          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.7">
+          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.8">
             <span data-i18n="hero.secondary">Checksums &amp; Release Notes</span>
             <svg class="icon" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg>
           </a>
         </div>
         <p class="hero-meta">
-          <span data-current class="hero-meta-strong">v0.2.7</span>
+          <span data-current class="hero-meta-strong">v0.2.8</span>
           <span data-i18n="hero.meta.sep" class="hero-meta-sep">·</span>
           <span>Windows 11 x64</span>
           <span aria-hidden="true">·</span>
@@ -181,7 +181,7 @@
           <span aria-hidden="true">·</span>
           <span data-i18n="hero.meta.license">MIT License</span>
         </p>
-        <a class="download-trust" href="#verify"><span data-unsigned="0.2.7" data-i18n="trust.badge">P-256 update-signed ·</span><span data-i18n="hero.trust">Verify your download</span></a>
+        <a class="download-trust" href="#verify"><span data-unsigned="0.2.8" data-i18n="trust.badge">P-256 update-signed ·</span><span data-i18n="hero.trust">Verify your download</span></a>
       </div>
     </section>
 
@@ -349,7 +349,7 @@
           <figure class="studio-frame">
             <div class="studio-chrome">
               <span class="chrome-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-              <span data-current class="chrome-title">arem-app.exe · Arem Studio 0.2.7</span>
+              <span data-current class="chrome-title">arem-app.exe · Arem Studio 0.2.8</span>
               <span class="chrome-meta" data-i18n="stage.studio.capture">Real Studio capture</span>
             </div>
             <div class="studio-image-wrap">
@@ -679,7 +679,7 @@
       <header class="section-head">
         <p class="eyebrow" data-i18n="architecture.eyebrow">#architecture / lean by construction</p>
         <h2 data-i18n="architecture.title">Three binaries. One quiet system.</h2>
-        <p class="section-lead" data-i18n="architecture.lead">Fresh v0.2.7 installs default to this lightweight Win32 native path (existing configs keep their prior renderer). Studio now uses five spaces (Overview / Custom Menu / Organize Menu / Theme / Settings &amp; Integration) with a Home dashboard and 4-step Onboarding Wizard. Native mode covers local icon packs (SVG/PNG/ICO), virtual folders, UNC paths and alpha-preserving Acrylic / Mica / Transparent backdrops with 0 GPU DLLs; under enabled, only active screen readers fall back to compatibility rendering. Switch anytime in Studio → System integration → Menu renderer, and configure custom-first (including :folders and :multi) / fast menu / light icons graphically under File Menu Acceleration.</p>
+        <p class="section-lead" data-i18n="architecture.lead">Fresh v0.2.8 installs default to this lightweight Win32 native path (existing configs keep their prior renderer). Studio now uses five spaces (Overview / Custom Menu / Organize Menu / Theme / Settings &amp; Integration) with a Home dashboard and 4-step Onboarding Wizard. Native mode covers local icon packs (SVG/PNG/ICO), virtual folders, UNC paths and alpha-preserving Acrylic / Mica / Transparent backdrops with 0 GPU DLLs; under enabled, only active screen readers fall back to compatibility rendering. Switch anytime in Studio → System integration → Menu renderer, and configure custom-first (including :folders and :multi) / fast menu / light icons graphically under File Menu Acceleration.</p>
       </header>
 
       <div class="bento">
@@ -1010,7 +1010,22 @@
         <article class="release is-latest">
           <div class="release-marker" aria-hidden="true"></div>
           <div class="release-head">
-            <div class="release-version"><span>v0.2.7</span><span class="latest-badge" data-i18n="releases.latest">Latest</span></div>
+            <div class="release-version"><span>v0.2.8</span><span class="latest-badge" data-i18n="releases.latest">Latest</span></div>
+            <time datetime="2026-12-24">2026-12-24</time>
+          </div>
+          <p class="release-summary" data-i18n="releases.028.summary">Cascading submenus and renderer comparisons in Studio.</p>
+          <ul class="release-list">
+            <li data-i18n-html="releases.028.menus">Hover to expand nested menus. Click or press Right to enter, then press Esc or Left to go back one level.</li>
+            <li data-i18n-html="releases.028.preview">Choose Auto, Win32 or GPUI for a Studio test popup without changing the renderer for Explorer.</li>
+            <li data-i18n-html="releases.028.appearance">Fixed pulsing shadows when Windows denies foreground activation. Both renderers share corner, shadow and opacity settings and reuse windows for sibling menus.</li>
+          </ul>
+          <div class="release-tags"><span data-i18n="releases.tag.installer">Installer</span><span>Studio</span><span data-i18n="releases.tag.portable">Portable</span></div>
+        </article>
+
+        <article class="release">
+          <div class="release-marker" aria-hidden="true"></div>
+          <div class="release-head">
+            <div class="release-version"><span>v0.2.7</span></div>
             <time datetime="2026-12-24">2026-12-24</time>
           </div>
           <p class="release-summary" data-i18n="releases.027.summary">Five-space Studio redesign, one-screen 4-step Onboarding Wizard, spring-physics motion, native Windows font scaling, deeper runtime hardening and diagnostics.</p>
@@ -1201,10 +1216,10 @@
         <details class="faq-item" id="verify">
           <summary><span data-i18n="trust.title">How do I verify a download?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
           <div class="faq-answer">
-            <p data-unsigned="0.2.7" data-i18n="trust.unsigned">The installer, executables and DLL do not carry a Windows Authenticode certificate; each v0.2.7 package ships with SHA-256 and an ECDSA P-256 update signature (.sha256.sig).</p>
+            <p data-unsigned="0.2.8" data-i18n="trust.unsigned">The installer, executables and DLL do not carry a Windows Authenticode certificate; each v0.2.8 package ships with SHA-256 and an ECDSA P-256 update signature (.sha256.sig).</p>
             <div data-i18n-html="trust.body"><p>Download from GitHub Releases along with the matching <code>.sha256</code> file. Run the appropriate PowerShell command in your download folder. Stop if the result differs from the first field of the checksum file.</p></div>
-            <pre><code data-current>Get-FileHash .\Arem-0.2.7-windows-x64-setup.exe -Algorithm SHA256
-Get-FileHash .\Arem-0.2.7-windows-x64.zip -Algorithm SHA256</code></pre>
+            <pre><code data-current>Get-FileHash .\Arem-0.2.8-windows-x64-setup.exe -Algorithm SHA256
+Get-FileHash .\Arem-0.2.8-windows-x64.zip -Algorithm SHA256</code></pre>
             <p data-i18n="trust.limit">A checksum from the same release checks file integrity; starting with v0.2.4, Studio and the portable updater also verify the ECDSA P-256 update signature against the built-in public key (separate from Windows Authenticode).</p>
           </div>
         </details>
@@ -1214,7 +1229,7 @@ Get-FileHash .\Arem-0.2.7-windows-x64.zip -Algorithm SHA256</code></pre>
         </details>
         <details class="faq-item">
           <summary><span data-i18n="faq.q2">How do I switch between GPUI and Win32?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
-          <div class="faq-answer" data-i18n-html="faq.a2"><p>Open Studio → System integration → Menu renderer and save your choice. Fresh v0.2.7 installs default to <code>Win32 native</code> (<code>enabled</code>) without overriding existing configs. Win32 native covers local files, folders, drives, folder/desktop backgrounds, local multi-selection, virtual folders, UNC paths, local icon packs (SVG/PNG/ICO with light/dark variants and budgets) and alpha-preserving Acrylic / Mica / Transparent backdrops with opacity below 1.0; under <code>enabled</code>, only active screen readers fall back to compatibility rendering, while <code>trial_local_files</code> keeps its narrower local scope. File Menu Acceleration (including <code>:folders</code>, <code>:multi</code> and custom extensions) can be configured graphically in the section below on the same tab, or reached from Studio search.</p></div>
+          <div class="faq-answer" data-i18n-html="faq.a2"><p>Open Studio → System integration → Menu renderer and save your choice. Fresh v0.2.8 installs default to <code>Win32 native</code> (<code>enabled</code>) without overriding existing configs. Win32 native covers local files, folders, drives, folder/desktop backgrounds, local multi-selection, virtual folders, UNC paths, local icon packs (SVG/PNG/ICO with light/dark variants and budgets) and alpha-preserving Acrylic / Mica / Transparent backdrops with opacity below 1.0; under <code>enabled</code>, only active screen readers fall back to compatibility rendering, while <code>trial_local_files</code> keeps its narrower local scope. File Menu Acceleration (including <code>:folders</code>, <code>:multi</code> and custom extensions) can be configured graphically in the section below on the same tab, or reached from Studio search.</p></div>
         </details>
         <details class="faq-item">
           <summary><span data-i18n="faq.q3">Why is full-menu cold about 552 ms while custom-first takes 24.20 ms?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
@@ -1230,7 +1245,7 @@ Get-FileHash .\Arem-0.2.7-windows-x64.zip -Algorithm SHA256</code></pre>
         </details>
         <details class="faq-item">
           <summary><span data-i18n="faq.q6">Why ship three binaries instead of one EXE?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
-          <div class="faq-answer" data-i18n-html="faq.a6"><p><code>arem_hook.dll</code> connects to Explorer. On fresh v0.2.7 installs (Win32 native default), <code>arem-runtime.exe</code> stays lightweight in the tray with zero GPU DLLs and starts <code>arem-app.exe</code> (GPUI) only for Studio editing and active screen-reader compatibility fallback. v0.2.7 <code>profile dist</code> package footprint: <code>arem-runtime.exe</code> 5.47 MiB (5,737,472 bytes, 0 graphics DLLs, including local SVG/PNG/ICO icon-pack decoding added in v0.2.6) + <code>arem_hook.dll</code> 0.55 MiB (572,416 bytes) = 6.02 MiB common path, <code>arem-app.exe</code> 20.16 MiB, portable ZIP 9.80 MiB. Historical v0.2.5 package footprint (2026-12-20): <code>arem-runtime.exe</code> 3.18 MiB + <code>arem_hook.dll</code> 0.54 MiB = 3.73 MiB common path, <code>arem-app.exe</code> 18.84 MiB, portable ZIP 8.49 MiB. Background idle residency remains the 2026-12-20 v0.2.5 measurement (not relabeled v0.2.7): full menu 2.16 MiB / 180 handles, custom-first 2.23–2.27 MiB / 185 handles, with 0 graphics DLLs in both. The 1.98 MiB figure is the historical v0.2.2 idle sample.</p></div>
+          <div class="faq-answer" data-i18n-html="faq.a6"><p><code>arem_hook.dll</code> connects to Explorer. On fresh v0.2.8 installs (Win32 native default), <code>arem-runtime.exe</code> stays lightweight in the tray with zero GPU DLLs and starts <code>arem-app.exe</code> (GPUI) only for Studio editing and active screen-reader compatibility fallback. v0.2.8 <code>profile dist</code> package footprint: <code>arem-runtime.exe</code> 5.47 MiB (5,737,472 bytes, 0 graphics DLLs, including local SVG/PNG/ICO icon-pack decoding added in v0.2.6) + <code>arem_hook.dll</code> 0.55 MiB (572,416 bytes) = 6.02 MiB common path, <code>arem-app.exe</code> 20.16 MiB, portable ZIP 9.80 MiB. Historical v0.2.5 package footprint (2026-12-20): <code>arem-runtime.exe</code> 3.18 MiB + <code>arem_hook.dll</code> 0.54 MiB = 3.73 MiB common path, <code>arem-app.exe</code> 18.84 MiB, portable ZIP 8.49 MiB. Background idle residency remains the 2026-12-20 v0.2.5 measurement (not relabeled v0.2.8): full menu 2.16 MiB / 180 handles, custom-first 2.23–2.27 MiB / 185 handles, with 0 graphics DLLs in both. The 1.98 MiB figure is the historical v0.2.2 idle sample.</p></div>
         </details>
         <details class="faq-item">
           <summary><span data-i18n="faq.q7">What is Custom-First mode, <code>:multi</code>, and <code>:slow</code> auto-switching?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
@@ -1249,8 +1264,8 @@ Get-FileHash .\Arem-0.2.7-windows-x64.zip -Algorithm SHA256</code></pre>
           <div class="faq-answer" data-i18n-html="faq.a10"><p>v0.2.6 extends the Win32 native renderer to local icon packs (SVG/PNG/ICO with light/dark variants and budgets), virtual folders, UNC paths (zero SMB blocking) and alpha-preserving Acrylic / Mica / Transparent backdrops with opacity below 1.0 — all with 0 GPU DLLs. Under <code>enabled</code>, only active screen readers still fall back to <code>--compat-server</code> (<code>trial_local_files</code> keeps its narrower local scope). Login startup now runs <code>arem-runtime.exe --runtime</code> directly with loop-proof fallback delegation for <code>native_renderer = "off"</code> and seamless migration of legacy <code>arem-app.exe --runtime</code> entries. It also adds the best-effort Nilesoft <code>.nss</code> → Arem TOML migration helper (offline <code>--convert-nss &lt;file.nss&gt;</code> CLI and Studio → System Integration → Import conversion with structured warnings and one-click undo), the opt-in <code>:multi</code> custom-first token with full local-item validation and Studio toggle/search, and Winget/Scoop manifest generation via <code>scripts/generate_manifests.py</code> plus the <code>docs/packaging.md</code> guide. Benchmark numbers on this page remain the 2026-12-20 / 2026-12-21 <strong>Arem v0.2.5</strong> single-machine measurements, not relabeled v0.2.6; v0.2.6 packages are still Authenticode-unsigned and ship <code>.sha256</code> plus ECDSA P-256 <code>.sha256.sig</code> update signatures.</p></div>
         </details>
         <details class="faq-item">
-          <summary><span data-i18n="faq.q11">What changed in v0.2.7?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
-          <div class="faq-answer" data-i18n-html="faq.a11"><p>v0.2.7 redesigns Studio into five spaces (Overview, Custom Menu, Organize Menu, Theme, Settings &amp; Integration) with a Home dashboard with live preview and quick controls, a master-detail Custom Menu workbench, sub-tabbed long pages, floating toasts and modal confirm dialogs, plus a one-screen 4-step <strong>Onboarding Wizard (向导 / Setup Guide)</strong> with pinned header/footer, live preview, spring progress bar, directional transitions and <code>Esc</code> / <code>←</code> / <code>→</code> / <code>Enter</code> keyboard navigation. Segmented controls, sub-tabs, sidebar navigation, theme preset cards and list rows use spring-physics motion that respects <code>reduce_motion</code>, and Menu Apps and Custom Menu extract real app icons. On Windows, native font sizing and layout scaling (<code>theme.follow_system_font_size</code>, enabled on fresh configs and theme resets while legacy configs stay untouched) and localized Win32 menu strings arrive alongside hook unregister/cleanup with Restart Manager file-lock detection (<code>rstrtmgr.dll</code>), improved exit handoff and IPC/timings status, Windows Junction/symlink-aware DLL path matching, resilient <code>atomic_write</code> retries, Low Integrity Level detection and diagnostics, and the <code>scripts/dev-studio.ps1</code> external-target dev helper. Benchmark numbers on this page remain the 2026-12-20 / 2026-12-21 <strong>Arem v0.2.5</strong> single-machine measurements, not relabeled v0.2.7; v0.2.7 packages are still Authenticode-unsigned and ship <code>.sha256</code> plus ECDSA P-256 <code>.sha256.sig</code> update signatures.</p></div>
+          <summary><span data-i18n="faq.q11">What changed in v0.2.8?</span><span class="faq-plus" aria-hidden="true"><svg class="icon"><use href="#i-plus"></use></svg></span></summary>
+          <div class="faq-answer" data-i18n-html="faq.a11"><p>Hover to expand nested menus. Click or press Right to enter, then press Esc or Left to go back one level. Choose Auto, Win32 or GPUI for a Studio test popup without changing the renderer for Explorer. Fixed pulsing shadows when Windows denies foreground activation. Both renderers share corner, shadow and opacity settings and reuse windows for sibling menus.</p></div>
         </details>
       </div>
     </section>
@@ -1260,18 +1275,18 @@ Get-FileHash .\Arem-0.2.7-windows-x64.zip -Algorithm SHA256</code></pre>
         <div class="cta-halo" aria-hidden="true"></div>
         <img class="cta-icon" src="./assets/arem-icon-256.png" width="72" height="72" alt="">
         <p class="eyebrow" data-i18n="cta.eyebrow">Ready when you are</p>
-        <h2 data-current data-i18n="cta.title">Download Arem v0.2.7</h2>
+        <h2 data-current data-i18n="cta.title">Download Arem v0.2.8</h2>
         <p class="cta-lead" data-i18n="cta.lead">The recommended per-user installer needs no UAC and ships a bilingual wizard. The portable ZIP remains available.</p>
         <div class="cta-actions">
-          <a data-current class="download-button download-button--large dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.7/Arem-0.2.7-windows-x64-setup.exe">
+          <a data-current class="download-button download-button--large dl-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.8/Arem-0.2.8-windows-x64-setup.exe">
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
             <span data-i18n="cta.download">Download Windows Installer</span>
           </a>
-          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.7/Arem-0.2.7-windows-x64.zip">
+          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/download/v0.2.8/Arem-0.2.8-windows-x64.zip">
             <span data-i18n="cta.portable">Download Portable ZIP</span>
             <svg class="icon" aria-hidden="true"><use href="#i-download"></use></svg>
           </a>
-          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.7">
+          <a data-current class="secondary-button" href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.8">
             <span data-i18n="cta.secondary">Releases &amp; SHA-256</span>
             <svg class="icon" aria-hidden="true"><use href="#i-arrow-up-right"></use></svg>
           </a>
