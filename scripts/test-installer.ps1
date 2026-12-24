@@ -106,8 +106,10 @@ Assert-True (![regex]::IsMatch($iss, '(?m)^\s*PrivilegesRequired\s*=\s*admin\s*$
 
 $issLines = $iss -split "`r?`n"
 $hookLine = @($issLines | Where-Object { $_ -match 'Source:.*arem_hook\.dll' }) | Select-Object -First 1
-Assert-True ($hookLine -and $hookLine -match 'restartreplace' -and $hookLine -match 'uninsrestartdelete') `
-    'arem.iss: arem_hook.dll must use restartreplace uninsrestartdelete'
+Assert-True ($hookLine -and $hookLine -notmatch '\brestartreplace\b' -and $hookLine -match '\buninsrestartdelete\b') `
+    'arem.iss: per-user Hook upgrades must not depend on reboot replacement'
+Assert-True ($iss.IndexOf($hookLine) -lt $iss.IndexOf('Source: "{#SourceDir}\arem-app.exe"')) `
+    'arem.iss: install the Hook before replacing executables'
 foreach ($binary in @('arem-app.exe', 'arem-runtime.exe', 'arem_hook.dll')) {
     Assert-True ([regex]::IsMatch($iss, '(?m)^Source:.*' + [regex]::Escape($binary))) `
         "arem.iss: missing payload $binary"
@@ -304,6 +306,86 @@ Assert-True ($gettingStarted.Contains($installerName)) `
 Assert-True ($gettingStarted.Contains($portableName)) `
     "docs\getting-started.md: missing $portableName"
 
+function Test-HookUpgrade(
+    [string] $Compiler, [string] $SmokeRoot, [string] $Source, [string] $Output,
+    [string] $PreviousHook = "$env:SystemRoot\System32\version.dll"
+) {
+    # Use the real file list and Pascal code, without touching the user's Arem
+    # registration, shortcuts, running processes or uninstall record.
+    $fixture = Join-Path $SmokeRoot 'isolated.iss'
+    $text = $iss.Substring(0, $iss.IndexOf('[Icons]')) + $iss.Substring($iss.IndexOf('[Code]'))
+    $text = $text.Replace('SetupLogging=yes', "Uninstallable=no`r`nUsePreviousAppDir=no")
+    $text = $text.Replace('..\assets\arem-app.ico', (Join-Path $root 'assets\arem-app.ico'))
+    $text = $text.Replace('AppId={{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}', 'AppId=AremInstallerSmoke')
+    if ($text -match '(?m)^\[(Run|Icons|Registry|UninstallRun)\]' -or
+        !$text.Contains('Uninstallable=no') -or !$text.Contains('AppId=AremInstallerSmoke')) {
+        throw 'Installer fixture is not isolated'
+    }
+    Copy-Item -LiteralPath $islPath -Destination $SmokeRoot
+    [IO.File]::WriteAllText($fixture, $text, [Text.UTF8Encoding]::new($true))
+    & $Compiler /Q "/DSourceDir=$Source" "/DMyAppVersion=$version" "/DOutputDir=$Output" $fixture
+    if ($LASTEXITCODE) { throw 'Could not build isolated installer' }
+
+    if (!('AremInstallerTest.Library' -as [type])) {
+        Add-Type -Namespace AremInstallerTest -Name Library -MemberDefinition @"
+[System.Runtime.InteropServices.DllImport("kernel32.dll", CharSet=System.Runtime.InteropServices.CharSet.Unicode)]
+public static extern System.IntPtr LoadLibrary(string file);
+[System.Runtime.InteropServices.DllImport("kernel32.dll")]
+public static extern bool FreeLibrary(System.IntPtr module);
+"@
+    }
+    $setup = Join-Path $Output $installerName
+    foreach ($case in 'loaded', 'locked', 'abort') {
+        $dir = Join-Path $SmokeRoot "upgrade $case"
+        $null = New-Item -ItemType Directory -Path $dir
+        $hook = Join-Path $dir 'arem_hook.dll'
+        $app = Join-Path $dir 'arem-app.exe'
+        Copy-Item -LiteralPath $PreviousHook -Destination $hook
+        [IO.File]::WriteAllText($app, 'previous')
+        $old = (Get-FileHash -LiteralPath $hook).Hash
+        $retired = "$hook.arem-retired-" + (Get-FileHash $app).Hash.ToLowerInvariant()
+        $unrelated = "$hook.arem-retired-" + ('0' * 64)
+        Copy-Item -LiteralPath $app -Destination $retired
+        Copy-Item -LiteralPath $app -Destination $unrelated
+        $handle = [IntPtr]::Zero
+        $lock = $null
+        try {
+            if ($case -eq 'loaded') {
+                $handle = [AremInstallerTest.Library]::LoadLibrary($hook)
+                if ($handle -eq [IntPtr]::Zero) { throw 'Could not load the fixture DLL' }
+                try { [IO.File]::Delete($hook); throw 'Expected a mapped image' }
+                catch [UnauthorizedAccessException] { }
+            } else {
+                $target = if ($case -eq 'locked') { $hook } else { $app }
+                $lock = [IO.File]::Open($target, 'Open', 'Read', 'Read')
+            }
+            $argsList = @('/SP-', '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART',
+                "/DIR=`"$dir`"", "/LOG=`"$dir.log`"")
+            $proc = Start-Process -FilePath $setup -ArgumentList $argsList -WindowStyle Hidden -PassThru -Wait
+            if ($case -eq 'loaded') {
+                if ($proc.ExitCode -ne 0) { throw "Loaded DLL upgrade failed: $($proc.ExitCode)" }
+                $mapped = "$hook.arem-retired-" + $old.ToLowerInvariant()
+                if (!(Test-Path -LiteralPath $mapped) -or (Test-Path -LiteralPath $retired) -or
+                    !(Test-Path -LiteralPath $unrelated)) { throw 'Incorrect cleanup of retired images' }
+                foreach ($name in 'arem_hook.dll', 'arem-app.exe', 'arem-runtime.exe') {
+                    if ((Get-FileHash -LiteralPath (Join-Path $dir $name)).Hash -ne
+                        (Get-FileHash -LiteralPath (Join-Path $Source $name)).Hash) { throw "Incorrect $name" }
+                }
+            } elseif ($proc.ExitCode -eq 0 -or (Get-FileHash -LiteralPath $hook).Hash -ne $old -or
+                [IO.File]::ReadAllText($app) -ne 'previous') {
+                throw "Failed upgrade did not preserve the old files ($case)"
+            }
+            Write-Output "Isolated installer check passed: $case (exit $($proc.ExitCode))"
+        } catch {
+            if (Test-Path -LiteralPath "$dir.log") { Get-Content -LiteralPath "$dir.log" -Tail 30 }
+            throw
+        } finally {
+            if ($lock) { $lock.Dispose() }
+            if ($handle -ne [IntPtr]::Zero) { $null = [AremInstallerTest.Library]::FreeLibrary($handle) }
+        }
+    }
+}
+
 # 5. Optional real compile smoke. Builds with placeholder payload files.
 if ($CompileSmoke) {
     $iscc = Find-Iscc
@@ -337,6 +419,7 @@ if ($CompileSmoke) {
             $setup = Join-Path $out "Arem-$version-windows-x64-setup.exe"
             if (!(Test-Path -LiteralPath $setup -PathType Leaf)) { throw 'ISCC compile smoke produced no setup' }
             Write-Output "Compile smoke produced $setup"
+            Test-HookUpgrade $iscc $smokeRoot $stage $out
         } finally {
             if (Test-Path -LiteralPath $smokeRoot) {
                 $resolved = (Resolve-Path -LiteralPath $smokeRoot).Path
