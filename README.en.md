@@ -23,8 +23,8 @@ Arem turns the Windows 11 context menu into a workspace you can compose: pin **O
 | What you get | Why it matters |
 | --- | --- |
 | **Visual GPUI Studio + live preview** | No hand-written `.nss` configuration. Compose menus, themes and layouts with instant feedback; Menu Inspector captures a real context menu and explains every **hit, shadowed rule, and miss**. |
-| **Optional lightweight tray** | In Win32 mode, `arem-runtime.exe` runs without Direct3D or GPUI and embeds its tray icon (`assets/arem-app.ico`). v0.2.5 background idle residency is **2.16 MiB / 180 handles** for the full menu and **2.23–2.27 MiB / 185 handles** for custom-first (about 25% / 55 handles below v0.2.4's 3.01 MiB / 240 handles), with **0 graphics DLLs** in every idle state. The v0.2.1 GPUI process used 94.31 MiB of private memory after the first popup; idle and first-popup samples measure different states and cannot establish a percentage saving. |
-| **On-demand submenus** | In v0.2.5, the full system menu had a warm P50 of **176.12 ms** (Windows classic 175.47 ms, Nilesoft 222.00 ms on the same machine), and warm P95 was **177.59 ms** versus classic 191.29 ms; cold P50 was **552.41 ms**, effectively tied with native 546.58 ms and still dominated by Explorer and third-party shell extensions. Opt-in custom-first brought the first screen to **24.20 / 22.36 ms** cold/warm while keeping the full system menu on demand. |
+| **Optional lightweight tray** | In Win32 mode, `arem-runtime.exe` runs without Direct3D or GPUI and embeds its tray icon (`assets/arem-app.ico`). v0.2.9 background idle residency is **2.13 MiB / 180 handles** for the full menu and **2.22 MiB / 185 handles** for custom-first, with **0 graphics DLLs** in every idle state. The v0.2.1 GPUI process used 94.31 MiB of private memory after the first popup; idle and first-popup samples measure different states and cannot establish a percentage saving. |
+| **On-demand submenus** | In v0.2.9, the full system menu had a warm P50 of **173.85 ms** (Windows classic 175.09 ms, Nilesoft 223.73 ms on the same machine) and cold P50 of **547.56 ms** (Windows classic 552.26 ms, Nilesoft 753.28 ms), still dominated by Explorer and third-party shell extensions. Opt-in custom-first brought the first screen to **20.05 / 19.77 ms** cold/warm while keeping the full system menu on demand. |
 | **Non-invasive and reversible in seconds** | Registry writes stay under the current user's `HKCU`; Arem never touches `HKLM` or disables third-party extensions. Hook install and uninstall are serialized, and the named pipe uses a current-user-only DACL. Bypass keys, paused takeover, a stopped process, or a missing DLL fall straight back to the Windows menu. A corrupt config is rejected on hot reload and degrades to defaults on cold start. |
 | **A complete, extensible rule engine** | Conditional expressions with read-only file predicates (zero SMB blocking on UNC, UNC icon-extraction guard), Menu apps, local icon packs, split TOML modules (conflict preview + one-click undo), virtual folders, and an empty-taskbar menu; `shell_command` supports `AREM_SEL_*` and safe PowerShell / cmd quoting templates. |
 
@@ -48,19 +48,19 @@ Arem turns the Windows 11 context menu into a workspace you can compose: pin **O
 - **Debug “why didn’t my rule apply?”** — capture one real menu, inspect hit order, which Hide rule shadowed it, and the exact reason a rule missed. Drag an item before a sibling to reorder it.
 - **Add your own taskbar entry** — enable `Ctrl + right-click` under **System Integration → Empty taskbar space**, then add commands with `targets = ["taskbar"]`. No Explorer restart required.
 
-## Benchmarks (v0.2.8 · 2026-12-24)
+## Benchmarks (v0.2.9 · 2026-12-24)
 
-One local TXT file on Windows 11 with the classic menu and third-party extensions enabled. Each cell shows P50 / P95 in milliseconds from right-button release to the first pixel change. With 10 samples per cell, P95 is the maximum.
+One local TXT file on Windows 11 with the classic menu and third-party extensions enabled. Each cell shows P50 / P95 in milliseconds from right-button release to the first pixel change. With 10 samples per cell, P95 is the maximum ([120 v0.2.9 samples CSV](docs/baselines/v0.2.9-menu.csv)).
 
 | Full menu | Cold | Warm |
 |---|---:|---:|
-| Arem 0.2.8 | 546.34 / 597.85 | 172.76 / 567.01 |
-| Windows 11 | 535.59 / 574.90 | 173.90 / 193.61 |
-| Nilesoft 1.9.18 | 728.74 / 782.05 | 210.41 / 238.11 |
+| Arem 0.2.9 | 547.56 / 626.93 | 173.85 / 191.49 |
+| Windows 11 | 552.26 / 578.13 | 175.09 / 192.27 |
+| Nilesoft 1.9.18 | 753.28 / 902.07 | 223.73 / 226.34 |
 
-The first timed warm Arem sample took 567.01 ms, including 487.90 ms between Shell query and service probe. A separate 30-run warm series measured 175.42 / 180.41 ms. See [full results and samples](docs/performance.md).
+Arem's internal probe-to-visible median was 23.11 ms cold (12.11 ms display) and 16.23 ms warm, with 2.13 MiB / 180 handles / 0 GPU DLLs background idle residency. See [full results and historical runs](docs/performance.md).
 
-With Custom First enabled for TXT and a 220 ms hover before the click, median cold / warm times were 30.16 / 20.97 ms. This measures only the initial custom commands and Full menu entry. Opening the full menu takes additional time.
+With Custom First enabled for TXT and a 220 ms hover before the click, median cold / warm times were **20.05 / 19.77 ms** (19/20 custom-first hits; cold round 1 fell back cleanly to the full menu at 554.95 ms and is kept in P95). This measures only the initial custom commands and Full menu entry. Opening the full menu takes additional time.
 
 ### Configuring File Menu Acceleration in Studio
 
