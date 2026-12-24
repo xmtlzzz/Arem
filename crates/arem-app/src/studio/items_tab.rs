@@ -430,6 +430,7 @@ impl StudioView {
                             studio.child_list_scroll.scroll_to_item(0);
                             studio.clear_fields();
                             studio.item_advanced = false;
+                            studio.item_custom_scope = false;
                             if let Some(index) = studio.selected_item {
                                 studio.item_list_scroll.scroll_to_item(index);
                             }
@@ -1017,6 +1018,7 @@ impl StudioView {
             self.selected_item = Some(index);
             self.clear_fields();
             self.item_advanced = false;
+            self.item_custom_scope = false;
             self.item_list_scroll.scroll_to_item(index);
             self.child_list_scroll.scroll_to_item(0);
             if scroll_top {
@@ -1081,6 +1083,7 @@ impl StudioView {
             });
             self.clear_fields();
             self.item_advanced = false;
+            self.item_custom_scope = false;
             self.child_list_scroll.scroll_to_item(0);
             if let Some(index) = self.selected_item {
                 self.item_list_scroll.scroll_to_item(index);
@@ -1180,6 +1183,11 @@ impl StudioView {
                 .into_any_element(),
             );
         }
+        let scope = if self.item_custom_scope {
+            TargetScope::Custom
+        } else {
+            TargetScope::from_targets(&rule.condition.targets)
+        };
         basic_rows.push(
             setting_row(
                 t(Text::AppliesTo),
@@ -1187,12 +1195,13 @@ impl StudioView {
                 segmented_control(
                     "item-scope",
                     &option_labels(locale, TargetScope::OPTIONS),
-                    TargetScope::from_targets(&rule.condition.targets),
+                    scope,
                     |studio, scope, _, cx| {
                         if let Some(targets) = scope.targets() {
+                            studio.item_custom_scope = false;
                             studio.change_item(cx, |rule| rule.condition.targets = targets);
                         } else {
-                            studio.item_advanced = true;
+                            studio.item_custom_scope = true;
                             cx.notify();
                         }
                     },
@@ -1202,6 +1211,28 @@ impl StudioView {
             )
             .into_any_element(),
         );
+        if scope == TargetScope::Custom {
+            let targets = target_chips(
+                "item-scope-target",
+                &rule.condition.targets,
+                locale,
+                |studio, target, cx| {
+                    studio.item_custom_scope = true;
+                    studio.change_condition(cx, |condition| {
+                        toggle_target(&mut condition.targets, target)
+                    });
+                },
+                cx,
+            );
+            basic_rows.push(
+                setting_block(form_field(
+                    "item-scope-target-label",
+                    t(Text::TargetTypes),
+                    targets,
+                ))
+                .into_any_element(),
+            );
+        }
         let basic = setting_group(
             t(Text::BasicInfo),
             Some(t(Text::BasicInfoDesc).into()),

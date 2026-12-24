@@ -336,6 +336,7 @@ pub(crate) struct StudioView {
     areas: HashMap<String, AreaField>,
     theme_controls: ThemeControls,
     item_advanced: bool,
+    item_custom_scope: bool,
     item_browsing: bool,
     onboarding: onboarding::OnboardingState,
     renderer_guide: renderer_guide::RendererGuide,
@@ -405,6 +406,7 @@ impl StudioView {
                 view.inspector.tab_changed();
                 view.clear_fields();
                 view.item_advanced = false;
+                view.item_custom_scope = false;
                 view.item_list_scroll.scroll_to_item(0);
                 view.child_list_scroll.scroll_to_item(0);
                 view.native_list_scroll.scroll_to_item(0);
@@ -455,6 +457,7 @@ impl StudioView {
             areas: HashMap::new(),
             theme_controls: ThemeControls::default(),
             item_advanced: false,
+            item_custom_scope: false,
             item_browsing: false,
             onboarding,
             renderer_guide: guide,
