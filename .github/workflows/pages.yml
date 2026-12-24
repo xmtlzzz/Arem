@@ -12,42 +12,81 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Published release to verify (empty uses main)
+        required: false
+        type: string
 
-permissions:
-  contents: read
-  pages: write
-  id-token: write
-
-concurrency:
-  group: pages
-  cancel-in-progress: false
+permissions: {}
 
 jobs:
-  deploy:
-    # Draft creation must not deploy the site. Only a published stable release does.
-    if: github.event_name != 'release' || (github.event.release.draft != true && github.event.release.prerelease != true)
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+  # The protected Pages environment accepts main, not release tags.
+  published:
+    if: github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease
     runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Request deployment on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.release.tag_name }}
+        run: gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main -f release_tag="$TAG"
+
+  build:
+    if: github.event_name != 'release' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      deploy: ${{ steps.check.outputs.deploy }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'release' && format('refs/tags/{0}', github.event.release.tag_name) || 'main' }}
           persist-credentials: false
-      - name: Check site and verify both public downloads
+      - name: Check site and match the published version
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag }}
         run: |
           node --check site/i18n.js
           node --check site/app.js
           python3 -m unittest discover -s scripts -p 'test_build_site.py'
+          python3 scripts/build_site.py
+          version=v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name)
+          if [[ "$latest" != "$version" || ( -n "$TAG" && "$TAG" != "$version" ) ]]; then
+            echo "::notice::Skipping deployment. Site $version, latest stable release $latest."
+            if [[ "$GITHUB_EVENT_NAME" != push ]]; then exit 1; fi
+            exit 0
+          fi
           python3 scripts/build_site.py --verify-release
-      - name: Setup Pages
-        uses: actions/configure-pages@v5
+          echo 'deploy=true' >> "$GITHUB_OUTPUT"
       - name: Upload site artifact
+        if: steps.check.outputs.deploy == 'true'
         uses: actions/upload-pages-artifact@v3
         with:
           path: target/pages
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.deploy == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: pages
+      cancel-in-progress: false
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4
