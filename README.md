@@ -6,7 +6,7 @@
 
 <p align="center"><strong>用 Rust 与 GPUI 打造的 Windows 11 轻量自定义右键菜单与可视化编辑器</strong></p>
 
-<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.6"><img src="https://img.shields.io/badge/release-v0.2.6-2ea44f?style=flat-square" height="20" alt="Release v0.2.6"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
+<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.7"><img src="https://img.shields.io/badge/release-v0.2.7-2ea44f?style=flat-square" height="20" alt="Release v0.2.7"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
 
 <p align="center">简体中文 · <a href="README.en.md">English</a> · <a href="https://xmtlzzz.github.io/Arem/">官网展示页</a></p>
 
@@ -16,7 +16,7 @@
 
 Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中打开」置顶，把低频系统命令收进子菜单，或只在选中某类文件时显示自己的工具。你不需要手写 `.nss` 配置，在 Studio 里所见即所得地改完、预览、保存即可。
 
-**v0.2.6** 把 Win32 原生渲染器补全到本地图标包（SVG/PNG/ICO，含明暗变体与安全资源预算）、虚拟目录、UNC 路径（零 SMB 阻塞）以及保留 Alpha 的 Acrylic / Mica / 透明主题与不透明度低于 1.0 的背景，全部 **0 个图形 DLL**；`enabled` 档仅活动屏幕阅读器（以及 `trial_local_files` 的非本地场景）按需回退 `--compat-server`。登录启动改为直接运行 **`arem-runtime.exe --runtime`**（`native_renderer = "off"` 时带防循环回退委托，并无缝迁移旧的 `arem-app.exe --runtime` Run 项）。新增尽力而为的 **Nilesoft `.nss` → Arem TOML 迁移助手**（离线 CLI `--convert-nss <file.nss>` 与 Studio **系统集成 → 导入** 的转换按钮，附结构化警告与一键撤销）、文件菜单加速的可选 **`:multi` 多选 token**（完整本地项安全校验，Studio 勾选与搜索），以及 **Winget / Scoop 清单生成器**（`scripts/generate_manifests.py`）与[打包指南](docs/packaging.md)，并将内部实现模块化。本文档中的 2026-12-20 / 2026-12-21 基准表与数字仍是 **v0.2.5** 单机实测，未重标为 v0.2.6；`v0.2.6` 发布包仍未签 Windows Authenticode 证书，继续附带 `.sha256` 与 ECDSA P-256 更新签名（`.sha256.sig`）。
+**v0.2.7** 对 Studio 与运行时细节做了一次完整改版：Studio 升级为 **5 个空间**（`概览 / Overview`、`自定义菜单 / Custom Menu`、`右键整理 / Organize Menu`、`外观主题 / Theme`、`设置与集成 / Settings & Integration`），新增带实时预览与快捷控制的「概览」主页、Master-Detail 结构的自定义菜单工作台、长页面子标签、浮动 Toast 与模态确认对话框；内置单屏 4 步 **Onboarding 向导（向导 / Setup Guide）**，固定页眉页脚、实时预览、弹簧进度条、方向切换过渡，并支持 `Esc`、`←`、`→`、`Enter` 键盘导航。界面在分段控件、子标签、侧栏导航、主题预设卡片与列表行上采用弹簧物理动画（遵循 `reduce_motion`），菜单应用与自定义菜单可直接提取真实应用图标。Windows 端新增原生字体缩放与布局适配（`theme.follow_system_font_size`，全新配置与主题重置时默认启用，旧配置保持不变）及本地化 Win32 菜单字符串。运行时方面：Hook 注销/清理加入 Restart Manager 文件占用检测（`rstrtmgr.dll`），改进退出交接与 IPC/耗时状态，DLL 路径匹配兼容 Windows Junction/符号链接，`atomic_write` 在 Windows 上带稳健重试，新增 Low Integrity Level 检测与诊断，并提供面向外部目标的开发辅助脚本 `scripts/dev-studio.ps1`。本文档中的 2026-12-20 / 2026-12-21 基准表与数字仍是 **v0.2.5** 单机实测，未重标为 v0.2.7；`v0.2.7` 发布包仍未签 Windows Authenticode 证书，继续附带 `.sha256` 与 ECDSA P-256 更新签名（`.sha256.sig`）。
 
 ## 为什么选择 Arem？
 
@@ -66,7 +66,7 @@ Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中
 - **自定义优先是显式配置的另一条路径（不是默认开箱速度，也不是完整菜单速度）**：需启用 Win32 原生渲染器（v0.2.5 新安装默认 `enabled`）并显式配置 `custom_first_extensions`（例如 `["txt"]`，或在 Studio → 系统集成 → 文件菜单加速 勾选）。命中文件且指针停留 **220 ms** 后，首屏先只渲染匹配的自定义命令与本地化的「完整菜单 / Full menu」入口，跳过 Explorer 枚举第三方 COM 扩展与构建完整系统菜单 / HMENU 的耗时，因此首屏只需约 20–24 ms；点击该入口或按 Shift 右键才展开完整系统菜单，点击后的构建等待未计入 24.20 / 22.36 ms，常用系统操作需要多一次点击。冷开 P50 较 v0.2.4 下降 32.4%，热开 P95/最大值 **49.76 ms** 已保留披露（两档 10/10 均 ≤ 60 ms）。2026-12-20 主轮次没有 Windows 经典或 Nilesoft 的快速首屏数据；2026-12-21 补测了二者同场标准菜单首屏（见性能报告 0.4.1），但二者没有自定义优先模式，仍**不是等价功能对比**。
 - **内部阶段与 Cold #1 长尾消除**：完整菜单 probe → visible 冷/热 P50 **26.05 / 15.35 ms**（v0.2.4 为 32.48 / 18.37 ms）；冷开 capture 10.04 ms（icons 9.66 ms）、display 14.87 ms，热开 capture 10.64 ms、display 3.75 ms。WarmHost 主题/DPI/DWM 预热后，v0.2.4 冷开第 1 次长尾 `internal_total_ms = 115.28 ms`（display 83.78 ms）降至 **25.83 ms**（display 15.31 ms，**−77.6%**）；慢样本未剔除。
 - **后台空闲常驻与 v0.2.4 对比**：首次点击前 10 次私有内存/句柄读数中位数，仅 Arem 运行时进程，全部 0 个图形 DLL。自定义优先远离 Explorer 时 **2.23–2.27 MiB / 185 句柄**，较 v0.2.4 的 3.01 MiB / 240 句柄下降约 25% / 55 句柄；完整菜单空闲 2.16 MiB / 180 句柄（v0.2.4 为 2.02 MiB / 195 句柄）。菜单关闭后完整菜单冷/热 4.88 / 5.53 MiB，自定义优先 3.62 / 3.92 MiB。
-- **口径与边界**：我们**不会**宣称完整系统菜单冷启动 `< 150 ms`（实测 552.41 ms，同机 Windows 经典本身已是 546.58 ms）；只有显式启用 `custom_first_extensions` 的自定义优先模式达到 24.20 / 22.36 ms。v0.2.4 起全新配置默认启用 `native_renderer = "enabled"`，v0.2.5 / v0.2.6 延续该默认，已有配置保持原有值兼容。v0.2.4（2026-12-19）历史实测与 D-01（v0.2.2）归档完整保留在[性能报告](docs/performance.md)。
+- **口径与边界**：我们**不会**宣称完整系统菜单冷启动 `< 150 ms`（实测 552.41 ms，同机 Windows 经典本身已是 546.58 ms）；只有显式启用 `custom_first_extensions` 的自定义优先模式达到 24.20 / 22.36 ms。v0.2.4 起全新配置默认启用 `native_renderer = "enabled"`，v0.2.5 / v0.2.6 / v0.2.7 延续该默认，已有配置保持原有值兼容。v0.2.4（2026-12-19）历史实测与 D-01（v0.2.2）归档完整保留在[性能报告](docs/performance.md)。
 
 ![v0.2.5 延迟实测：完整系统菜单三方对比、自定义优先首屏与 WarmHost 首样本改善](docs/images/benchmark-v025-latency.svg)
 
@@ -76,7 +76,7 @@ Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中
 
 无需手改 `config.toml`：打开 **Studio → 系统集成 → 文件菜单加速**，即可一键勾选内置分组 `:documents`（文档）、`:images`（图片）、`:archives`（压缩包）、`:folders`（普通本地文件夹）、`:multi`（多选）与 `:slow`（本会话慢菜单自动学习），并在输入框中填写自定义扩展名（支持逗号、分号、空格或换行分隔；保留 `:token`、大小写不敏感去重）；下方高级区域默认折叠、可手动展开，从 Studio 搜索跳转到该设置区时会自动展开，可配置 `fast_menu_extensions` 与 `light_icon_extensions`，界面会提示它们需要 Win32 原生渲染器且启用系统原生菜单项（`show_native_items = true`），同一扩展名同时出现时以 `custom_first_extensions` 为准。`:folders` 只匹配单个本地固定磁盘常规文件夹，跳过重解析点、UNC、快捷方式、多选、空白处等；`:multi` 默认关闭，仅匹配经核实的 2–64 个同父目录本地固定磁盘常规文件/文件夹，跳过 UNC、快捷方式、重解析点与混入非法项的选区；首屏提供本地化的「完整菜单 / Full menu」入口，文件组不会让文件夹进入自定义首屏。Studio 搜索支持「文件菜单加速」「自定义优先」「快速菜单」「轻量图标」「多选」「custom_first」「fast_menu」「light_icon」「:folders」「:multi」「:slow」等中英文关键词直达该设置区。详见[文件菜单模式](docs/file-menu-modes.md)。
 
-> 早期 2026-12-18 的[提前窗口预热](docs/early-popup-prewarm.md)小型实验与[按文件类型调整首次右键](docs/file-menu-modes.md)说明仍保留在文档中；v0.2.4（2026-12-19，`9e0a8a6`）与 Arem 0.2.2 D-01（commit `8bf761c`，239/240 有效样本）历史基线完整保留在[性能报告](docs/performance.md)中，其中 D-01 的 Explorer 内存增量来自 A-02 基线（`cedb8a7`），30 次累计增量为 Arem `+14,452 KiB`、原生 `+13,068 KiB`、Nilesoft `+22,896 KiB`。`v0.2.5` 与 `v0.2.6` 发布包未签 Windows Authenticode 证书，仍使用 `.sha256` 与 ECDSA P-256 更新签名 `.sha256.sig`。
+> 早期 2026-12-18 的[提前窗口预热](docs/early-popup-prewarm.md)小型实验与[按文件类型调整首次右键](docs/file-menu-modes.md)说明仍保留在文档中；v0.2.4（2026-12-19，`9e0a8a6`）与 Arem 0.2.2 D-01（commit `8bf761c`，239/240 有效样本）历史基线完整保留在[性能报告](docs/performance.md)中，其中 D-01 的 Explorer 内存增量来自 A-02 基线（`cedb8a7`），30 次累计增量为 Arem `+14,452 KiB`、原生 `+13,068 KiB`、Nilesoft `+22,896 KiB`。`v0.2.5`、`v0.2.6` 与 `v0.2.7` 发布包未签 Windows Authenticode 证书，仍使用 `.sha256` 与 ECDSA P-256 更新签名 `.sha256.sig`。
 
 ## 界面与架构一览
 
@@ -105,18 +105,18 @@ Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中
 ## 设计边界
 
 - Arem 使用**自己的 TOML 格式**，规则设计受 Nilesoft Shell 启发，**不能把 `.nss` 当作可直接运行的配置**；系统集成会提示重叠注册，但不会改动对方。v0.2.6 通过 `arem-app.exe --convert-nss <file.nss>` 离线 CLI 与 **系统集成 → 导入 → 从 .nss 转换** 提供尽力而为的 `.nss` → Arem TOML 迁移助手，列出结构化警告并支持一键撤销；结果需人工核对，不是完整兼容层。
-- Win32 原生渲染器自 v0.2.4 起在全新配置中默认启用（v0.2.5 / v0.2.6 延续，旧配置保持原设置），可在 Studio 切换「GPUI」「Win32 试用」或「Win32 原生」。原生档覆盖任意本地文件、单个文件夹、本地驱动器、文件夹/桌面空白处、本地多选、虚拟目录、UNC 网络路径、本地图标包（SVG/PNG/ICO，含明暗变体与资源预算）以及保留 Alpha 的 Acrylic / Mica / 透明主题与不透明度低于 1.0 背景，并实时响应 `WM_SETTINGCHANGE` 刷新系统字体；`enabled` 档仅活动屏幕阅读器（以及 `trial_local_files` 的非本地场景）仍自动交给 `--compat-server`。
+- Win32 原生渲染器自 v0.2.4 起在全新配置中默认启用（v0.2.5 / v0.2.6 / v0.2.7 延续，旧配置保持原设置），可在 Studio 切换「GPUI」「Win32 试用」或「Win32 原生」。原生档覆盖任意本地文件、单个文件夹、本地驱动器、文件夹/桌面空白处、本地多选、虚拟目录、UNC 网络路径、本地图标包（SVG/PNG/ICO，含明暗变体与资源预算）以及保留 Alpha 的 Acrylic / Mica / 透明主题与不透明度低于 1.0 背景，并实时响应 `WM_SETTINGCHANGE` 刷新系统字体；`enabled` 档仅活动屏幕阅读器（以及 `trial_local_files` 的非本地场景）仍自动交给 `--compat-server`。
 - 更新脚本不会定期联网，只在你手动运行时访问正式 Releases。
 - **Studio 内手动更新**　在 **系统集成 → 软件更新** 点击「检查更新」时才会访问 GitHub Releases；下载后本地校验 SHA-256、ECDSA P-256 更新签名与 PE 头。已安装版静默原地同步升级并自动重开 Studio，便携版则打开标准安装向导。没有后台轮询。
 
 ## 快速开始
 
-> v0.2.6 的安装器、EXE 和 DLL 未签 Windows Authenticode 证书；每个发布包均附带 `.sha256` 与 ECDSA P-256 更新签名（`.sha256.sig`）。运行前请[核对安装包或 ZIP 的 SHA-256 与签名](https://xmtlzzz.github.io/Arem/?lang=zh#verify)。
+> v0.2.7 的安装器、EXE 和 DLL 未签 Windows Authenticode 证书；每个发布包均附带 `.sha256` 与 ECDSA P-256 更新签名（`.sha256.sig`）。运行前请[核对安装包或 ZIP 的 SHA-256 与签名](https://xmtlzzz.github.io/Arem/?lang=zh#verify)。
 
 v0.2.4 起，Studio 与便携更新脚本在联网升级时会使用内置公钥自动验证带版本的包名和摘要签名，缺少或无效签名会中止安装。该更新签名与 Windows Authenticode 相互独立，详见[发布签名流程](docs/release-signing.md)。
 
-1. 从 [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.6) 下载 **`Arem-0.2.6-windows-x64-setup.exe`（推荐）** 并运行。向导默认注册右键菜单 Hook、启用经典菜单并设置登录启动；安装目录位于 `%LOCALAPPDATA%\Programs\Arem`，纯当前用户、不弹 UAC。
-   便携用户可下载 `Arem-0.2.6-windows-x64.zip`，解压到固定目录并保持 `arem-app.exe`、`arem-runtime.exe`、`arem_hook.dll` 同目录。
+1. 从 [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.7) 下载 **`Arem-0.2.7-windows-x64-setup.exe`（推荐）** 并运行。向导默认注册右键菜单 Hook、启用经典菜单并设置登录启动；安装目录位于 `%LOCALAPPDATA%\Programs\Arem`，纯当前用户、不弹 UAC。
+   便携用户可下载 `Arem-0.2.7-windows-x64.zip`，解压到固定目录并保持 `arem-app.exe`、`arem-runtime.exe`、`arem_hook.dll` 同目录。
 2. 启动 Arem Studio，在 Studio 里预览布局、主题和命令，满意后保存。
 3. 打开 **系统集成** 确认 Hook 与经典菜单状态；安装包已自动完成注册。便携版请依次点击 **启用经典菜单** → **注册 Hook** → **启用 Arem**，完成文件操作后再 **重启资源管理器**。
 
@@ -156,6 +156,7 @@ cargo build --locked --workspace
 | `arem-app.exe --compat-server` | 兼容渲染进程，由常驻运行时按需拉起；响应 `StopResident` / `ReloadConfig`，随常驻进程退出，空闲零轮询，不重复挂载任务栏 Hook。 |
 | `--register-hook` | 注册同目录 `arem_hook.dll`（仅 HKCU）。 |
 | `--unregister-hook` | 注销 Hook，并按备份还原 Arem 拥有的经典菜单设置。 |
+| `--cleanup` | 一键注销 Hook、移除 Arem 登录启动项、停止常驻进程、重启资源管理器，并检查旧 `arem_hook.dll` 是否仍被占用。 |
 | `--enable-classic-menu` / `--disable-classic-menu` | 切换 Windows 11 经典右键菜单。 |
 | `--restart-explorer` | 显式重启资源管理器以加载 DLL。 |
 

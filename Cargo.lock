@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "arem-app"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "arem-core",
  "arem-runtime",
@@ -209,7 +209,7 @@ dependencies = [
 
 [[package]]
 name = "arem-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "dirs 6.0.0",
  "regex",
@@ -222,7 +222,7 @@ dependencies = [
 
 [[package]]
 name = "arem-hook"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "arem-core",
  "arem-win",
@@ -233,7 +233,7 @@ dependencies = [
 
 [[package]]
 name = "arem-runtime"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "arem-core",
  "arem-win",
@@ -248,7 +248,7 @@ dependencies = [
 
 [[package]]
 name = "arem-win"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "arem-core",
  "png",
