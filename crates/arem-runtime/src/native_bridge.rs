@@ -866,6 +866,7 @@ fn run_native_trial_popup_with(
         cancel_handle: Some(cancel_handle.clone()),
         palette_overrides,
         icon_pack,
+        locale: settings.core.behavior.locale,
         hover_expand_delay_ms: Some(settings.appearance.effective_submenu_delay_ms()),
         can_show: Some(Box::new(move || can_show_ticket.pending())),
         on_shown: Some(Box::new(move || on_shown_ticket.acknowledge())),

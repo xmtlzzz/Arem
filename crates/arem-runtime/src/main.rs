@@ -32,6 +32,7 @@ const COMPAT_STOP_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
 const COMPAT_RELOAD_CONNECT_TIMEOUT_MS: u32 = 120;
 const COMPAT_RELOAD_RESPONSE_TIMEOUT_MS: u32 = 2_000;
 const NO_DELEGATE_FLAG: &str = "--no-delegate";
+const CLEANUP_SETTLE: Duration = Duration::from_millis(300);
 
 /// Zero-argument maintenance commands used by the installer and uninstaller.
 /// Every one of them runs against HKCU for the current user and never starts
@@ -46,6 +47,7 @@ enum ZeroArgCommand {
     DisableClassicMenu,
     RestartExplorer,
     StopResident,
+    Cleanup,
 }
 
 impl ZeroArgCommand {
@@ -59,6 +61,7 @@ impl ZeroArgCommand {
             "--disable-classic-menu" => Some(Self::DisableClassicMenu),
             "--restart-explorer" => Some(Self::RestartExplorer),
             "--stop-resident" => Some(Self::StopResident),
+            "--cleanup" => Some(Self::Cleanup),
             _ => None,
         }
     }
@@ -73,6 +76,7 @@ impl ZeroArgCommand {
             Self::DisableClassicMenu => "--disable-classic-menu",
             Self::RestartExplorer => "--restart-explorer",
             Self::StopResident => "--stop-resident",
+            Self::Cleanup => "--cleanup",
         }
     }
 }
@@ -146,6 +150,7 @@ fn run_cli(command: CliCommand) -> i32 {
         CliCommand::ZeroArg(ZeroArgCommand::DisableClassicMenu) => set_classic_menu(false),
         CliCommand::ZeroArg(ZeroArgCommand::RestartExplorer) => restart_explorer(),
         CliCommand::ZeroArg(ZeroArgCommand::StopResident) => stop_resident(),
+        CliCommand::ZeroArg(ZeroArgCommand::Cleanup) => cleanup(),
     };
     match result {
         Ok(()) => 0,
@@ -247,6 +252,74 @@ fn restart_explorer() -> Result<(), String> {
     arem_win::restart_explorer().map_err(|error| error.to_string())?;
     println!("Explorer restarted.");
     Ok(())
+}
+
+fn cleanup_dll_paths(registered: Option<String>, sibling: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let candidates = registered.map(PathBuf::from).into_iter().chain(sibling);
+    for path in candidates {
+        if path.as_os_str().is_empty()
+            || paths
+                .iter()
+                .any(|existing| arem_win::same_windows_path(existing, &path))
+        {
+            continue;
+        }
+        paths.push(path);
+    }
+    paths
+}
+
+/// One-step cleanup for portable/installer uninstallation: remembers the
+/// registered DLL, unregisters the hook and owned classic menu, removes an
+/// Arem startup entry, stops the resident runtime, restarts Explorer, and
+/// reports whether the old hook DLL is still locked.
+fn cleanup() -> Result<(), String> {
+    let status = arem_win::query_hook_status();
+    let sibling = std::env::current_exe()
+        .ok()
+        .map(|runtime| runtime.with_file_name("arem_hook.dll"));
+    let check_paths = cleanup_dll_paths(status.dll_path, sibling);
+
+    let mut errors = Vec::new();
+    if let Err(error) = unregister_hook() {
+        errors.push(error);
+    }
+    match arem_win::remove_arem_startup() {
+        Ok(true) => println!("Removed the Arem startup entry."),
+        Ok(false) => {}
+        Err(error) => errors.push(format!("Could not remove the Arem startup entry: {error}")),
+    }
+    if let Err(error) = stop_resident() {
+        errors.push(error);
+    }
+    if let Err(error) = restart_explorer() {
+        errors.push(error);
+    }
+    std::thread::sleep(CLEANUP_SETTLE);
+    if check_paths.is_empty() {
+        println!("No hook DLL path to check.");
+    }
+    for path in &check_paths {
+        let lockers = arem_win::find_locking_processes(path);
+        if lockers.is_empty() {
+            println!(
+                "{} is no longer locked and is safe to delete or update.",
+                path.display()
+            );
+        } else {
+            println!(
+                "{} is still locked by: {}",
+                path.display(),
+                lockers.join(", ")
+            );
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("\n"))
+    }
 }
 
 /// Asks the resident `arem-runtime.exe`/`arem-app.exe` to exit through the
@@ -921,6 +994,7 @@ mod tests {
             ("--disable-classic-menu", ZeroArgCommand::DisableClassicMenu),
             ("--restart-explorer", ZeroArgCommand::RestartExplorer),
             ("--stop-resident", ZeroArgCommand::StopResident),
+            ("--cleanup", ZeroArgCommand::Cleanup),
         ] {
             assert_eq!(
                 parse_cli(&args(&[flag])),
@@ -1047,6 +1121,27 @@ mod tests {
         std::fs::write(&dll, b"").unwrap();
         assert_eq!(locate_hook_dll(&runtime).unwrap(), dll);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_checks_registered_and_sibling_dll_once() {
+        assert_eq!(
+            cleanup_dll_paths(
+                Some(r"D:\Old\arem_hook.dll".into()),
+                Some(PathBuf::from(r"d:/old/AREM_HOOK.DLL")),
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            cleanup_dll_paths(
+                Some(r"D:\Old\arem_hook.dll".into()),
+                Some(PathBuf::from(r"D:\New\arem_hook.dll")),
+            )
+            .len(),
+            2
+        );
+        assert!(cleanup_dll_paths(None, None).is_empty());
     }
 
     #[test]

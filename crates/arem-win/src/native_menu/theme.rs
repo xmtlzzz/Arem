@@ -13,6 +13,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::PopupWindowAppearance;
 
+use super::render::system_menu_font_info;
+
 /// Default vertical gap between menu rows in logical pixels.
 pub const DEFAULT_ROW_GAP: f32 = 2.0;
 /// Smallest accepted vertical row gap in logical pixels.
@@ -274,7 +276,8 @@ impl NativeMenuPalette {
 
         let min_width = sanitize_metric(theme.min_width, preset.min_width, 208.0, 600.0);
         let max_width = sanitize_metric(432.0_f32.max(min_width), 432.0, min_width, 700.0);
-        let font_size = sanitize_metric(theme.font_size, preset.font_size, 10.0, 24.0);
+        let font_size = resolve_font_size(theme, &preset);
+        let item_height = readable_item_height(32.0, font_size);
 
         Self {
             background,
@@ -299,7 +302,7 @@ impl NativeMenuPalette {
             font_size,
             min_width,
             max_width,
-            item_height: 32.0,
+            item_height,
             row_gap: DEFAULT_ROW_GAP,
             icon_size: 16.0,
         }
@@ -314,7 +317,8 @@ impl NativeMenuPalette {
         let preset = ThemeConfig::from_preset(theme.preset);
         let min_width = sanitize_metric(theme.min_width, preset.min_width, 208.0, 600.0);
         let max_width = sanitize_metric(432.0_f32.max(min_width), 432.0, min_width, 700.0);
-        let font_size = sanitize_metric(theme.font_size, preset.font_size, 10.0, 24.0);
+        let font_size = resolve_font_size(theme, &preset);
+        let item_height = readable_item_height(32.0, font_size);
         Self {
             background: Color::rgb(0x00, 0x00, 0x00),
             surface_elevated: Color::rgb(0x00, 0x00, 0x00),
@@ -338,7 +342,7 @@ impl NativeMenuPalette {
             font_size,
             min_width,
             max_width,
-            item_height: 32.0,
+            item_height,
             row_gap: DEFAULT_ROW_GAP,
             icon_size: 16.0,
         }
@@ -349,7 +353,8 @@ impl NativeMenuPalette {
         let preset = ThemeConfig::from_preset(theme.preset);
         let min_width = sanitize_metric(theme.min_width, preset.min_width, 208.0, 600.0);
         let max_width = sanitize_metric(432.0_f32.max(min_width), 432.0, min_width, 700.0);
-        let font_size = sanitize_metric(theme.font_size, preset.font_size, 10.0, 24.0);
+        let font_size = resolve_font_size(theme, &preset);
+        let item_height = readable_item_height(32.0, font_size);
 
         let sys = |index| Color::from_colorref(unsafe { GetSysColor(index) });
         let background = sys(COLOR_MENU);
@@ -398,7 +403,7 @@ impl NativeMenuPalette {
             font_size,
             min_width,
             max_width,
-            item_height: 32.0,
+            item_height,
             row_gap: DEFAULT_ROW_GAP,
             icon_size: 16.0,
         }
@@ -511,6 +516,18 @@ fn sanitize_metric(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
     finite.clamp(min, max)
 }
 
+fn resolve_font_size(theme: &ThemeConfig, preset: &ThemeConfig) -> f32 {
+    if theme.follow_system_font_size {
+        system_menu_font_info().logical_size_px.clamp(9.0, 24.0)
+    } else {
+        sanitize_metric(theme.font_size, preset.font_size, 9.0, 24.0)
+    }
+}
+
+fn readable_item_height(item_height: f32, font_size: f32) -> f32 {
+    item_height.max((font_size + 10.0).ceil()).clamp(24.0, 56.0)
+}
+
 /// Optional native-menu layout and opacity overrides sourced from Studio appearance settings.
 ///
 /// Every field is optional and [`Default`] leaves the resolved palette untouched, so existing
@@ -573,5 +590,6 @@ impl NativePaletteOverrides {
             palette.item_height = palette.item_height.max(HIGH_CONTRAST_MIN_ITEM_HEIGHT);
             palette.row_gap = palette.row_gap.max(HIGH_CONTRAST_MIN_ROW_GAP);
         }
+        palette.item_height = readable_item_height(palette.item_height, palette.font_size);
     }
 }

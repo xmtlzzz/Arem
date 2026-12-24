@@ -13,8 +13,10 @@ use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
 
 mod create;
 pub mod dialog;
+pub mod file_lock;
 mod file_tools;
 pub mod icon;
+mod integrity;
 pub mod native_menu;
 pub mod pipe;
 pub mod registry;
@@ -23,12 +25,16 @@ pub mod tray;
 pub mod window;
 
 pub use dialog::{pick_executable_file, pick_folder};
-pub use icon::{extract_path_icon_rgba, hbitmap_to_rgba};
+pub use file_lock::find_locking_processes;
+pub use icon::{extract_icon_spec_rgba, extract_path_icon_rgba, hbitmap_to_rgba};
+pub use integrity::is_low_integrity_process;
 pub use pipe::{PipeClient, PipeServer};
 pub use registry::{
-    AREM_COM_CLSID, ClassicMenuState, HookRegistrationStatus, WIN11_CLASSIC_MENU_CLSID,
-    is_win11_classic_menu_enabled, query_hook_status, register_hook_dll, restart_explorer,
-    set_win11_classic_menu, toggle_file_extensions, toggle_hidden_files, unregister_hook_dll,
+    AREM_COM_CLSID, ClassicMenuState, HookRegistrationStatus, StartupStatus,
+    WIN11_CLASSIC_MENU_CLSID, is_win11_classic_menu_enabled, query_hook_status,
+    query_startup_status, register_hook_dll, remove_arem_startup, restart_explorer,
+    same_windows_path, set_startup_enabled, set_win11_classic_menu, toggle_file_extensions,
+    toggle_hidden_files, unregister_hook_dll,
 };
 pub use tray::{TrayEvent, TrayHandle};
 pub use window::{

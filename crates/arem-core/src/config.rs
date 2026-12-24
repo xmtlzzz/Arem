@@ -332,6 +332,8 @@ pub struct ThemeConfig {
     pub hover: String,
     pub border: String,
     pub font_size: f32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_system_font_size: bool,
     pub min_width: f32,
 }
 
@@ -348,6 +350,7 @@ struct ThemeOverrides {
     hover: Option<String>,
     border: Option<String>,
     font_size: Option<f32>,
+    follow_system_font_size: Option<bool>,
     min_width: Option<f32>,
 }
 
@@ -364,6 +367,9 @@ impl From<ThemeOverrides> for ThemeConfig {
             hover: overrides.hover.unwrap_or(base.hover),
             border: overrides.border.unwrap_or(base.border),
             font_size: overrides.font_size.unwrap_or(base.font_size),
+            follow_system_font_size: overrides
+                .follow_system_font_size
+                .unwrap_or(base.follow_system_font_size),
             min_width: overrides.min_width.unwrap_or(base.min_width),
             ..base
         }
@@ -415,6 +421,7 @@ impl ThemeConfig {
             hover: hover.into(),
             border: border.into(),
             font_size: 14.0,
+            follow_system_font_size: false,
             min_width: 256.0,
         }
     }
@@ -879,10 +886,29 @@ mod tests {
         assert!(config.enabled);
         assert_eq!(config.theme.backdrop, BackdropStyle::Mica);
         assert_eq!(config.theme.font_size, 16.0);
+        assert!(!config.theme.follow_system_font_size);
         assert_eq!(
             config.theme.background,
             ThemeConfig::from_preset(ThemePreset::LightFluent).background
         );
+    }
+
+    #[test]
+    fn follow_system_font_size_is_optional_and_round_trips_only_when_enabled() {
+        let legacy =
+            AremConfig::from_toml_str("[theme]\npreset = 'dark_fluent'\nfont_size = 15.0").unwrap();
+        assert!(!legacy.theme.follow_system_font_size);
+        let legacy_text = legacy.to_toml_pretty().unwrap();
+        assert!(!legacy_text.contains("follow_system_font_size"));
+
+        let mut followed = legacy.clone();
+        followed.theme.follow_system_font_size = true;
+        let text = followed.to_toml_pretty().unwrap();
+        assert!(text.contains("follow_system_font_size = true"));
+        let parsed = AremConfig::from_toml_str(&text).unwrap();
+        assert!(parsed.theme.follow_system_font_size);
+        assert_eq!(parsed, followed);
+        assert_eq!(parsed.theme.font_size, 15.0);
     }
 
     #[test]

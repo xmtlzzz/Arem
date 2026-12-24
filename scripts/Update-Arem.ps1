@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory, ParameterSetName = 'Update')] [string] $Package,
     [Parameter(ParameterSetName = 'Update')] [switch] $Install,
     [Parameter(Mandatory, ParameterSetName = 'Remove')] [switch] $Uninstall,
+    [Parameter(ParameterSetName = 'Remove')] [switch] $ForceCleanup,
     [Parameter(Mandatory, ParameterSetName = 'Startup')]
     [ValidateSet('Enable', 'Disable', 'Status')] [string] $Startup,
     [Parameter(Mandatory, ParameterSetName = 'Latest')] [switch] $Latest,
@@ -388,9 +389,22 @@ try {
     $null = New-Item -ItemType Directory -Path $stage
     try {
         if ($Uninstall) {
+            if ($ForceCleanup -and !$VerifyOnly) {
+                $cleanupRuntime = Join-Path $dir 'arem-runtime.exe'
+                if (Test-Path -LiteralPath $cleanupRuntime -PathType Leaf) {
+                    & $cleanupRuntime --cleanup
+                    if ($LASTEXITCODE) {
+                        throw "arem-runtime.exe --cleanup failed with exit code $LASTEXITCODE"
+                    }
+                }
+            }
             $registered = [Microsoft.Win32.Registry]::GetValue('HKEY_CURRENT_USER\Software\Classes\CLSID\{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}\InprocServer32', '', '')
-            if ($registered -eq (Join-Path $dir 'arem_hook.dll')) { throw 'Unregister the hook in Studio before removing Arem' }
-            if (Test-OwnedStartup $dir (Read-Startup)) { throw 'Disable startup before removing Arem' }
+            if ($registered -eq (Join-Path $dir 'arem_hook.dll')) {
+                throw 'Unregister the hook in Studio before removing Arem (or use -ForceCleanup with arem-runtime.exe)'
+            }
+            if (Test-OwnedStartup $dir (Read-Startup)) {
+                throw 'Disable startup before removing Arem (or use -ForceCleanup with arem-runtime.exe)'
+            }
             $next = [pscustomobject]@{ Files = @(); Version = 'removed' }
         } elseif ($PSCmdlet.ParameterSetName -eq 'Restore') {
             $source = (Get-Item -LiteralPath $RollbackFrom).FullName

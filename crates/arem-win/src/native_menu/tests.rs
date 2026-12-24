@@ -353,6 +353,127 @@ fn palettes_cover_all_presets_high_contrast_and_offscreen_pixels() {
 }
 
 #[test]
+fn follow_system_font_size_resolves_native_metric_and_clamps_custom_sizes() {
+    let system = system_menu_font_info();
+    assert!(
+        (9.0..=24.0).contains(&system.logical_size_px),
+        "system menu font metric must be clamped, got {}",
+        system.logical_size_px
+    );
+
+    let mut theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    theme.font_size = 19.0;
+    theme.follow_system_font_size = true;
+    let followed = NativeMenuPalette::from_theme(&theme);
+    assert_eq!(followed.font_size, system.logical_size_px.clamp(9.0, 24.0));
+    assert_eq!(
+        NativeMenuPalette::high_contrast_with_metrics(&theme).font_size,
+        followed.font_size
+    );
+    assert_eq!(
+        NativeMenuPalette::from_system_high_contrast(&theme).font_size,
+        followed.font_size
+    );
+
+    theme.follow_system_font_size = false;
+    for (raw, expected) in [
+        (4.0, 9.0),
+        (9.0, 9.0),
+        (14.0, 14.0),
+        (24.0, 24.0),
+        (40.0, 24.0),
+    ] {
+        theme.font_size = raw;
+        assert_eq!(
+            NativeMenuPalette::from_theme(&theme).font_size,
+            expected,
+            "custom font size {raw} should clamp to {expected}"
+        );
+        assert_eq!(
+            NativeMenuPalette::high_contrast_with_metrics(&theme).font_size,
+            expected
+        );
+    }
+}
+
+#[test]
+fn font_size_enforces_readable_row_height_floor() {
+    let mut theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    theme.font_size = 22.0;
+    let mut palette = NativeMenuPalette::from_theme(&theme);
+    assert_eq!(palette.font_size, 22.0);
+    assert!(
+        palette.item_height >= 32.0,
+        "22px text needs at least 32px rows, got {}",
+        palette.item_height
+    );
+    NativePaletteOverrides {
+        item_height: Some(24.0),
+        ..NativePaletteOverrides::default()
+    }
+    .apply(&mut palette);
+    assert!(
+        palette.item_height >= 32.0,
+        "overrides must not crush rows below the font floor, got {}",
+        palette.item_height
+    );
+
+    theme.font_size = 24.0;
+    assert_eq!(NativeMenuPalette::from_theme(&theme).item_height, 34.0);
+
+    let default_theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    let mut default_palette = NativeMenuPalette::from_theme(&default_theme);
+    assert_eq!(default_palette.item_height, 32.0);
+    NativePaletteOverrides {
+        item_height: Some(28.0),
+        ..NativePaletteOverrides::default()
+    }
+    .apply(&mut default_palette);
+    assert_eq!(
+        default_palette.item_height, 28.0,
+        "default 14px text must preserve compact 28px rows"
+    );
+}
+
+#[test]
+fn search_and_breadcrumb_heights_scale_with_font_size() {
+    let view = synthetic_rows_view(4, None);
+    let spec = LayoutSpec {
+        quick_count: 0,
+        show_search_bar: true,
+        show_breadcrumb: true,
+        search_enabled: true,
+        allow_multi_column: false,
+        work_logical: Some((1280.0, 720.0)),
+    };
+    let mut theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+
+    let default_palette = NativeMenuPalette::from_theme(&theme);
+    let default_layout = NativeMenuLayout::compute(&view.items, &default_palette, spec);
+    assert_eq!(default_layout.search_bar_rect.height, SEARCH_BAR_HEIGHT);
+    assert_eq!(default_layout.search_bar_rect.height, 28.0);
+    assert_eq!(default_layout.breadcrumb_rect.height, BREADCRUMB_HEIGHT);
+    assert_eq!(default_layout.breadcrumb_rect.height, 22.0);
+
+    theme.font_size = 20.0;
+    let large_palette = NativeMenuPalette::from_theme(&theme);
+    let large_layout = NativeMenuLayout::compute(&view.items, &large_palette, spec);
+    assert_eq!(large_layout.search_bar_rect.height, 34.0);
+    assert_eq!(large_layout.breadcrumb_rect.height, 28.0);
+    assert_eq!(large_layout.search_bar_rect.height, search_bar_height(20.0));
+    assert_eq!(large_layout.breadcrumb_rect.height, breadcrumb_height(20.0));
+    assert_eq!(search_bar_total_height_for_font(true, 20.0), 34.0 + 4.0);
+    assert_eq!(
+        breadcrumb_total_height_for_font(true, 20.0),
+        28.0 + 3.0 + 1.0
+    );
+    assert!(
+        large_layout.breadcrumb_rect.bottom() < large_layout.content_rect.y,
+        "large breadcrumb must not overlap menu content"
+    );
+}
+
+#[test]
 fn rgba_alpha_compositing_blends_cleanly_over_dark_and_light_without_black_halo() {
     // 4x4 straight RGBA icon: outer border transparent (0,0,0,0), center 2x2 semi-transparent red (255,0,0,128).
     let mut src = vec![0u8; 4 * 4 * 4];
@@ -3874,4 +3995,31 @@ fn icon_compositing_uses_exact_premultiplied_source_over_on_translucent_destinat
         [expected_b, expected_g, expected_r, expected_a].as_slice()
     );
     assert!(dst[0] <= dst[3] && dst[1] <= dst[3] && dst[2] <= dst[3]);
+}
+
+#[test]
+fn native_menu_fixed_labels_localize_for_zh_cn_and_en_us() {
+    let cases = [
+        (
+            NativeMenuText::SearchPlaceholder,
+            "搜索菜单…",
+            "Search menu…",
+        ),
+        (NativeMenuText::BreadcrumbBack, "返回", "Back"),
+        (NativeMenuText::Loading, "正在加载…", "Loading…"),
+        (NativeMenuText::NoMatches, "无匹配项", "No matches"),
+        (NativeMenuText::EmptyMenu, "空菜单", "Empty menu"),
+    ];
+    for (text, zh, en) in cases {
+        assert_eq!(text.get(UiLocale::ZhCn), zh, "{text:?} zh-CN");
+        assert_eq!(text.get(UiLocale::EnUs), en, "{text:?} en-US");
+        assert_ne!(zh, en, "{text:?}");
+    }
+
+    let palette = NativeMenuPalette::from_theme(&ThemeConfig::from_preset(ThemePreset::DarkFluent));
+    let mut state = NativeMenuState::new(sample_rich_view(), palette, Some((1280.0, 720.0)));
+    assert_eq!(NativePopupOptions::default().locale, UiLocale::ZhCn);
+    assert_eq!(state.locale(), UiLocale::ZhCn);
+    state.set_locale(UiLocale::EnUs);
+    assert_eq!(state.locale(), UiLocale::EnUs);
 }

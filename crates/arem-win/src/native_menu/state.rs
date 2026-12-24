@@ -6,12 +6,41 @@
 //! - Multi-level submenu stack with exact parent selection restoration & B-03 deferred hooks
 //! - Full keyboard navigation, mouse hit-testing, wheel scrolling, and hover edge-scrolling
 
-use arem_core::{MenuActionBinding, MenuActionRow, MenuView, MenuViewItem, ResolvedEntry};
+use arem_core::{
+    MenuActionBinding, MenuActionRow, MenuView, MenuViewItem, ResolvedEntry, UiLocale,
+};
 
 use super::layout::{
     COLUMN_GAP, LayoutSpec, NativeMenuLayout, Navigation, edge_step, item_enabled,
 };
 use super::theme::NativeMenuPalette;
+
+/// Localized fixed labels rendered by the Win32 native menu surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NativeMenuText {
+    SearchPlaceholder,
+    BreadcrumbBack,
+    Loading,
+    NoMatches,
+    EmptyMenu,
+}
+
+impl NativeMenuText {
+    pub fn get(self, locale: UiLocale) -> &'static str {
+        match (self, locale) {
+            (Self::SearchPlaceholder, UiLocale::ZhCn) => "搜索菜单…",
+            (Self::SearchPlaceholder, UiLocale::EnUs) => "Search menu…",
+            (Self::BreadcrumbBack, UiLocale::ZhCn) => "返回",
+            (Self::BreadcrumbBack, UiLocale::EnUs) => "Back",
+            (Self::Loading, UiLocale::ZhCn) => "正在加载…",
+            (Self::Loading, UiLocale::EnUs) => "Loading…",
+            (Self::NoMatches, UiLocale::ZhCn) => "无匹配项",
+            (Self::NoMatches, UiLocale::EnUs) => "No matches",
+            (Self::EmptyMenu, UiLocale::ZhCn) => "空菜单",
+            (Self::EmptyMenu, UiLocale::EnUs) => "Empty menu",
+        }
+    }
+}
 
 /// Keyboard inputs normalized from Win32 `WM_KEYDOWN`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,6 +157,7 @@ struct SearchSavedState {
 pub struct NativeMenuState {
     view: MenuView,
     palette: NativeMenuPalette,
+    locale: UiLocale,
     work_logical: Option<(f32, f32)>,
     submenu_stack: Vec<SubmenuLevel>,
     selection: Option<ActiveSelection>,
@@ -154,6 +184,7 @@ impl NativeMenuState {
         let mut state = Self {
             view,
             palette,
+            locale: UiLocale::ZhCn,
             work_logical,
             submenu_stack: Vec::new(),
             selection: None,
@@ -192,6 +223,14 @@ impl NativeMenuState {
 
     pub fn palette(&self) -> &NativeMenuPalette {
         &self.palette
+    }
+
+    pub fn set_locale(&mut self, locale: UiLocale) {
+        self.locale = locale;
+    }
+
+    pub fn locale(&self) -> UiLocale {
+        self.locale
     }
 
     pub fn layout(&self) -> &NativeMenuLayout {

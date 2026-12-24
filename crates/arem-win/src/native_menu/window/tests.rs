@@ -102,6 +102,23 @@ fn try_enqueue_warm_offscreen_returns_original_inputs_without_capturing_origin()
 }
 
 #[test]
+fn native_popup_window_applies_localized_options() {
+    let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    let popup = NativePopupWindow::new(
+        test_view(2),
+        &theme,
+        (0, 0),
+        NativePopupOptions {
+            locale: UiLocale::EnUs,
+            ..NativePopupOptions::default()
+        },
+        NativeMenuRenderer::new(),
+        0,
+    );
+    assert_eq!(popup.state.locale(), UiLocale::EnUs);
+}
+
+#[test]
 fn try_enqueue_warm_send_failure_returns_original_inputs() {
     let view = test_view(2);
     let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);

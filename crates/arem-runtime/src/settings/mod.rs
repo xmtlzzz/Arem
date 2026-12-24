@@ -185,6 +185,7 @@ impl Settings {
     pub fn new_config(locale: UiLocale) -> Self {
         let mut settings = Self::preset(locale);
         settings.core.behavior.native_renderer = arem_core::NativeRendererMode::Enabled;
+        settings.core.theme.follow_system_font_size = true;
         settings
     }
 
@@ -260,6 +261,7 @@ impl Settings {
 
     pub fn reset_theme_and_interaction(&mut self) {
         self.core.theme = arem_core::ThemeConfig::from_preset(arem_core::ThemePreset::NilesoftDark);
+        self.core.theme.follow_system_font_size = true;
         self.appearance = Appearance::default();
     }
 
@@ -278,29 +280,151 @@ impl Settings {
     }
 }
 
+const LOW_INTEGRITY_WRITE_HINT: &str = "当前进程处于 Windows 低完整性级别 (Low Integrity Level)，系统禁止写入配置目录；请使用独立构建目录（如 scripts/dev-studio.ps1 或设置 CARGO_TARGET_DIR）重新运行，或清除可执行文件的 Low 完整性标签。 / Running at Windows Low Integrity Level blocks writing to %APPDATA%\\Arem; build/run with an external CARGO_TARGET_DIR (e.g. scripts/dev-studio.ps1) or clear the Low integrity label.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteStage {
+    Prepare,
+    Replace,
+}
+
+impl WriteStage {
+    fn description(self) -> &'static str {
+        match self {
+            Self::Prepare => "failed to prepare temporary file",
+            Self::Replace => "failed to replace target file",
+        }
+    }
+}
+
+fn is_access_denied(err: &io::Error) -> bool {
+    err.raw_os_error() == Some(5) || err.kind() == io::ErrorKind::PermissionDenied
+}
+
+fn format_write_error(
+    path: &std::path::Path,
+    stage: WriteStage,
+    err: &io::Error,
+    low_integrity: bool,
+) -> String {
+    let mut message = format!("{}\n{}: {err}", path.display(), stage.description());
+    if low_integrity && is_access_denied(err) {
+        message.push('\n');
+        message.push_str(LOW_INTEGRITY_WRITE_HINT);
+    }
+    message
+}
+
 fn atomic_write(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
     let parent = path.parent().unwrap();
-    let save = || -> io::Result<()> {
-        fs::create_dir_all(parent)?;
+    let save = || -> Result<(), (WriteStage, io::Error)> {
+        fs::create_dir_all(parent).map_err(|err| (WriteStage::Prepare, err))?;
         let (temp, mut file) = loop {
             let serial = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
             let temp = parent.join(format!(".arem-studio-{}-{serial}.tmp", std::process::id()));
             match OpenOptions::new().write(true).create_new(true).open(&temp) {
                 Ok(file) => break (temp, file),
                 Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(err) => return Err(err),
+                Err(err) => return Err((WriteStage::Prepare, err)),
             }
         };
-        let written = file.write_all(bytes).and_then(|()| file.sync_all());
+        let written = file
+            .write_all(bytes)
+            .and_then(|()| file.sync_all())
+            .map_err(|err| (WriteStage::Prepare, err));
         drop(file);
-        let result = written.and_then(|()| fs::rename(&temp, path));
+        let result = written.and_then(|()| {
+            replace_file(&temp, path, bytes).map_err(|err| (WriteStage::Replace, err))
+        });
         if result.is_err() {
             let _ = fs::remove_file(temp);
         }
         result
     };
-    save().map_err(|err| format!("{}\n{err}", path.display()))
+    save().map_err(|(stage, err)| {
+        let low_integrity = is_access_denied(&err) && arem_win::is_low_integrity_process();
+        format_write_error(path, stage, &err, low_integrity)
+    })
+}
+
+#[cfg(not(windows))]
+fn replace_file(temp: &std::path::Path, path: &std::path::Path, _bytes: &[u8]) -> io::Result<()> {
+    fs::rename(temp, path)
+}
+
+#[cfg(windows)]
+fn replace_file(temp: &std::path::Path, path: &std::path::Path, bytes: &[u8]) -> io::Result<()> {
+    use std::thread;
+    use std::time::Duration;
+
+    const ACCESS_DENIED: i32 = 5;
+    const SHARING_VIOLATION: i32 = 32;
+    const LOCK_VIOLATION: i32 = 33;
+    const BACKOFF_MS: [u64; 6] = [15, 30, 50, 80, 120, 180];
+
+    // A directory target (for example a failed backup path) is never replaceable.
+    // Fail immediately without retries or in-place fallback.
+    if fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "cannot replace a directory",
+        ));
+    }
+
+    let clear_readonly = || {
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.file_type().is_file()
+            && meta.permissions().readonly()
+        {
+            let mut permissions = meta.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            permissions.set_readonly(false);
+            let _ = fs::set_permissions(path, permissions);
+        }
+    };
+
+    let mut last_err = None;
+    for attempt in 0..=BACKOFF_MS.len() {
+        if attempt > 0 {
+            thread::sleep(Duration::from_millis(BACKOFF_MS[attempt - 1]));
+        }
+        match fs::rename(temp, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let code = err.raw_os_error().unwrap_or_default();
+                if !matches!(code, ACCESS_DENIED | SHARING_VIOLATION | LOCK_VIOLATION) {
+                    return Err(err);
+                }
+                clear_readonly();
+                last_err = Some(err);
+            }
+        }
+    }
+
+    let err = last_err.expect("at least one rename attempt failed");
+    if err.raw_os_error() == Some(ACCESS_DENIED)
+        && fs::symlink_metadata(path).is_ok_and(|meta| meta.file_type().is_file())
+    {
+        // A reader may hold the target without FILE_SHARE_DELETE. Overwrite in place
+        // as a last resort; a genuine ACL denial fails to open and is propagated.
+        let fallback = OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(path)
+            .and_then(|mut file| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            });
+        return match fallback {
+            Ok(()) => {
+                let _ = fs::remove_file(temp);
+                Ok(())
+            }
+            Err(fallback_err) => Err(fallback_err),
+        };
+    }
+    Err(err)
 }
 
 fn validate_rules(core: &AremConfig) -> Result<(), String> {
@@ -408,5 +532,45 @@ mod tests {
         let text = settings.to_toml().unwrap();
         assert_eq!(Settings::from_toml(&text).unwrap(), settings);
         assert_eq!(AremConfig::from_toml_str(&text).unwrap(), settings.core);
+    }
+
+    #[test]
+    fn fresh_configs_and_theme_resets_follow_system_font_size() {
+        let fresh = Settings::new_config(UiLocale::ZhCn);
+        assert!(fresh.core.theme.follow_system_font_size);
+        let mut reset = Settings::preset(UiLocale::ZhCn);
+        assert!(!reset.core.theme.follow_system_font_size);
+        reset.reset_theme_and_interaction();
+        assert!(reset.core.theme.follow_system_font_size);
+        let legacy = Settings::from_toml("[theme]\nfont_size = 15.0").unwrap();
+        assert!(!legacy.core.theme.follow_system_font_size);
+    }
+
+    #[test]
+    fn write_error_diagnostics_distinguish_stage_and_low_integrity() {
+        let path = std::path::Path::new(r"C:\Users\demo\AppData\Roaming\Arem\config.toml");
+        let denied = io::Error::from_raw_os_error(5);
+        let denied_kind = io::Error::new(io::ErrorKind::PermissionDenied, "denied");
+        let other = io::Error::from_raw_os_error(32);
+
+        let prepare = format_write_error(path, WriteStage::Prepare, &denied, true);
+        assert!(prepare.contains(r"C:\Users\demo\AppData\Roaming\Arem\config.toml"));
+        assert!(prepare.contains("prepare temporary file"));
+        assert!(prepare.contains("os error 5"));
+        assert!(prepare.contains("Low Integrity Level"));
+        assert!(prepare.contains("CARGO_TARGET_DIR"));
+
+        let replace = format_write_error(path, WriteStage::Replace, &denied_kind, true);
+        assert!(replace.contains("replace target file"));
+        assert!(replace.contains("Low Integrity Level"));
+        assert!(replace.contains("scripts/dev-studio.ps1"));
+
+        let no_low_integrity = format_write_error(path, WriteStage::Replace, &denied, false);
+        assert!(!no_low_integrity.contains("Low Integrity Level"));
+        assert!(!no_low_integrity.contains("CARGO_TARGET_DIR"));
+
+        let other_error = format_write_error(path, WriteStage::Prepare, &other, true);
+        assert!(!other_error.contains("Low Integrity Level"));
+        assert!(!other_error.contains("CARGO_TARGET_DIR"));
     }
 }

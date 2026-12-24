@@ -302,6 +302,10 @@ translations! {
     MenuMaxWidth => ("菜单最大宽度", "Maximum menu width"),
     RowHeight => ("菜单行高", "Row height"),
     FontSize => ("字号", "Font size"),
+    Typography => ("字体与字号", "Typography & Font Size"),
+    TypographyDesc => ("调整右键菜单文字大小，可跟随 Windows 原生菜单字号。", "Adjust menu typography, or follow Windows' native menu font size."),
+    FollowSystemFontSize => ("跟随 Windows 原生菜单字号", "Follow Windows native menu font size"),
+    FollowSystem => ("跟随系统", "System"),
     Shadow => ("显示阴影", "Show shadow"),
     MenuColors => ("菜单色彩", "Menu Colors"),
     SurfaceColor => ("菜单底色", "Menu background"),
@@ -324,6 +328,8 @@ translations! {
     NamedPipe => ("命名管道 IPC", "Named pipe IPC"),
     SystemTray => ("系统托盘", "System tray"),
     Running => ("运行中", "Running"),
+    RemoteTimingsLoading => ("正在读取常驻运行时统计…", "Reading resident runtime timings…"),
+    RemoteTimingsUnavailable => ("常驻运行时离线，无法读取响应统计。", "Resident runtime is offline; timings are unavailable."),
     Found => ("已找到", "Found"),
     Missing => ("未找到", "Missing"),
     ComRegistration => ("COM 注册", "COM registration"),
@@ -331,6 +337,9 @@ translations! {
     MissingFile => ("文件缺失", "File missing"),
     MissingHookDll => ("在 arem-app.exe 同目录未找到 arem_hook.dll。", "arem_hook.dll was not found beside arem-app.exe."),
     IncompleteRegistration => ("未完整注册", "Registration incomplete"),
+    ComMismatch => ("版本不匹配", "Version mismatch"),
+    SwitchToCurrentVersion => ("切换到当前版本", "Switch to this version"),
+    SwitchDllReminder => ("已注册当前目录的 DLL。请重启资源管理器以换载新版并释放旧 DLL 占用。", "Registered the current DLL. Restart Explorer to load it and release the old DLL."),
     ClassicMenu => ("Windows 11 经典菜单", "Windows 11 classic menu"),
     ExternalClassic => ("已启用，Arem 无还原记录", "Enabled without an Arem backup"),
     ChangedClassic => ("设置已被其他程序更改，将保留现状", "Changed outside Arem. Current setting will be kept."),
@@ -353,12 +362,25 @@ translations! {
     DisableVirtualFolders => ("停用虚拟文件夹", "Disable virtual folders"),
     VirtualFolderHint => ("这会为当前用户注册 Windows Folder 菜单处理程序，覆盖普通目录和部分虚拟文件夹。可单独停用，注销 Hook 时也会移除。", "Register the Windows Folder menu handler for this user. It covers ordinary folders and some virtual folders. Disable it here or unregister the hook to remove it."),
     UnregisterHook => ("注销并清理 Hook", "Unregister Hook"),
+    UnregisterAndRestartExplorer => ("一键注销并重启资源管理器（推荐，立即释放 DLL 占用）", "Unregister & Restart Explorer (Recommended, unlocks DLL)"),
+    UnregisterRegistryOnly => ("仅注销注册表", "Unregister Registry Only"),
+    UnregisterCleanupHint => ("一键清理会注销 Hook、移除 Arem 登录启动项、重启资源管理器，并检查旧 DLL 是否仍被占用。", "One-click cleanup unregisters the hook, removes Arem startup, restarts Explorer, and checks whether the old DLL is still locked."),
+    UnregisterRegistryOnlyHint => ("仅注销注册表不会释放 Explorer 已加载的 DLL；之后必须重启资源管理器才能删除或移动 arem_hook.dll。", "Registry-only unregistration does not unload the DLL from Explorer; restart Explorer before deleting or moving arem_hook.dll."),
+    UnregisterRegistryOnlyDone => ("已仅从注册表注销 Hook。请先重启资源管理器，再删除或移动 arem_hook.dll。", "Unregistered the hook from the registry only. Restart Explorer before deleting or moving arem_hook.dll."),
     RestartExplorer => ("重启资源管理器", "Restart Explorer"),
     RefreshStatus => ("刷新状态", "Refresh Status"),
     RestartHint => ("资源管理器窗口将关闭并重新启动。", "Explorer windows will close and restart."),
     BypassKey => ("额外绕过键", "Additional Bypass Key"),
     NoKey => ("无", "None"),
     BypassHint => ("按住 Win 或 Ctrl+Shift 再右键，始终可以绕过 Arem。这里选择的是额外绕过键，选「无」仍保留这两组快捷键。其他菜单扩展可能仍会生效。", "Hold Win or Ctrl+Shift while right-clicking to bypass Arem. Both shortcuts always work, even if you select None for the additional key. Other menu extensions may still apply."),
+    StartupTitle => ("登录 Windows 时自动启动", "Start on Windows sign-in"),
+    StartupEnabled => ("已开启", "On"),
+    StartupDisabled => ("未开启", "Off"),
+    StartupLegacy => ("旧版入口", "Legacy entry"),
+    StartupOther => ("指向其他目录", "Different folder"),
+    StartupExternal => ("外部程序占用", "External program"),
+    StartupMigrate => ("启用当前版本", "Enable current version"),
+    StartupHint => ("使用当前目录的 arem-runtime.exe --runtime（缺少时回退 arem-app.exe）写入 HKCU 登录启动项；外部程序占用的值不会被覆盖或删除。", "Writes an HKCU sign-in entry for arem-runtime.exe --runtime in this folder (falling back to arem-app.exe). External values are never overwritten or deleted."),
     ConfigFile => ("配置文件", "Configuration File"),
     ConfigHistory => ("配置版本管理", "Configuration history"),
     UndoDraft => ("撤销", "Undo"),
@@ -448,7 +470,7 @@ translations! {
     NavMenuGroup => ("菜单配置", "Menu"),
     NavAppearanceGroup => ("外观与体验", "Appearance"),
     NavSystemGroup => ("系统", "System"),
-    SearchSettingsPlaceholder => ("搜索设置… (Ctrl+F)", "Search settings… (Ctrl+F)"),
+    SearchSettingsPlaceholder => ("搜索设置…", "Search settings…"),
     NoSettingsFound => ("未找到匹配的设置项", "No matching settings"),
     TogglePreview => ("显示或隐藏实时预览", "Toggle Live Preview"),
     HidePreview => ("收起预览", "Hide preview"),
@@ -624,6 +646,17 @@ pub fn enable_quick_action(locale: UiLocale, title: &str) -> String {
     match locale {
         UiLocale::ZhCn => format!("启用 {title}"),
         UiLocale::EnUs => format!("Enable {title}"),
+    }
+}
+
+pub fn resident_version_mismatch(locale: UiLocale, resident: &str, studio: &str) -> String {
+    match locale {
+        UiLocale::ZhCn => format!(
+            "正在运行的 arem-runtime.exe 版本为 {resident}，与当前 Arem Studio 版本 {studio} 不一致。请重新安装或更新后重启常驻运行时。"
+        ),
+        UiLocale::EnUs => format!(
+            "The running arem-runtime.exe is version {resident}, which does not match this Arem Studio version {studio}. Reinstall or update, then restart the resident runtime."
+        ),
     }
 }
 

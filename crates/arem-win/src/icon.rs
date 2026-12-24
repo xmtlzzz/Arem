@@ -30,7 +30,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CopyImage, CreateIconFromResourceEx, GetIconInfo, HBMMENU_CALLBACK, HBMMENU_POPUP_MINIMIZE,
-    HICON, ICONINFO, IMAGE_BITMAP, LR_CREATEDIBSECTION, LR_DEFAULTCOLOR,
+    HICON, ICONINFO, IMAGE_BITMAP, LR_CREATEDIBSECTION, LR_DEFAULTCOLOR, PrivateExtractIconsW,
 };
 use windows_core::{Owned, PCWSTR, w};
 
@@ -40,6 +40,7 @@ const MAX_MENU_BITMAP_DIMENSION: i32 = 128;
 const MAX_SHELL_ICON_DIMENSION: i32 = 256;
 const MAX_PATH_UNITS: usize = 32_768;
 const FSCTL_GET_REPARSE_POINT: u32 = 0x0009_00A8;
+static SHELL_EXTRACT_LOCK: Mutex<()> = Mutex::new(());
 
 /// Straight RGBA8 pixels extracted from a Shell/disk icon without base64 conversion.
 pub(crate) struct ExtractedIconRgba {
@@ -56,6 +57,155 @@ impl ExtractedIconRgba {
 
 pub fn extract_path_icon_rgba(path: &str, size: u32) -> Option<MenuIconData> {
     extract_path_icon_raw_rgba(path, size)?.into_menu_icon()
+}
+
+/// Extracts an icon from an Explorer-style icon location (`path[,index]`, a
+/// bare file extension, or a command name) without loading code or handlers.
+pub fn extract_icon_spec_rgba(spec: &str, size: u32) -> Option<MenuIconData> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(['\0', '\r', '\n']) || spec.contains("%1") {
+        return None;
+    }
+    if is_bare_file_extension(spec) {
+        let synthetic = format!("arem-ext{spec}");
+        return extract_path_icon_raw_rgba(&synthetic, size)?.into_menu_icon();
+    }
+    let (path, index) = parse_icon_spec(spec)?;
+    let path = expand_env_vars(&path)?;
+    let is_dll = Path::new(&path)
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"));
+    if index.is_some() || is_dll {
+        if !Path::new(&path).is_file() {
+            return None;
+        }
+        let index = index.unwrap_or(0);
+        if let Some(icon) = extract_indexed_icon_raw_rgba(&path, index, size) {
+            return icon.into_menu_icon();
+        }
+        if is_dll {
+            // A DLL without embedded icons must not fall back to the generic
+            // gray DLL icon from SHGetFileInfoW.
+            return None;
+        }
+        return extract_path_icon_raw_rgba(&path, size)?.into_menu_icon();
+    }
+    extract_path_icon_raw_rgba(&path, size)?.into_menu_icon()
+}
+
+fn is_bare_file_extension(spec: &str) -> bool {
+    spec.starts_with('.') && (2..=32).contains(&spec.len()) && !spec.contains(['\\', '/', ','])
+}
+
+fn parse_icon_spec(spec: &str) -> Option<(String, Option<i32>)> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains(['\0', '\r', '\n']) || spec.contains("%1") {
+        return None;
+    }
+    if spec.starts_with("@{") {
+        return None;
+    }
+    let spec = spec.strip_prefix('@').unwrap_or(spec).trim();
+    if spec.is_empty() {
+        return None;
+    }
+    let (path, index) = match spec.rsplit_once(',') {
+        Some((path, suffix)) => match suffix.trim().parse::<i32>() {
+            Ok(index) => (path.trim(), Some(index)),
+            Err(_) => (spec, None),
+        },
+        None => (spec, None),
+    };
+    let path = path.trim();
+    let path = if let Some(inner) = path.strip_prefix('"').and_then(|p| p.strip_suffix('"')) {
+        inner
+    } else if path.contains('"') {
+        return None;
+    } else {
+        path
+    };
+    if path.is_empty() {
+        return None;
+    }
+    Some((path.to_owned(), index))
+}
+
+/// Expands `%VAR%` names with the current process environment. Unknown names,
+/// leftover placeholders, newlines/NUL, and UNC/device paths are rejected.
+pub(crate) fn expand_env_vars(input: &str) -> Option<String> {
+    let mut output = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        output.push_str(&rest[..start]);
+        let after = &rest[start + 1..];
+        let end = after.find('%')?;
+        let name = &after[..end];
+        if name.is_empty() {
+            return None;
+        }
+        output.push_str(&std::env::var(name).ok()?);
+        rest = &after[end + 1..];
+    }
+    output.push_str(rest);
+    if has_unexpanded_placeholder(&output)
+        || output.contains(['\0', '\r', '\n'])
+        || is_unc_network_path(&output)
+    {
+        return None;
+    }
+    Some(output)
+}
+
+fn has_unexpanded_placeholder(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        let Some(end) = after.find('%') else {
+            return false;
+        };
+        if end > 0 {
+            return true;
+        }
+        rest = &after[end + 1..];
+    }
+    false
+}
+
+fn extract_indexed_icon_raw_rgba(path: &str, index: i32, size: u32) -> Option<ExtractedIconRgba> {
+    let encoded = wide(path).ok()?;
+    let mut filename = [0u16; 260];
+    if encoded.len() > filename.len() {
+        return None;
+    }
+    filename[..encoded.len()].copy_from_slice(&encoded);
+    let _guard = SHELL_EXTRACT_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _apartment = match StaApartment::initialize() {
+        Ok(apartment) => Some(apartment),
+        Err(error) if error.code() == RPC_E_CHANGED_MODE => None, // COM is already initialized.
+        Err(_) => return None,
+    };
+    let desired = size.clamp(16, 64) as i32;
+    let mut icons = [HICON::default()];
+    let count = unsafe {
+        PrivateExtractIconsW(
+            &filename,
+            index,
+            desired,
+            desired,
+            Some(&mut icons[..]),
+            None,
+            0,
+        )
+    };
+    let hicon = icons[0];
+    if count == 0 || count == u32::MAX || hicon.is_invalid() {
+        return None;
+    }
+    let icon = unsafe { Owned::new(hicon) };
+    icon_to_rgba(*icon)
 }
 
 pub(crate) fn extract_path_icon_raw_rgba(path: &str, size: u32) -> Option<ExtractedIconRgba> {
@@ -82,7 +232,6 @@ pub(crate) fn extract_path_icon_raw_rgba(path: &str, size: u32) -> Option<Extrac
 
     // Serialize Shell COM / SHGetFileInfoW extraction so concurrent callers never race on
     // shell32's lazy process-wide system image list initialization.
-    static SHELL_EXTRACT_LOCK: Mutex<()> = Mutex::new(());
     let _guard = SHELL_EXTRACT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -1113,5 +1262,85 @@ mod tests {
         };
         let oversized_icon = unsafe { Owned::new(CreateIconIndirect(&info).unwrap()) };
         assert!(icon_to_rgba(*oversized_icon).is_none());
+    }
+
+    #[test]
+    fn parses_icon_spec_paths_quotes_and_indices() {
+        assert_eq!(
+            parse_icon_spec(r#""C:\Program Files\App\app.exe",0"#),
+            Some((r"C:\Program Files\App\app.exe".to_owned(), Some(0)))
+        );
+        assert_eq!(
+            parse_icon_spec(r#""C:\Program Files\App\app.exe",-102"#),
+            Some((r"C:\Program Files\App\app.exe".to_owned(), Some(-102)))
+        );
+        assert_eq!(
+            parse_icon_spec(r"C:\Windows\System32\imageres.dll,-102"),
+            Some((r"C:\Windows\System32\imageres.dll".to_owned(), Some(-102)))
+        );
+        assert_eq!(
+            parse_icon_spec(r"C:\Program Files\A,B\app.exe"),
+            Some((r"C:\Program Files\A,B\app.exe".to_owned(), None))
+        );
+        assert_eq!(
+            parse_icon_spec(r"C:\Program Files\A,B\app.exe,3"),
+            Some((r"C:\Program Files\A,B\app.exe".to_owned(), Some(3)))
+        );
+        assert_eq!(
+            parse_icon_spec(r"%SystemRoot%\System32\imageres.dll,-102"),
+            Some((r"%SystemRoot%\System32\imageres.dll".to_owned(), Some(-102)))
+        );
+        assert!(parse_icon_spec("").is_none());
+        assert!(parse_icon_spec("  ").is_none());
+        assert!(parse_icon_spec(r#"C:\app.exe,"%1""#).is_none());
+        assert!(parse_icon_spec("%1").is_none());
+        assert!(parse_icon_spec("C:\\app\0.exe").is_none());
+        assert!(parse_icon_spec("C:\\app\n.exe").is_none());
+    }
+
+    #[test]
+    fn expands_environment_variables_and_rejects_unresolved_or_unc_paths() {
+        let root = std::env::var("SystemRoot").expect("SystemRoot environment variable");
+        assert_eq!(
+            expand_env_vars(r"%SystemRoot%\System32"),
+            Some(format!(r"{root}\System32"))
+        );
+        assert_eq!(
+            expand_env_vars(r"%systemroot%\System32"),
+            Some(format!(r"{root}\System32"))
+        );
+        assert!(expand_env_vars(r"%NO_SUCH_AREM_VAR%\tool.exe").is_none());
+        assert!(expand_env_vars(r"%SystemRoot%\%NO_SUCH_AREM_VAR%").is_none());
+        assert!(expand_env_vars(r"\\server\share\tool.exe").is_none());
+        assert!(expand_env_vars("//server/share/tool.exe").is_none());
+        assert!(expand_env_vars(r"\\?\UNC\server\share\tool.exe").is_none());
+    }
+
+    #[test]
+    fn extracts_file_type_command_and_indexed_dll_icon_specs() {
+        let extension = extract_icon_spec_rgba(".txt", 16).expect("file type icon");
+        assert!(has_alpha(&extension.decode_rgba().unwrap()));
+        let command = extract_icon_spec_rgba("notepad.exe", 16).expect("command icon");
+        assert!(has_alpha(&command.decode_rgba().unwrap()));
+        let indexed = extract_icon_spec_rgba(r"%SystemRoot%\System32\imageres.dll,-102", 16)
+            .expect("indexed DLL icon");
+        assert!(has_alpha(&indexed.decode_rgba().unwrap()));
+    }
+
+    #[test]
+    fn rejects_unc_and_malformed_icon_specs() {
+        for spec in [
+            r"\\server\share\tool.exe",
+            r"\\server\share\tool.exe,0",
+            "//server/share/tool.exe",
+            "",
+            "   ",
+            "C:\\bad\0path.exe",
+            "C:\\bad\npath.exe",
+            r#""C:\Program Files\App\app.exe","%1""#,
+            r"C:\does-not-exist\app.exe,0",
+        ] {
+            assert!(extract_icon_spec_rgba(spec, 16).is_none(), "{spec:?}");
+        }
     }
 }

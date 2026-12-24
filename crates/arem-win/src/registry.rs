@@ -33,6 +33,8 @@ use windows_core::{Error, PCWSTR, PWSTR, w};
 
 use crate::{WinError, raw_handle, take_handle, wide};
 
+pub use crate::file_lock::find_locking_processes;
+
 pub const WIN11_CLASSIC_MENU_CLSID: &str = "{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}";
 pub const AREM_COM_CLSID: &str = "{A7E4B910-5C3D-4E8A-9F12-6D8C2B4E10F9}";
 
@@ -50,8 +52,10 @@ const EXPLORER_ADVANCED: &str = r"Software\Microsoft\Windows\CurrentVersion\Expl
 static REGISTRY_EDITS: Mutex<()> = Mutex::new(());
 
 const CLASSES: &str = r"Software\Classes";
+const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 const CLASSIC_BACKUP: PCWSTR = w!("Arem.ClassicMenu.v1");
 const REGISTERED_DLL: PCWSTR = w!("Arem.RegisteredDll.v1");
+const STARTUP_VALUE: PCWSTR = w!("Arem");
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ClassicMenuState {
@@ -61,6 +65,15 @@ pub enum ClassicMenuState {
     External,
     Owned,
     Changed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StartupStatus {
+    Disabled,
+    EnabledCurrent(String),
+    LegacySameDir(String),
+    OtherInstall(String),
+    External(String),
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -179,6 +192,241 @@ pub fn query_hook_status() -> HookRegistrationStatus {
         dll_exists_on_disk: dll
             .is_some_and(|path| PathBuf::from(OsString::from_wide(&path)).is_file()),
     }
+}
+
+/// Compares two Windows paths without requiring either one to exist on disk.
+/// Canonicalizes paths on disk (and the longest existing ancestor of planned
+/// paths) so Windows junctions and symlinks resolve to the same target. Falls
+/// back to `std::path::absolute`, normalizes verbatim prefixes and separators,
+/// and folds ASCII case.
+pub fn same_windows_path(a: &Path, b: &Path) -> bool {
+    normalize_windows_path(a) == normalize_windows_path(b)
+}
+
+fn normalize_windows_path(path: &Path) -> String {
+    let resolved = resolve_windows_path(path);
+    let lowered = resolved
+        .to_string_lossy()
+        .replace('/', "\\")
+        .to_ascii_lowercase();
+    let stripped = strip_verbatim_text(&lowered);
+    let trimmed = stripped.trim_end_matches('\\');
+    if trimmed.is_empty() {
+        stripped
+    } else if trimmed.len() == 2 && trimmed.as_bytes().get(1) == Some(&b':') {
+        format!("{trimmed}\\")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn resolve_windows_path(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return canonical;
+    }
+    let Ok(absolute) = std::path::absolute(path) else {
+        return path.to_path_buf();
+    };
+    // A planned file may not exist yet while its parent directory (possibly a
+    // junction or symlink) does. Canonicalize the deepest existing ancestor
+    // and append the remaining suffix so sibling paths resolve consistently.
+    let mut ancestor = absolute.as_path();
+    while let Some(parent) = ancestor.parent() {
+        if let Ok(canonical) = std::fs::canonicalize(parent)
+            && let Ok(suffix) = absolute.strip_prefix(parent)
+        {
+            return canonical.join(suffix);
+        }
+        ancestor = parent;
+    }
+    absolute
+}
+
+fn strip_verbatim_text(text: &str) -> String {
+    if text
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(r"\\?\UNC\"))
+    {
+        format!(r"\\{}", &text[8..])
+    } else if text
+        .get(..4)
+        .is_some_and(|prefix| prefix == r"\\?\" || prefix == r"\\.\")
+    {
+        text[4..].to_owned()
+    } else {
+        text.to_owned()
+    }
+}
+
+fn startup_command_text(path: &Path) -> String {
+    let text = path.to_string_lossy().replace('/', "\\");
+    strip_verbatim_text(&text)
+}
+
+fn startup_command_for(install_dir: &Path) -> Result<String, WinError> {
+    let dir = std::path::absolute(install_dir)?;
+    let exe = if dir.join("arem-runtime.exe").is_file() {
+        dir.join("arem-runtime.exe")
+    } else {
+        dir.join("arem-app.exe")
+    };
+    Ok(format!("\"{}\" --runtime", startup_command_text(&exe)))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AremStartupKind {
+    Runtime,
+    App,
+}
+
+fn parse_arem_startup_command(command: &str) -> Option<(PathBuf, AremStartupKind)> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (exe, rest) = if let Some(after_quote) = trimmed.strip_prefix('"') {
+        let end = after_quote.find('"')?;
+        (&after_quote[..end], &after_quote[end + 1..])
+    } else {
+        let end = trimmed
+            .find(|character: char| character.is_whitespace())
+            .unwrap_or(trimmed.len());
+        (&trimmed[..end], &trimmed[end..])
+    };
+    let mut args = rest.split_whitespace();
+    if !args
+        .next()
+        .is_some_and(|arg| arg.eq_ignore_ascii_case("--runtime"))
+        || args.next().is_some()
+    {
+        return None;
+    }
+    let path = Path::new(exe);
+    if !path.is_absolute() {
+        return None;
+    }
+    let name = path.file_name()?.to_str()?;
+    let kind = if name.eq_ignore_ascii_case("arem-runtime.exe") {
+        AremStartupKind::Runtime
+    } else if name.eq_ignore_ascii_case("arem-app.exe") {
+        AremStartupKind::App
+    } else {
+        return None;
+    };
+    Some((path.to_path_buf(), kind))
+}
+
+fn classify_startup_command(command: &str, install_dir: &Path, has_runtime: bool) -> StartupStatus {
+    let Some((exe, kind)) = parse_arem_startup_command(command) else {
+        return StartupStatus::External(command.to_owned());
+    };
+    let same_dir = exe
+        .parent()
+        .is_some_and(|dir| same_windows_path(dir, install_dir));
+    match (same_dir, kind) {
+        (true, AremStartupKind::Runtime) => StartupStatus::EnabledCurrent(command.to_owned()),
+        (true, AremStartupKind::App) if has_runtime => {
+            StartupStatus::LegacySameDir(command.to_owned())
+        }
+        (true, AremStartupKind::App) => StartupStatus::EnabledCurrent(command.to_owned()),
+        (false, _) => StartupStatus::OtherInstall(command.to_owned()),
+    }
+}
+
+fn read_startup_raw_at(key_path: &str) -> Result<Option<RawValue>, WinError> {
+    let Some(key) = Key::open(key_path, KEY_QUERY_VALUE)? else {
+        return Ok(None);
+    };
+    key.read_raw(STARTUP_VALUE)
+}
+
+fn startup_status_at(key_path: &str, install_dir: &Path) -> StartupStatus {
+    match read_startup_raw_at(key_path) {
+        Ok(Some(raw)) => match raw.as_string() {
+            Some(value) => {
+                let command = value.to_string_lossy();
+                let has_runtime = install_dir.join("arem-runtime.exe").is_file();
+                classify_startup_command(&command, install_dir, has_runtime)
+            }
+            None => StartupStatus::External(String::new()),
+        },
+        _ => StartupStatus::Disabled,
+    }
+}
+
+pub fn query_startup_status(install_dir: &Path) -> StartupStatus {
+    let _edit = REGISTRY_EDITS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    startup_status_at(RUN_KEY, install_dir)
+}
+
+fn set_startup_enabled_at(
+    key_path: &str,
+    install_dir: &Path,
+    enabled: bool,
+) -> Result<(), WinError> {
+    let current = read_startup_raw_at(key_path)?;
+    let current_command = match current {
+        Some(raw) => match raw.as_string() {
+            Some(value) => Some(value.to_string_lossy().into_owned()),
+            None => {
+                return Err(WinError::Unavailable(
+                    "the startup entry belongs to another program",
+                ));
+            }
+        },
+        None => None,
+    };
+    if let Some(command) = current_command.as_deref()
+        && parse_arem_startup_command(command).is_none()
+    {
+        return Err(WinError::Unavailable(
+            "the startup entry belongs to another program",
+        ));
+    }
+    if enabled {
+        let command = startup_command_for(install_dir)?;
+        let (key, _) = Key::create(key_path, KEY_READ | KEY_SET_VALUE)?;
+        key.set_string(STARTUP_VALUE, &wide(command)?)?;
+    } else if current_command.is_some()
+        && let Some(key) = Key::open(key_path, KEY_QUERY_VALUE | KEY_SET_VALUE)?
+    {
+        key.delete_value(STARTUP_VALUE)?;
+    }
+    Ok(())
+}
+
+pub fn set_startup_enabled(install_dir: &Path, enabled: bool) -> Result<(), WinError> {
+    let _edit = REGISTRY_EDITS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    set_startup_enabled_at(RUN_KEY, install_dir, enabled)
+}
+
+fn remove_arem_startup_at(key_path: &str) -> Result<bool, WinError> {
+    let Some(raw) = read_startup_raw_at(key_path)? else {
+        return Ok(false);
+    };
+    let Some(value) = raw.as_string() else {
+        return Ok(false);
+    };
+    let command = value.to_string_lossy();
+    if parse_arem_startup_command(&command).is_none() {
+        return Ok(false);
+    }
+    let Some(key) = Key::open(key_path, KEY_QUERY_VALUE | KEY_SET_VALUE)? else {
+        return Ok(false);
+    };
+    key.delete_value(STARTUP_VALUE)?;
+    Ok(true)
+}
+
+pub fn remove_arem_startup() -> Result<bool, WinError> {
+    let _edit = REGISTRY_EDITS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    remove_arem_startup_at(RUN_KEY)
 }
 
 pub fn register_hook_dll(dll_path: &Path) -> Result<(), WinError> {
@@ -603,7 +851,7 @@ impl RegistryEdit<'_> {
 
     fn register(&self, dll: &[u16]) -> Result<(), WinError> {
         let (key, _) = self.create(&inproc_key(self.root, AREM_COM_CLSID))?;
-        if key.read_raw(PCWSTR::null())?.is_some() && !key.owns_com_server(true)?
+        if key.read_raw(PCWSTR::null())?.is_some() && !key.owns_com_server()?
             || key
                 .read_raw(w!("ThreadingModel"))?
                 .is_some_and(|v| !v.matches("Apartment"))
@@ -654,7 +902,7 @@ impl RegistryEdit<'_> {
             return self.remove_handler(FOLDER_HANDLER).map(|_| ());
         }
         if let Some(key) = self.open(&inproc_key(self.root, AREM_COM_CLSID))?
-            && key.owns_com_server(false)?
+            && key.owns_com_server()?
         {
             return self.add_handler(FOLDER_HANDLER);
         }
@@ -662,13 +910,12 @@ impl RegistryEdit<'_> {
     }
 
     fn unregister_hook(&self) -> Result<(), WinError> {
-        let mut had_handler = false;
         for target in HANDLER_TYPES.into_iter().chain([FOLDER_HANDLER]) {
-            had_handler |= self.remove_handler(target)?;
+            self.remove_handler(target)?;
         }
         let path = inproc_key(self.root, AREM_COM_CLSID);
         if let Some(key) = self.open(&path)? {
-            let owned = key.owns_com_server(had_handler)?;
+            let owned = key.owns_com_server()?;
             if owned {
                 key.delete_value(PCWSTR::null())?;
                 if key
@@ -806,20 +1053,24 @@ impl Key {
         Ok(())
     }
 
-    fn owns_com_server(&self, allow_legacy: bool) -> Result<bool, WinError> {
+    fn owns_com_server(&self) -> Result<bool, WinError> {
         let Some(current) = self.read_raw(PCWSTR::null())? else {
             return Ok(false);
         };
-        if let Some(expected) = self.read_raw(REGISTERED_DLL)? {
-            return Ok(current == expected && expected.as_string().is_some());
+        let Some(path) = current.as_string() else {
+            return Ok(false);
+        };
+        if let Some(expected) = self.read_raw(REGISTERED_DLL)?
+            && current == expected
+            && expected.as_string().is_some()
+        {
+            return Ok(true);
         }
-        // Legacy Arem did not write a marker. Only recognize its known DLL name.
-        Ok(allow_legacy
-            && current.as_string().is_some_and(|path| {
-                Path::new(&path)
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("arem_hook.dll"))
-            }))
+        // Legacy and partially cleaned Arem installs may lack or mismatch the
+        // marker while still pointing at Arem's uniquely named shell extension.
+        Ok(Path::new(&path)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("arem_hook.dll")))
     }
 
     fn read_string(&self, name: PCWSTR) -> Result<Option<Vec<u16>>, WinError> {
@@ -1263,7 +1514,7 @@ mod tests {
         register().unwrap();
         register().unwrap();
         let key = Key::open(&path, KEY_READ | KEY_SET_VALUE).unwrap().unwrap();
-        key.set_string(name, &wide(r"C:\Other\arem_hook.dll").unwrap())
+        key.set_string(name, &wide(r"C:\Other\third_party.dll").unwrap())
             .unwrap();
         handler.set_raw(name, REG_DWORD, &[1, 0, 0, 0]).unwrap();
         assert!(register().is_err());
@@ -1274,7 +1525,301 @@ mod tests {
             key.read_raw(name)
                 .unwrap()
                 .unwrap()
-                .matches(r"C:\Other\arem_hook.dll")
+                .matches(r"C:\Other\third_party.dll")
         );
+    }
+
+    fn write_legacy_com_registration(root: &str, default_dll: &str, marker: Option<&str>) {
+        let key = Key::create(&inproc_key(root, AREM_COM_CLSID), KEY_READ | KEY_SET_VALUE)
+            .unwrap()
+            .0;
+        key.set_string(PCWSTR::null(), &wide(default_dll).unwrap())
+            .unwrap();
+        if let Some(marker) = marker {
+            key.set_string(REGISTERED_DLL, &wide(marker).unwrap())
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn legacy_partial_and_mismatched_arem_dll_registrations_are_owned() {
+        for (default_dll, marker) in [
+            (r"C:\Legacy\arem_hook.dll", None),
+            (r"C:\Partial\arem_hook.dll", None),
+            (r"C:\Current\arem_hook.dll", Some(r"C:\Other\arem_hook.dll")),
+        ] {
+            let sandbox = Sandbox::new();
+            let root = &sandbox.0;
+            write_legacy_com_registration(root, default_dll, marker);
+            unregister(root).unwrap();
+            assert!(
+                Key::open(&clsid_key(root, AREM_COM_CLSID), KEY_READ)
+                    .unwrap()
+                    .is_none(),
+                "default={default_dll} marker={marker:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_partial_and_mismatched_arem_dll_registrations_can_be_replaced() -> Result<(), WinError>
+    {
+        for (default_dll, marker) in [
+            (r"C:\Legacy\arem_hook.dll", None),
+            (r"C:\Partial\arem_hook.dll", None),
+            (r"C:\Current\arem_hook.dll", Some(r"C:\Other\arem_hook.dll")),
+        ] {
+            let sandbox = Sandbox::new();
+            let root = &sandbox.0;
+            write_legacy_com_registration(root, default_dll, marker);
+            let replacement = r"C:\Replacement\arem_hook.dll";
+            edit_registry(root, |edit| edit.register(&wide(replacement)?))?;
+            let server = Key::open(&inproc_key(root, AREM_COM_CLSID), KEY_READ)?.unwrap();
+            assert!(
+                server
+                    .read_raw(PCWSTR::null())?
+                    .unwrap()
+                    .matches(replacement)
+            );
+            assert!(
+                server
+                    .read_raw(REGISTERED_DLL)?
+                    .unwrap()
+                    .matches(replacement)
+            );
+            for target in HANDLER_TYPES {
+                assert_eq!(
+                    default_value(&handler_key(root, target)).as_deref(),
+                    Some(AREM_COM_CLSID)
+                );
+            }
+            unregister(root)?;
+            assert!(Key::open(&clsid_key(root, AREM_COM_CLSID), KEY_READ)?.is_none());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn windows_path_equality_normalizes_case_separators_and_verbatim_prefixes() {
+        assert!(same_windows_path(
+            Path::new(r"C:\Arem\arem_hook.dll"),
+            Path::new(r"c:/arem/AREM_HOOK.DLL")
+        ));
+        assert!(same_windows_path(
+            Path::new(r"\\?\C:\Arem\arem_hook.dll"),
+            Path::new(r"C:\Arem\arem_hook.dll")
+        ));
+        assert!(same_windows_path(
+            Path::new(r"\\?\UNC\Server\Share\arem_hook.dll"),
+            Path::new(r"\\server\share\AREM_HOOK.DLL")
+        ));
+        assert!(same_windows_path(
+            Path::new(r"C:\Arem\"),
+            Path::new(r"C:\Arem")
+        ));
+        assert!(!same_windows_path(
+            Path::new(r"C:\Arem\arem_hook.dll"),
+            Path::new(r"D:\Arem\arem_hook.dll")
+        ));
+    }
+
+    #[test]
+    fn windows_path_equality_resolves_real_junctions_and_planned_children() {
+        let root = temp_install_dir("junction");
+        let target = root.join("real-desktop");
+        let link = root.join("desktop-link");
+        let target_debug = target
+            .join("code")
+            .join("Arem")
+            .join("target")
+            .join("debug");
+        std::fs::create_dir_all(&target_debug).unwrap();
+        std::fs::write(target_debug.join("arem_hook.dll"), b"dll").unwrap();
+
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let via_link = link.join("code").join("Arem").join("target").join("debug");
+        let existing_via_link = via_link.join("arem_hook.dll");
+        let existing_via_target = target_debug.join("arem_hook.dll");
+        assert!(same_windows_path(&existing_via_link, &existing_via_target));
+        assert!(same_windows_path(
+            &existing_via_link,
+            &std::fs::canonicalize(&existing_via_target).unwrap()
+        ));
+
+        let planned_via_link = via_link.join("not-built-yet.dll");
+        let planned_via_target = target_debug.join("not-built-yet.dll");
+        assert!(same_windows_path(&planned_via_link, &planned_via_target));
+
+        let _ = std::fs::remove_dir(&link);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn temp_install_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "arem-registry-test-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn startup_command_classification_handles_all_variants() {
+        let current = Path::new(r"C:\Arem");
+        let runtime = r#""C:\Arem\arem-runtime.exe" --runtime"#;
+        let legacy = r#""C:\Arem\arem-app.exe" --runtime"#;
+        let other_runtime = r#""D:\Other Arem\arem-runtime.exe" --runtime"#;
+        let other_app = r#""D:\Other Arem\arem-app.exe" --runtime"#;
+        let external = r#""C:\Tools\not-arem.exe" --runtime"#;
+        assert_eq!(
+            classify_startup_command(runtime, current, true),
+            StartupStatus::EnabledCurrent(runtime.to_owned())
+        );
+        assert_eq!(
+            classify_startup_command(legacy, current, true),
+            StartupStatus::LegacySameDir(legacy.to_owned())
+        );
+        assert_eq!(
+            classify_startup_command(other_runtime, current, true),
+            StartupStatus::OtherInstall(other_runtime.to_owned())
+        );
+        assert_eq!(
+            classify_startup_command(other_app, current, true),
+            StartupStatus::OtherInstall(other_app.to_owned())
+        );
+        assert_eq!(
+            classify_startup_command(external, current, true),
+            StartupStatus::External(external.to_owned())
+        );
+        assert_eq!(
+            classify_startup_command(r#""C:\Arem\arem-app.exe""#, current, true),
+            StartupStatus::External(r#""C:\Arem\arem-app.exe""#.to_owned())
+        );
+        // Unquoted absolute paths and mixed separators are recognized.
+        assert_eq!(
+            classify_startup_command(r"C:/Arem/arem-runtime.exe --runtime", current, true),
+            StartupStatus::EnabledCurrent(r"C:/Arem/arem-runtime.exe --runtime".to_owned())
+        );
+        // Single-EXE installs without arem-runtime.exe treat the same-folder
+        // arem-app.exe entry as the current, canonical startup command.
+        assert_eq!(
+            classify_startup_command(legacy, current, false),
+            StartupStatus::EnabledCurrent(legacy.to_owned())
+        );
+        assert_eq!(
+            classify_startup_command(runtime, current, false),
+            StartupStatus::EnabledCurrent(runtime.to_owned())
+        );
+        assert_eq!(
+            classify_startup_command(other_app, current, false),
+            StartupStatus::OtherInstall(other_app.to_owned())
+        );
+    }
+
+    #[test]
+    fn startup_registry_status_enable_migrate_disable_and_external_protection() {
+        let sandbox = Sandbox::new();
+        let run = format!(r"{}\Run", sandbox.0);
+        let dir = temp_install_dir("startup-current");
+        std::fs::write(dir.join("arem-runtime.exe"), b"").unwrap();
+        let other = temp_install_dir("startup-other");
+        std::fs::write(other.join("arem-runtime.exe"), b"").unwrap();
+
+        assert_eq!(startup_status_at(&run, &dir), StartupStatus::Disabled);
+
+        let runtime_command = format!("\"{}\\arem-runtime.exe\" --runtime", dir.display());
+        set_startup_enabled_at(&run, &dir, true).unwrap();
+        assert_eq!(
+            startup_status_at(&run, &dir),
+            StartupStatus::EnabledCurrent(runtime_command.clone())
+        );
+        assert_eq!(
+            read_startup_raw_at(&run)
+                .unwrap()
+                .unwrap()
+                .as_string()
+                .unwrap()
+                .to_string_lossy(),
+            runtime_command
+        );
+
+        let legacy_command = format!("\"{}\\arem-app.exe\" --runtime", dir.display());
+        let key = Key::open(&run, KEY_SET_VALUE).unwrap().unwrap();
+        key.set_string(STARTUP_VALUE, &wide(&legacy_command).unwrap())
+            .unwrap();
+        assert_eq!(
+            startup_status_at(&run, &dir),
+            StartupStatus::LegacySameDir(legacy_command)
+        );
+        set_startup_enabled_at(&run, &dir, true).unwrap();
+        assert_eq!(
+            startup_status_at(&run, &dir),
+            StartupStatus::EnabledCurrent(runtime_command)
+        );
+
+        let other_command = format!("\"{}\\arem-runtime.exe\" --runtime", other.display());
+        key.set_string(STARTUP_VALUE, &wide(&other_command).unwrap())
+            .unwrap();
+        assert_eq!(
+            startup_status_at(&run, &dir),
+            StartupStatus::OtherInstall(other_command)
+        );
+        set_startup_enabled_at(&run, &dir, true).unwrap();
+        assert!(matches!(
+            startup_status_at(&run, &dir),
+            StartupStatus::EnabledCurrent(_)
+        ));
+        assert!(remove_arem_startup_at(&run).unwrap());
+        assert!(!remove_arem_startup_at(&run).unwrap());
+        assert_eq!(startup_status_at(&run, &dir), StartupStatus::Disabled);
+
+        // Legacy and other-install entries are also removable when disabling.
+        let legacy_command = format!("\"{}\\arem-app.exe\" --runtime", dir.display());
+        key.set_string(STARTUP_VALUE, &wide(&legacy_command).unwrap())
+            .unwrap();
+        set_startup_enabled_at(&run, &dir, false).unwrap();
+        assert!(read_startup_raw_at(&run).unwrap().is_none());
+
+        // A missing arem-runtime.exe falls back to arem-app.exe.
+        let app_only = temp_install_dir("startup-app-only");
+        set_startup_enabled_at(&run, &app_only, true).unwrap();
+        let expected_app = format!("\"{}\\arem-app.exe\" --runtime", app_only.display());
+        assert_eq!(
+            startup_status_at(&run, &app_only),
+            StartupStatus::EnabledCurrent(expected_app)
+        );
+
+        // Foreign commands are never overwritten or deleted.
+        let external = r#""C:\Tools\other.exe" --background"#;
+        key.set_string(STARTUP_VALUE, &wide(external).unwrap())
+            .unwrap();
+        assert_eq!(
+            startup_status_at(&run, &dir),
+            StartupStatus::External(external.to_owned())
+        );
+        assert!(set_startup_enabled_at(&run, &dir, true).is_err());
+        assert!(set_startup_enabled_at(&run, &dir, false).is_err());
+        assert!(!remove_arem_startup_at(&run).unwrap());
+        assert!(
+            read_startup_raw_at(&run)
+                .unwrap()
+                .unwrap()
+                .matches(external)
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+        std::fs::remove_dir_all(&other).unwrap();
+        std::fs::remove_dir_all(&app_only).unwrap();
     }
 }

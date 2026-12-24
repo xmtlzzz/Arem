@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Gdi::{
     OUT_DEFAULT_PRECIS, ReleaseDC, RestoreDC, SRCCOPY, SaveDC, SelectObject, SetBkMode,
     SetTextColor, TEXTMETRICW, TRANSPARENT,
 };
+use windows::Win32::UI::HiDpi::{GetDpiForSystem, SystemParametersInfoForDpi};
 use windows::Win32::UI::WindowsAndMessaging::{
     NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SPI_SETNONCLIENTMETRICS,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
@@ -26,7 +27,7 @@ use crate::WinError;
 use super::icon_pack::NativeIconPack;
 use super::icons::{NativeIconCache, SemanticGlyph, composite_rgba_icon_clipped};
 use super::layout::{RectF, dpi_scale, scale_px};
-use super::state::{ActiveSelection, NativeMenuState, column_divider_x};
+use super::state::{ActiveSelection, NativeMenuState, NativeMenuText, column_divider_x};
 use super::theme::{Color, NativeMenuPalette};
 
 /// Retained offscreen drawing DIBs strictly larger than 1 MiB are released when the warm host
@@ -125,7 +126,27 @@ impl OwnedFont {
 }
 
 static SYSTEM_MENU_FONT_GENERATION: AtomicU64 = AtomicU64::new(1);
-static SYSTEM_MENU_FONT_CACHE: Mutex<Option<(u64, Arc<[u16]>)>> = Mutex::new(None);
+
+/// Resolved Windows native menu font face and its 96-DPI logical pixel size.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SystemMenuFontInfo {
+    pub face: String,
+    pub logical_size_px: f32,
+}
+
+#[derive(Clone)]
+struct CachedSystemMenuFont {
+    face: Arc<[u16]>,
+    face_name: Arc<str>,
+    logical_size_px: f32,
+}
+
+static SYSTEM_MENU_FONT_CACHE: Mutex<Option<(u64, CachedSystemMenuFont)>> = Mutex::new(None);
+
+const MIN_SYSTEM_MENU_FONT_SIZE_PX: f32 = 9.0;
+const MAX_SYSTEM_MENU_FONT_SIZE_PX: f32 = 24.0;
+const FALLBACK_SYSTEM_MENU_FONT_SIZE_PX: f32 = 12.0;
+const SYSTEM_MENU_FONT_REFERENCE_DPI: u32 = 96;
 
 fn system_menu_font_generation() -> u64 {
     SYSTEM_MENU_FONT_GENERATION.load(Ordering::Acquire)
@@ -149,47 +170,132 @@ pub(super) fn should_refresh_menu_font_on_setting_change(wp: usize) -> bool {
 /// Resolves the shell menu font through an invalidatable cache. Non-Chinese Windows 11 may
 /// not have the CJK supplemental face, while the system menu metric always names a font
 /// that is actually installed. Hot paths only acquire the cache lock, never Win32 APIs.
-fn system_menu_font_face() -> Arc<[u16]> {
+fn cached_system_menu_font() -> CachedSystemMenuFont {
     let generation = system_menu_font_generation();
     let mut cache = SYSTEM_MENU_FONT_CACHE
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
-    if let Some((cached_generation, face)) = cache.as_ref()
+    if let Some((cached_generation, cached)) = cache.as_ref()
         && *cached_generation == generation
     {
-        return Arc::clone(face);
+        return cached.clone();
     }
-    let face: Arc<[u16]> = query_system_menu_font_face()
+    let queried = query_system_menu_font_metrics();
+    let face_name: Arc<str> = queried
+        .face
         .or_else(|| {
             font_family_installed("Microsoft YaHei UI").then(|| "Microsoft YaHei UI".to_owned())
         })
         .unwrap_or_else(|| "Segoe UI".to_owned())
+        .into();
+    let face: Arc<[u16]> = face_name
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>()
         .into();
-    *cache = Some((generation, Arc::clone(&face)));
-    face
+    let logical_size_px = queried
+        .logical_size_px
+        .unwrap_or(FALLBACK_SYSTEM_MENU_FONT_SIZE_PX)
+        .clamp(MIN_SYSTEM_MENU_FONT_SIZE_PX, MAX_SYSTEM_MENU_FONT_SIZE_PX);
+    let cached = CachedSystemMenuFont {
+        face,
+        face_name,
+        logical_size_px,
+    };
+    *cache = Some((generation, cached.clone()));
+    cached
 }
 
-fn query_system_menu_font_face() -> Option<String> {
+fn system_menu_font_face() -> Arc<[u16]> {
+    cached_system_menu_font().face
+}
+
+/// Returns Windows' native menu font face and its effective 96-DPI logical pixel size.
+///
+/// The cached value is invalidated by `WM_SETTINGCHANGE` (`SPI_SETNONCLIENTMETRICS`) and is
+/// shared between the Win32 renderer and the GPUI/Studio preview so both typography paths
+/// resolve the exact same source of truth.
+pub fn system_menu_font_info() -> SystemMenuFontInfo {
+    let cached = cached_system_menu_font();
+    SystemMenuFontInfo {
+        face: cached.face_name.to_string(),
+        logical_size_px: cached.logical_size_px,
+    }
+}
+
+/// Converts a Win32 `LOGFONTW::lfHeight` at `dpi` into a 96-DPI logical pixel size.
+///
+/// Zero height means the metric query failed or returned an unusable empty metric; callers
+/// fall back to `12.0`. Non-zero heights are normalized by the DPI scale and clamped to the
+/// readable `9.0..=24.0` range.
+pub fn logical_font_size_from_lf_height(lf_height: i32, dpi: u32) -> Option<f32> {
+    if lf_height == 0 {
+        return None;
+    }
+    let scale = dpi.max(96) as f32 / 96.0;
+    let logical = lf_height.unsigned_abs() as f32 / scale;
+    Some(logical.clamp(MIN_SYSTEM_MENU_FONT_SIZE_PX, MAX_SYSTEM_MENU_FONT_SIZE_PX))
+}
+
+struct QueriedSystemMenuFont {
+    face: Option<String>,
+    logical_size_px: Option<f32>,
+}
+
+fn query_system_menu_font_metrics() -> QueriedSystemMenuFont {
+    let cb_size = size_of::<NONCLIENTMETRICSW>() as u32;
     let mut metrics = NONCLIENTMETRICSW {
-        cbSize: size_of::<NONCLIENTMETRICSW>() as u32,
+        cbSize: cb_size,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        SystemParametersInfoForDpi(
+            SPI_GETNONCLIENTMETRICS.0,
+            cb_size,
+            Some((&raw mut metrics).cast()),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0).0,
+            SYSTEM_MENU_FONT_REFERENCE_DPI,
+        )
+    }
+    .is_ok();
+    if ok {
+        return QueriedSystemMenuFont {
+            face: menu_font_face_from_units(&metrics.lfMenuFont.lfFaceName),
+            logical_size_px: logical_font_size_from_lf_height(
+                metrics.lfMenuFont.lfHeight,
+                SYSTEM_MENU_FONT_REFERENCE_DPI,
+            ),
+        };
+    }
+    let mut metrics = NONCLIENTMETRICSW {
+        cbSize: cb_size,
         ..Default::default()
     };
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_GETNONCLIENTMETRICS,
-            size_of::<NONCLIENTMETRICSW>() as u32,
+            cb_size,
             Some((&raw mut metrics).cast()),
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         )
     }
     .is_ok();
     if !ok {
-        return None;
+        return QueriedSystemMenuFont {
+            face: None,
+            logical_size_px: None,
+        };
     }
-    menu_font_face_from_units(&metrics.lfMenuFont.lfFaceName)
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    QueriedSystemMenuFont {
+        face: menu_font_face_from_units(&metrics.lfMenuFont.lfFaceName),
+        logical_size_px: logical_font_size_from_lf_height(metrics.lfMenuFont.lfHeight, dpi),
+    }
+}
+
+#[cfg(test)]
+fn query_system_menu_font_face() -> Option<String> {
+    query_system_menu_font_metrics().face
 }
 
 fn menu_font_face_from_units(units: &[u16]) -> Option<String> {
@@ -445,8 +551,8 @@ impl TranslucentTextCache {
         width: i32,
         height: i32,
     ) -> Result<Self, WinError> {
-        let normal_px = scale_px(font_size, dpi).max(10);
-        let small_px = scale_px((font_size - 2.0).max(10.0), dpi).max(9);
+        let normal_px = scale_px(font_size, dpi).max(9);
+        let small_px = scale_px((font_size - 2.0).max(9.0), dpi).max(8);
         Ok(Self {
             dpi,
             font_size_tenths,
@@ -1149,8 +1255,8 @@ impl NativeMenuRenderer {
         });
         if recreate {
             self.fonts = None;
-            let normal_px = scale_px(font_size, dpi).max(10);
-            let small_px = scale_px((font_size - 2.0).max(10.0), dpi).max(9);
+            let normal_px = scale_px(font_size, dpi).max(9);
+            let small_px = scale_px((font_size - 2.0).max(9.0), dpi).max(8);
             self.fonts = Some(FontCache {
                 dpi,
                 font_size_tenths: tenths,
@@ -1464,7 +1570,7 @@ fn paint_text_phase(
         let text_bottom = srect.3 - 1;
 
         if state.query().is_empty() && state.ime_composition().is_empty() {
-            let placeholder = "搜索菜单…";
+            let placeholder = NativeMenuText::SearchPlaceholder.get(state.locale());
             text.draw(
                 placeholder,
                 RECT {
@@ -1528,7 +1634,11 @@ fn paint_text_phase(
             .iter()
             .map(|l| l.title.as_str())
             .collect();
-        let label = format!("返回  {}", trail.join(" › "));
+        let label = format!(
+            "{}  {}",
+            NativeMenuText::BreadcrumbBack.get(state.locale()),
+            trail.join(" › ")
+        );
         let color = if state.breadcrumb_hovered() {
             palette.hover_foreground
         } else {
@@ -1569,11 +1679,11 @@ fn paint_rows_text(
 
     if items.is_empty() {
         let label = if state.pending_expand().is_some() {
-            "正在加载…"
+            NativeMenuText::Loading.get(state.locale())
         } else if state.filtering() {
-            "无匹配项"
+            NativeMenuText::NoMatches.get(state.locale())
         } else {
-            "空菜单"
+            NativeMenuText::EmptyMenu.get(state.locale())
         };
         text.draw(
             label,
@@ -2102,6 +2212,54 @@ mod tests {
             menu_font_face_from_units(&full).as_deref(),
             Some("Microsoft YaHei UI")
         );
+    }
+
+    #[test]
+    fn logical_font_size_from_lf_height_normalizes_dpi_and_clamps() {
+        for (lf_height, dpi, expected) in [
+            (0, 96, None),
+            (0, 144, None),
+            (-12, 96, Some(12.0)),
+            (-15, 120, Some(12.0)),
+            (-18, 144, Some(12.0)),
+            (-24, 192, Some(12.0)),
+            (-8, 96, Some(9.0)),
+            (-60, 96, Some(24.0)),
+            (12, 96, Some(12.0)),
+            (-12, 0, Some(12.0)),
+        ] {
+            let actual = logical_font_size_from_lf_height(lf_height, dpi);
+            assert_eq!(
+                actual, expected,
+                "lfHeight={lf_height} dpi={dpi} should resolve to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn system_menu_font_info_is_cached_and_clamped() {
+        let _guard = FONT_CACHE_TEST_LOCK
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        invalidate_system_menu_font_cache();
+        let info = system_menu_font_info();
+        assert!(!info.face.trim().is_empty());
+        assert!(
+            (MIN_SYSTEM_MENU_FONT_SIZE_PX..=MAX_SYSTEM_MENU_FONT_SIZE_PX)
+                .contains(&info.logical_size_px),
+            "system menu font size must be clamped, got {}",
+            info.logical_size_px
+        );
+        let face = system_menu_font_face();
+        let decoded = String::from_utf16(&face[..face.len() - 1]).expect("valid UTF-16 font name");
+        assert_eq!(info.face, decoded);
+        assert_eq!(system_menu_font_info(), info);
+
+        invalidate_system_menu_font_cache();
+        let refreshed = system_menu_font_info();
+        assert_eq!(refreshed.face, info.face);
+        assert!(refreshed.logical_size_px >= MIN_SYSTEM_MENU_FONT_SIZE_PX);
+        assert!(refreshed.logical_size_px <= MAX_SYSTEM_MENU_FONT_SIZE_PX);
     }
 
     #[test]

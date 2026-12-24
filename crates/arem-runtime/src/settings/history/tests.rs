@@ -104,6 +104,86 @@ fn backup_failure_does_not_overwrite_the_original() {
     assert_eq!(fs::read_to_string(&path).unwrap(), "enabled=false");
 }
 
+#[cfg(windows)]
+#[test]
+fn replacing_read_only_previous_backup_succeeds() {
+    let f = Fixture::new();
+    let path = f.0.join("config.toml");
+    fs::write(&path, "enabled=false").unwrap();
+    let previous = f.0.join(PREVIOUS);
+    fs::write(&previous, "# old backup").unwrap();
+    let mut permissions = fs::metadata(&previous).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&previous, permissions).unwrap();
+
+    let draft = Settings::default();
+    let result = draft.save_at(&path);
+
+    let mut permissions = fs::metadata(&previous).unwrap().permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    permissions.set_readonly(false);
+    let _ = fs::set_permissions(&previous, permissions);
+
+    assert!(result.unwrap().is_none());
+    assert_eq!(fs::read_to_string(&previous).unwrap(), "enabled=false");
+    assert_eq!(Settings::read_file(&path, false).unwrap(), draft);
+}
+
+#[cfg(windows)]
+#[test]
+fn replacing_previous_backup_held_without_delete_share_succeeds_after_retry() {
+    use std::{
+        os::windows::{
+            ffi::OsStrExt,
+            io::{FromRawHandle, OwnedHandle},
+        },
+        thread,
+    };
+    use windows::{
+        Win32::Foundation::GENERIC_READ,
+        Win32::Storage::FileSystem::{
+            CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+        },
+        core::PCWSTR,
+    };
+
+    let f = Fixture::new();
+    let path = f.0.join("config.toml");
+    fs::write(&path, "enabled=false").unwrap();
+    let previous = f.0.join(PREVIOUS);
+    fs::write(&previous, "# old backup").unwrap();
+    let wide: Vec<u16> = previous
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            None,
+        )
+    }
+    .unwrap();
+    let held = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+    let release = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(50));
+        drop(held);
+    });
+
+    let draft = Settings::default();
+    let result = draft.save_at(&path);
+    release.join().unwrap();
+
+    assert!(result.unwrap().is_none());
+    assert_eq!(fs::read_to_string(&previous).unwrap(), "enabled=false");
+    assert_eq!(Settings::read_file(&path, false).unwrap(), draft);
+}
+
 #[test]
 fn export_only_referenced_modules_relocates_and_rescue_survives_lost_modules() {
     let f = Fixture::new();

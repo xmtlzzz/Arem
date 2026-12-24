@@ -151,17 +151,45 @@ pub fn quick_bar_min_width(quick_count: usize) -> f32 {
     quick_count.min(QUICK_ACTION_MAX_PER_ROW) as f32 * 32.0 + 12.0
 }
 
+/// Search box height, growing with font size so large text never clips vertically.
+pub fn search_bar_height(font_size: f32) -> f32 {
+    let font_size = if font_size.is_finite() {
+        font_size
+    } else {
+        14.0
+    };
+    SEARCH_BAR_HEIGHT.max((font_size + 14.0).ceil())
+}
+
+/// Submenu breadcrumb height, growing with font size so large text never clips vertically.
+pub fn breadcrumb_height(font_size: f32) -> f32 {
+    let font_size = if font_size.is_finite() {
+        font_size
+    } else {
+        14.0
+    };
+    BREADCRUMB_HEIGHT.max((font_size + 8.0).ceil())
+}
+
 pub fn search_bar_total_height(visible: bool) -> f32 {
+    search_bar_total_height_for_font(visible, 14.0)
+}
+
+pub fn search_bar_total_height_for_font(visible: bool, font_size: f32) -> f32 {
     if visible {
-        SEARCH_BAR_HEIGHT + SEARCH_BAR_MARGIN
+        search_bar_height(font_size) + SEARCH_BAR_MARGIN
     } else {
         0.0
     }
 }
 
 pub fn breadcrumb_total_height(visible: bool) -> f32 {
+    breadcrumb_total_height_for_font(visible, 14.0)
+}
+
+pub fn breadcrumb_total_height_for_font(visible: bool, font_size: f32) -> f32 {
     if visible {
-        BREADCRUMB_HEIGHT + BREADCRUMB_MARGIN + 1.0
+        breadcrumb_height(font_size) + BREADCRUMB_MARGIN + 1.0
     } else {
         0.0
     }
@@ -300,8 +328,8 @@ impl NativeMenuLayout {
             DEFAULT_ROW_GAP
         };
         let quick_h = quick_bar_height(spec.quick_count);
-        let search_h = search_bar_total_height(spec.show_search_bar);
-        let bread_h = breadcrumb_total_height(spec.show_breadcrumb);
+        let search_h = search_bar_total_height_for_font(spec.show_search_bar, palette.font_size);
+        let bread_h = breadcrumb_total_height_for_font(spec.show_breadcrumb, palette.font_size);
         let chrome = PANEL_PADDING * 2.0 + quick_h + search_h + bread_h;
 
         let preferred_width = items_width(items, palette.font_size, palette.icon_size)
@@ -337,7 +365,12 @@ impl NativeMenuLayout {
         };
 
         let search_bar_rect = if spec.show_search_bar {
-            let rect = RectF::new(PANEL_PADDING, cursor_y, inner_width, SEARCH_BAR_HEIGHT);
+            let rect = RectF::new(
+                PANEL_PADDING,
+                cursor_y,
+                inner_width,
+                search_bar_height(palette.font_size),
+            );
             cursor_y += search_h;
             rect
         } else {
@@ -345,7 +378,12 @@ impl NativeMenuLayout {
         };
 
         let breadcrumb_rect = if spec.show_breadcrumb {
-            let rect = RectF::new(PANEL_PADDING, cursor_y, inner_width, BREADCRUMB_HEIGHT);
+            let rect = RectF::new(
+                PANEL_PADDING,
+                cursor_y,
+                inner_width,
+                breadcrumb_height(palette.font_size),
+            );
             cursor_y += bread_h;
             rect
         } else {

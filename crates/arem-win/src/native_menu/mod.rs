@@ -33,10 +33,14 @@ pub use icons::{
 pub use layout::{
     BREADCRUMB_HEIGHT, COLUMN_GAP, EDGE_SCROLL_STEP, EDGE_SCROLL_ZONE, LayoutSpec,
     NativeMenuLayout, Navigation, PANEL_PADDING, QUICK_ACTION_GAP, QUICK_ACTION_HEIGHT,
-    QUICK_ACTION_MAX_PER_ROW, RectF, SEARCH_BAR_HEIGHT, SEPARATOR_HEIGHT, dpi_scale, edge_step,
-    item_enabled, scale_px,
+    QUICK_ACTION_MAX_PER_ROW, RectF, SEARCH_BAR_HEIGHT, SEPARATOR_HEIGHT, breadcrumb_height,
+    breadcrumb_total_height, breadcrumb_total_height_for_font, dpi_scale, edge_step, item_enabled,
+    scale_px, search_bar_height, search_bar_total_height, search_bar_total_height_for_font,
 };
-pub use render::{NativeMenuRenderer, OffscreenSurface};
+pub use render::{
+    NativeMenuRenderer, OffscreenSurface, SystemMenuFontInfo, logical_font_size_from_lf_height,
+    system_menu_font_info,
+};
 pub use session::{
     BranchResolver, BranchSessionStats, DeliverOutcome, ExpandDispatch, FocusRestorer,
     NativeBranchFetch, NativeBranchSession, NativeDispatchGuard, NativePopupOutcome, ReadyNotifier,
@@ -44,7 +48,7 @@ pub use session::{
 };
 pub use state::{
     ActiveSelection, DeferredExpandRequest, FilteredRow, HitTarget, HoverMoveOutcome, MenuKey,
-    NativeMenuState, StateOutcome, SubmenuLevel,
+    NativeMenuState, NativeMenuText, StateOutcome, SubmenuLevel,
 };
 pub use theme::{
     Color, DEFAULT_ROW_GAP, HIGH_CONTRAST_MIN_ITEM_HEIGHT, HIGH_CONTRAST_MIN_ROW_GAP, MAX_ROW_GAP,
