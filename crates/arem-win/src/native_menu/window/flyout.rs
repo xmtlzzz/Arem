@@ -1,7 +1,9 @@
 //! Secondary, non-activating native menu. The root owns the only modal loop,
 //! Explorer session and action dispatcher.
 use super::super::state::HitTarget;
-use super::wndproc::{WM_MOUSELEAVE, cursor_inside_window, unpack_logical_pos};
+use super::wndproc::{
+    WM_MOUSELEAVE, message_point, track_leave, unpack_logical_pos, window_contains,
+};
 use super::*;
 use crate::OwnedWindow;
 use crate::window::cascade_position as position;
@@ -9,7 +11,6 @@ use arem_core::MenuViewItem;
 use std::{cell::RefCell, rc::Rc};
 use windows::Win32::Foundation::LRESULT;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetWindowLongPtrW, MA_NOACTIVATE, SWP_SHOWWINDOW, WM_ERASEBKGND, WM_LBUTTONUP,
     WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_RBUTTONUP, WS_EX_NOACTIVATE,
@@ -24,6 +25,7 @@ pub(super) struct Flyout {
     pub(super) state: NativeMenuState,
     renderer: Rc<RefCell<NativeMenuRenderer>>,
     close_at: Option<Instant>,
+    tracking_mouse: bool,
 }
 
 pub(super) unsafe extern "system" fn wnd_proc(
@@ -268,6 +270,7 @@ impl NativePopupWindow {
             cached.index = index;
             cached.state = state;
             cached.close_at = None;
+            cached.tracking_mouse = false;
             cached
         } else {
             let mut renderer = NativeMenuRenderer::with_shared_icons();
@@ -299,6 +302,7 @@ impl NativePopupWindow {
                 state,
                 renderer,
                 close_at: None,
+                tracking_mouse: false,
             }
         };
         f.renderer.borrow_mut().render(&f.state, self.dpi)?;
@@ -389,7 +393,7 @@ impl NativePopupWindow {
             msg.hwnd == f.window.0
                 || (msg.message == WM_MOUSEWHEEL
                     && msg.hwnd == hwnd
-                    && cursor_inside_window(f.window.0))
+                    && window_contains(f.window.0, message_point(msg.lParam)))
         }) else {
             return false;
         };
@@ -397,16 +401,11 @@ impl NativePopupWindow {
         let (x, y) = unpack_logical_pos(msg.lParam, self.dpi);
         match msg.message {
             WM_MOUSEMOVE => {
-                let mut tme = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: msg.hwnd,
-                    ..Default::default()
-                };
-                let _ = unsafe { TrackMouseEvent(&mut tme) };
+                track_leave(msg.hwnd, &mut self.flyouts[i].tracking_mouse);
                 self.pointer_move(hwnd, depth, x, y);
             }
             WM_MOUSELEAVE => {
+                self.flyouts[i].tracking_mouse = false;
                 if self.hover_depth == depth && !self.focus_on_open {
                     self.stop_hover_and_edge_timers(hwnd);
                     self.cancel_hover_request();

@@ -1379,11 +1379,27 @@ pub(super) fn popup_button_presses(previous: [i16; 4], next: [i16; 4]) -> [bool;
     std::array::from_fn(|i| previous[i] >= 0 && (next[i] < 0 || next[i] & 1 != 0))
 }
 
-pub(super) fn should_dismiss_popup_watch(
-    clicked_outside: bool,
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WatchAction {
+    None,
+    Escape,
+    Dismiss,
+}
+
+pub(super) fn popup_watch_action(
+    presses: [bool; 4],
     lost_foreground: bool,
-    escape_pressed: bool,
     active: bool,
-) -> bool {
-    clicked_outside || lost_foreground || (escape_pressed && !active)
+    pointer_inside: impl FnOnce() -> bool,
+) -> WatchAction {
+    let [left, right, middle, escape] = presses;
+    // The 16 ms watch also runs while idle. Only hit-test on a new press.
+    if lost_foreground || ((left || right || middle) && !pointer_inside()) {
+        WatchAction::Dismiss
+    } else if escape && !active {
+        // When Explorer keeps focus we don't receive WM_KEYDOWN.
+        WatchAction::Escape
+    } else {
+        WatchAction::None
+    }
 }

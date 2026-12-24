@@ -2517,7 +2517,7 @@ fn real_named_pipe_e2e_expands_submenus_dispatches_all_outcomes_and_stops_after_
 
 #[test]
 fn watch_dismissal_handles_foreground_locked_escape_and_outside_clicks() {
-    use super::window::{popup_button_presses, should_dismiss_popup_watch};
+    use super::window::{WatchAction, popup_button_presses, popup_watch_action};
 
     // Held button at popup open must not trigger dismissal when still held or released.
     assert_eq!(
@@ -2533,15 +2533,37 @@ fn watch_dismissal_handles_foreground_locked_escape_and_outside_clicks() {
         popup_button_presses([0, 0, 0, 0], [0, 0, 0, 1]),
         [false, false, false, true]
     );
-    // Unfocused popup (Windows foreground lock held by Explorer) dismisses on Escape.
-    assert!(should_dismiss_popup_watch(false, false, true, false));
-    // Active popup leaves Escape to WM_KEYDOWN so search/submenu pop one level at a time.
-    assert!(!should_dismiss_popup_watch(false, false, true, true));
-    // Outside click and foreground switch always dismiss.
-    assert!(should_dismiss_popup_watch(true, false, false, true));
-    assert!(should_dismiss_popup_watch(false, true, false, false));
-    // Inside click with stable focus does not dismiss.
-    assert!(!should_dismiss_popup_watch(false, false, false, true));
+    let idle = [false; 4];
+    let esc = [false, false, false, true];
+    let no_hit_test = || panic!("should not query cursor or window bounds");
+    assert_eq!(
+        popup_watch_action(idle, false, false, no_hit_test),
+        WatchAction::None
+    );
+    assert_eq!(
+        popup_watch_action(esc, false, false, no_hit_test),
+        WatchAction::Escape
+    );
+    assert_eq!(
+        popup_watch_action(esc, false, true, no_hit_test),
+        WatchAction::None
+    );
+    assert_eq!(
+        popup_watch_action(esc, true, false, no_hit_test),
+        WatchAction::Dismiss
+    );
+    for button in 0..3 {
+        let mut click = idle;
+        click[button] = true;
+        assert_eq!(
+            popup_watch_action(click, false, true, || true),
+            WatchAction::None
+        );
+        assert_eq!(
+            popup_watch_action(click, false, true, || false),
+            WatchAction::Dismiss
+        );
+    }
 }
 
 const PROBE_GLYPHS: [SemanticGlyph; 8] = [

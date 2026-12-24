@@ -28,7 +28,7 @@ use super::super::render::{
 use super::super::state::{MenuKey, StateOutcome};
 use super::{
     EDGE_SCROLL_TIMER_ID, HOVER_EXPAND_TIMER_ID, Himc, NativePopupWindow, WATCH_TIMER_ID,
-    WM_APP_BRANCH_READY, popup_button_presses, popup_buttons, should_dismiss_popup_watch,
+    WM_APP_BRANCH_READY, WatchAction, popup_button_presses, popup_buttons, popup_watch_action,
 };
 
 #[cfg(test)]
@@ -263,12 +263,18 @@ impl NativePopupWindow {
     }
 }
 
-pub(super) fn unpack_logical_pos(lp: LPARAM, dpi: u32) -> (f32, f32) {
+pub(super) fn message_point(lp: LPARAM) -> POINT {
     let raw = lp.0 as usize;
-    let x_px = (raw & 0xFFFF) as u16 as i16 as f32;
-    let y_px = ((raw >> 16) & 0xFFFF) as u16 as i16 as f32;
+    POINT {
+        x: raw as i16 as i32,
+        y: (raw >> 16) as i16 as i32,
+    }
+}
+
+pub(super) fn unpack_logical_pos(lp: LPARAM, dpi: u32) -> (f32, f32) {
+    let pt = message_point(lp);
     let scale = dpi_scale(dpi);
-    (x_px / scale, y_px / scale)
+    (pt.x as f32 / scale, pt.y as f32 / scale)
 }
 
 #[cfg(test)]
@@ -328,13 +334,23 @@ fn read_ime_string(hwnd: HWND, index: u32) -> String {
     text
 }
 
-pub(super) fn cursor_inside_window(hwnd: HWND) -> bool {
-    let mut pt = POINT::default();
+pub(super) fn window_contains(hwnd: HWND, pt: POINT) -> bool {
     let mut rect = RECT::default();
-    unsafe { GetCursorPos(&mut pt) }.is_ok()
-        && unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+    unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
         && (rect.left..rect.right).contains(&pt.x)
         && (rect.top..rect.bottom).contains(&pt.y)
+}
+
+pub(super) fn track_leave(hwnd: HWND, tracking: &mut bool) {
+    if !*tracking {
+        let mut tme = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: hwnd,
+            ..Default::default()
+        };
+        *tracking = unsafe { TrackMouseEvent(&mut tme) }.is_ok();
+    }
 }
 
 pub(super) unsafe extern "system" fn popup_wnd_proc(
@@ -392,17 +408,7 @@ impl NativePopupWindow {
                 Some(LRESULT(0))
             }
             WM_MOUSEMOVE => {
-                if !self.tracking_mouse {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if unsafe { TrackMouseEvent(&mut tme) }.is_ok() {
-                        self.tracking_mouse = true;
-                    }
-                }
+                track_leave(hwnd, &mut self.tracking_mouse);
                 let (lx, ly) = unpack_logical_pos(lp, self.dpi);
                 self.pointer_move(hwnd, 0, lx, ly);
                 Some(LRESULT(0))
@@ -443,35 +449,32 @@ impl NativePopupWindow {
                 self.was_foreground |= active;
                 let prev = self.watch_buttons;
                 let next = popup_buttons();
-                let [left, right, middle, escape] = popup_button_presses(prev, next);
+                let presses = popup_button_presses(prev, next);
                 self.watch_buttons = next;
-                let inside = cursor_inside_window(hwnd)
-                    || self
-                        .flyouts
-                        .iter()
-                        .any(|f| cursor_inside_window(f.window.0));
-                let clicked_outside = (left || right || middle) && !inside;
                 let lost_foreground = self.focus_loss_dismissal_ready()
                     && !active
                     && !foreground.is_invalid()
                     && (self.was_foreground
                         || (self.origin_hwnd != 0 && foreground.0 as isize != self.origin_hwnd));
-                if should_dismiss_popup_watch(clicked_outside, lost_foreground, escape, active) {
-                    tracing::debug!(
-                        hwnd = hwnd.0 as usize,
-                        elapsed_ms = self.shown_at.map(|t| t.elapsed().as_millis()),
-                        clicked_outside,
-                        lost_foreground,
-                        escape,
-                        active,
-                        inside,
-                        prev = ?prev,
-                        next = ?next,
-                        fg = foreground.0 as isize,
-                        origin = self.origin_hwnd,
-                        "native popup watch dismiss"
-                    );
-                    self.finish(hwnd, StateOutcome::Dismissed);
+                match popup_watch_action(presses, lost_foreground, active, || {
+                    let mut pt = POINT::default();
+                    unsafe { GetCursorPos(&mut pt) }.is_ok()
+                        && (window_contains(hwnd, pt)
+                            || self.flyouts.iter().any(|f| window_contains(f.window.0, pt)))
+                }) {
+                    WatchAction::None => {}
+                    WatchAction::Escape => self.panel_key(hwnd, MenuKey::Escape),
+                    WatchAction::Dismiss => {
+                        tracing::debug!(
+                            hwnd = hwnd.0 as usize,
+                            elapsed_ms = self.shown_at.map(|t| t.elapsed().as_millis()),
+                            lost_foreground, active, presses = ?presses,
+                            fg = foreground.0 as isize,
+                            origin = self.origin_hwnd,
+                            "native popup watch dismiss"
+                        );
+                        self.finish(hwnd, StateOutcome::Dismissed);
+                    }
                 }
                 Some(LRESULT(0))
             }
