@@ -345,6 +345,7 @@ pub(crate) struct StudioView {
     editor_scroll: ScrollHandle,
     onboarding_body_scroll: ScrollHandle,
     preview_context: PreviewContext,
+    preview_renderer: popup::PreviewRenderer,
     preview: Entity<ContextMenuSurface>,
     execute_preview: bool,
     preview_log: VecDeque<Message>,
@@ -463,6 +464,7 @@ impl StudioView {
             editor_scroll: ScrollHandle::new(),
             onboarding_body_scroll: ScrollHandle::new(),
             preview_context: PreviewContext::File,
+            preview_renderer: popup::PreviewRenderer::Auto,
             preview,
             execute_preview: false,
             preview_log: VecDeque::new(),
@@ -796,6 +798,7 @@ impl StudioView {
             &self.state,
             &settings,
             &context,
+            self.preview_renderer,
             move |activation, cx| {
                 let _ = studio.update(cx, |studio, cx| {
                     studio.record(activation, active_context.clone(), execute, cx)
@@ -1500,6 +1503,19 @@ impl StudioView {
         let settings = &self.state.read(cx).draft;
         let (menu_width, menu_height) = self.preview.read(cx).preferred_size();
         let context = sample_context(self.preview_context, locale);
+        let native = popup::PreviewRenderer::Auto
+            .route(
+                settings,
+                &context,
+                arem_win::native_menu::is_screen_reader_active(),
+            )
+            .unwrap_or(false);
+        let auto_label = match (locale == UiLocale::ZhCn, native) {
+            (true, true) => "跟随 · Win32",
+            (true, false) => "跟随 · GPUI",
+            (false, true) => "Auto · Win32",
+            (false, false) => "Auto · GPUI",
+        };
         let description = match context.paths.as_slice() {
             [] if self.preview_context == PreviewContext::Taskbar => {
                 Text::TaskbarBlank.get(locale).into()
@@ -1796,6 +1812,39 @@ impl StudioView {
                 },
             ))
             .child(scene)
+            .when(!self.inspecting(), |panel| {
+                panel.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().text_xs().text_color(palette.muted).child(
+                            if locale == UiLocale::ZhCn {
+                                "弹窗"
+                            } else {
+                                "Popup"
+                            },
+                        ))
+                        .child(
+                            segmented_control(
+                                "preview-renderer",
+                                &[
+                                    (popup::PreviewRenderer::Auto, auto_label),
+                                    (popup::PreviewRenderer::Win32, "Win32"),
+                                    (popup::PreviewRenderer::Gpui, "GPUI"),
+                                ],
+                                self.preview_renderer,
+                                |studio, mode, _, cx| {
+                                    studio.preview_renderer = mode;
+                                    cx.notify();
+                                },
+                                cx,
+                            )
+                            .flex_1()
+                            .min_w_0(),
+                        ),
+                )
+            })
             .when(!self.inspecting(), |p| p.child(activity_strip))
     }
 }

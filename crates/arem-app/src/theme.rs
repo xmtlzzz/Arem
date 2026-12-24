@@ -66,12 +66,12 @@ impl ParsedTheme {
                 0.2,
                 1.0,
             ),
-            corner_radius: metric(
+            corner_radius: f32::from(arem_win::PopupWindowAppearance::radius(metric(
                 appearance.corner_radius.unwrap_or(corner_default),
                 corner_default,
                 0.0,
                 24.0,
-            ),
+            ))),
             item_height,
             row_gap: metric(appearance.effective_row_gap(), 2.0, 0.0, 8.0),
             density: appearance.density,
@@ -102,6 +102,8 @@ impl ParsedTheme {
     pub fn popup_backdrop(self) -> BackdropStyle {
         if self.fill().a == 1.0 {
             BackdropStyle::Solid
+        } else if self.backdrop == BackdropStyle::Solid {
+            BackdropStyle::Transparent
         } else {
             self.backdrop
         }

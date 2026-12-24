@@ -1037,6 +1037,7 @@ fn sample_popup(state: &Entity<AppState>, cx: &mut App) {
         state,
         &settings,
         &context,
+        popup::PreviewRenderer::Auto,
         move |activation, cx| {
             if !matches!(activation, MenuActivation::Dismissed)
                 && let Some(state) = weak.upgrade()

@@ -478,7 +478,7 @@ translations! {
     StatusPaused => ("已暂停", "Paused"),
     ThemePresetsDesc => ("选择预设风格，或继续微调下方色彩与材质。", "Pick a starting look, or customize material and colors below."),
     MaterialAndSizeDesc => ("调整弹出菜单的窗口材质、阴影、圆角与排版尺寸。", "Configure popup backdrop material, shadow, radius, and sizing."),
-    ShadowDesc => ("在弹出菜单周围显示柔和的系统投影。", "Render a subtle elevation shadow around the popup menu."),
+    ShadowDesc => ("系统投影和圆角效果取决于 Windows，关闭投影时使用裁剪圆角。", "Windows controls shadow and corner rendering. With shadows off, corners use a window clip."),
     MenuColorsDesc => ("点选推荐强调色，或输入十六进制值精细定制界面色彩。", "Choose an accent preset or enter hex values to fine-tune colors."),
     QuickAccents => ("快捷强调色", "Quick accents"),
     MenuBehaviorDesc => ("控制右键弹出菜单的快捷图标栏与即时搜索行为。", "Control quick actions and instant search inside the context menu."),

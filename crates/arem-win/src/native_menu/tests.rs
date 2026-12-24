@@ -3167,7 +3167,7 @@ fn hover_expand_delay_clamps_and_defers_until_move_away_or_leave_cancels_it() {
     assert_eq!(simulated.configured_delay_ms, 500);
     assert_eq!(
         simulated.target_after_hover,
-        Some((0, 0)),
+        Some(0),
         "hovering a deferred row must record the hover target"
     );
     assert!(
@@ -3596,6 +3596,26 @@ fn unc_launch_program_and_custom_icon_lookups_skip_without_network_io() {
     assert!(!custom_icon_file_is_usable(
         r"\\?\UNC\server\share\icon.ico"
     ));
+}
+
+#[test]
+fn native_appearance_uses_the_studio_opacity_shadow_and_corner_overrides() {
+    let mut theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    theme.background = "#202020".into();
+    let mut palette = NativeMenuPalette::from_theme(&theme);
+    for (radius, expected) in [(0., 0), (4., 4), (8., 8), (24., 8)] {
+        NativePaletteOverrides {
+            opacity: Some(1.),
+            shadow: Some(false),
+            corner_radius: Some(radius),
+            ..Default::default()
+        }
+        .apply(&mut palette);
+        let appearance = palette.popup_appearance();
+        assert_eq!(appearance.corner_radius, expected);
+        assert_eq!(appearance.backdrop, BackdropStyle::Solid);
+        assert!(!appearance.shadow && !palette.is_translucent());
+    }
 }
 
 fn translucent_probe_palettes() -> Vec<(&'static str, NativeMenuPalette)> {

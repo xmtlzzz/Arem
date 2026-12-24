@@ -22,16 +22,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetMessageW, GetWindowRect, HWND_TOPMOST, IDC_ARROW, IsWindow,
     IsWindowVisible, KillTimer, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
     RegisterClassExW, SPI_GETSCREENREADER, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_NULL, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SWP_NOZORDER, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WM_APP, WM_CLOSE, WM_NULL, WNDCLASSEXW,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows_core::{BOOL, w};
 
 use crate::WinError;
 use crate::window::{
     PopupPlacement, PopupWindowAppearance, apply_popup_window_appearance, clamp_popup_rect,
-    monitor_work_area,
+    monitor_work_area, request_popup_foreground,
 };
 
 use super::icon_pack::NativeIconPack;
@@ -41,9 +41,10 @@ use super::session::{
     ExpandDispatch, FocusRestorer, NativeBranchSession, NativeDispatchGuard, NativePopupOutcome,
     Win32FocusRestorer, finalize_popup_outcome,
 };
-use super::state::{MenuKey, NativeMenuState, StateOutcome};
+use super::state::{ActiveSelection, MenuKey, NativeMenuState, StateOutcome};
 use super::theme::{NativeMenuPalette, NativePaletteOverrides, is_system_high_contrast};
 
+mod flyout;
 mod warm_host;
 mod wndproc;
 
@@ -70,7 +71,7 @@ pub const WM_APP_BRANCH_READY: u32 = WM_APP + 1;
 const EDGE_SCROLL_TIMER_ID: usize = 1;
 const EDGE_SCROLL_INTERVAL_MS: u32 = 30;
 const HOVER_EXPAND_TIMER_ID: usize = 2;
-/// Default mouse-hover delay before a deferred submenu expands (`150 ms`).
+/// Default mouse-hover delay before a submenu expands (`150 ms`).
 pub const HOVER_EXPAND_DELAY_MS: u32 = 150;
 /// Smallest configurable hover expand delay (`0` = expand immediately on hover).
 pub const MIN_HOVER_EXPAND_DELAY_MS: u32 = 0;
@@ -235,13 +236,24 @@ fn ensure_popup_window_class(instance: HMODULE) -> Result<(), WinError> {
     if POPUP_WINDOW_CLASS.get().is_some() {
         return Ok(());
     }
+    register_popup_class(instance, w!("AremNativePopupWindow"), Some(popup_wnd_proc))?;
+    register_popup_class(instance, flyout::CLASS, Some(flyout::wnd_proc))?;
+    let _ = POPUP_WINDOW_CLASS.set(());
+    Ok(())
+}
+
+fn register_popup_class(
+    instance: HMODULE,
+    name: windows_core::PCWSTR,
+    proc: windows::Win32::UI::WindowsAndMessaging::WNDPROC,
+) -> Result<(), WinError> {
     let window_class = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
-        lpfnWndProc: Some(popup_wnd_proc),
+        lpfnWndProc: proc,
         hInstance: instance.into(),
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
-        lpszClassName: w!("AremNativePopupWindow"),
+        lpszClassName: name,
         ..Default::default()
     };
     let atom = unsafe { RegisterClassExW(&window_class) };
@@ -252,7 +264,6 @@ fn ensure_popup_window_class(instance: HMODULE) -> Result<(), WinError> {
             return Err(error.into());
         }
     }
-    let _ = POPUP_WINDOW_CLASS.set(());
     Ok(())
 }
 
@@ -308,7 +319,7 @@ pub struct NativePopupOptions {
     pub icon_pack: NativeIconPack,
     /// Locale for fixed Win32 native menu labels.
     pub locale: UiLocale,
-    /// Mouse-hover delay before a deferred submenu expands (`0..=600 ms`).
+    /// Mouse-hover delay before a submenu expands (`0..=600 ms`).
     ///
     /// `None` uses [`HOVER_EXPAND_DELAY_MS`] (`150 ms`). `Some(0)` expands immediately on hover
     /// without arming a Win32 timer, bypassing `USER_TIMER_MINIMUM`. Keyboard
@@ -369,16 +380,16 @@ pub fn clamp_hover_expand_delay(delay: Option<u32>) -> u32 {
 #[cfg(test)]
 pub(super) struct HoverExpandSimulation {
     pub configured_delay_ms: u32,
-    pub target_after_hover: Option<(usize, usize)>,
+    pub target_after_hover: Option<usize>,
     pub timer_active_after_hover: bool,
     pub pending_after_hover: bool,
     pub cancelled_on_move_away: bool,
-    pub target_after_move_away: Option<(usize, usize)>,
+    pub target_after_move_away: Option<usize>,
     pub timer_active_after_move_away: bool,
     pub pending_after_move_away: bool,
     pub cancelled_on_leave: bool,
     pub timer_active_after_leave: bool,
-    pub target_after_leave: Option<(usize, usize)>,
+    pub target_after_leave: Option<usize>,
     pub pending_after_leave: bool,
 }
 
@@ -400,7 +411,13 @@ pub struct NativePopupWindow {
     was_foreground: bool,
     shown_at: Option<Instant>,
     watch_buttons: [i16; 4],
-    hover_target: Option<(usize, usize)>,
+    hover_target: Option<usize>,
+    flyouts: Vec<flyout::Flyout>,
+    spare_flyouts: Vec<flyout::Flyout>,
+    hover_depth: usize,
+    keyboard_depth: usize,
+    focus_on_open: bool,
+    icon_pack: NativeIconPack,
     hover_expand_delay_ms: u32,
     high_surrogate: Option<u16>,
     session: Option<NativeBranchSession>,
@@ -697,6 +714,12 @@ impl NativePopupWindow {
             shown_at: None,
             watch_buttons: [0; 4],
             hover_target: None,
+            flyouts: Vec::new(),
+            spare_flyouts: Vec::new(),
+            hover_depth: 0,
+            keyboard_depth: 0,
+            focus_on_open: false,
+            icon_pack,
             hover_expand_delay_ms,
             high_surrogate: None,
             session,
@@ -941,6 +964,7 @@ impl NativePopupWindow {
         } else {
             apply_popup_window_appearance(hwnd.0 as isize, appearance)?;
         }
+        appearance.clip_shadowless(hwnd.0 as isize);
         if !destroy_on_exit {
             // A `NativePopupCancelHandle::cancel` racing the previous hide can post
             // `WM_CLOSE` after the guard drained the queue. Retained windows outlive that
@@ -1000,7 +1024,7 @@ impl NativePopupWindow {
             // Paint the first frame synchronously so no white/black frame flashes.
             let _ = UpdateWindow(hwnd);
             if !self.offscreen {
-                let _ = SetForegroundWindow(hwnd);
+                request_popup_foreground(hwnd);
                 let _ = SetFocus(Some(hwnd));
             }
         }
@@ -1040,6 +1064,9 @@ impl NativePopupWindow {
             && unsafe { IsWindow(Some(hwnd)) }.as_bool()
             && unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool()
         {
+            if self.handle_flyout_input(hwnd, &msg) {
+                continue;
+            }
             unsafe {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -1068,15 +1095,16 @@ impl NativePopupWindow {
             self.hover_timer_active = false;
         }
         self.hover_target = None;
+        self.focus_on_open = false;
     }
 
-    /// Applies a new hovered deferred row: cancels any pending timer first, then either expands
+    /// Applies a new hovered submenu row: cancels any pending timer first, then either expands
     /// immediately (`hover_expand_delay_ms == 0`, avoiding `USER_TIMER_MINIMUM`) or arms exactly
     /// one `HOVER_EXPAND_TIMER_ID` timer for the configured delay.
     ///
     /// Returns the delay handed to `SetTimer` when a timer is armed (`None` for immediate
     /// expansion or no armed timer) so tests can verify the configured clamp end to end.
-    fn update_hover_target(&mut self, hwnd: HWND, target: Option<(usize, usize)>) -> Option<u32> {
+    fn update_hover_target(&mut self, hwnd: HWND, target: Option<usize>) -> Option<u32> {
         if target == self.hover_target {
             return None;
         }
@@ -1084,15 +1112,30 @@ impl NativePopupWindow {
             let _ = unsafe { KillTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID) };
             self.hover_timer_active = false;
         }
+        self.cancel_hover_request();
+        self.focus_on_open = false;
         self.hover_target = target;
-        let (item_index, _) = target?;
-        self.session.as_ref()?;
+        let item_index = target?;
+        if self
+            .flyouts
+            .get(self.hover_depth)
+            .is_some_and(|f| f.index == item_index)
+        {
+            return None;
+        }
+        if self.session.is_none()
+            && self
+                .panel(self.hover_depth)
+                .hovered_deferred_item()
+                .is_some()
+        {
+            return None;
+        }
         if self.hover_expand_delay_ms == 0 {
             // Immediate hover expansion: Win32 timers have a 10ms `USER_TIMER_MINIMUM`, so a
             // zero delay is served synchronously instead of arming a timer that can never be
             // more precise than the OS floor.
-            let outcome = self.state.request_hover_expand(item_index);
-            self.apply_outcome(hwnd, outcome);
+            self.expand_hover(hwnd);
             return None;
         }
         let delay = self.hover_expand_delay_ms;
@@ -1121,6 +1164,8 @@ impl NativePopupWindow {
     /// Shared terminal path. `popup_hwnd` is `0` when the HWND is already being destroyed,
     /// which tells the focus restorer to skip its `ShowWindow(SW_HIDE)` step.
     fn finalize(&mut self, hwnd: HWND, popup_hwnd: isize, outcome: StateOutcome) {
+        self.flyouts.clear();
+        self.spare_flyouts.clear();
         self.stop_timers(hwnd);
         self.state.cancel_pending_expand();
         let notify_hwnd = Arc::clone(&self.notify_hwnd);
@@ -1172,6 +1217,10 @@ impl NativePopupWindow {
                 SWP_NOACTIVATE | SWP_NOZORDER,
             )
         };
+        self.state
+            .palette()
+            .popup_appearance()
+            .clip_shadowless(hwnd.0 as isize);
         let _ = self.render_frame();
         let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
     }
@@ -1193,12 +1242,24 @@ impl NativePopupWindow {
                         &update.entries,
                     );
                 }
-                self.sync_window_and_repaint(hwnd);
+                self.refresh_branch(hwnd);
             }
             StateOutcome::Activated(binding) => {
                 self.finish(hwnd, StateOutcome::Activated(binding));
             }
             StateOutcome::Dismissed => self.finish(hwnd, StateOutcome::Dismissed),
+        }
+    }
+
+    fn refresh_branch(&mut self, hwnd: HWND) {
+        for f in &mut self.flyouts {
+            f.state.sync_view(&self.state);
+        }
+        // Hover only populates a child. Never reposition the root under the pointer.
+        if self.hover_target.is_some() {
+            self.open_ready_flyout(hwnd);
+        } else {
+            self.sync_window_and_repaint(hwnd);
         }
     }
 
@@ -1217,7 +1278,7 @@ impl NativePopupWindow {
             }
         }
         if applied_any {
-            self.sync_window_and_repaint(hwnd);
+            self.refresh_branch(hwnd);
         }
     }
 }

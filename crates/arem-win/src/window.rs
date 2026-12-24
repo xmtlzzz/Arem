@@ -37,10 +37,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, GWL_EXSTYLE, GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, HWND_MESSAGE,
-    HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN, SW_HIDE, SW_SHOWNORMAL, SWP_FRAMECHANGED,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    CreateWindowExW, FLASHW_STOP, FLASHWINFO, FlashWindowEx, GWL_EXSTYLE, GetCursorPos,
+    GetSystemMetrics, GetWindowLongPtrW, HWND_MESSAGE, HWND_TOPMOST, SM_CXSCREEN, SM_CYSCREEN,
+    SW_HIDE, SW_SHOWNORMAL, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
 };
 use windows_core::{BOOL, Error, HRESULT, PCWSTR, s, w};
 
@@ -121,13 +122,56 @@ fn set_dwm_attribute<T>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PopupWindowAppearance {
     pub backdrop: BackdropStyle,
-    pub rounded: bool,
+    pub corner_radius: u8,
+    pub shadow: bool,
     pub dark_mode: bool,
     /// Optional `0x00RRGGBB` border color painted natively by DWM (`DWMWA_BORDER_COLOR`).
     pub border_rgb: Option<u32>,
 }
 
 impl PopupWindowAppearance {
+    /// Windows provides square, small and standard corners. Normalize legacy slider values.
+    pub fn radius(value: f32) -> u8 {
+        if value <= 0.0 {
+            0
+        } else if value < 6.0 {
+            4
+        } else {
+            8
+        }
+    }
+
+    /// With DWM rounding disabled the OS no longer draws the exterior halo.
+    /// Apply an explicit clip at the final size, including reused and DPI-resized windows.
+    pub fn clip_shadowless(self, hwnd_raw: isize) {
+        if self.shadow || self.corner_radius == 0 {
+            return;
+        }
+        use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+        use windows::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::GetWindowRect};
+        let hwnd = HWND(hwnd_raw as _);
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(hwnd, &mut rect) }.is_err() {
+            return;
+        }
+        let diameter =
+            i32::from(self.corner_radius) * 2 * unsafe { GetDpiForWindow(hwnd) } as i32 / 96;
+        let region = unsafe {
+            CreateRoundRectRgn(
+                0,
+                0,
+                rect.right - rect.left + 1,
+                rect.bottom - rect.top + 1,
+                diameter,
+                diameter,
+            )
+        };
+        // SetWindowRgn transfers ownership only on success.
+        if !region.is_invalid() && unsafe { SetWindowRgn(hwnd, Some(region), true) } == 0 {
+            let _ = unsafe { DeleteObject(region.into()) };
+        }
+    }
+
     fn border_colorref(self) -> COLORREF {
         rgb_to_colorref(self.border_rgb.unwrap_or(if self.dark_mode {
             0x0046_4646
@@ -157,11 +201,23 @@ pub fn apply_popup_window_appearance(
     // Reused flyouts can move from one side of the root to the other. Avoid
     // a compositor animation showing their old surface at the new position.
     let _ = set_dwm_attribute(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, &BOOL(1));
-    let corners = if appearance.rounded {
-        DWMWCP_ROUND
-    } else {
-        DWMWCP_DONOTROUND
+    use windows::Win32::Graphics::Dwm::{
+        DWMNCRP_DISABLED, DWMNCRP_USEWINDOWSTYLE, DWMWA_NCRENDERING_POLICY, DWMWCP_ROUNDSMALL,
     };
+    let policy = if appearance.shadow {
+        DWMNCRP_USEWINDOWSTYLE
+    } else {
+        DWMNCRP_DISABLED
+    };
+    let _ = set_dwm_attribute(hwnd, DWMWA_NCRENDERING_POLICY, &policy);
+    let corners = match (appearance.shadow, appearance.corner_radius) {
+        (false, _) | (_, 0) => DWMWCP_DONOTROUND,
+        (_, 1..=5) => DWMWCP_ROUNDSMALL,
+        _ => DWMWCP_ROUND,
+    };
+    if appearance.shadow || appearance.corner_radius == 0 {
+        let _ = unsafe { windows::Win32::Graphics::Gdi::SetWindowRgn(hwnd, None, false) };
+    }
     let corners_result = set_dwm_attribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corners);
     let border_result = set_dwm_attribute(hwnd, DWMWA_BORDER_COLOR, &appearance.border_colorref());
     let dark_mode_result = set_dwm_attribute(
@@ -197,7 +253,8 @@ pub fn apply_popup_window_style(
         hwnd_raw,
         PopupWindowAppearance {
             backdrop,
-            rounded,
+            corner_radius: if rounded { 8 } else { 0 },
+            shadow: true,
             dark_mode: true,
             border_rgb: None,
         },
@@ -323,6 +380,46 @@ fn place_in_work_area(
         height,
         scale_factor: scale,
     }
+}
+
+/// Request keyboard activation for a menu without flashing its frame if Explorer
+/// retains the foreground lock. On a borderless popup the attention flash shows
+/// up as a pulsing DWM shadow even while only the hovered row is changing.
+pub fn request_popup_foreground(hwnd: HWND) {
+    if !unsafe { SetForegroundWindow(hwnd) }.as_bool() {
+        let stop = FLASHWINFO {
+            cbSize: size_of::<FLASHWINFO>() as u32,
+            hwnd,
+            dwFlags: FLASHW_STOP,
+            ..Default::default()
+        };
+        let _ = unsafe { FlashWindowEx(&stop) };
+    }
+}
+
+/// Position an adjacent panel in physical pixels, continuing leftward when space permits.
+pub fn cascade_position(
+    root: RECT,
+    work: RECT,
+    row_y: i32,
+    width: i32,
+    height: i32,
+    gap: i32,
+    prefer_left: bool,
+) -> (i32, i32) {
+    let right = root.right + gap;
+    let left = root.left - gap - width;
+    let x = if prefer_left && left >= work.left {
+        left
+    } else if right + width <= work.right || work.right - root.right > root.left - work.left {
+        right
+    } else {
+        left
+    };
+    (
+        x.clamp(work.left, (work.right - width).max(work.left)),
+        (root.top + row_y).clamp(work.top, (work.bottom - height).max(work.top)),
+    )
 }
 
 pub fn move_and_show_popup(
@@ -735,7 +832,8 @@ mod tests {
         ] {
             let appearance = PopupWindowAppearance {
                 backdrop,
-                rounded,
+                corner_radius: if rounded { 8 } else { 0 },
+                shadow: true,
                 dark_mode,
                 border_rgb,
             };
@@ -772,6 +870,30 @@ mod tests {
             let styles = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
             assert_eq!(styles & expected, expected);
         }
+        use windows::Win32::Graphics::Dwm::DWMWCP_ROUNDSMALL;
+        use windows::Win32::Graphics::Gdi::PtInRegion;
+        use windows::Win32::Graphics::Gdi::{CreateRectRgn, DeleteObject, GetWindowRgn};
+        let mut style = PopupWindowAppearance {
+            backdrop: BackdropStyle::Solid,
+            corner_radius: 4,
+            shadow: false,
+            dark_mode: true,
+            border_rgb: None,
+        };
+        apply_popup_window_appearance(hwnd.0 as isize, style).unwrap();
+        style.clip_shadowless(hwnd.0 as isize);
+        let region = unsafe { CreateRectRgn(0, 0, 0, 0) };
+        assert_ne!(unsafe { GetWindowRgn(hwnd, region) }.0, 0);
+        assert!(!unsafe { PtInRegion(region, 0, 0) }.as_bool());
+        assert!(unsafe { PtInRegion(region, 16, 16) }.as_bool());
+        style.shadow = true;
+        apply_popup_window_appearance(hwnd.0 as isize, style).unwrap();
+        assert_eq!(unsafe { GetWindowRgn(hwnd, region) }.0, 0);
+        let _ = unsafe { DeleteObject(region.into()) };
+        assert_eq!(
+            get_dwm_attribute::<DWM_WINDOW_CORNER_PREFERENCE>(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE),
+            DWMWCP_ROUNDSMALL
+        );
     }
 
     #[test]

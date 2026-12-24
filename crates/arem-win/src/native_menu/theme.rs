@@ -176,6 +176,8 @@ pub struct NativeMenuPalette {
     pub is_dark: bool,
     pub high_contrast: bool,
     pub rounded_corners: bool,
+    pub corner_radius: u8,
+    pub shadow: bool,
     pub backdrop: BackdropStyle,
     /// Resolved surface opacity in `0.2..=1.0`, matching `arem-app`'s `ParsedTheme`.
     ///
@@ -297,6 +299,8 @@ impl NativeMenuPalette {
             is_dark,
             high_contrast: false,
             rounded_corners: theme.rounded_corners,
+            corner_radius: if theme.rounded_corners { 8 } else { 0 },
+            shadow: true,
             backdrop: theme.backdrop,
             opacity: default_backdrop_opacity(theme.backdrop),
             font_size,
@@ -337,6 +341,8 @@ impl NativeMenuPalette {
             is_dark: true,
             high_contrast: true,
             rounded_corners: false,
+            corner_radius: 0,
+            shadow: false,
             backdrop: BackdropStyle::Solid,
             opacity: 1.0,
             font_size,
@@ -398,6 +404,8 @@ impl NativeMenuPalette {
             is_dark: background.is_dark(),
             high_contrast: true,
             rounded_corners: false,
+            corner_radius: 0,
+            shadow: false,
             backdrop: BackdropStyle::Solid,
             opacity: 1.0,
             font_size,
@@ -421,18 +429,9 @@ impl NativeMenuPalette {
 
     /// Whether the surface uses the alpha-preserving premultiplied BGRA rendering path.
     ///
-    /// High Contrast and an opaque `Solid` theme at full opacity keep the existing opaque
-    /// ClearType fast path; every configured DWM material and any effective transparency
-    /// uses premultiplied surface compositing.
+    /// Fully opaque surfaces use the ClearType fast path even for material themes.
     pub fn is_translucent(&self) -> bool {
-        !self.is_opaque_surface()
-    }
-
-    fn is_opaque_surface(&self) -> bool {
-        self.high_contrast
-            || (self.backdrop == BackdropStyle::Solid
-                && self.background.a == 255
-                && self.opacity >= 0.999)
+        self.surface_alpha() != 255
     }
 
     /// Effective 8-bit surface alpha combining `background.a`, `backdrop`, and `opacity`.
@@ -468,16 +467,21 @@ impl NativeMenuPalette {
     /// so `DwmExtendFrameIntoClientArea(-1)` enables alpha compositing without forcing blur.
     /// High Contrast always stays strictly opaque (`Solid`).
     pub fn popup_appearance(&self) -> PopupWindowAppearance {
-        let backdrop = if self.high_contrast {
+        let backdrop = if !self.is_translucent() {
             BackdropStyle::Solid
-        } else if self.backdrop == BackdropStyle::Solid && self.is_translucent() {
+        } else if self.backdrop == BackdropStyle::Solid {
             BackdropStyle::Transparent
         } else {
             self.backdrop
         };
         PopupWindowAppearance {
             backdrop,
-            rounded: self.rounded_corners && !self.high_contrast,
+            corner_radius: if self.rounded_corners && !self.high_contrast {
+                self.corner_radius
+            } else {
+                0
+            },
+            shadow: self.shadow && !self.high_contrast,
             dark_mode: self.is_dark,
             border_rgb: Some(self.border.to_rgb_u32()),
         }
@@ -544,6 +548,8 @@ pub struct NativePaletteOverrides {
     pub row_gap: Option<f32>,
     /// Surface opacity in `0.2..=1.0`, matching `arem-app`'s `ParsedTheme`.
     pub opacity: Option<f32>,
+    pub corner_radius: Option<f32>,
+    pub shadow: Option<bool>,
 }
 
 impl NativePaletteOverrides {
@@ -574,6 +580,15 @@ impl NativePaletteOverrides {
         }
         if let Some(value) = self.row_gap.filter(|value| value.is_finite()) {
             palette.row_gap = value;
+        }
+        if !palette.high_contrast {
+            if let Some(value) = self.corner_radius.filter(|v| v.is_finite()) {
+                palette.corner_radius = PopupWindowAppearance::radius(value);
+                palette.rounded_corners = palette.corner_radius != 0;
+            }
+            if let Some(shadow) = self.shadow {
+                palette.shadow = shadow;
+            }
         }
         if let Some(value) = self.opacity.filter(|value| value.is_finite()) {
             palette.opacity = value;

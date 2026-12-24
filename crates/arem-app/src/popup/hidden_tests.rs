@@ -110,7 +110,7 @@ fn hidden_root_defers_and_reuses_child() {
                 count
             };
             assert_eq!(report("root"), 1);
-            assert!(popup.submenu.get().is_none());
+            assert!(popup.submenu.borrow().is_empty());
             assert!(!unsafe { IsWindowVisible(popup.root.native.hwnd()) }.as_bool());
             let session = PopupSession {
                 completion: RefCell::new(Some(PopupCompletion {
@@ -121,32 +121,44 @@ fn hidden_root_defers_and_reuses_child() {
                 origin: Cell::default(),
                 root: popup.root.native.clone(),
                 submenu: popup.submenu.clone(),
-                submenu_generation: Cell::new(1),
+                submenu_generation: RefCell::default(),
                 deadline: Instant::now() + Duration::from_secs(10),
             };
+            let stale = session.next_branch(0);
+            let first = session.next_branch(0);
             assert!(
                 popup
-                    .child_window(&session, 0, layout, &model, cx)
+                    .child_window(&session, stale, layout, &model, cx)
                     .await
                     .is_none()
             );
-            assert!(popup.submenu.get().is_none());
+            assert!(popup.submenu.borrow().is_empty());
             let child = popup
-                .child_window(&session, 1, layout, &model, cx)
+                .child_window(&session, first, layout, &model, cx)
                 .await
                 .unwrap();
             assert!(!unsafe { IsWindowVisible(child.native.hwnd()) }.as_bool());
             assert_eq!(report("first branch"), 2);
-            session.submenu_generation.set(2);
+            let nested = session.next_branch(1);
+            assert!(session.submenu_is_current(first));
+            let deep = popup
+                .child_window(&session, nested, layout, &model, cx)
+                .await
+                .unwrap();
+            assert_ne!(deep.native.hwnd(), child.native.hwnd());
+            assert_eq!(report("nested branch"), 3);
+            let second = session.next_branch(0);
+            assert!(!session.submenu_is_current(nested));
+            assert!(!session.submenu_is_current(first));
             let again = popup
-                .child_window(&session, 2, layout, &model, cx)
+                .child_window(&session, second, layout, &model, cx)
                 .await
                 .unwrap();
             assert_eq!(again.native.hwnd(), child.native.hwnd());
             session.discard();
             assert!(
                 popup
-                    .child_window(&session, 2, layout, &model, cx)
+                    .child_window(&session, second, layout, &model, cx)
                     .await
                     .is_none()
             );

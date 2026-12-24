@@ -1,11 +1,14 @@
-use std::cell::{Cell, OnceCell, RefCell};
+use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use arem_core::{BackdropStyle, IpcResponse, MenuContext, UiLocale};
+use arem_runtime::native_bridge::{self, NativeTrialFallbackReason};
 use arem_runtime::ticket::{MenuActivation, PopupReply, REQUEST_LIFETIME};
+use arem_win::native_menu::{NativePopupCancelHandle, NativePopupWindow};
+use arem_win::window::request_popup_foreground;
 use arem_win::{
     PopupPlacement, PopupWindowAppearance, apply_popup_window_appearance, clamp_popup_rect,
     hide_window, move_and_show_popup,
@@ -52,6 +55,7 @@ struct PopupRequest {
 #[derive(Default)]
 pub(crate) struct PopupWindows {
     warm: Option<WarmPopup>,
+    preview_cancel: Option<NativePopupCancelHandle>,
     pending: Option<PopupRequest>,
     opening: bool,
     cleanup: Option<Task<()>>,
@@ -61,7 +65,10 @@ pub(crate) struct PopupWindows {
 
 impl PopupWindows {
     pub fn idle(&self) -> bool {
-        self.warm.is_none() && self.pending.is_none() && !self.opening
+        self.warm.is_none()
+            && self.pending.is_none()
+            && self.preview_cancel.is_none()
+            && !self.opening
     }
 
     pub fn frequent(&self) -> bool {
@@ -88,8 +95,8 @@ impl PopupWindows {
 #[derive(Clone)]
 struct WarmPopup {
     root: WarmWindow,
-    // The second surface is only needed when a branch actually opens.
-    submenu: Rc<OnceCell<WarmWindow>>,
+    // Allocate one warm surface per visited depth, shared by sibling branches.
+    submenu: Rc<RefCell<Vec<WarmWindow>>>,
     session: Rc<RefCell<Option<Rc<PopupSession>>>>,
 }
 
@@ -136,19 +143,52 @@ impl NativePopup {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BranchToken {
+    depth: usize,
+    generation: u64,
+}
+
 struct PopupSession {
     completion: RefCell<Option<PopupCompletion>>,
     branches: Weak<crate::branches::Branches>,
     origin: Cell<HWND>,
     root: Rc<NativePopup>,
-    submenu: Rc<OnceCell<WarmWindow>>,
-    submenu_generation: Cell<u64>,
+    submenu: Rc<RefCell<Vec<WarmWindow>>>,
+    submenu_generation: RefCell<Vec<u64>>,
     deadline: Instant,
 }
 
 impl PopupSession {
-    fn child(&self) -> Option<&Rc<NativePopup>> {
-        self.submenu.get().map(|window| &window.native)
+    fn children(&self) -> Vec<Rc<NativePopup>> {
+        self.submenu
+            .borrow()
+            .iter()
+            .map(|w| w.native.clone())
+            .collect()
+    }
+
+    fn parent(&self, depth: usize) -> Rc<NativePopup> {
+        if depth == 0 {
+            self.root.clone()
+        } else {
+            self.submenu.borrow()[depth - 1].native.clone()
+        }
+    }
+
+    // A sibling change invalidates outstanding opens below it, leaving ancestors live.
+    fn next_branch(&self, depth: usize) -> BranchToken {
+        let mut generations = self.submenu_generation.borrow_mut();
+        if generations.len() <= depth {
+            generations.resize(depth + 1, 0);
+        }
+        for g in &mut generations[depth..] {
+            *g = g.wrapping_add(1);
+        }
+        BranchToken {
+            depth,
+            generation: generations[depth],
+        }
     }
 
     fn is_open(&self) -> bool {
@@ -208,8 +248,10 @@ impl PopupSession {
             branches.close();
         }
         let origin = self.origin.get();
-        let windows = [self.child().cloned(), Some(self.root.clone())];
-        for native in windows.iter().flatten() {
+        let mut windows = self.children();
+        windows.reverse();
+        windows.push(self.root.clone());
+        for native in &windows {
             native.visibility.set(Visibility::Hidden);
         }
         cx.spawn(async move |cx| {
@@ -219,12 +261,11 @@ impl PopupSession {
                 && completion.reply.is_some()
                 && windows
                     .iter()
-                    .flatten()
                     .all(|w| w.visibility.get() == Visibility::Hidden)
             {
                 restore_menu_origin(origin);
             }
-            for native in windows.into_iter().flatten() {
+            for native in windows {
                 // A newer session may already be using one of these HWNDs.
                 if native.visibility.get() == Visibility::Hidden && native.exists() {
                     hide_window(native.hwnd_raw);
@@ -237,22 +278,23 @@ impl PopupSession {
         .detach();
     }
 
-    fn submenu_is_current(&self, generation: u64) -> bool {
-        self.is_open() && self.submenu_generation.get() == generation
+    fn submenu_is_current(&self, token: BranchToken) -> bool {
+        self.is_open()
+            && self.submenu_generation.borrow().get(token.depth) == Some(&token.generation)
     }
 
-    // Called from a deferred task when only the submenu is closing.
-    fn hide_submenu(&self) {
-        let Some(child) = self.child() else { return };
-        if child.visibility.get() != Visibility::Showing || !child.exists() {
-            return;
+    fn hide_submenus(&self, depth: usize) {
+        let parent = self.parent(depth);
+        for child in self.children().into_iter().skip(depth).rev() {
+            if child.visibility.get() != Visibility::Showing || !child.exists() {
+                continue;
+            }
+            if unsafe { GetForegroundWindow() } == child.hwnd() && parent.exists() {
+                request_popup_foreground(parent.hwnd());
+            }
+            child.visibility.set(Visibility::Hidden);
+            hide_window(child.hwnd_raw);
         }
-        let hwnd = child.hwnd();
-        if unsafe { GetForegroundWindow() } == hwnd && self.root.exists() {
-            let _ = unsafe { SetForegroundWindow(self.root.hwnd()) };
-        }
-        child.visibility.set(Visibility::Hidden);
-        hide_window(child.hwnd_raw);
     }
 }
 
@@ -319,16 +361,16 @@ impl WarmPopup {
     async fn child_window(
         &self,
         session: &PopupSession,
-        generation: u64,
+        generation: BranchToken,
         layout: PopupLayout,
         model: &MenuModel,
         cx: &AsyncApp,
-    ) -> Option<&WarmWindow> {
+    ) -> Option<WarmWindow> {
         if !session.submenu_is_current(generation) {
             return None;
         }
-        if let Some(child) = self.submenu.get() {
-            return Some(child);
+        if let Some(child) = self.submenu.borrow().get(generation.depth) {
+            return Some(child.clone());
         }
         let opening = cx.update(|cx| create_warm_window(layout, model.theme, model.locale, cx));
         match opening.await {
@@ -339,15 +381,15 @@ impl WarmPopup {
                     cx.update(|cx| child.destroy(cx));
                     return None;
                 }
-                if let Err(extra) = self.submenu.set(child) {
-                    cx.update(|cx| extra.destroy(cx));
-                }
-                self.submenu.get()
+                let mut windows = self.submenu.borrow_mut();
+                debug_assert_eq!(windows.len(), generation.depth);
+                windows.push(child.clone());
+                Some(child)
             }
             Err(error) => {
                 if session.submenu_is_current(generation) {
                     tracing::warn!(error = %error.get(model.locale), "Cannot open submenu");
-                    cx.update(|cx| close_submenu(&self.root, cx));
+                    cx.update(|cx| close_submenu(&self.parent_window(generation.depth), cx));
                 }
                 None
             }
@@ -361,8 +403,9 @@ impl WarmPopup {
             || !self.root.native.exists()
             || self
                 .submenu
-                .get()
-                .is_some_and(|child| !child.native.exists())
+                .borrow()
+                .iter()
+                .any(|child| !child.native.exists())
         {
             return Some(request);
         }
@@ -377,7 +420,7 @@ impl WarmPopup {
                 ..
             } = request.take().expect("popup request is mounted once");
             self.root.native.visibility.set(Visibility::Showing);
-            if let Some(child) = self.submenu.get() {
+            for child in self.submenu.borrow().iter() {
                 child.native.visibility.set(Visibility::Hidden);
             }
             let session = Rc::new(PopupSession {
@@ -390,13 +433,13 @@ impl WarmPopup {
                 origin: Cell::new(HWND::default()),
                 root: self.root.native.clone(),
                 submenu: self.submenu.clone(),
-                submenu_generation: Cell::new(0),
+                submenu_generation: RefCell::default(),
                 deadline,
             });
             let mode = SurfaceMode::Popup(Rc::new({
                 let session = session.clone();
                 let popup = self.clone();
-                move |request, cx| popup.change_submenu(&session, layout, request, cx)
+                move |request, cx| popup.change_submenu(&session, 0, layout, request, cx)
             }));
             model.work_size = Some(layout.work_size);
             surface.reset_popup(
@@ -420,15 +463,23 @@ impl WarmPopup {
         request
     }
 
+    fn parent_window(&self, depth: usize) -> WarmWindow {
+        if depth == 0 {
+            self.root.clone()
+        } else {
+            self.submenu.borrow()[depth - 1].clone()
+        }
+    }
+
     fn change_submenu(
         &self,
         session: &Rc<PopupSession>,
+        depth: usize,
         layout: PopupLayout,
         request: Option<SubmenuRequest>,
         cx: &App,
     ) {
-        let generation = session.submenu_generation.get().wrapping_add(1);
-        session.submenu_generation.set(generation);
+        let generation = session.next_branch(depth);
         let session = session.clone();
         let popup = self.clone();
         cx.spawn(async move |cx| {
@@ -436,9 +487,12 @@ impl WarmPopup {
                 return;
             }
             let Some(request) = request else {
-                session.hide_submenu();
+                session.hide_submenus(depth);
                 return;
             };
+            if session.submenu.borrow().len() > depth + 1 {
+                session.hide_submenus(depth + 1);
+            }
             let Some(child) = popup
                 .child_window(&session, generation, layout, &request.model, cx)
                 .await
@@ -449,30 +503,37 @@ impl WarmPopup {
             let anchor = SubmenuAnchor::new(layout, request.row_y, request.column);
             let on_event = Rc::new({
                 let session = session.clone();
-                let root = popup.root.clone();
+                let popup = popup.clone();
                 move |event, cx: &mut App| {
-                    let session = session.clone();
-                    let root = root.clone();
-                    cx.spawn(async move |cx| {
-                        if !session.submenu_is_current(generation) {
-                            return;
-                        }
-                        match event {
-                            SubmenuEvent::Back => cx.update(|cx| close_submenu(&root, cx)),
-                            SubmenuEvent::Resize(size) => {
-                                if !show_submenu(
-                                    &session,
-                                    generation,
-                                    anchor.placement(size),
-                                    false,
-                                ) && session.submenu_is_current(generation)
-                                {
-                                    cx.update(|cx| close_submenu(&root, cx));
+                    if !session.submenu_is_current(generation) {
+                        return;
+                    }
+                    match event {
+                        SubmenuEvent::Back => {
+                            let session = session.clone();
+                            let parent = popup.parent_window(depth);
+                            cx.spawn(async move |cx| {
+                                if session.submenu_is_current(generation) {
+                                    cx.update(|cx| close_submenu(&parent, cx));
                                 }
-                            }
+                            })
+                            .detach();
                         }
-                    })
-                    .detach();
+                        SubmenuEvent::Cascade(request) => {
+                            let mut next = layout;
+                            let parent = session.parent(depth + 1);
+                            let mut rect = RECT::default();
+                            if unsafe { GetWindowRect(parent.hwnd(), &mut rect) }.is_err() {
+                                return;
+                            }
+                            next.prefer_left = rect.left < layout.base.x;
+                            next.base.x = rect.left;
+                            next.base.y = rect.top;
+                            next.base.width = rect.right - rect.left;
+                            next.base.height = rect.bottom - rect.top;
+                            popup.change_submenu(&session, depth + 1, next, request, cx);
+                        }
+                    }
                 }
             });
             let size = cx.update(|cx| {
@@ -498,7 +559,7 @@ impl WarmPopup {
                 show_submenu(&session, generation, anchor.placement(size), focus)
             }) && session.submenu_is_current(generation)
             {
-                cx.update(|cx| close_submenu(&popup.root, cx));
+                cx.update(|cx| close_submenu(&popup.parent_window(depth), cx));
             }
         })
         .detach();
@@ -508,8 +569,9 @@ impl WarmPopup {
         if let Some(session) = self.session.take() {
             session.discard();
         }
-        if let Some(child) = self.submenu.get() {
-            child.clone().destroy(cx);
+        let children = self.submenu.take();
+        for child in children.into_iter().rev() {
+            child.destroy(cx);
         }
         self.root.destroy(cx);
     }
@@ -523,7 +585,7 @@ fn close_submenu(root: &WarmWindow, cx: &mut App) {
 }
 
 // Create GPU surfaces only on demand. One cancellable timer per root
-// keeps consecutive opens fast and releases both windows after inactivity.
+// keeps consecutive opens fast and releases the whole cascade after inactivity.
 const PROBE_TIME: Duration = Duration::from_secs(4);
 const SINGLE_TIME: Duration = Duration::from_secs(12);
 const BURST_TIME: Duration = Duration::from_secs(30);
@@ -548,8 +610,9 @@ fn schedule_cleanup(state: &Entity<AppState>, cx: &mut App) {
                     || warm.root.native.visibility.get() != Visibility::Hidden
                     || warm
                         .submenu
-                        .get()
-                        .is_some_and(|child| child.native.visibility.get() != Visibility::Hidden)
+                        .borrow()
+                        .iter()
+                        .any(|child| child.native.visibility.get() != Visibility::Hidden)
                     || warm.session.borrow().as_ref().is_some_and(|s| s.is_open())
                 {
                     return false;
@@ -574,6 +637,9 @@ fn schedule_cleanup(state: &Entity<AppState>, cx: &mut App) {
 pub(crate) fn shutdown(state: &Entity<AppState>, cx: &mut App) {
     let warm = state.update(cx, |state, _| {
         state.popup.cleanup = None;
+        if let Some(cancel) = state.popup.preview_cancel.take() {
+            cancel.cancel();
+        }
         drop(state.popup.pending.take());
         state.popup.warm.take()
     });
@@ -752,21 +818,147 @@ pub(crate) fn open_taskbar(
     );
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum PreviewRenderer {
+    #[default]
+    Auto,
+    Win32,
+    Gpui,
+}
+
+impl PreviewRenderer {
+    pub(crate) fn route(
+        self,
+        settings: &Settings,
+        context: &MenuContext,
+        reader: bool,
+    ) -> std::result::Result<bool, NativeTrialFallbackReason> {
+        if self == Self::Gpui
+            || (self == Self::Auto && settings.core.behavior.native_renderer.is_off())
+        {
+            return Ok(false);
+        }
+        if reader {
+            return Err(NativeTrialFallbackReason::ScreenReader);
+        }
+        if self == Self::Win32 || context.targets.contains(&arem_core::TargetKind::Taskbar) {
+            return Ok(true);
+        }
+        native_bridge::evaluate_native_trial_eligibility(settings, context, false, false, false)
+            .map(|_| true)
+    }
+}
+
+fn preview_fallback(state: &Entity<AppState>, reason: NativeTrialFallbackReason, cx: &mut App) {
+    let (zh, en) = match reason {
+        NativeTrialFallbackReason::ScreenReader => ("已启用读屏器", "Screen reader active"),
+        NativeTrialFallbackReason::WindowInitFailed => {
+            ("原生窗口创建失败", "Native window could not open")
+        }
+        NativeTrialFallbackReason::EmptyMenu => ("没有可预览的命令", "No commands to preview"),
+        _ => (
+            "当前渲染模式不支持该场景",
+            "Scene unavailable in this renderer mode",
+        ),
+    };
+    AppState::report_notice(
+        state,
+        NoticeLevel::Info,
+        Text::PopOut,
+        Message::bilingual(|locale| {
+            if locale == UiLocale::ZhCn {
+                format!("{zh}，已使用 GPUI 预览")
+            } else {
+                format!("{en}. Using GPUI preview.")
+            }
+        }),
+        cx,
+    );
+}
+
 pub(crate) fn open_preview(
     state: &Entity<AppState>,
     settings: &Settings,
     context: &MenuContext,
+    renderer: PreviewRenderer,
     feedback: impl FnOnce(MenuActivation, &mut App) + 'static,
     cx: &mut App,
 ) {
-    open(
-        state,
-        MenuModel::new(settings, context),
-        (context.cursor_x, context.cursor_y),
-        None,
-        move |activation, _, cx| feedback(activation, cx),
-        cx,
+    state.update(cx, |s, _| {
+        if let Some(cancel) = s.popup.preview_cancel.take() {
+            cancel.cancel();
+        }
+    });
+    let model = MenuModel::new(settings, context);
+    let cursor = (context.cursor_x, context.cursor_y);
+    let route = renderer.route(
+        settings,
+        context,
+        arem_win::native_menu::is_screen_reader_active(),
     );
+    match route {
+        Ok(true) if !model.menu.entries.is_empty() || !model.menu.quick_actions.is_empty() => {}
+        other => {
+            match other {
+                Err(reason) => preview_fallback(state, reason, cx),
+                Ok(true) => preview_fallback(state, NativeTrialFallbackReason::EmptyMenu, cx),
+                Ok(false) => {}
+            }
+            return open(
+                state,
+                model,
+                cursor,
+                None,
+                move |activation, _, cx| feedback(activation, cx),
+                cx,
+            );
+        }
+    }
+    let cancel = NativePopupCancelHandle::new();
+    state.update(cx, |s, _| s.popup.preview_cancel = Some(cancel.clone()));
+    let mut options = native_bridge::native_popup_options(settings);
+    options.cancel_handle = Some(cancel.clone());
+    let shown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ack = shown.clone();
+    options.on_shown = Some(Box::new(move || {
+        ack.store(true, Ordering::Release);
+        true
+    }));
+    let theme = settings.core.theme.clone();
+    let view = arem_core::MenuView::from_resolved(&model.menu);
+    let state = state.downgrade();
+    // Only the view crosses threads. Never dispatch a live Shell command from a sample.
+    let result = cx
+        .background_executor()
+        .spawn(async move { NativePopupWindow::show_with_options(view, &theme, cursor, options) });
+    cx.spawn(async move |cx| {
+        let outcome = result.await;
+        cx.update(|cx| {
+            let Some(state) = state.upgrade() else { return };
+            if cancel.is_cancelled() || state.read(cx).stopping.load(Ordering::Acquire) {
+                return;
+            }
+            state.update(cx, |s, _| s.popup.preview_cancel = None);
+            if outcome.is_err() && !shown.load(Ordering::Acquire) {
+                preview_fallback(&state, NativeTrialFallbackReason::WindowInitFailed, cx);
+                return open(
+                    &state,
+                    model,
+                    cursor,
+                    None,
+                    move |activation, _, cx| feedback(activation, cx),
+                    cx,
+                );
+            }
+            let activation = outcome
+                .ok()
+                .and_then(|o| o.into_binding())
+                .map(|b| native_bridge::resolve_binding_in_menu(&model.menu, &b))
+                .unwrap_or(MenuActivation::Dismissed);
+            feedback(activation, cx);
+        });
+    })
+    .detach();
 }
 
 fn open(
@@ -990,6 +1182,7 @@ struct PopupLayout {
     work_area: RECT,
     work_size: (f32, f32),
     display_id: Option<DisplayId>,
+    prefer_left: bool,
 }
 
 impl PopupLayout {
@@ -1023,6 +1216,7 @@ impl PopupLayout {
             base,
             work_area,
             work_size,
+            prefer_left: false,
             display_id: (!monitor.is_invalid()).then(|| DisplayId::new(monitor.0 as u64)),
         }
     }
@@ -1057,7 +1251,13 @@ impl SubmenuAnchor {
     }
 
     fn placement(self, size: (f32, f32)) -> PopupPlacement {
-        submenu_placement(self.layout.base, self.layout.work_area, self.row_y, size)
+        submenu_placement(
+            self.layout.base,
+            self.layout.work_area,
+            self.row_y,
+            size,
+            self.layout.prefer_left,
+        )
     }
 }
 
@@ -1072,11 +1272,16 @@ fn needs_placement(showing: bool, rect: Option<RECT>, placement: PopupPlacement)
 // Call from deferred tasks after updating the GPUI surface.
 fn show_submenu(
     session: &PopupSession,
-    generation: u64,
+    generation: BranchToken,
     placement: PopupPlacement,
     focus: bool,
 ) -> bool {
-    let Some(native) = session.child() else {
+    let Some(native) = session
+        .submenu
+        .borrow()
+        .get(generation.depth)
+        .map(|w| w.native.clone())
+    else {
         return false;
     };
     if !session.submenu_is_current(generation) || !native.exists() {
@@ -1103,6 +1308,7 @@ fn show_submenu(
         tracing::warn!(%err, "Could not position the submenu");
         return false;
     }
+    native.appearance.get().clip_shadowless(native.hwnd_raw);
     // A resize replaces the swap-chain buffers. Ask GPUI to paint the new
     // content now, without clearing to a class brush or waiting for vsync.
     // Both positioning and painting can synchronously dispatch GPUI events.
@@ -1120,9 +1326,9 @@ fn show_submenu(
     };
     if focus
         && session.submenu_is_current(generation)
-        && unsafe { GetForegroundWindow() } == session.root.hwnd()
+        && unsafe { GetForegroundWindow() } == session.parent(generation.depth).hwnd()
     {
-        let _ = unsafe { SetForegroundWindow(hwnd) };
+        request_popup_foreground(hwnd);
     }
     true
 }
@@ -1142,7 +1348,7 @@ fn show_popup(
             cx.update(|cx| session.dismiss(cx));
             return;
         }
-        for native in std::iter::once(&session.root).chain(session.child()) {
+        for native in std::iter::once(session.root.clone()).chain(session.children()) {
             if native.appearance.get() != appearance && native.exists() {
                 native.apply_style(appearance);
             }
@@ -1171,6 +1377,7 @@ fn show_popup(
             }
             return;
         }
+        appearance.clip_shadowless(session.root.hwnd_raw);
         if !unsafe { IsWindowVisible(session.root.hwnd()) }.as_bool() {
             if let Some(completion) = session.completion.take() {
                 if let Some(reply) = completion.reply {
@@ -1185,13 +1392,12 @@ fn show_popup(
             cx.update(|cx| session.dismiss(cx));
             return;
         }
-        let _ = unsafe { SetForegroundWindow(session.root.hwnd()) };
+        request_popup_foreground(session.root.hwnd());
         // The child HWND may still be visible from the previous request.
-        if let Some(child) = session.child()
-            && child.visibility.get() == Visibility::Hidden
-            && child.exists()
-        {
-            hide_window(child.hwnd_raw);
+        for child in session.children() {
+            if child.visibility.get() == Visibility::Hidden && child.exists() {
+                hide_window(child.hwnd_raw);
+            }
         }
         watch_popup(&session, origin, buttons, &timer, cx).await;
     })
@@ -1213,19 +1419,21 @@ async fn watch_popup(
         if !session.is_open() {
             break;
         }
-        let submenu_hwnd = session
-            .child()
-            .filter(|child| child.visibility.get() == Visibility::Showing)
-            .map(|child| child.hwnd());
         let foreground = unsafe { GetForegroundWindow() };
-        let active = foreground == root_hwnd || submenu_hwnd == Some(foreground);
+        let any_child = |predicate: &dyn Fn(HWND) -> bool| {
+            session.submenu.borrow().iter().any(|child| {
+                child.native.visibility.get() == Visibility::Showing
+                    && predicate(child.native.hwnd())
+            })
+        };
+        let active = foreground == root_hwnd || any_child(&|hwnd| hwnd == foreground);
         was_foreground |= active;
         let next = popup_buttons();
         let [left, right, middle, escape] = button_presses(buttons, next);
         let clicked_outside = (left || right || middle) && {
             let cursor = arem_win::cursor_pos();
-            let cursor_inside_any = cursor_inside(root_hwnd, cursor)
-                || submenu_hwnd.is_some_and(|hwnd| cursor_inside(hwnd, cursor));
+            let cursor_inside_any =
+                cursor_inside(root_hwnd, cursor) || any_child(&|hwnd| cursor_inside(hwnd, cursor));
             !cursor_inside_any
         };
         let lost_foreground = !active
@@ -1344,21 +1552,28 @@ fn submenu_placement(
     work_area: RECT,
     row_y: f32,
     (width, height): (f32, f32),
+    prefer_left: bool,
 ) -> PopupPlacement {
     let physical = |logical: f32| (logical * root.scale_factor).round() as i32;
     let width = physical(width).clamp(1, work_area.right - work_area.left);
     let height = physical(height).clamp(1, work_area.bottom - work_area.top);
-    let right = root.x + root.width + SUBMENU_GAP;
-    let left = root.x - width - SUBMENU_GAP;
-    let max_x = work_area.right - width;
-    let x = if right <= max_x || (left < work_area.left && max_x - right > left - work_area.left) {
-        right
-    } else {
-        left
-    };
+    let (x, y) = arem_win::window::cascade_position(
+        RECT {
+            left: root.x,
+            top: root.y,
+            right: root.x + root.width,
+            bottom: root.y + root.height,
+        },
+        work_area,
+        physical(row_y),
+        width,
+        height,
+        SUBMENU_GAP,
+        prefer_left,
+    );
     PopupPlacement {
-        x: x.clamp(work_area.left, max_x),
-        y: (root.y + physical(row_y)).clamp(work_area.top, work_area.bottom - height),
+        x,
+        y,
         width,
         height,
         scale_factor: root.scale_factor,
@@ -1368,7 +1583,8 @@ fn submenu_placement(
 fn popup_appearance(theme: ParsedTheme) -> PopupWindowAppearance {
     PopupWindowAppearance {
         backdrop: theme.popup_backdrop(),
-        rounded: theme.corner_radius > 0.0,
+        corner_radius: PopupWindowAppearance::radius(theme.corner_radius),
+        shadow: theme.shadow,
         dark_mode: theme.is_dark(),
         border_rgb: Some(theme.dwm_border_rgb()),
     }
@@ -1401,6 +1617,27 @@ mod tests {
     use std::rc::Rc;
     use std::sync::mpsc;
     use windows::Win32::Foundation::RECT;
+
+    #[test]
+    fn preview_override_is_local_and_respects_screen_readers() {
+        use super::{MenuContext, NativeTrialFallbackReason, PreviewRenderer::*, Settings};
+        let mut settings = Settings::default();
+        settings.core.behavior.native_renderer = arem_core::NativeRendererMode::Off;
+        let scene = MenuContext::sample_file();
+        assert_eq!(Auto.route(&settings, &scene, false), Ok(false));
+        assert_eq!(Win32.route(&settings, &scene, false), Ok(true));
+        assert_eq!(
+            Win32.route(&settings, &scene, true),
+            Err(NativeTrialFallbackReason::ScreenReader)
+        );
+        settings.core.behavior.native_renderer = arem_core::NativeRendererMode::Enabled;
+        assert_eq!(Gpui.route(&settings, &scene, false), Ok(false));
+        assert_eq!(Auto.route(&settings, &scene, false), Ok(true));
+        assert_eq!(
+            Auto.route(&settings, &scene, true),
+            Err(NativeTrialFallbackReason::ScreenReader)
+        );
+    }
 
     #[test]
     fn retention_counts_real_requests_only_and_cools_after_a_gap() {
@@ -1480,6 +1717,7 @@ mod tests {
                 bottom: 1040,
             },
             work_size: (1280., 693.),
+            prefer_left: false,
             display_id: None,
         };
         let anchor = SubmenuAnchor::new(layout, 54., Some((270., 530.)));
@@ -1502,7 +1740,7 @@ mod tests {
             height: 480,
             scale_factor: 1.5,
         };
-        let child = submenu_placement(root, work, 54.0, (220.0, 194.0));
+        let child = submenu_placement(root, work, 54.0, (220.0, 194.0), false);
         assert_eq!(child.x, root.x + root.width + 4);
         assert_eq!(child.y, root.y + 81);
         assert_eq!(child.width, 330);
@@ -1525,7 +1763,7 @@ mod tests {
             height: 560,
             scale_factor: 1.0,
         };
-        let child = submenu_placement(root, work, 450.0, (260.0, 194.0));
+        let child = submenu_placement(root, work, 450.0, (260.0, 194.0), false);
         assert_eq!(child.x + child.width + 4, root.x);
         assert_eq!(child.y + child.height, work.bottom);
         assert_eq!((child.width, child.height), (260, 194));
@@ -1546,7 +1784,7 @@ mod tests {
             height: 240,
             scale_factor: 1.0,
         };
-        let child = submenu_placement(root, work, 210.0, (260.0, 340.0));
+        let child = submenu_placement(root, work, 210.0, (260.0, 340.0), false);
         assert_eq!(child.x, 0);
         assert_eq!(child.y, 0);
         assert_eq!((child.width, child.height), (260, 300));
@@ -1669,7 +1907,8 @@ mod tests {
         let (reply, receiver) = PopupReply::new(43);
         let appearance = PopupWindowAppearance {
             backdrop: BackdropStyle::Acrylic,
-            rounded: true,
+            corner_radius: 8,
+            shadow: true,
             dark_mode: true,
             border_rgb: None,
         };
@@ -1691,7 +1930,7 @@ mod tests {
             })),
             root: native(Visibility::Showing),
             submenu: Rc::default(),
-            submenu_generation: Cell::new(0),
+            submenu_generation: RefCell::default(),
         };
         session.discard();
         session.discard();

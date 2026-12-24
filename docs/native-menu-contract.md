@@ -10,6 +10,7 @@ GPUI（`crates/arem-app/src/menu_view.rs`）与 Win32 原生渲染路径（`crat
 - **层级菜单树**：`MenuView.items: Vec<MenuViewItem>`（`Action` / `SubMenu` / `Separator`），保留 `checked`、`enabled`、`deferred_index` 与 `children`。
 - **统一图标引用**：`MenuIconRef { key, native, launch_program }`，优先级与 GPUI 保持一致：`icon_pack(key)` → `native`（Explorer RGBA 位图）→ `launch_program`（自动软件图标）→ 内置语义图标 `key`（子菜单默认 `"folder"`）。
 - **按需子菜单**：`MenuSubMenuRow::is_expandable()` 为 `enabled && (!children.is_empty() || deferred_index.is_some())`，确保未展开的延迟子菜单在 Win32 与 GPUI 中均可交互并在展开时调用 `MenuView::project_branch` 追加映射。
+- **Win32 与 GPUI 多级展开**　已有子项的菜单在悬停延时结束后直接侧向展开，无需 Explorer 会话。延迟加载的菜单在当前请求返回且指针仍停留时展开。子窗口与父菜单共享动作表，由父窗口统一处理命令。鼠标斜向移入子窗口时允许短暂经过邻行。空间不足时优先向左展开。每一级都支持悬停、点击或右方向键继续展开，左方向键或 Esc 逐层返回。Win32 在当前会话内最多保留两个隐藏子窗口，GPUI 按访问深度创建窗口并在空闲时一起回收。
 
 ## 2. 动作标识对照表
 

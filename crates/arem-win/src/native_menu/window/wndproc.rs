@@ -11,10 +11,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GWLP_USERDATA, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, HWND_TOPMOST, KillTimer, SWP_NOACTIVATE, SWP_NOZORDER, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN,
-    WM_KILLFOCUS, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
+    GetWindowRect, HWND_TOPMOST, KillTimer, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW,
+    SetWindowPos, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCDESTROY, WM_PAINT, WM_RBUTTONUP,
     WM_SETTINGCHANGE, WM_TIMER,
 };
 use windows_core::BOOL;
@@ -27,9 +27,8 @@ use super::super::render::{
 };
 use super::super::state::{MenuKey, StateOutcome};
 use super::{
-    EDGE_SCROLL_INTERVAL_MS, EDGE_SCROLL_TIMER_ID, HOVER_EXPAND_TIMER_ID, Himc, NativePopupWindow,
-    WATCH_TIMER_ID, WM_APP_BRANCH_READY, popup_button_presses, popup_buttons,
-    should_dismiss_popup_watch,
+    EDGE_SCROLL_TIMER_ID, HOVER_EXPAND_TIMER_ID, Himc, NativePopupWindow, WATCH_TIMER_ID,
+    WM_APP_BRANCH_READY, popup_button_presses, popup_buttons, should_dismiss_popup_watch,
 };
 
 #[cfg(test)]
@@ -43,7 +42,7 @@ use arem_core::{MenuView, ThemeConfig, ThemePreset};
 #[cfg(test)]
 use std::time::{Duration, Instant};
 
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub(super) const WM_MOUSELEAVE: u32 = 0x02A3;
 const GCS_COMPSTR: u32 = 0x0008;
 const GCS_RESULTSTR: u32 = 0x0800;
 
@@ -264,7 +263,7 @@ impl NativePopupWindow {
     }
 }
 
-fn unpack_logical_pos(lp: LPARAM, dpi: u32) -> (f32, f32) {
+pub(super) fn unpack_logical_pos(lp: LPARAM, dpi: u32) -> (f32, f32) {
     let raw = lp.0 as usize;
     let x_px = (raw & 0xFFFF) as u16 as i16 as f32;
     let y_px = ((raw >> 16) & 0xFFFF) as u16 as i16 as f32;
@@ -329,7 +328,7 @@ fn read_ime_string(hwnd: HWND, index: u32) -> String {
     text
 }
 
-fn cursor_inside_window(hwnd: HWND) -> bool {
+pub(super) fn cursor_inside_window(hwnd: HWND) -> bool {
     let mut pt = POINT::default();
     let mut rect = RECT::default();
     unsafe { GetCursorPos(&mut pt) }.is_ok()
@@ -405,38 +404,14 @@ impl NativePopupWindow {
                     }
                 }
                 let (lx, ly) = unpack_logical_pos(lp, self.dpi);
-                let hover = self.state.on_mouse_move_with_hover(lx, ly);
-                if hover.cancelled_expand {
-                    self.last_dispatched_gen = self.state.expand_generation();
-                    if let Some(session) = &self.session {
-                        session.cancel_active_expand();
-                    }
-                }
-                let _ = self.update_hover_target(hwnd, hover.hovered_deferred);
-                if hover.repainted {
-                    let _ = self.render_frame();
-                    let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
-                }
-                if self.state.edge_scroll_target(ly).is_some() {
-                    if !self.edge_timer_active {
-                        let _ = unsafe {
-                            SetTimer(
-                                Some(hwnd),
-                                EDGE_SCROLL_TIMER_ID,
-                                EDGE_SCROLL_INTERVAL_MS,
-                                None,
-                            )
-                        };
-                        self.edge_timer_active = true;
-                    }
-                } else if self.edge_timer_active {
-                    let _ = unsafe { KillTimer(Some(hwnd), EDGE_SCROLL_TIMER_ID) };
-                    self.edge_timer_active = false;
-                }
+                self.pointer_move(hwnd, 0, lx, ly);
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
                 self.tracking_mouse = false;
+                if self.hover_depth != 0 || self.focus_on_open {
+                    return Some(LRESULT(0));
+                }
                 // Keep `WATCH_TIMER_ID` running: outside clicks and unfocused Escape
                 // dismissal are specifically needed once the pointer leaves the popup.
                 self.stop_hover_and_edge_timers(hwnd);
@@ -455,14 +430,14 @@ impl NativePopupWindow {
             }
             WM_TIMER if wp.0 == HOVER_EXPAND_TIMER_ID => {
                 let _ = unsafe { KillTimer(Some(hwnd), HOVER_EXPAND_TIMER_ID) };
-                self.hover_timer_active = false;
-                if let Some((item_idx, _)) = self.hover_target {
-                    let outcome = self.state.request_hover_expand(item_idx);
-                    self.apply_outcome(hwnd, outcome);
+                if self.hover_timer_active {
+                    self.hover_timer_active = false;
+                    self.expand_hover(hwnd);
                 }
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == WATCH_TIMER_ID => {
+                self.expire_flyout(super::Instant::now());
                 let foreground = unsafe { GetForegroundWindow() };
                 let active = foreground == hwnd;
                 self.was_foreground |= active;
@@ -470,7 +445,11 @@ impl NativePopupWindow {
                 let next = popup_buttons();
                 let [left, right, middle, escape] = popup_button_presses(prev, next);
                 self.watch_buttons = next;
-                let inside = cursor_inside_window(hwnd);
+                let inside = cursor_inside_window(hwnd)
+                    || self
+                        .flyouts
+                        .iter()
+                        .any(|f| cursor_inside_window(f.window.0));
                 let clicked_outside = (left || right || middle) && !inside;
                 let lost_foreground = self.focus_loss_dismissal_ready()
                     && !active
@@ -501,15 +480,26 @@ impl NativePopupWindow {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == EDGE_SCROLL_TIMER_ID => {
+                if !self.edge_timer_active || self.hover_depth > self.flyouts.len() {
+                    return Some(LRESULT(0));
+                }
+                let depth = self.hover_depth;
+                let panel = if depth == 0 {
+                    hwnd
+                } else {
+                    self.flyouts[depth - 1].window.0
+                };
                 let mut pt = POINT::default();
                 if unsafe { GetCursorPos(&mut pt) }.is_ok()
-                    && unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool()
+                    && unsafe { ScreenToClient(panel, &mut pt) }.as_bool()
                 {
                     let scale = dpi_scale(self.dpi);
                     let ly = pt.y as f32 / scale;
-                    if self.state.step_edge_scroll(ly) {
-                        let _ = self.render_frame();
-                        let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
+                    if self.panel_mut(depth).step_edge_scroll(ly) {
+                        self.update_hover_target(hwnd, None);
+                        self.close_from(depth);
+                        self.cancel_hover_request();
+                        self.repaint_panel(hwnd, depth);
                         return Some(LRESULT(0));
                     }
                 }
@@ -519,8 +509,7 @@ impl NativePopupWindow {
             }
             WM_LBUTTONUP => {
                 let (lx, ly) = unpack_logical_pos(lp, self.dpi);
-                let outcome = self.state.on_click(lx, ly);
-                self.apply_outcome(hwnd, outcome);
+                self.click_panel(hwnd, 0, lx, ly);
                 Some(LRESULT(0))
             }
             WM_RBUTTONUP => {
@@ -535,6 +524,7 @@ impl NativePopupWindow {
                 let delta = ((wp.0 >> 16) as u16) as i16;
                 let notches = f32::from(delta) / 120.0;
                 if self.state.on_wheel(notches) {
+                    self.cancel_hover(hwnd);
                     let _ = self.render_frame();
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
@@ -542,8 +532,7 @@ impl NativePopupWindow {
             }
             WM_KEYDOWN => {
                 if let Some(key) = translate_vk(VIRTUAL_KEY(wp.0 as u16)) {
-                    let outcome = self.state.on_key(key);
-                    self.apply_outcome(hwnd, outcome);
+                    self.panel_key(hwnd, key);
                     return Some(LRESULT(0));
                 }
                 None
@@ -567,11 +556,13 @@ impl NativePopupWindow {
                 if let Some(ch) = ch
                     && self.state.push_char(ch)
                 {
+                    self.cancel_hover(hwnd);
                     self.sync_window_and_repaint(hwnd);
                 }
                 Some(LRESULT(0))
             }
             WM_IME_STARTCOMPOSITION => {
+                self.cancel_hover(hwnd);
                 if self.state.start_search() {
                     self.sync_window_and_repaint(hwnd);
                 }
@@ -598,6 +589,7 @@ impl NativePopupWindow {
                 None
             }
             WM_DPICHANGED => {
+                self.cancel_hover(hwnd);
                 let new_dpi = (wp.0 & 0xFFFF) as u32;
                 if new_dpi >= 96 {
                     let previous_dpi = self.dpi;
@@ -633,6 +625,10 @@ impl NativePopupWindow {
                             SWP_NOACTIVATE | SWP_NOZORDER,
                         )
                     };
+                    self.state
+                        .palette()
+                        .popup_appearance()
+                        .clip_shadowless(hwnd.0 as isize);
                     if new_dpi != previous_dpi
                         || layout_changed
                         || self.rendered_dpi != Some(new_dpi)
@@ -645,6 +641,7 @@ impl NativePopupWindow {
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE if should_refresh_menu_font_on_setting_change(wp.0) => {
+                self.cancel_hover(hwnd);
                 invalidate_system_menu_font_cache();
                 self.invalidate_font_cache();
                 let _ = self.render_frame();

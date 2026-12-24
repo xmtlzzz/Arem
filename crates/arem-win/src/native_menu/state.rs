@@ -6,6 +6,8 @@
 //! - Multi-level submenu stack with exact parent selection restoration & B-03 deferred hooks
 //! - Full keyboard navigation, mouse hit-testing, wheel scrolling, and hover edge-scrolling
 
+use std::sync::Arc;
+
 use arem_core::{
     MenuActionBinding, MenuActionRow, MenuView, MenuViewItem, ResolvedEntry, UiLocale,
 };
@@ -84,6 +86,8 @@ pub struct HoverMoveOutcome {
     pub repainted: bool,
     /// Whether an in-flight hover-triggered deferred expansion was cancelled by hovering away.
     pub cancelled_expand: bool,
+    /// Expandable row under the pointer, including already populated branches.
+    pub hovered_submenu: Option<usize>,
     /// Hovered unloaded deferred submenu `(visible_item_index, deferred_index)`, if any.
     pub hovered_deferred: Option<(usize, usize)>,
 }
@@ -155,7 +159,8 @@ struct SearchSavedState {
 /// Complete Win32 native menu interaction state.
 #[derive(Clone, Debug)]
 pub struct NativeMenuState {
-    view: MenuView,
+    // The parent and its flyout share the item tree, icons and binding table.
+    view: Arc<MenuView>,
     palette: NativeMenuPalette,
     locale: UiLocale,
     work_logical: Option<(f32, f32)>,
@@ -182,7 +187,7 @@ impl NativeMenuState {
         work_logical: Option<(f32, f32)>,
     ) -> Self {
         let mut state = Self {
-            view,
+            view: Arc::new(view),
             palette,
             locale: UiLocale::ZhCn,
             work_logical,
@@ -489,30 +494,46 @@ impl NativeMenuState {
             }
             _ => return StateOutcome::None,
         };
+        self.selection = Some(ActiveSelection::Item(item_index));
+        let path = self
+            .submenu_stack
+            .iter()
+            .map(|l| l.parent_index)
+            .chain([item_index])
+            .collect();
+        self.request_flyout(deferred_idx, path)
+    }
+
+    // All panels share the root's request generation and action indices.
+    pub(super) fn request_flyout(
+        &mut self,
+        deferred_index: usize,
+        submenu_path: Vec<usize>,
+    ) -> StateOutcome {
         if self.pending_expand_is_hover
-            && self
-                .pending_expand
-                .as_ref()
-                .is_some_and(|req| req.deferred_index == deferred_idx)
+            && self.pending_expand.as_ref().is_some_and(|req| {
+                req.deferred_index == deferred_index && req.submenu_path == submenu_path
+            })
         {
             return StateOutcome::None;
         }
         self.cancel_pending_expand();
         self.expand_generation = self.expand_generation.wrapping_add(1);
         let request = DeferredExpandRequest {
-            deferred_index: deferred_idx,
+            deferred_index,
             generation: self.expand_generation,
-            submenu_path: self
-                .submenu_stack
-                .iter()
-                .map(|l| l.parent_index)
-                .chain(std::iter::once(item_index))
-                .collect(),
+            submenu_path,
         };
         self.pending_expand = Some(request.clone());
         self.pending_expand_is_hover = true;
-        self.selection = Some(ActiveSelection::Item(item_index));
         StateOutcome::RequestExpand(request)
+    }
+
+    pub(super) fn sync_view(&mut self, root: &Self) {
+        if !Arc::ptr_eq(&self.view, &root.view) {
+            self.view = Arc::clone(&root.view);
+            self.recompute_layout();
+        }
     }
 
     /// Applies an asynchronous B-03 deferred submenu expansion response.
@@ -535,8 +556,9 @@ impl NativeMenuState {
         if !has_deferred_submenu(&self.view.items, deferred_index) {
             return false;
         }
-        let mut projected = Some(self.view.project_branch(entries));
-        if !attach_deferred_children(&mut self.view.items, deferred_index, &mut projected) {
+        let view = Arc::make_mut(&mut self.view);
+        let mut projected = Some(view.project_branch(entries));
+        if !attach_deferred_children(&mut view.items, deferred_index, &mut projected) {
             return false;
         }
         if let Some(level) = self
@@ -752,17 +774,16 @@ impl NativeMenuState {
             }
             HitTarget::BreadcrumbBack | HitTarget::SearchBox | HitTarget::Outside => {}
         }
-        let hovered_deferred = if !self.filtering()
+        let hovered_submenu = if !self.filtering()
             && let HitTarget::Item(idx) = hit
             && let Some(MenuViewItem::SubMenu(sub)) = self.visible_items().get(idx)
-            && sub.enabled
-            && sub.children.is_empty()
-            && let Some(deferred_idx) = sub.deferred_index
+            && sub.is_expandable()
         {
-            Some((idx, deferred_idx))
+            Some(idx)
         } else {
             None
         };
+        let hovered_deferred = hovered_submenu.and_then(|_| self.hovered_deferred_item());
         let mut cancelled_expand = false;
         if self.pending_expand_is_hover
             && let Some(pending) = &self.pending_expand
@@ -774,6 +795,7 @@ impl NativeMenuState {
         HoverMoveOutcome {
             repainted: self.selection != prev_sel || self.breadcrumb_hovered != prev_bread,
             cancelled_expand,
+            hovered_submenu,
             hovered_deferred,
         }
     }
@@ -796,6 +818,7 @@ impl NativeMenuState {
         HoverMoveOutcome {
             repainted,
             cancelled_expand,
+            hovered_submenu: None,
             hovered_deferred: None,
         }
     }

@@ -340,8 +340,8 @@ impl Metric {
                 "corner-radius",
                 Text::CornerRadius,
                 0.0,
-                24.0,
-                1.0,
+                8.0,
+                4.0,
                 theme.corner_radius,
             ),
             Self::Min => (

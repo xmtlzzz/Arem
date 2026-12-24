@@ -17,7 +17,7 @@ use arem_win::WinError;
 use arem_win::native_menu::{
     NativeBranchSession, NativeDispatchGuard, NativeIconPack, NativeMenuPalette,
     NativePaletteOverrides, NativePopupCancelHandle, NativePopupOptions, NativePopupOutcome,
-    NativePopupWindow, NativeRendererSupport, Win32FocusRestorer, native_renderer_support,
+    NativePopupWindow, NativeRendererSupport, native_renderer_support,
     native_renderer_support_with,
 };
 use arem_win::pipe::BranchLoader;
@@ -831,6 +831,27 @@ fn default_native_popup_launch() -> TrialPopupLaunch {
     }
 }
 
+/// Shared appearance and interaction settings for Explorer and Studio test popups.
+pub fn native_popup_options(settings: &Settings) -> NativePopupOptions {
+    let icon_pack = native_icon_pack_config(settings);
+    let palette_overrides = NativePaletteOverrides {
+        item_height: Some(settings.appearance.effective_item_height()),
+        max_width: Some(settings.appearance.menu_max_width),
+        icon_size: Some(f32::from(icon_pack.icon_size)),
+        row_gap: Some(settings.appearance.effective_row_gap()),
+        opacity: settings.appearance.opacity,
+        corner_radius: settings.appearance.corner_radius,
+        shadow: Some(settings.appearance.shadow),
+    };
+    NativePopupOptions {
+        palette_overrides,
+        icon_pack,
+        locale: settings.core.behavior.locale,
+        hover_expand_delay_ms: Some(settings.appearance.effective_submenu_delay_ms()),
+        ..Default::default()
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_native_trial_popup_with(
     bridge: &mut NativeMenuBridge,
@@ -850,27 +871,14 @@ fn run_native_trial_popup_with(
     let view = std::mem::take(&mut bridge.initial_view);
     let theme = settings.core.theme.clone();
     let cursor = (context.cursor_x, context.cursor_y);
-    let icon_pack = native_icon_pack_config(settings);
-    let palette_overrides = NativePaletteOverrides {
-        item_height: Some(settings.appearance.effective_item_height()),
-        max_width: Some(settings.appearance.menu_max_width),
-        icon_size: Some(f32::from(icon_pack.icon_size)),
-        row_gap: Some(settings.appearance.effective_row_gap()),
-        opacity: settings.appearance.opacity,
-    };
     let can_show_ticket = Arc::clone(&ticket);
     let on_shown_ticket = Arc::clone(&ticket);
     let options = NativePopupOptions {
         session: Some(session.clone()),
-        restorer: Box::new(Win32FocusRestorer::new()),
         cancel_handle: Some(cancel_handle.clone()),
-        palette_overrides,
-        icon_pack,
-        locale: settings.core.behavior.locale,
-        hover_expand_delay_ms: Some(settings.appearance.effective_submenu_delay_ms()),
         can_show: Some(Box::new(move || can_show_ticket.pending())),
         on_shown: Some(Box::new(move || on_shown_ticket.acknowledge())),
-        offscreen: false,
+        ..native_popup_options(settings)
     };
 
     let mut popup = match launch {
