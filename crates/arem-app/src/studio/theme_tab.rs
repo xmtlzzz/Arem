@@ -32,6 +32,65 @@ const ACCENTS: [(&str, Text); 6] = [
     ("#E9A977", Text::Amber),
     ("#EE9AC2", Text::Rose),
 ];
+const FONT_SIZE_PRESETS: [(u8, &str); 5] = [
+    (12, "12 px"),
+    (13, "13 px"),
+    (14, "14 px"),
+    (16, "16 px"),
+    (18, "18 px"),
+];
+const MIN_FONT_SIZE: f32 = 9.0;
+const MAX_FONT_SIZE: f32 = 24.0;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FontSizeChoice {
+    System,
+    Px(u8),
+}
+
+pub(super) fn apply_theme_preset(settings: &mut Settings, preset: ThemePreset) {
+    if preset == ThemePreset::Custom {
+        settings.core.theme.preset = preset;
+        return;
+    }
+    let follow_system_font_size = settings.core.theme.follow_system_font_size;
+    let font_size = settings.core.theme.font_size;
+    settings.core.theme = ThemeConfig::from_preset(preset);
+    settings.core.theme.follow_system_font_size = follow_system_font_size;
+    settings.core.theme.font_size = font_size;
+    // Switching backgrounds should keep the selected pack and let automatic
+    // variants follow the new surface.
+    settings.appearance = Appearance {
+        icon_pack: std::mem::take(&mut settings.appearance.icon_pack),
+        icon_size: settings.appearance.icon_size,
+        icon_variant: settings.appearance.icon_variant,
+        ..Default::default()
+    };
+}
+
+fn apply_font_size_choice(settings: &mut Settings, choice: FontSizeChoice) {
+    match choice {
+        FontSizeChoice::System => settings.core.theme.follow_system_font_size = true,
+        FontSizeChoice::Px(size) => {
+            settings.core.theme.follow_system_font_size = false;
+            settings.core.theme.font_size = f32::from(size);
+        }
+    }
+}
+
+fn apply_font_slider(settings: &mut Settings, value: f32) {
+    settings.core.theme.follow_system_font_size = false;
+    settings.core.theme.font_size = value.round().clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+}
+
+fn format_points(px: f32) -> String {
+    let pt = px * 0.75;
+    if (pt - pt.round()).abs() < 0.05 {
+        format!("{pt:.0}")
+    } else {
+        format!("{pt:.1}")
+    }
+}
 
 #[derive(Default)]
 pub(super) struct ThemeControls {
@@ -271,7 +330,6 @@ enum Metric {
     Min,
     Max,
     Row,
-    Font,
 }
 
 impl Metric {
@@ -310,14 +368,6 @@ impl Metric {
                 1.0,
                 theme.item_height,
             ),
-            Self::Font => (
-                "font-size",
-                Text::FontSize,
-                10.0,
-                24.0,
-                1.0,
-                theme.font_size,
-            ),
         }
     }
 
@@ -341,7 +391,6 @@ impl Metric {
                 appearance.item_height =
                     (value - appearance.density.row_height_delta()).clamp(20.0, 60.0);
             }
-            Self::Font => theme.font_size = value,
         }
         theme.preset = ThemePreset::Custom;
     }
@@ -392,6 +441,24 @@ impl StudioView {
         let theme = &settings.core.theme;
         let parsed = ParsedTheme::new(theme, &settings.appearance);
         let palette = StudioPalette::new(cx);
+        let sub_tabs = sub_tab_bar(
+            "theme-sub-tabs",
+            &[
+                (ThemeSubTab::Appearance, tr("主题与字体", "Theme & Font")),
+                (
+                    ThemeSubTab::ColorsAndLayout,
+                    tr("尺寸与配色", "Layout & Colors"),
+                ),
+                (ThemeSubTab::Icons, tr("图标样式", "Icons")),
+            ],
+            self.theme_sub_tab,
+            |studio, next, _, cx| {
+                studio.theme_sub_tab = next;
+                studio.editor_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            },
+            cx,
+        );
         let restore = Button::new("theme-restore-defaults")
             .small()
             .ghost()
@@ -409,6 +476,8 @@ impl StudioView {
             }));
 
         // 1. Visual Theme Preset Gallery
+        let preset_hover = motion::HoverTracker::new("theme-preset-hover", window, cx);
+        let preset_hovered = preset_hover.hovered(cx);
         let preset_cards =
             div()
                 .flex()
@@ -420,6 +489,7 @@ impl StudioView {
                         .enumerate()
                         .map(|(index, (preset, label))| {
                             let active = theme.preset == preset;
+                            let hovered = preset_hovered == Some(index) && !active;
                             let sample = if preset == ThemePreset::Custom {
                                 parsed
                             } else {
@@ -428,27 +498,67 @@ impl StudioView {
                                     &Appearance::default(),
                                 )
                             };
-                            div()
+                            let selection_epoch = motion::change_epoch(
+                                format!("theme-preset-selection-{index}"),
+                                active,
+                                window,
+                                cx,
+                            );
+                            let border = if active {
+                                palette.accent
+                            } else if hovered {
+                                palette.accent.opacity(0.55)
+                            } else {
+                                palette.border
+                            };
+                            let surface = if active {
+                                palette.accent_soft
+                            } else {
+                                palette.surface_subtle
+                            };
+                            let label_element = motion::animated_text_color(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .font_semibold()
+                                    .truncate()
+                                    .child(t(label)),
+                                format!("theme-preset-label-{index}"),
+                                selection_epoch,
+                                if active { palette.muted } else { palette.text },
+                                if active { palette.text } else { palette.muted },
+                            );
+                            let mut card = div()
                                 .id(("theme-preset", index))
+                                .relative()
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
                                 .w(px(150.))
                                 .p(px(9.))
-                                .rounded(px(9.))
+                                .rounded(px(10.))
                                 .border_1()
-                                .border_color(if active {
-                                    palette.accent
-                                } else {
-                                    palette.border
-                                })
-                                .bg(if active {
-                                    palette.accent_soft
-                                } else {
-                                    palette.surface_subtle
-                                })
+                                .border_color(border)
+                                .bg(surface)
+                                .when(active, |card| card.shadow(pill_shadow(palette.is_dark)))
                                 .cursor_pointer()
-                                .hover(move |style| style.border_color(palette.accent))
+                                .active(move |style| style.bg(palette.accent.opacity(0.18)))
+                                .on_hover(preset_hover.bind(index))
+                                .on_click(cx.listener(move |studio, _, _, cx| {
+                                    studio
+                                        .edit(cx, |settings| apply_theme_preset(settings, preset));
+                                    studio.clear_fields();
+                                    studio.theme_controls = ThemeControls::default();
+                                }));
+                            if hovered {
+                                card = card.child(motion::hover_layer(
+                                    format!("theme-preset-hover-{index}"),
+                                    palette.hover.opacity(0.55),
+                                    px(10.),
+                                ));
+                            }
+                            card = card
                                 .child(
                                     // Miniature Windows 11 context menu thumbnail
                                     div()
@@ -457,10 +567,11 @@ impl StudioView {
                                         .flex_col()
                                         .gap(px(5.))
                                         .p(px(7.))
-                                        .rounded(px(6.))
+                                        .rounded(px(7.))
                                         .bg(sample.surface)
                                         .border_1()
                                         .border_color(sample.border)
+                                        .shadow(pill_shadow(palette.is_dark))
                                         .child(
                                             div()
                                                 .flex()
@@ -541,20 +652,9 @@ impl StudioView {
                                         .justify_between()
                                         .gap_1()
                                         .px(px(2.))
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .text_color(if active {
-                                                    palette.text
-                                                } else {
-                                                    palette.muted
-                                                })
-                                                .truncate()
-                                                .child(t(label)),
-                                        )
+                                        .child(label_element)
                                         .when(active, |row| {
-                                            row.child(
+                                            row.child(motion::enter_slide_fade(
                                                 div()
                                                     .size(px(15.))
                                                     .rounded_full()
@@ -568,30 +668,14 @@ impl StudioView {
                                                             .size(px(10.))
                                                             .text_color(white()),
                                                     ),
-                                            )
+                                                format!("theme-preset-check-{index}"),
+                                                1,
+                                                point(px(-4.), px(0.)),
+                                                0.0,
+                                            ))
                                         }),
-                                )
-                                .on_click(cx.listener(move |studio, _, _, cx| {
-                                    studio.edit(cx, |settings| {
-                                        if preset == ThemePreset::Custom {
-                                            settings.core.theme.preset = preset;
-                                        } else {
-                                            settings.core.theme = ThemeConfig::from_preset(preset);
-                                            // Switching backgrounds should keep the selected pack
-                                            // and let automatic variants follow the new surface.
-                                            settings.appearance = Appearance {
-                                                icon_pack: std::mem::take(
-                                                    &mut settings.appearance.icon_pack,
-                                                ),
-                                                icon_size: settings.appearance.icon_size,
-                                                icon_variant: settings.appearance.icon_variant,
-                                                ..Default::default()
-                                            };
-                                        }
-                                    });
-                                    studio.clear_fields();
-                                    studio.theme_controls = ThemeControls::default();
-                                }))
+                                );
+                            card
                         }),
                 );
 
@@ -639,11 +723,142 @@ impl StudioView {
             cx,
         );
 
+        let system_font = arem_win::native_menu::system_menu_font_info();
+        let system_size = system_font.logical_size_px.clamp(9.0, 24.0);
+        let system_points = format_points(system_size);
+        let follow_description = if zh {
+            format!(
+                "当前系统：{} · {:.0} px ({} pt)",
+                system_font.face, system_size, system_points
+            )
+        } else {
+            format!(
+                "System: {} · {:.0} px ({} pt)",
+                system_font.face, system_size, system_points
+            )
+        };
+        let follow_switch = Switch::new("theme-follow-system-font")
+            .small()
+            .checked(theme.follow_system_font_size)
+            .color(palette.accent)
+            .accessibility_label(t(Text::FollowSystemFontSize))
+            .on_change(cx.listener(|studio, checked: &bool, _, cx| {
+                studio.edit(cx, |settings| {
+                    settings.core.theme.follow_system_font_size = *checked;
+                });
+            }));
+        let mut font_choices = Vec::with_capacity(FONT_SIZE_PRESETS.len() + 1);
+        font_choices.push((FontSizeChoice::System, t(Text::FollowSystem)));
+        for (size, label) in FONT_SIZE_PRESETS {
+            font_choices.push((FontSizeChoice::Px(size), label));
+        }
+        let selected_font_choice = if theme.follow_system_font_size {
+            FontSizeChoice::System
+        } else {
+            let rounded = parsed.font_size.round();
+            let size = rounded as u8;
+            if (parsed.font_size - rounded).abs() < 0.01
+                && FONT_SIZE_PRESETS.iter().any(|(preset, _)| *preset == size)
+            {
+                FontSizeChoice::Px(size)
+            } else {
+                FontSizeChoice::Px(0)
+            }
+        };
+        let font_size_choices = segmented_control(
+            "font-size-preset",
+            &font_choices,
+            selected_font_choice,
+            |studio, choice, _, cx| {
+                studio.edit(cx, |settings| apply_font_size_choice(settings, choice));
+            },
+            cx,
+        );
+        let font_value_text: SharedString = if theme.follow_system_font_size {
+            format!("{:.0} px · {}", parsed.font_size, tr("系统", "System")).into()
+        } else {
+            format!("{:.0} px", parsed.font_size).into()
+        };
+        let font_slider = self.theme_slider(
+            "font-size",
+            t(Text::FontSize).into(),
+            MIN_FONT_SIZE,
+            MAX_FONT_SIZE,
+            1.0,
+            parsed.font_size,
+            font_value_text,
+            window,
+            cx,
+            apply_font_slider,
+        );
+        let typography = setting_block(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_semibold()
+                                .text_color(palette.text)
+                                .child(t(Text::Typography)),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.muted)
+                                .child(t(Text::TypographyDesc)),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(palette.text)
+                                        .child(t(Text::FollowSystemFontSize)),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.muted)
+                                        .child(follow_description),
+                                ),
+                        )
+                        .child(follow_switch),
+                )
+                .child(div().w_full().h(px(1.)).bg(palette.divider))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(font_size_choices)
+                        .child(font_slider),
+                ),
+        );
+
         let mut sliders = div().flex().flex_col().gap_4();
         for pair in [
             [Metric::Opacity, Metric::Radius],
             [Metric::Min, Metric::Max],
-            [Metric::Row, Metric::Font],
         ] {
             sliders = sliders.child(div().flex().gap_5().children(pair.map(|metric| {
                 div()
@@ -652,15 +867,38 @@ impl StudioView {
                     .child(self.theme_metric(metric, parsed, window, cx))
             })));
         }
+        sliders = sliders.child(
+            div()
+                .flex()
+                .gap_5()
+                .child(div().flex_1().min_w_0().child(self.theme_metric(
+                    Metric::Row,
+                    parsed,
+                    window,
+                    cx,
+                ))),
+        );
 
         let material = setting_group(
             t(Text::MaterialAndSize),
             Some(t(Text::MaterialAndSizeDesc).into()),
             vec![
+                typography.into_any_element(),
                 backdrop_row.into_any_element(),
                 shadow_row.into_any_element(),
-                setting_block(sliders).into_any_element(),
             ],
+            cx,
+        );
+        let dimensions = setting_group(
+            tr("尺寸与布局", "Dimensions & Layout"),
+            Some(
+                tr(
+                    "调整菜单不透明度、圆角、宽度与行距",
+                    "Adjust menu opacity, corner radius, width and row spacing",
+                )
+                .into(),
+            ),
+            vec![setting_block(sliders).into_any_element()],
             cx,
         );
 
@@ -871,15 +1109,36 @@ impl StudioView {
             cx,
         );
 
-        div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .child(self.search_section(SearchTarget::ThemePresets, presets))
-            .child(self.icon_settings(&settings, parsed, window, cx))
-            .child(self.search_section(SearchTarget::ThemeMaterial, material))
-            .child(self.search_section(SearchTarget::ThemeColors, colors))
-            .child(self.search_section(SearchTarget::ThemeBehavior, behavior))
+        let icon_settings = self.icon_settings(&settings, parsed, window, cx);
+        let body = match self.theme_sub_tab {
+            ThemeSubTab::Appearance => div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(self.search_section(SearchTarget::ThemePresets, presets))
+                .child(self.search_section(SearchTarget::ThemeMaterial, material)),
+            ThemeSubTab::ColorsAndLayout => div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(dimensions)
+                .child(self.search_section(SearchTarget::ThemeColors, colors))
+                .child(self.search_section(SearchTarget::ThemeBehavior, behavior)),
+            ThemeSubTab::Icons => div()
+                .flex()
+                .flex_col()
+                .gap_5()
+                .child(self.search_section(SearchTarget::ThemeIcons, icon_settings)),
+        };
+        let body_epoch =
+            motion::change_epoch("theme-sub-tab-enter", self.theme_sub_tab, window, cx);
+        let body = motion::enter_on_epoch(
+            body,
+            "theme-sub-tab-body",
+            body_epoch,
+            motion::EnterFrom::Bottom,
+        );
+        div().flex().flex_col().gap_5().child(sub_tabs).child(body)
     }
 
     fn icon_settings(
@@ -1280,5 +1539,53 @@ impl StudioView {
                     ),
             )
             .child(Slider::new(slider).horizontal())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FontSizeChoice, apply_font_size_choice, apply_font_slider, apply_theme_preset};
+    use arem_core::{ThemePreset, UiLocale};
+    use arem_runtime::settings::{IconVariant, Settings};
+
+    #[test]
+    fn preset_switch_preserves_font_controls_and_icon_settings() {
+        let mut settings = Settings::new_config(UiLocale::ZhCn);
+        settings.core.theme.preset = ThemePreset::Custom;
+        settings.core.theme.follow_system_font_size = true;
+        settings.core.theme.font_size = 17.0;
+        settings.appearance.icon_pack = "Ocean".into();
+        settings.appearance.icon_size = 18;
+        settings.appearance.icon_variant = IconVariant::Light;
+
+        apply_theme_preset(&mut settings, ThemePreset::MidnightGlass);
+        assert_eq!(settings.core.theme.preset, ThemePreset::MidnightGlass);
+        assert!(settings.core.theme.follow_system_font_size);
+        assert_eq!(settings.core.theme.font_size, 17.0);
+        assert_eq!(settings.appearance.icon_pack, "Ocean");
+        assert_eq!(settings.appearance.icon_size, 18);
+        assert_eq!(settings.appearance.icon_variant, IconVariant::Light);
+    }
+
+    #[test]
+    fn font_choices_and_slider_toggle_system_mode_without_resetting_colors() {
+        let mut settings = Settings::preset(UiLocale::EnUs);
+        settings.core.theme.preset = ThemePreset::NilesoftDark;
+        settings.core.theme.accent = "#123456".into();
+
+        apply_font_size_choice(&mut settings, FontSizeChoice::Px(16));
+        assert!(!settings.core.theme.follow_system_font_size);
+        assert_eq!(settings.core.theme.font_size, 16.0);
+        assert_eq!(settings.core.theme.preset, ThemePreset::NilesoftDark);
+        assert_eq!(settings.core.theme.accent, "#123456");
+
+        apply_font_size_choice(&mut settings, FontSizeChoice::System);
+        assert!(settings.core.theme.follow_system_font_size);
+        assert_eq!(settings.core.theme.font_size, 16.0);
+
+        apply_font_slider(&mut settings, 15.0);
+        assert!(!settings.core.theme.follow_system_font_size);
+        assert_eq!(settings.core.theme.font_size, 15.0);
+        assert_eq!(settings.core.theme.accent, "#123456");
     }
 }

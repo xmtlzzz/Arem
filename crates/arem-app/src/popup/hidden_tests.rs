@@ -30,7 +30,11 @@ fn cold_hidden_root() {
         let launched = start.elapsed();
         gpui_kit::init(cx);
         crate::sync_component_locale(service.applied.core.behavior.locale);
-        crate::theme::sync_gpui_theme(&service.applied.core.theme, cx);
+        crate::theme::sync_gpui_theme(
+            &service.applied.core.theme,
+            service.applied.core.behavior.locale,
+            cx,
+        );
         let state = cx.new(|_| service);
         let initialized = start.elapsed();
         prepare(&state, cx);

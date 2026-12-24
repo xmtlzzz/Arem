@@ -1,6 +1,6 @@
 use super::{
-    App, AppContext, AppState, Bounds, PlatformInput, ScrollDelta, ScrollEvent, ScrollHandle,
-    Settings, StudioView, Tab, Window, WindowBounds, WindowOptions, point, px, size,
+    App, AppContext, AppState, Bounds, OrganizeSubTab, PlatformInput, ScrollDelta, ScrollEvent,
+    ScrollHandle, Settings, StudioView, Tab, Window, WindowBounds, WindowOptions, point, px, size,
 };
 use std::rc::Rc;
 
@@ -58,6 +58,7 @@ fn studio_nested_rule_scrolling() {
                 let opened = opening.await;
                 let mut narrow_layout_ok = false;
                 if let Ok((handle, view)) = &opened {
+                    view.update(cx, |v, _| v.onboarding.dismiss());
                     // At minimum width the editor should have the space occupied
                     // by the preview, until the user explicitly opens it.
                     handle
@@ -107,6 +108,11 @@ fn studio_nested_rule_scrolling() {
                         let (handle, view) = opened.unwrap();
                         handle
                             .update(cx, |_, window, cx| {
+                                view.update(cx, |v, cx| {
+                                    v.tab = Tab::Items;
+                                    v.clear_fields();
+                                    cx.notify();
+                                });
                                 let studio = view.read(cx);
                                 assert!(studio.preview_visible(window));
                                 let editor = studio.editor_scroll.clone();
@@ -116,7 +122,8 @@ fn studio_nested_rule_scrolling() {
                                 check_list(&items, &editor, window, cx);
                                 check_list(&children, &editor, window, cx);
                                 view.update(cx, |v, cx| {
-                                    v.tab = Tab::Native;
+                                    v.tab = Tab::Organize;
+                                    v.organize_sub_tab = OrganizeSubTab::Rules;
                                     v.clear_fields();
                                     cx.notify();
                                 });
@@ -125,14 +132,17 @@ fn studio_nested_rule_scrolling() {
                                     v.applications.catalog = Some(
                                         (0..64)
                                             .map(|i| {
-                                                (
-                                                    arem_core::menu::apps::Scope::Files,
-                                                    format!("App {i}"),
-                                                )
+                                                arem_win::registry::menu_catalog::MenuCatalogEntry {
+                                                    scope: arem_core::menu::apps::Scope::Files,
+                                                    title: format!("App {i}"),
+                                                    icon_hint: None,
+                                                }
                                             })
                                             .collect(),
                                     );
-                                    v.switch_tab(Tab::Applications, window, cx);
+                                    v.tab = Tab::Items;
+                                    v.organize_sub_tab = OrganizeSubTab::Apps;
+                                    v.switch_tab(Tab::Organize, window, cx);
                                 });
                                 window.refresh();
                                 window.draw(cx).clear(cx);
@@ -203,4 +213,102 @@ fn check_list(list: &ScrollHandle, editor: &ScrollHandle, window: &mut Window, c
     assert_eq!(editor.offset().y, parent);
     wheel(2., window, cx);
     assert!(editor.offset().y > parent);
+}
+
+#[test]
+#[ignore = "requires a Windows desktop and graphics device"]
+fn onboarding_steps_fit_default_window_without_vertical_scroll() {
+    let passed = Rc::new(std::cell::Cell::new(false));
+    let done = passed.clone();
+    gpui_kit::application()
+        .with_assets(crate::assets::AppAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let settings = Settings::default();
+            let state = cx.new(|_| AppState::new(settings));
+            let opening = gpui_kit::open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1320.), px(840.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| StudioView::new(state, window, cx)),
+            );
+            cx.spawn(async move |cx| {
+                let opened = opening.await;
+                if let Ok((handle, view)) = &opened {
+                    view.update(cx, |v, cx| {
+                        v.onboarding.reopen();
+                        cx.notify();
+                    });
+                    handle
+                        .update(cx, |_, w, _| w.resize(size(px(1320.), px(840.))))
+                        .unwrap();
+                    for _ in 0..50 {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(20))
+                            .await;
+                        if handle
+                            .update(cx, |_, w, _| {
+                                w.viewport_size().width >= px(1200.)
+                                    && w.viewport_size().height >= px(760.)
+                            })
+                            .unwrap()
+                        {
+                            break;
+                        }
+                    }
+                }
+                cx.update(|cx| {
+                    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let (handle, view) = opened.unwrap();
+                        handle
+                            .update(cx, |_, window, cx| {
+                                for step in 0..super::onboarding::ONBOARDING_STEPS {
+                                    view.update(cx, |v, cx| {
+                                        v.onboarding.set_step(step);
+                                        v.onboarding_body_scroll.set_offset(point(px(0.), px(0.)));
+                                        cx.notify();
+                                    });
+                                    window.refresh();
+                                    window.draw(cx).clear(cx);
+                                    let scroll = view.read(cx).onboarding_body_scroll.clone();
+                                    let max_y = scroll.max_offset().y;
+                                    let bounds = scroll.bounds();
+                                    assert!(
+                                        bounds.size.height > px(380.),
+                                        "step {step} body height too small: {:?}",
+                                        bounds.size
+                                    );
+                                    assert!(
+                                        max_y <= px(1.),
+                                        "step {step} overflowed vertically by {:?} (viewport {:?}, body {:?})",
+                                        max_y,
+                                        window.viewport_size(),
+                                        bounds.size
+                                    );
+                                }
+                            })
+                            .unwrap();
+                    }));
+                    if let Err(payload) = &result {
+                        if let Some(msg) = payload.downcast_ref::<String>() {
+                            eprintln!("onboarding layout check failed: {msg}");
+                        } else if let Some(msg) = payload.downcast_ref::<&str>() {
+                            eprintln!("onboarding layout check failed: {msg}");
+                        }
+                    }
+                    done.set(result.is_ok());
+                    cx.quit();
+                });
+            })
+            .detach();
+        });
+    assert!(passed.get());
 }

@@ -1,4 +1,4 @@
-use arem_core::{NativeRendererMode, UiLocale, default_config_path};
+use arem_core::{NativeRendererMode, UiLocale};
 use arem_runtime::native_bridge::{self, NativeTrialFallbackReason};
 
 use super::*;
@@ -21,24 +21,12 @@ struct Probe {
 }
 
 pub(super) struct RendererGuide {
-    visible: bool,
     probe: Option<Probe>,
 }
 
 impl RendererGuide {
-    pub(super) fn detect(config_load_failed: bool) -> Self {
-        Self {
-            visible: should_show_first_run(default_config_path().is_file(), config_load_failed),
-            probe: None,
-        }
-    }
-
-    pub(super) fn visible(&self) -> bool {
-        self.visible
-    }
-
-    pub(super) fn dismiss(&mut self) {
-        self.visible = false;
+    pub(super) fn detect() -> Self {
+        Self { probe: None }
     }
 
     pub(super) fn invalidate(&mut self) {
@@ -46,102 +34,12 @@ impl RendererGuide {
     }
 }
 
+#[cfg(test)]
 fn should_show_first_run(config_exists: bool, config_load_failed: bool) -> bool {
-    !config_exists && !config_load_failed
+    super::onboarding::should_show_onboarding(config_exists, config_load_failed)
 }
 
 impl StudioView {
-    pub(super) fn renderer_guide_card(&self, cx: &Context<Self>) -> Div {
-        let palette = StudioPalette::new(cx);
-        let locale = self.locale(cx);
-        let zh = locale == UiLocale::ZhCn;
-        div()
-            .w_full()
-            .p_4()
-            .rounded(px(10.))
-            .bg(palette.accent_soft)
-            .border_1()
-            .border_color(palette.accent.opacity(0.28))
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(
-                div()
-                    .flex()
-                    .items_start()
-                    .justify_between()
-                    .gap_3()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.text)
-                                    .child(if zh {
-                                        "首次使用：选择菜单渲染方式"
-                                    } else {
-                                        "First run: choose a menu renderer"
-                                    }),
-                            )
-                            .child(
-                                div().text_xs().text_color(palette.muted).child(if zh {
-                                    "Win32 原生：本地文件与文件夹、虚拟目录、UNC 路径、透明/Acrylic/Mica 主题、不透明度及本地图标包 · Win32 试用：仅限单个本地 TXT 文件或文件夹 · GPUI：读屏软件（及试用档的非本地场景）。不满足条件时自动回退到 GPUI；保存成功后生效并关闭本提示。"
-                                } else {
-                                    "Win32 native: local files and folders, virtual folders, UNC paths, transparent/Acrylic/Mica themes, opacity and local icon packs · Win32 trial: only a single local TXT file or folder · GPUI: active screen readers (and non-local scenes in trial mode). Falls back to GPUI automatically when conditions are not met; saving applies the choice and closes this tip."
-                                }),
-                            ),
-                    )
-                    .child(
-                        Button::new("dismiss-renderer-guide")
-                            .small()
-                            .compact()
-                            .ghost()
-                            .label("×")
-                            .tooltip(if zh { "关闭指引" } else { "Dismiss guide" })
-                            .on_click(cx.listener(|studio, _, _, cx| {
-                                studio.renderer_guide.dismiss();
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        Button::new("guide-open-renderer")
-                            .small()
-                            .secondary()
-                            .label(if zh {
-                                "打开渲染器设置"
-                            } else {
-                                "Open renderer settings"
-                            })
-                            .on_click(cx.listener(|studio, _, window, cx| {
-                                studio.jump_to_search(SearchTarget::SystemRenderer, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("guide-save")
-                            .small()
-                            .primary()
-                            .icon(IconName::Save)
-                            .label(if zh { "保存" } else { "Save" })
-                            .on_click(cx.listener(|studio, _, _, cx| {
-                                studio.save_config(cx);
-                            })),
-                    ),
-            )
-    }
-
     pub(super) fn renderer_readiness(&mut self, cx: &mut Context<Self>) -> RendererReadiness {
         let data = self.state.read(cx);
         let revision = data.revision;
@@ -267,8 +165,8 @@ pub(super) fn readiness_panel(
 
     div()
         .w_full()
-        .p(px(10.))
-        .rounded(px(8.))
+        .p(px(12.))
+        .rounded(px(10.))
         .bg(palette.surface_subtle)
         .border_1()
         .border_color(palette.border)

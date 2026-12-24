@@ -59,6 +59,7 @@ const QUICK_ACTION_HEIGHT: f32 = 29.0;
 const QUICK_ACTION_GAP: f32 = 2.0;
 const QUICK_BAR_PADDING: f32 = 4.0;
 const QUICK_BAR_MARGIN: f32 = 3.0;
+const SEARCH_BAR_HEIGHT: f32 = 28.0;
 const BREADCRUMB_HEIGHT: f32 = 20.0;
 const BREADCRUMB_MARGIN: f32 = 2.0;
 const SUBMENU_COLLAPSE_DELAY: Duration = Duration::from_millis(110);
@@ -99,6 +100,24 @@ fn search_branches(entries: &[ResolvedEntry], query: &str) -> Vec<usize> {
 
 fn panel_inset(preview: bool) -> f32 {
     PANEL_INSET + if preview { 1.0 } else { 0.0 }
+}
+
+fn breadcrumb_height(font_size: f32) -> f32 {
+    let font_size = if font_size.is_finite() {
+        font_size
+    } else {
+        14.0
+    };
+    BREADCRUMB_HEIGHT.max((font_size + 8.0).ceil())
+}
+
+fn search_bar_height(font_size: f32) -> f32 {
+    let font_size = if font_size.is_finite() {
+        font_size
+    } else {
+        14.0
+    };
+    SEARCH_BAR_HEIGHT.max((font_size + 14.0).ceil())
 }
 
 #[derive(PartialEq)]
@@ -213,7 +232,7 @@ impl MenuModel {
                 }
                 ResolvedEntry::Action(action) => {
                     let subtitle = self.subtitle(action).map_or(0.0, |label| {
-                        12.0 + Self::text_width(label, (self.theme.font_size - 2.0).max(10.0))
+                        12.0 + Self::text_width(label, (self.theme.font_size - 2.0).max(9.0))
                     });
                     40.0 + self.theme.icon_size
                         + subtitle
@@ -660,7 +679,9 @@ impl ContextMenuSurface {
                 .entries_width(entries)
                 .max(header_width)
                 .clamp(theme.min_width, theme.max_width),
-            2.0 * panel_inset(self.mode.is_preview()) + BREADCRUMB_HEIGHT + BREADCRUMB_MARGIN,
+            2.0 * panel_inset(self.mode.is_preview())
+                + breadcrumb_height(theme.font_size)
+                + BREADCRUMB_MARGIN,
             0.,
             theme.item_height + theme.row_gap,
             theme.font_size,
@@ -1307,7 +1328,7 @@ impl ContextMenuSurface {
             .items_center()
             .gap_2()
             .px_2()
-            .h(px(BREADCRUMB_HEIGHT))
+            .h(px(breadcrumb_height(theme.font_size)))
             .mb(px(BREADCRUMB_MARGIN))
             .rounded(px(5.))
             .cursor_pointer()
@@ -1432,6 +1453,7 @@ impl ContextMenuSurface {
                     div().mb_1().child(
                         Input::new(&self.search)
                             .small()
+                            .h(px(search_bar_height(theme.font_size)))
                             .aria_label(Text::SearchMenu.get(self.model.locale))
                             .prefix(Icon::new(IconName::Search)),
                     ),
@@ -1585,7 +1607,7 @@ impl ContextMenuSurface {
                 div()
                     .max_w(px(96.))
                     .truncate()
-                    .text_size(px((theme.font_size - 2.).max(10.)))
+                    .text_size(px((theme.font_size - 2.).max(9.)))
                     .text_color(theme.muted)
                     .child(SharedString::from(subtitle.to_owned())),
             );
@@ -1670,11 +1692,13 @@ impl ContextMenuSurface {
 
 impl Render for ContextMenuSurface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let menu_font = arem_win::native_menu::system_menu_font_info().face;
         let mut surface = div()
             .id("context-menu-surface")
             .size_full()
             .flex()
             .gap(px(6.))
+            .font_family(menu_font)
             .track_focus(&self.focus)
             .tab_stop(true)
             .on_hover(cx.listener(|this, hovered: &bool, _, _| {

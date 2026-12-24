@@ -96,7 +96,13 @@ impl StudioView {
 
     fn open_update_page(&mut self, url: String, cx: &mut Context<Self>) {
         if let Err(err) = arem_win::shell_execute(&url, "", None, false, false) {
-            AppState::report(&self.state, Text::ReleaseNotes, err.to_string(), true, cx);
+            AppState::report_notice(
+                &self.state,
+                NoticeLevel::Error,
+                Text::ReleaseNotes,
+                err.to_string(),
+                cx,
+            );
         }
     }
 

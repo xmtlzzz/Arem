@@ -169,7 +169,13 @@ impl StudioView {
                         false,
                         cx,
                     ),
-                    Err(err) => AppState::report(&view.state, Text::ExportBundle, err, true, cx),
+                    Err(err) => AppState::report_notice(
+                        &view.state,
+                        NoticeLevel::Error,
+                        Text::ExportBundle,
+                        err,
+                        cx,
+                    ),
                 }
                 cx.notify();
             });
@@ -193,7 +199,13 @@ impl StudioView {
                 false,
                 cx,
             ),
-            Err(err) => AppState::report(&self.state, Text::CopyTomlFailed, err, true, cx),
+            Err(err) => AppState::report_notice(
+                &self.state,
+                NoticeLevel::Error,
+                Text::CopyTomlFailed,
+                err,
+                cx,
+            ),
         }
     }
 
@@ -211,11 +223,11 @@ impl StudioView {
                     cx.notify();
                 }
             }
-            Err(err) => AppState::report(
+            Err(err) => AppState::report_notice(
                 &self.state,
+                NoticeLevel::Error,
                 Text::GenerateTomlFailed,
                 err.to_string(),
-                true,
                 cx,
             ),
         }
@@ -241,7 +253,12 @@ impl StudioView {
                     self.system.post_import_config = None;
                     self.state.update(cx, |state, cx| {
                         state.replace_draft(settings, cx);
-                        state.set_status(Text::TomlDraftLoaded, Text::ReviewAndSave, false, cx);
+                        state.notify(
+                            NoticeLevel::Info,
+                            Text::TomlDraftLoaded,
+                            Text::ReviewAndSave,
+                            cx,
+                        );
                     });
                 }
                 Err(err) => self.system.import_error = Some(err.into()),
@@ -304,7 +321,7 @@ impl StudioView {
                 self.system.import_error = None;
                 self.preview_import(cx);
                 self.state.update(cx, |state, cx| {
-                    state.set_status(Text::NssConverted, summary, false, cx);
+                    state.notify(NoticeLevel::Success, Text::NssConverted, summary, cx);
                 });
                 cx.notify();
             }
@@ -349,11 +366,11 @@ impl StudioView {
                 // an in-flight text edit, so Undo restores the pre-import draft.
                 state.history.control = None;
                 state.replace_draft(result.next, cx);
-                state.set_status(Text::ImportToml, summary.clone(), false, cx);
+                state.notify(NoticeLevel::Success, Text::ImportToml, summary.clone(), cx);
             });
         } else {
             self.state.update(cx, |state, cx| {
-                state.set_status(Text::ImportToml, summary.clone(), false, cx);
+                state.notify(NoticeLevel::Success, Text::ImportToml, summary.clone(), cx);
             });
         }
         self.system.import_preview = None;

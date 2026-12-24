@@ -109,6 +109,51 @@ fn rule_label(kind: RuleKind) -> Text {
     }
 }
 
+fn scope_label(kind: TargetKind, locale: UiLocale) -> &'static str {
+    match kind {
+        TargetKind::File => Text::File.get(locale),
+        TargetKind::Directory => Text::Folder.get(locale),
+        TargetKind::Background => Text::Background.get(locale),
+        TargetKind::Desktop => Text::Desktop.get(locale),
+        TargetKind::Taskbar => Text::Taskbar.get(locale),
+        TargetKind::Drive => Text::Drive.get(locale),
+        TargetKind::Virtual => Text::VirtualFolder.get(locale),
+        TargetKind::Multiple => Text::Multiple.get(locale),
+        TargetKind::Any => Text::AnyTarget.get(locale),
+    }
+}
+
+fn scope_hint(targets: &[TargetKind], locale: UiLocale) -> Option<SharedString> {
+    if targets.is_empty() || (targets.len() == 1 && targets[0] == TargetKind::Any) {
+        return None;
+    }
+    let labels: Vec<&'static str> = targets
+        .iter()
+        .filter(|kind| **kind != TargetKind::Any)
+        .map(|kind| scope_label(*kind, locale))
+        .collect();
+    if labels.is_empty() {
+        return None;
+    }
+    let mut text = labels
+        .iter()
+        .take(2)
+        .copied()
+        .collect::<Vec<_>>()
+        .join(" · ");
+    if labels.len() > 2 {
+        text.push('…');
+    }
+    Some(text.into())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RuleListMode {
+    Stacked,
+    MasterDetail,
+    Inline,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActionKind {
     BrowseFolder,
@@ -334,6 +379,18 @@ impl StudioView {
     pub(super) fn items_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
+        let tr =
+            |zh: &'static str, en: &'static str| if locale == UiLocale::ZhCn { zh } else { en };
+        let palette = StudioPalette::new(cx);
+        let viewport = window.viewport_size().width.as_f32();
+        let rail_width = if viewport < 1120. { 202. } else { 228. };
+        let preview_width = if self.preview_visible(window) {
+            if viewport < 1160. { 348. } else { 392. }
+        } else {
+            0.
+        };
+        let editor_width = viewport - rail_width - preview_width;
+        let master_detail = editor_width >= 760.;
         let root = &self.state.read(cx).draft.core.items;
         let level = self.item_level.clone();
         let mut parents = Vec::new();
@@ -391,6 +448,33 @@ impl StudioView {
                         studio.add_item(&studio.item_level.clone(), RuleKind::Item, cx);
                     })),
             )
+            .child({
+                let button = Button::new("toggle-quick-templates")
+                    .small()
+                    .icon(IconName::Layers)
+                    .label(if locale == UiLocale::ZhCn {
+                        "模板"
+                    } else {
+                        "Templates"
+                    })
+                    .tooltip(t(Text::QuickTemplatesDesc))
+                    .on_click(cx.listener(|studio, _, _, cx| {
+                        studio.quick_templates_open = !studio.quick_templates_open;
+                        cx.notify();
+                    }));
+                if self.quick_templates_open {
+                    button.custom(
+                        ButtonCustomVariant::new(cx)
+                            .color(palette.accent_soft)
+                            .foreground(palette.accent)
+                            .hover(palette.hover)
+                            .active(palette.accent.opacity(0.22))
+                            .shadow(false),
+                    )
+                } else {
+                    button.ghost()
+                }
+            })
             .child(
                 Button::new("duplicate-rule")
                     .small()
@@ -417,6 +501,28 @@ impl StudioView {
                         }
                     })),
             );
+        let mut list_rows = Vec::new();
+        if self.quick_templates_open {
+            list_rows.push(
+                self.search_section(SearchTarget::ItemsTemplates, self.quick_templates(cx))
+                    .into_any_element(),
+            );
+        }
+        list_rows.push(
+            self.rule_list(
+                &level,
+                &entries,
+                selected,
+                if master_detail {
+                    RuleListMode::MasterDetail
+                } else {
+                    RuleListMode::Stacked
+                },
+                window,
+                cx,
+            )
+            .into_any_element(),
+        );
         let list = setting_group_with_header(
             if parents.is_empty() {
                 t(Text::MenuStructure).to_owned()
@@ -425,23 +531,56 @@ impl StudioView {
             },
             None,
             controls,
-            vec![
-                self.rule_list(&level, &entries, selected, false, cx)
-                    .into_any_element(),
-            ],
+            list_rows,
             cx,
         );
-        let mut content = div()
-            .flex()
-            .flex_col()
-            .gap_5()
-            .when(level.is_empty(), |content| {
-                content.child(self.search_section(SearchTarget::ItemsScene, self.menu_scene(cx)))
-            })
-            .child(self.search_section(SearchTarget::ItemsTemplates, self.quick_templates(cx)))
-            .child(self.search_section(SearchTarget::ItemsStructure, list));
-        if let Some(rule) = active {
-            content = content.child(self.item_detail(&rule, subtitle, window, cx));
+        let mut content = div().flex().flex_col().gap_5();
+        if level.is_empty() {
+            content =
+                content.child(self.search_section(SearchTarget::ItemsScene, self.menu_scene(cx)));
+        }
+        if master_detail {
+            let left = self.search_section(SearchTarget::ItemsStructure, list);
+            let right: AnyElement = if let Some(rule) = active {
+                self.item_detail(&rule, subtitle, window, cx)
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .rounded(px(12.))
+                    .bg(palette.raised)
+                    .border_1()
+                    .border_color(palette.border)
+                    .shadow(card_shadow(palette.is_dark))
+                    .p_6()
+                    .child(empty_state(
+                        IconName::ListTree,
+                        tr("选择一个菜单项", "Select a menu item"),
+                        Some(
+                            tr(
+                                "点击左侧列表中的项目以编辑其标题、图标和执行动作。",
+                                "Choose an item on the left to edit its label, icon, and action.",
+                            )
+                            .into(),
+                        ),
+                        cx,
+                    ))
+                    .into_any_element()
+            };
+            content = content.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_start()
+                    .gap_5()
+                    .child(div().w(px(330.)).flex_shrink_0().child(left))
+                    .child(div().flex_1().min_w_0().child(right)),
+            );
+        } else {
+            content = content.child(self.search_section(SearchTarget::ItemsStructure, list));
+            if let Some(rule) = active {
+                content = content.child(self.item_detail(&rule, subtitle, window, cx));
+            }
         }
         content
     }
@@ -459,25 +598,6 @@ impl StudioView {
             (MenuScene::Daily, label("日常", "Daily")),
             (MenuScene::Minimal, label("极简", "Minimal")),
         ];
-        let description = match behavior.menu_scene {
-            MenuScene::Off => "",
-            MenuScene::Auto => label(
-                "选中常见源文件时使用开发场景，其余使用日常场景。",
-                "Use Development for source files and Daily otherwise.",
-            ),
-            MenuScene::Development => label(
-                "优先显示终端、编辑器和路径复制工具。",
-                "Keep terminals, code editors and path tools in view.",
-            ),
-            MenuScene::Daily => label(
-                "将开发工具和系统设置收进「更多命令」。",
-                "Find developer tools and system settings under More commands.",
-            ),
-            MenuScene::Minimal => label(
-                "保留常用操作和原生子菜单，其余收进「更多命令」。",
-                "Keep common actions and native submenus in view. Find the rest under More commands.",
-            ),
-        };
         let shift = if behavior.escape_key == EscapeKey::Shift {
             label(
                 "Shift 已设为原生菜单快捷键。",
@@ -489,6 +609,49 @@ impl StudioView {
                 "Shift + right-click for the full menu.",
             )
         };
+        let description: Option<SharedString> = match behavior.menu_scene {
+            MenuScene::Off => None,
+            MenuScene::Auto => Some(
+                format!(
+                    "{} {shift}",
+                    label(
+                        "选中常见源文件时使用开发场景，其余使用日常场景。",
+                        "Use Development for source files and Daily otherwise.",
+                    )
+                )
+                .into(),
+            ),
+            MenuScene::Development => Some(
+                format!(
+                    "{} {shift}",
+                    label(
+                        "优先显示终端、编辑器和路径复制工具。",
+                        "Keep terminals, code editors and path tools in view.",
+                    )
+                )
+                .into(),
+            ),
+            MenuScene::Daily => Some(
+                format!(
+                    "{} {shift}",
+                    label(
+                        "将开发工具和系统设置收进「更多命令」。",
+                        "Find developer tools and system settings under More commands.",
+                    )
+                )
+                .into(),
+            ),
+            MenuScene::Minimal => Some(
+                format!(
+                    "{} {shift}",
+                    label(
+                        "保留常用操作和原生子菜单，其余收进「更多命令」。",
+                        "Keep common actions and native submenus in view. Find the rest under More commands.",
+                    )
+                )
+                .into(),
+            ),
+        };
         let control = segmented_control(
             "menu-scene",
             &modes,
@@ -499,19 +662,14 @@ impl StudioView {
             cx,
         );
         setting_group(
-            Text::MenuScene.get(behavior.locale),
+            "",
             None,
             vec![
-                setting_block(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_start()
-                        .gap_2()
-                        .child(control)
-                        .when(behavior.menu_scene != MenuScene::Off, |block| {
-                            block.child(note(format!("{description} {shift}"), cx))
-                        }),
+                setting_row(
+                    Text::MenuScene.get(behavior.locale),
+                    description,
+                    control,
+                    cx,
                 )
                 .into_any_element(),
             ],
@@ -521,88 +679,63 @@ impl StudioView {
 
     fn quick_templates(&self, cx: &Context<Self>) -> Div {
         let locale = self.locale(cx);
-        let open = self.quick_templates_open;
-        let body = if open {
-            Some(
-                setting_block(
-                    div().flex().flex_wrap().gap(px(6.)).children(
-                        QuickTemplate::ALL
-                            .into_iter()
-                            .enumerate()
-                            .map(|(index, template)| {
-                                let (label, icon) = template.label_and_icon(locale);
-                                Button::new(("quick-template", index))
-                                    .small()
-                                    .secondary()
-                                    .icon(icon)
-                                    .label(label)
-                                    .disabled(
-                                        matches!(
-                                            template,
-                                            QuickTemplate::OpenWith | QuickTemplate::FolderMenu
-                                        ) && self.item_browsing,
-                                    )
-                                    .on_click(cx.listener(move |studio, _, window, cx| {
-                                        if matches!(template, QuickTemplate::FolderMenu) {
-                                            studio.add_folder_menu(window, cx);
-                                            return;
+        setting_block(
+            div().flex().flex_wrap().gap(px(6.)).children(
+                QuickTemplate::ALL
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, template)| {
+                        let (label, icon) = template.label_and_icon(locale);
+                        Button::new(("quick-template", index))
+                            .small()
+                            .secondary()
+                            .icon(icon)
+                            .label(label)
+                            .disabled(
+                                matches!(
+                                    template,
+                                    QuickTemplate::OpenWith | QuickTemplate::FolderMenu
+                                ) && self.item_browsing,
+                            )
+                            .on_click(cx.listener(move |studio, _, window, cx| {
+                                if matches!(template, QuickTemplate::FolderMenu) {
+                                    studio.add_folder_menu(window, cx);
+                                    return;
+                                }
+                                let rule = template.rule(studio.locale(cx));
+                                if template == QuickTemplate::InstalledTools
+                                    && rule.children.is_empty()
+                                {
+                                    AppState::report_notice(
+                                        &studio.state,
+                                        NoticeLevel::Info,
+                                        Text::InstalledTools,
+                                        Text::NoTools.get(studio.locale(cx)).to_owned(),
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                if studio.insert_item(&studio.item_level.clone(), rule, cx) {
+                                    match template {
+                                        QuickTemplate::OpenWith => {
+                                            studio.browse_item(BrowseTarget::Program, window, cx)
                                         }
-                                        let rule = template.rule(studio.locale(cx));
-                                        if template == QuickTemplate::InstalledTools
-                                            && rule.children.is_empty()
-                                        {
-                                            AppState::report(
-                                                &studio.state,
-                                                Text::InstalledTools,
-                                                Text::NoTools.get(studio.locale(cx)).to_owned(),
-                                                false,
-                                                cx,
-                                            );
-                                            return;
-                                        }
-                                        if studio.insert_item(&studio.item_level.clone(), rule, cx)
-                                        {
-                                            match template {
-                                                QuickTemplate::OpenWith => studio.browse_item(
-                                                    BrowseTarget::Program,
-                                                    window,
-                                                    cx,
-                                                ),
-                                                QuickTemplate::Create => studio
-                                                    .select_preview_context(
-                                                        PreviewContext::Background,
-                                                        window,
-                                                        cx,
-                                                    ),
-                                                QuickTemplate::FileTools => studio
-                                                    .select_preview_context(
-                                                        PreviewContext::Multiple,
-                                                        window,
-                                                        cx,
-                                                    ),
-                                                _ => {}
-                                            }
-                                        }
-                                    }))
-                            }),
-                    ),
-                )
-                .into_any_element(),
-            )
-        } else {
-            None
-        };
-        disclosure_group(
-            "toggle-quick-templates",
-            Text::QuickTemplates.get(locale),
-            Some(Text::QuickTemplatesDesc.get(locale).into()),
-            Some(QuickTemplate::ALL.len().to_string().into()),
-            |studio, _, _, cx| {
-                studio.quick_templates_open = !studio.quick_templates_open;
-                cx.notify();
-            },
-            body,
-            cx,
+                                        QuickTemplate::Create => studio.select_preview_context(
+                                            PreviewContext::Background,
+                                            window,
+                                            cx,
+                                        ),
+                                        QuickTemplate::FileTools => studio.select_preview_context(
+                                            PreviewContext::Multiple,
+                                            window,
+                                            cx,
+                                        ),
+                                        _ => {}
+                                    }
+                                }
+                            }))
+                    }),
+            ),
         )
     }
 
@@ -611,11 +744,18 @@ impl StudioView {
         level: &[usize],
         items: &[MenuItemRule],
         selected: Option<usize>,
-        inline: bool,
-        cx: &Context<Self>,
+        mode: RuleListMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
+        let hover_key = match mode {
+            RuleListMode::Inline => "inline-child-list-hover",
+            RuleListMode::MasterDetail | RuleListMode::Stacked => "custom-rule-list-hover",
+        };
+        let hover = motion::HoverTracker::new(hover_key, window, cx);
+        let hovered_row = hover.hovered(cx);
         let mut rows = div().flex().flex_col();
         for (index, rule) in items.iter().enumerate() {
             let kind = rule_label(rule.kind).get(locale);
@@ -631,7 +771,46 @@ impl StudioView {
                 RuleKind::SubMenu if rule.icon.is_none() => IconName::Folder,
                 _ => semantic_icon(rule.icon.as_deref()),
             };
+            let image = if rule.kind == RuleKind::Item
+                && automatic_icon(rule.icon.as_deref())
+                && let Some(ItemAction::Launch { program, .. }) = &rule.action
+            {
+                executable_icon(program, window, cx)
+            } else {
+                None
+            };
             let active = selected == Some(index);
+            let hovered = hovered_row == Some(index) && !active;
+            let meta: Option<Div> = match rule.kind {
+                RuleKind::SubMenu => {
+                    let label: SharedString = if rule.children.is_empty() {
+                        Text::Submenu.get(locale).into()
+                    } else {
+                        format!(
+                            "{} {}",
+                            rule.children.len(),
+                            if locale == UiLocale::ZhCn {
+                                "项"
+                            } else {
+                                "items"
+                            }
+                        )
+                        .into()
+                    };
+                    Some(count_pill(label, active, cx).flex_shrink_0())
+                }
+                RuleKind::Item => scope_hint(&rule.condition.targets, locale).map(|hint| {
+                    div()
+                        .flex_shrink_0()
+                        .max_w(px(180.))
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(11.))
+                        .text_color(palette.subtle)
+                        .child(hint)
+                }),
+                RuleKind::Separator => None,
+            };
             let select_path = level.to_vec();
             let enable_path = level.to_vec();
             let select = div()
@@ -644,7 +823,7 @@ impl StudioView {
                 .gap(px(10.))
                 .cursor_pointer()
                 .on_click(cx.listener(move |studio, _, _, cx| {
-                    studio.select_item(&select_path, index, inline, cx)
+                    studio.select_item(&select_path, index, mode == RuleListMode::Inline, cx)
                 }))
                 .child(
                     div()
@@ -654,6 +833,8 @@ impl StudioView {
                         .flex_shrink_0()
                         .bg(if active {
                             palette.accent
+                        } else if hovered {
+                            palette.accent.opacity(0.4)
                         } else {
                             gpui_kit::transparent_black()
                         }),
@@ -671,27 +852,46 @@ impl StudioView {
                         } else {
                             palette.surface_subtle
                         })
-                        .child(Icon::new(icon).size(px(14.)).text_color(if active {
-                            palette.accent
+                        .child(if let Some(image) = image {
+                            crate::icon_cache::app_icon_img(image, 16.).into_any_element()
                         } else {
-                            palette.muted
-                        })),
+                            Icon::new(icon)
+                                .size(px(14.))
+                                .text_color(if active || hovered {
+                                    palette.accent
+                                } else {
+                                    palette.muted
+                                })
+                                .into_any_element()
+                        }),
                 )
                 .child(
                     div()
+                        .flex_1()
                         .min_w_0()
-                        .truncate()
-                        .text_sm()
-                        .font_medium()
-                        .text_color(if rule.enabled {
-                            palette.text
-                        } else {
-                            palette.muted
-                        })
-                        .child(title),
-                )
-                .child(count_pill(kind, active, cx));
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_sm()
+                                .font_medium()
+                                .text_color(if rule.enabled {
+                                    palette.text
+                                } else {
+                                    palette.muted
+                                })
+                                .child(title),
+                        )
+                        .when_some(meta, |row, meta| row.child(meta)),
+                );
+            let row_group: SharedString = format!("rule-row-{index}").into();
             let mut row = div()
+                .group(row_group.clone())
+                .id((hover_key, index))
+                .relative()
                 .flex()
                 .items_center()
                 .h(px(40.))
@@ -707,31 +907,37 @@ impl StudioView {
                 } else {
                     gpui_kit::transparent_black()
                 })
-                .hover(move |s| {
-                    if active {
-                        s
-                    } else {
-                        s.bg(palette.hover.opacity(0.5))
-                    }
-                })
-                .child(select)
-                .child(
-                    Switch::new(("enable-rule", index))
-                        .small()
-                        .checked(rule.enabled)
-                        .color(palette.accent)
-                        .accessibility_label(Text::EnableItem.get(locale))
-                        .on_change(cx.listener(move |studio, value: &bool, _, cx| {
-                            studio.edit(cx, |settings| {
-                                if let Some(rule) =
-                                    list_at_mut(&mut settings.core.items, &enable_path)
-                                        .and_then(|items| items.get_mut(index))
-                                {
-                                    rule.enabled = *value;
-                                }
-                            });
-                        })),
-                );
+                .on_hover(hover.bind(index))
+                .active(move |style| {
+                    style.bg(palette.accent.opacity(if active { 0.12 } else { 0.18 }))
+                });
+            if hovered {
+                row = row.child(motion::hover_layer(
+                    format!("{hover_key}-{index}"),
+                    palette.hover.opacity(0.65),
+                    px(0.),
+                ));
+            }
+            row = row.child(select).child(
+                Switch::new(("enable-rule", index))
+                    .small()
+                    .checked(rule.enabled)
+                    .color(palette.accent)
+                    .accessibility_label(Text::EnableItem.get(locale))
+                    .on_change(cx.listener(move |studio, value: &bool, _, cx| {
+                        studio.edit(cx, |settings| {
+                            if let Some(rule) = list_at_mut(&mut settings.core.items, &enable_path)
+                                .and_then(|items| items.get_mut(index))
+                            {
+                                rule.enabled = *value;
+                            }
+                        });
+                    })),
+            );
+            let mut arrows = div().flex().items_center().gap(px(1.));
+            if !active {
+                arrows = arrows.invisible().group_hover(row_group, |s| s.visible());
+            }
             for (delta, icon, label, disabled) in [
                 (-1, IconName::ArrowUp, Text::MoveUp, index == 0),
                 (
@@ -747,7 +953,7 @@ impl StudioView {
                 } else {
                     "lower-menu-item"
                 };
-                row = row.child(
+                arrows = arrows.child(
                     Button::new((id, index))
                         .small()
                         .compact()
@@ -760,7 +966,8 @@ impl StudioView {
                         })),
                 );
             }
-            if inline {
+            row = row.child(arrows);
+            if mode == RuleListMode::Inline {
                 let path = level.to_vec();
                 row = row.child(
                     Button::new(("remove-child", index))
@@ -777,12 +984,24 @@ impl StudioView {
             rows = rows.child(row);
         }
         if items.is_empty() {
-            rows = rows.child(setting_block(note(Text::EmptyLevel.get(locale), cx)));
+            rows = rows.child(empty_state(
+                IconName::ListTree,
+                Text::EmptyLevel.get(locale),
+                None,
+                cx,
+            ));
         }
-        if inline {
-            rule_list_viewport("inline-children", rows, &self.child_list_scroll, px(200.))
+        let height = if mode == RuleListMode::Inline {
+            px(200.)
+        } else if mode == RuleListMode::MasterDetail {
+            px(480.)
         } else {
-            rule_list_viewport("custom-rule-list", rows, &self.item_list_scroll, px(240.))
+            px(240.)
+        };
+        if mode == RuleListMode::Inline {
+            rule_list_viewport("inline-children", rows, &self.child_list_scroll, height)
+        } else {
+            rule_list_viewport("custom-rule-list", rows, &self.item_list_scroll, height)
         }
     }
 
@@ -993,7 +1212,7 @@ impl StudioView {
         let content = div().flex().flex_col().gap_5().child(basic);
         let content = match rule.kind {
             RuleKind::Item => content.child(self.action_editor(rule.action.as_ref(), window, cx)),
-            RuleKind::SubMenu => content.child(self.submenu_editor(rule, cx)),
+            RuleKind::SubMenu => content.child(self.submenu_editor(rule, window, cx)),
             RuleKind::Separator => content,
         };
         let advanced = self.item_advanced;
@@ -1020,11 +1239,23 @@ impl StudioView {
         content.child(self.search_section(SearchTarget::ItemsAdvanced, section))
     }
 
-    fn submenu_editor(&self, rule: &MenuItemRule, cx: &Context<Self>) -> Div {
+    fn submenu_editor(
+        &self,
+        rule: &MenuItemRule,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let locale = self.locale(cx);
         let mut path = self.item_level.clone();
         path.extend(self.selected_item);
-        let children = self.rule_list(&path, &rule.children, None, true, cx);
+        let children = self.rule_list(
+            &path,
+            &rule.children,
+            None,
+            RuleListMode::Inline,
+            window,
+            cx,
+        );
         let additions = [
             (RuleKind::Item, Text::AddChild),
             (RuleKind::SubMenu, Text::AddChildSubmenu),
@@ -1111,6 +1342,14 @@ impl StudioView {
                     .small()
                     .compact()
                     .custom(style)
+                    .size(px(28.))
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(if active {
+                        palette.accent.opacity(0.35)
+                    } else {
+                        palette.border.opacity(0.55)
+                    })
                     .icon(semantic_icon(Some(key)))
                     .accessibility_label(label.get(locale))
                     .tooltip(label.get(locale))
@@ -1257,10 +1496,8 @@ impl StudioView {
     fn change_condition(&self, cx: &mut Context<Self>, change: impl FnOnce(&mut MatchCondition)) {
         match self.tab {
             Tab::Items => self.change_item(cx, |rule| change(&mut rule.condition)),
-            Tab::Native | Tab::Inspect => {
-                self.change_native(cx, |rule| change(&mut rule.condition))
-            }
-            Tab::System | Tab::Theme | Tab::Applications => {}
+            Tab::Organize => self.change_native(cx, |rule| change(&mut rule.condition)),
+            Tab::Home | Tab::System | Tab::Theme => {}
         }
     }
 
@@ -1514,9 +1751,13 @@ impl StudioView {
                 match result {
                     Ok(Some(path)) => apply(studio, path, window, cx),
                     Ok(None) => {}
-                    Err(err) => {
-                        AppState::report(&studio.state, target.error(), err.to_string(), true, cx)
-                    }
+                    Err(err) => AppState::report_notice(
+                        &studio.state,
+                        NoticeLevel::Error,
+                        target.error(),
+                        err.to_string(),
+                        cx,
+                    ),
                 }
                 cx.notify();
             });

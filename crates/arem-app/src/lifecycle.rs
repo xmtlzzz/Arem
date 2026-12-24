@@ -1,6 +1,7 @@
 //! Keep the resident command path usable before GPUI is initialized.
 use super::{
-    AppState, IpcRequest, IpcResponse, PIPE_NAME, Settings, Text, TrayEvent, UiEvent, stop_services,
+    AppState, IpcRequest, IpcResponse, NoticeLevel, PIPE_NAME, Settings, Text, TrayEvent, UiEvent,
+    stop_services,
 };
 use gpui_kit::{App, Entity, GraphicalEnvironment, WindowingRequest};
 use std::sync::atomic::Ordering;
@@ -72,7 +73,13 @@ pub fn notify_resident(state: Entity<AppState>, cx: &mut App) {
             .unwrap_or_else(|| "The resident runtime did not confirm the new settings.".to_owned());
         tracing::warn!(%reason, "Saved settings were not applied by the runtime");
         cx.update(|cx| {
-            AppState::report(&state, Text::ResidentReloadFailed, reason, true, cx);
+            AppState::report_notice(
+                &state,
+                NoticeLevel::Error,
+                Text::ResidentReloadFailed,
+                reason,
+                cx,
+            );
         });
     })
     .detach();

@@ -16,6 +16,7 @@ pub(super) enum SearchTarget {
     InspectorCapture,
     ThemePresets,
     ThemeMaterial,
+    ThemeIcons,
     ThemeColors,
     ThemeBehavior,
     SystemIntegration,
@@ -36,12 +37,14 @@ impl SearchTarget {
         match self {
             Self::ItemsScene | Self::ItemsStructure => Tab::Items,
             Self::ItemsTemplates | Self::ItemsAdvanced => Tab::Items,
-            Self::NativeQuickActions | Self::NativeRules => Tab::Native,
-            Self::Applications => Tab::Applications,
-            Self::InspectorCapture => Tab::Inspect,
-            Self::ThemePresets | Self::ThemeMaterial | Self::ThemeColors | Self::ThemeBehavior => {
-                Tab::Theme
-            }
+            Self::NativeQuickActions | Self::NativeRules => Tab::Organize,
+            Self::Applications => Tab::Organize,
+            Self::InspectorCapture => Tab::Organize,
+            Self::ThemePresets
+            | Self::ThemeMaterial
+            | Self::ThemeIcons
+            | Self::ThemeColors
+            | Self::ThemeBehavior => Tab::Theme,
             Self::SystemIntegration
             | Self::SystemRenderer
             | Self::SystemFileMenu
@@ -170,8 +173,8 @@ const ENTRIES: &[SearchEntry] = &[
         title: SearchTitle::Runtime(Text::MaterialAndSize),
         tab_label: Text::ThemeTab,
         icon: IconName::Monitor,
-        keywords_zh: "亚克力 云母 透明 纯色 背景 不透明度 圆角 宽度 行高 字号 阴影 材质",
-        keywords_en: "acrylic mica transparent solid backdrop opacity corner radius width height font size shadow material",
+        keywords_zh: "亚克力 云母 透明 纯色 背景 不透明度 圆角 宽度 行高 字体 字号 原生字体 系统字体 阴影 材质",
+        keywords_en: "acrylic mica transparent solid backdrop opacity corner radius width height font font size native font system font shadow material",
     },
     SearchEntry {
         id: "search-theme-colors",
@@ -181,6 +184,15 @@ const ENTRIES: &[SearchEntry] = &[
         icon: IconName::Palette,
         keywords_zh: "色彩 颜色 强调色 底色 边框 文字 悬停 hex 十六进制",
         keywords_en: "color accent surface background border foreground hover hex",
+    },
+    SearchEntry {
+        id: "search-theme-icons",
+        target: SearchTarget::ThemeIcons,
+        title: SearchTitle::Runtime(Text::Icon),
+        tab_label: Text::ThemeTab,
+        icon: IconName::Palette,
+        keywords_zh: "图标 图标包 svg png ico icon pack size variant",
+        keywords_en: "theme appearance icons icon pack svg png ico size variant",
     },
     SearchEntry {
         id: "search-theme-behavior",
@@ -197,8 +209,8 @@ const ENTRIES: &[SearchEntry] = &[
         title: SearchTitle::Runtime(Text::ExplorerIntegration),
         tab_label: Text::SystemTab,
         icon: IconName::Plug,
-        keywords_zh: "资源管理器 hook com 注册 注销 重启 经典菜单 win11 托盘 管道 ipc",
-        keywords_en: "explorer hook com register unregister restart classic menu win11 tray pipe ipc",
+        keywords_zh: "资源管理器 hook com 注册 注销 重启 经典菜单 win11 托盘 管道 ipc 开机自启 自启动 登录启动 清理 解锁 一键清理 版本不匹配 切换到当前版本",
+        keywords_en: "explorer hook com register unregister restart classic menu win11 tray pipe ipc startup autostart cleanup unlock mismatch switch version",
     },
     SearchEntry {
         id: "search-system-renderer",
@@ -366,6 +378,23 @@ mod tests {
                 .iter()
                 .any(|e| e.target == SearchTarget::ThemeMaterial)
         );
+        for query in [
+            "字体",
+            "字号",
+            "原生字体",
+            "系统字体",
+            "font",
+            "font size",
+            "native font",
+            "system font",
+        ] {
+            assert!(
+                search_settings(query)
+                    .iter()
+                    .any(|entry| entry.target == SearchTarget::ThemeMaterial),
+                "{query}"
+            );
+        }
 
         let taskbar = search_settings("任务栏");
         assert!(
@@ -386,6 +415,15 @@ mod tests {
                 .iter()
                 .any(|e| e.target == SearchTarget::SystemIntegration)
         );
+
+        for query in ["开机自启", "自启动", "startup", "清理", "解锁", "cleanup"] {
+            assert!(
+                search_settings(query)
+                    .iter()
+                    .any(|e| e.target == SearchTarget::SystemIntegration),
+                "{query}"
+            );
+        }
     }
 
     #[test]

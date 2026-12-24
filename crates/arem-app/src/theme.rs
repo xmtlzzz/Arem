@@ -1,7 +1,7 @@
-use arem_core::{BackdropStyle, ThemeConfig, ThemePreset};
+use arem_core::{BackdropStyle, ThemeConfig, ThemePreset, UiLocale};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{Theme, ThemeMode};
-use gpui_kit::{App, Hsla, Rgba, rgb, white};
+use gpui_kit::component::{Edges, Theme, ThemeColor, ThemeMode};
+use gpui_kit::{Anchor, App, Hsla, Rgba, px, rgb, white};
 
 use arem_runtime::settings::{Appearance, IconVariant, MenuDensity};
 
@@ -43,6 +43,16 @@ impl ParsedTheme {
             BackdropStyle::Transparent => 0.78,
         };
         let corner_default = if theme.rounded_corners { 9.0 } else { 0.0 };
+        let font_size = if theme.follow_system_font_size {
+            arem_win::native_menu::system_menu_font_info()
+                .logical_size_px
+                .clamp(9.0, 24.0)
+        } else {
+            metric(theme.font_size, preset.font_size, 9.0, 24.0)
+        };
+        let item_height = metric(appearance.effective_item_height(), 32.0, 24.0, 56.0)
+            .max((font_size + 10.0).ceil())
+            .clamp(24.0, 56.0);
         Self {
             surface: color(&theme.background, &preset.background),
             text: color(&theme.foreground, &preset.foreground),
@@ -62,11 +72,11 @@ impl ParsedTheme {
                 0.0,
                 24.0,
             ),
-            item_height: metric(appearance.effective_item_height(), 32.0, 24.0, 56.0),
+            item_height,
             row_gap: metric(appearance.effective_row_gap(), 2.0, 0.0, 8.0),
             density: appearance.density,
             submenu_delay_ms: appearance.effective_submenu_delay_ms(),
-            font_size: metric(theme.font_size, preset.font_size, 10.0, 24.0),
+            font_size,
             icon_size: appearance.icon_size.clamp(12, 20) as f32,
             min_width,
             max_width: metric(appearance.menu_max_width, 432.0, min_width, 700.0),
@@ -171,11 +181,206 @@ fn theme_mode(theme: &ThemeConfig) -> ThemeMode {
     }
 }
 
-pub(crate) fn sync_gpui_theme(theme: &ThemeConfig, cx: &mut App) {
+pub(crate) fn studio_font_family(locale: UiLocale) -> &'static str {
+    match locale {
+        UiLocale::ZhCn => "Microsoft YaHei UI",
+        UiLocale::EnUs => "Segoe UI",
+    }
+}
+
+struct ComponentColors {
+    background: Hsla,
+    foreground: Hsla,
+    popover: Hsla,
+    popover_foreground: Hsla,
+    border: Hsla,
+    input: Hsla,
+    ring: Hsla,
+    muted: Hsla,
+    muted_foreground: Hsla,
+    primary: Hsla,
+    primary_hover: Hsla,
+    primary_active: Hsla,
+    primary_foreground: Hsla,
+    secondary: Hsla,
+    secondary_hover: Hsla,
+    secondary_active: Hsla,
+    secondary_foreground: Hsla,
+    accent: Hsla,
+    accent_foreground: Hsla,
+    caret: Hsla,
+    selection: Hsla,
+    slider_bar: Hsla,
+    slider_thumb: Hsla,
+    scrollbar: Hsla,
+    scrollbar_thumb: Hsla,
+    scrollbar_thumb_hover: Hsla,
+    success: Hsla,
+    warning: Hsla,
+    danger: Hsla,
+    info: Hsla,
+    switch: Hsla,
+    switch_thumb: Hsla,
+}
+
+impl ComponentColors {
+    fn for_mode(mode: ThemeMode) -> Self {
+        if mode == ThemeMode::Dark {
+            Self {
+                background: rgb(0x111216).into(),
+                foreground: rgb(0xf1f3f5).into(),
+                popover: rgb(0x191b22).into(),
+                popover_foreground: rgb(0xf1f3f5).into(),
+                border: rgb(0x262a34).into(),
+                input: rgb(0x2d323e).into(),
+                ring: rgb(0x4c8bf5).into(),
+                muted: rgb(0x1e212a).into(),
+                muted_foreground: rgb(0x939ba8).into(),
+                primary: rgb(0x3b82f6).into(),
+                primary_hover: rgb(0x4f8ff7).into(),
+                primary_active: rgb(0x2563eb).into(),
+                primary_foreground: rgb(0xffffff).into(),
+                secondary: rgb(0x1f222b).into(),
+                secondary_hover: rgb(0x272b36).into(),
+                secondary_active: rgb(0x2e3340).into(),
+                secondary_foreground: rgb(0xe4e7ee).into(),
+                accent: rgb(0x242834).into(),
+                accent_foreground: rgb(0xf1f3f5).into(),
+                caret: rgb(0x60a5fa).into(),
+                selection: Hsla::from(rgb(0x3b82f6)).opacity(0.28),
+                slider_bar: rgb(0x3b82f6).into(),
+                slider_thumb: rgb(0xf1f3f5).into(),
+                scrollbar: gpui_kit::transparent_black(),
+                scrollbar_thumb: Hsla::from(rgb(0x939ba8)).opacity(0.28),
+                scrollbar_thumb_hover: Hsla::from(rgb(0x939ba8)).opacity(0.48),
+                success: rgb(0x34d399).into(),
+                warning: rgb(0xf59e0b).into(),
+                danger: rgb(0xf87171).into(),
+                info: rgb(0x60a5fa).into(),
+                switch: rgb(0x303544).into(),
+                switch_thumb: rgb(0xf1f3f5).into(),
+            }
+        } else {
+            Self {
+                background: rgb(0xf6f7f9).into(),
+                foreground: rgb(0x12141a).into(),
+                popover: rgb(0xffffff).into(),
+                popover_foreground: rgb(0x12141a).into(),
+                border: rgb(0xe2e5ec).into(),
+                input: rgb(0xd5dae4).into(),
+                ring: rgb(0x2563eb).into(),
+                muted: rgb(0xf0f2f6).into(),
+                muted_foreground: rgb(0x5c6472).into(),
+                primary: rgb(0x2563eb).into(),
+                primary_hover: rgb(0x1d4ed8).into(),
+                primary_active: rgb(0x1e40af).into(),
+                primary_foreground: rgb(0xffffff).into(),
+                secondary: rgb(0xffffff).into(),
+                secondary_hover: rgb(0xf3f5f8).into(),
+                secondary_active: rgb(0xe8ebf1).into(),
+                secondary_foreground: rgb(0x1c2028).into(),
+                accent: rgb(0xeef1f6).into(),
+                accent_foreground: rgb(0x12141a).into(),
+                caret: rgb(0x2563eb).into(),
+                selection: Hsla::from(rgb(0x2563eb)).opacity(0.18),
+                slider_bar: rgb(0x2563eb).into(),
+                slider_thumb: rgb(0xffffff).into(),
+                scrollbar: gpui_kit::transparent_black(),
+                scrollbar_thumb: Hsla::from(rgb(0x5c6472)).opacity(0.24),
+                scrollbar_thumb_hover: Hsla::from(rgb(0x5c6472)).opacity(0.42),
+                success: rgb(0x059669).into(),
+                warning: rgb(0xb45309).into(),
+                danger: rgb(0xdc2626).into(),
+                info: rgb(0x2563eb).into(),
+                switch: rgb(0xd5dae4).into(),
+                switch_thumb: rgb(0xffffff).into(),
+            }
+        }
+    }
+
+    fn apply(self, colors: &mut ThemeColor) {
+        colors.background = self.background;
+        colors.foreground = self.foreground;
+        colors.popover = self.popover;
+        colors.popover_foreground = self.popover_foreground;
+        colors.border = self.border;
+        colors.input = self.input;
+        colors.ring = self.ring;
+        colors.muted = self.muted;
+        colors.muted_foreground = self.muted_foreground;
+        colors.primary = self.primary;
+        colors.primary_hover = self.primary_hover;
+        colors.primary_active = self.primary_active;
+        colors.primary_foreground = self.primary_foreground;
+        colors.button_primary = self.primary;
+        colors.button_primary_hover = self.primary_hover;
+        colors.button_primary_active = self.primary_active;
+        colors.button_primary_foreground = self.primary_foreground;
+        colors.secondary = self.secondary;
+        colors.secondary_hover = self.secondary_hover;
+        colors.secondary_active = self.secondary_active;
+        colors.secondary_foreground = self.secondary_foreground;
+        colors.button = self.secondary;
+        colors.button_hover = self.secondary_hover;
+        colors.button_active = self.secondary_active;
+        colors.button_foreground = self.secondary_foreground;
+        colors.button_secondary = self.secondary;
+        colors.button_secondary_hover = self.secondary_hover;
+        colors.button_secondary_active = self.secondary_active;
+        colors.button_secondary_foreground = self.secondary_foreground;
+        colors.accent = self.accent;
+        colors.accent_foreground = self.accent_foreground;
+        colors.caret = self.caret;
+        colors.selection = self.selection;
+        colors.slider_bar = self.slider_bar;
+        colors.slider_thumb = self.slider_thumb;
+        colors.scrollbar = self.scrollbar;
+        colors.scrollbar_thumb = self.scrollbar_thumb;
+        colors.scrollbar_thumb_hover = self.scrollbar_thumb_hover;
+        colors.success = self.success;
+        colors.warning = self.warning;
+        colors.danger = self.danger;
+        colors.info = self.info;
+        colors.switch = self.switch;
+        colors.switch_thumb = self.switch_thumb;
+    }
+}
+
+pub(crate) fn sync_gpui_theme(theme: &ThemeConfig, locale: UiLocale, cx: &mut App) {
     let mode = theme_mode(theme);
+    let font_family = studio_font_family(locale);
+    let current = Theme::global(cx);
+    if current.mode == mode
+        && current.font_family.as_ref() == font_family
+        && current.notification.margins.top == px(56.)
+        && current.notification.width == px(352.)
+    {
+        return;
+    }
     if Theme::global(cx).mode != mode {
         Theme::change(mode, None, cx);
     }
+    Theme::update(cx, |theme| {
+        theme.font_family = font_family.into();
+        theme.notification.placement = Anchor::TopRight;
+        theme.notification.margins = Edges {
+            top: px(56.),
+            right: px(16.),
+            bottom: px(16.),
+            left: px(16.),
+        };
+        theme.notification.width = px(352.);
+        theme.notification.max_items = 4;
+        theme.radius = px(7.);
+        theme.radius_lg = px(11.);
+
+        let mut colors = match mode {
+            ThemeMode::Dark => *ThemeColor::dark(),
+            ThemeMode::Light => *ThemeColor::light(),
+        };
+        ComponentColors::for_mode(mode).apply(&mut colors);
+        theme.colors = colors;
+    });
 }
 
 pub(crate) fn semantic_icon(name: Option<&str>) -> IconName {
@@ -372,10 +577,9 @@ mod tests {
         settings.core.theme.preset = ThemePreset::Custom;
         settings.reset_theme_and_interaction();
         assert_eq!(settings.appearance, Appearance::default());
-        assert_eq!(
-            settings.core.theme,
-            ThemeConfig::from_preset(ThemePreset::NilesoftDark)
-        );
+        let mut expected = ThemeConfig::from_preset(ThemePreset::NilesoftDark);
+        expected.follow_system_font_size = true;
+        assert_eq!(settings.core.theme, expected);
         let parsed = ParsedTheme::new(&settings.core.theme, &settings.appearance);
         assert_eq!(parsed.density, MenuDensity::Standard);
         assert_eq!(parsed.item_height, 32.0);
@@ -445,6 +649,46 @@ mod tests {
         theme.preset = ThemePreset::Custom;
         theme.background = "#FFFFFF80".into();
         assert_eq!(theme_mode(&theme), ThemeMode::Light);
+    }
+
+    #[test]
+    fn follow_system_font_size_and_readable_row_floor_match_native_metrics() {
+        let system = arem_win::native_menu::system_menu_font_info();
+        let expected_system = system.logical_size_px.clamp(9.0, 24.0);
+        let mut theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        theme.font_size = 19.0;
+        theme.follow_system_font_size = true;
+        let parsed = ParsedTheme::new(&theme, &Appearance::default());
+        assert_eq!(parsed.font_size, expected_system);
+
+        theme.follow_system_font_size = false;
+        for (raw, expected) in [(4.0, 9.0), (14.0, 14.0), (24.0, 24.0), (40.0, 24.0)] {
+            theme.font_size = raw;
+            assert_eq!(
+                ParsedTheme::new(&theme, &Appearance::default()).font_size,
+                expected
+            );
+        }
+
+        theme.font_size = 22.0;
+        let compact = Appearance {
+            density: MenuDensity::Compact,
+            item_height: 26.0,
+            ..Default::default()
+        };
+        let parsed = ParsedTheme::new(&theme, &compact);
+        assert!(
+            parsed.item_height >= 32.0,
+            "22px text needs at least 32px rows, got {}",
+            parsed.item_height
+        );
+        let mut default_theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+        default_theme.font_size = 14.0;
+        let compact_default = ParsedTheme::new(&default_theme, &compact);
+        assert_eq!(
+            compact_default.item_height, 24.0,
+            "default 14px text preserves compact density"
+        );
     }
 
     #[test]

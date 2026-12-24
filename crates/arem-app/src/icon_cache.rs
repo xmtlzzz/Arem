@@ -239,6 +239,23 @@ pub(crate) fn menu_icon(image: impl Into<gpui_kit::ImageSource>) -> Img {
         .flex_shrink_0()
 }
 
+pub(crate) fn app_icon_img(image: impl Into<gpui_kit::ImageSource>, size: f32) -> Img {
+    img(image)
+        .size(px(size))
+        .object_fit(ObjectFit::Contain)
+        .flex_shrink_0()
+}
+
+pub(crate) fn app_icon(spec: &str, window: &mut Window, cx: &mut App) -> Option<Arc<Image>> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        return None;
+    }
+    window
+        .use_asset::<AppIconAsset>(&spec.to_owned(), cx)
+        .flatten()
+}
+
 // VS Code places its command shim in bin/ beside the application directory.
 fn vscode_executable(program: &Path) -> Option<PathBuf> {
     if !program.file_name()?.eq_ignore_ascii_case("code.cmd") {
@@ -271,6 +288,20 @@ impl Asset for ExecutableIcon {
             let data = vscode_executable(Path::new(&program))
                 .and_then(|exe| arem_win::extract_path_icon_rgba(&exe.to_string_lossy(), 24))
                 .or_else(|| arem_win::extract_path_icon_rgba(&program, 24))?;
+            image_from_rgba(&data)
+        })
+    }
+}
+
+pub(crate) struct AppIconAsset;
+
+impl Asset for AppIconAsset {
+    type Source = String;
+    type Output = Option<Arc<Image>>;
+
+    fn load(spec: String, cx: &mut App) -> impl Future<Output = Self::Output> + Send + 'static {
+        cx.background_executor().spawn(async move {
+            let data = arem_win::extract_icon_spec_rgba(&spec, 24)?;
             image_from_rgba(&data)
         })
     }

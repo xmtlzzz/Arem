@@ -1,12 +1,16 @@
 use super::{
-    ConvertNssCliError, MenuPolicy, ResidentFlags, Settings, UiEvent, UiSender,
-    app_should_delegate_to_runtime, handle_compat_ipc, handle_ipc, handle_ipc_with,
-    nss_cli_summary, parse_convert_nss_args, parse_resident_flags, run_convert_nss,
-    runtime_delegation_args,
+    AppState, ConvertNssCliError, MenuPolicy, NoticeLevel, ResidentFlags, Settings, UiEvent,
+    UiSender, app_should_bootstrap_runtime, app_should_delegate_to_runtime, handle_compat_ipc,
+    handle_ipc, handle_ipc_with, nss_cli_summary, parse_convert_nss_args, parse_resident_flags,
+    run_convert_nss, runtime_delegation_args, wait_for_runtime_ready,
 };
-use arem_core::{EscapeKey, IpcRequest, IpcResponse, MenuContext, NativeRendererMode, TargetKind};
+use crate::i18n::{Message, Text};
+use arem_core::{
+    EscapeKey, IpcRequest, IpcResponse, MenuContext, NativeRendererMode, TargetKind, UiLocale,
+};
 use arem_win::native_menu::{NativePopupOutcome, NativeRendererSupport, native_renderer_support};
 use arem_win::{PipeClient, PipeServer, TrayEvent, WinError};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, atomic::AtomicBool, mpsc};
 use std::time::Duration;
 
@@ -66,6 +70,103 @@ fn app_delegation_prefers_runtime_unless_gpui_resident_or_guarded() {
     assert!(!app_should_delegate_to_runtime(Some(&off), true, true));
     assert!(!app_should_delegate_to_runtime(None, false, true));
     assert!(!app_should_delegate_to_runtime(Some(&off), false, false));
+}
+
+#[test]
+fn app_bootstrap_policy_requires_native_interactive_launch_and_sibling() {
+    let mut enabled = Settings::default();
+    enabled.core.behavior.native_renderer = NativeRendererMode::Enabled;
+
+    assert!(app_should_bootstrap_runtime(
+        ResidentFlags::default(),
+        Some(&enabled),
+        true
+    ));
+    assert!(app_should_bootstrap_runtime(
+        parse_resident_flags(&resident_args(&["--preview-popup"])),
+        Some(&enabled),
+        true
+    ));
+    for flag in [
+        "--daemon",
+        "--runtime",
+        "--edit",
+        "--standalone-studio",
+        "--compat-server",
+        "--in-process",
+        "--no-delegate",
+    ] {
+        assert!(
+            !app_should_bootstrap_runtime(
+                parse_resident_flags(&resident_args(&[flag])),
+                Some(&enabled),
+                true
+            ),
+            "{flag} must keep the resident in this process"
+        );
+    }
+
+    for mode in [
+        NativeRendererMode::Off,
+        NativeRendererMode::TrialLocalFiles,
+        NativeRendererMode::Enabled,
+    ] {
+        let mut settings = enabled.clone();
+        settings.core.behavior.native_renderer = mode;
+        assert_eq!(
+            app_should_bootstrap_runtime(ResidentFlags::default(), Some(&settings), true),
+            !mode.is_off(),
+            "{mode:?}"
+        );
+    }
+    assert!(!app_should_bootstrap_runtime(
+        ResidentFlags::default(),
+        None,
+        true
+    ));
+    assert!(!app_should_bootstrap_runtime(
+        ResidentFlags::default(),
+        Some(&enabled),
+        false
+    ));
+}
+
+#[test]
+fn bootstrap_runtime_waits_for_a_live_resident_pong() {
+    let name = format!(r"\\.\pipe\arem-boot-wait-{}", std::process::id());
+    let calls = Arc::new(AtomicUsize::new(0));
+    let server_calls = Arc::clone(&calls);
+    let _server = PipeServer::start(&name, move |request| {
+        assert!(matches!(request, IpcRequest::Ping { popup: None }));
+        if server_calls.fetch_add(1, Ordering::AcqRel) == 0 {
+            IpcResponse::Ack
+        } else {
+            IpcResponse::Pong {
+                version: env!("CARGO_PKG_VERSION").into(),
+                enabled: true,
+                lazy_submenus: false,
+                icon_skip: None,
+                file_policy: None,
+            }
+        }
+    })
+    .unwrap();
+    assert!(wait_for_runtime_ready(
+        &name,
+        Duration::from_secs(1),
+        Duration::from_millis(10)
+    ));
+    assert!(calls.load(Ordering::Acquire) >= 2);
+}
+
+#[test]
+fn bootstrap_runtime_wait_times_out_without_a_resident() {
+    let name = format!(r"\\.\pipe\arem-boot-missing-{}", std::process::id());
+    assert!(!wait_for_runtime_ready(
+        &name,
+        Duration::from_millis(80),
+        Duration::from_millis(10)
+    ));
 }
 
 #[test]
@@ -911,4 +1012,78 @@ fn convert_nss_cli_parses_strict_arguments_and_exit_codes() {
     let error = run_convert_nss(&missing).unwrap_err();
     assert!(matches!(error, ConvertNssCliError::Failure(_)));
     assert_eq!(error.exit_code(), 1);
+}
+
+#[test]
+fn notice_queue_drains_in_order_and_maps_status_levels() {
+    let mut state = AppState::new(Settings::default());
+    assert!(!state.has_pending_notices());
+    assert!(state.take_notices().is_empty());
+
+    let info = state.push_notice(
+        NoticeLevel::Info,
+        Text::ReviewAndSave,
+        Text::SaveToApply.into(),
+    );
+    let success = state.push_status(Text::Saved, Text::Applied.into(), false);
+    let error = state.push_status(Text::SaveFailed, Text::SaveFailed.into(), true);
+    assert_eq!((info, success, error), (1, 2, 3));
+    assert!(state.has_pending_notices());
+
+    let notices = state.take_notices();
+    assert!(!state.has_pending_notices());
+    assert_eq!(notices.len(), 3);
+    assert_eq!(notices[0].id, info);
+    assert_eq!(notices[0].level, NoticeLevel::Info);
+    assert!(matches!(notices[0].title, Text::ReviewAndSave));
+    assert_eq!(notices[1].id, success);
+    assert_eq!(notices[1].level, NoticeLevel::Success);
+    assert!(matches!(notices[1].title, Text::Saved));
+    assert_eq!(notices[2].id, error);
+    assert_eq!(notices[2].level, NoticeLevel::Error);
+    assert!(matches!(notices[2].title, Text::SaveFailed));
+    assert!(state.take_notices().is_empty());
+}
+
+#[test]
+fn notice_queue_caps_at_sixteen_and_drops_oldest() {
+    let mut state = AppState::new(Settings::default());
+    for index in 0..20 {
+        state.push_notice(
+            NoticeLevel::Info,
+            Text::ConfigHistory,
+            Message::from(format!("notice {index}")),
+        );
+    }
+    let notices = state.take_notices();
+    assert_eq!(notices.len(), 16);
+    assert_eq!(notices.first().map(|notice| notice.id), Some(5));
+    assert_eq!(notices.last().map(|notice| notice.id), Some(20));
+    assert_eq!(notices[0].text.get(UiLocale::EnUs).to_string(), "notice 4");
+    assert_eq!(
+        notices[15].text.get(UiLocale::EnUs).to_string(),
+        "notice 19"
+    );
+}
+
+#[test]
+fn save_guard_rejects_and_queues_an_error_notice() {
+    let mut state = AppState::new(Settings::default());
+    state.config_load_failed = true;
+    let notice = state
+        .save_blocked_notice()
+        .expect("config load failure must block saving");
+    assert_eq!(notice.level, NoticeLevel::Error);
+    assert!(matches!(notice.title, Text::SaveFailed));
+    assert_eq!(
+        notice.text.get(UiLocale::EnUs).to_string(),
+        Text::FixConfigBeforeSave.get(UiLocale::EnUs).to_string()
+    );
+
+    let id = state.push_notice(notice.level, notice.title, notice.text);
+    let queued = state.take_notices();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].id, id);
+    assert_eq!(queued[0].level, NoticeLevel::Error);
+    assert!(matches!(queued[0].title, Text::SaveFailed));
 }

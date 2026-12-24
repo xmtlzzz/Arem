@@ -13,7 +13,7 @@ pub(crate) use arem_runtime::message::{
     option_labels, run_count, selected_count,
 };
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Message {
     Text(Text),
     Verbatim(SharedString),

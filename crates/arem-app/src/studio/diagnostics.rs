@@ -1,6 +1,32 @@
+use arem_core::{IpcRequest, IpcResponse, PIPE_NAME};
+
 use super::*;
 
 impl StudioView {
+    pub(super) fn refresh_remote_timings(&mut self, cx: &mut Context<Self>) {
+        if self.state.read(cx).pipe.is_some() || self.system.remote_timings_pending {
+            return;
+        }
+        self.system.remote_timings_pending = true;
+        let background = cx.background_executor().clone();
+        cx.spawn(async move |view, cx| {
+            let rows = background
+                .spawn(async {
+                    match arem_win::PipeClient::request(PIPE_NAME, &IpcRequest::MenuTimings, 150) {
+                        Ok(IpcResponse::MenuTimings { rows }) => Some(rows),
+                        _ => None,
+                    }
+                })
+                .await;
+            let _ = view.update(cx, |studio, cx| {
+                studio.system.remote_timings_pending = false;
+                studio.system.remote_timings = rows;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(super) fn menu_diagnostics(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
@@ -83,8 +109,22 @@ impl StudioView {
             .bg(palette.surface_subtle)
             .border_1()
             .border_color(palette.border);
-        for row in arem_runtime::diagnostics::summary(locale) {
-            timing_rows = timing_rows.child(note(row, cx));
+        let local_pipe = self.state.read(cx).pipe.is_some();
+        if local_pipe {
+            for row in arem_runtime::diagnostics::summary(locale) {
+                timing_rows = timing_rows.child(note(row, cx));
+            }
+        } else if let Some(rows) = self.system.remote_timings.clone() {
+            for row in rows {
+                timing_rows = timing_rows.child(note(row, cx));
+            }
+        } else {
+            let text = if self.system.remote_timings_pending {
+                Text::RemoteTimingsLoading.get(locale)
+            } else {
+                Text::RemoteTimingsUnavailable.get(locale)
+            };
+            timing_rows = timing_rows.child(note(text, cx));
         }
 
         timing_rows = timing_rows.child(note(if zh {
@@ -92,7 +132,7 @@ impl StudioView {
         } else {
             "After three display failures Explorer uses its native menu for 30 seconds. Timings end at window visibility. Subtotals overlap."
         }, cx));
-        if arem_runtime::diagnostics::cooling_down() {
+        if local_pipe && arem_runtime::diagnostics::cooling_down() {
             timing_rows = timing_rows.child(
                 div().child(
                     Button::new("retry-menu")
@@ -143,7 +183,13 @@ impl StudioView {
                                 } else {
                                     "Refresh timings"
                                 })
-                                .on_click(cx.listener(|_, _, _, cx| cx.notify())),
+                                .on_click(cx.listener(|studio, _, _, cx| {
+                                    let local_pipe = studio.state.read(cx).pipe.is_some();
+                                    if !local_pipe {
+                                        studio.refresh_remote_timings(cx);
+                                    }
+                                    cx.notify();
+                                })),
                         ),
                 )
                 .child(timing_rows),

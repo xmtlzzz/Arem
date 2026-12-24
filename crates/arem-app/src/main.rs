@@ -18,6 +18,7 @@ mod studio;
 mod theme;
 mod updater;
 
+use std::collections::VecDeque;
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
@@ -40,12 +41,27 @@ use popup::PopupWindows;
 use studio::{StudioView, describe_activation, sample_context};
 
 const NO_DELEGATE_FLAG: &str = "--no-delegate";
+const RUNTIME_BOOT_TIMEOUT: Duration = Duration::from_secs(2);
+const RUNTIME_BOOT_POLL: Duration = Duration::from_millis(30);
+const RUNTIME_PING_TIMEOUT_MS: u32 = 120;
 
-struct Status {
-    title: Text,
-    text: Message,
-    error: bool,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeLevel {
+    Info,
+    Success,
+    Warning,
+    Error,
 }
+
+#[derive(Clone)]
+pub(crate) struct Notice {
+    pub id: u64,
+    pub title: Text,
+    pub text: Message,
+    pub level: NoticeLevel,
+}
+
+const MAX_PENDING_NOTICES: usize = 16;
 
 struct AppState {
     actions: Arc<()>,
@@ -61,7 +77,8 @@ struct AppState {
     generation: u64,
     revision: u64,
     policy_generation: u64,
-    status: Option<Status>,
+    next_notice_id: u64,
+    pending_notices: VecDeque<Notice>,
     policy: Arc<Mutex<MenuPolicy>>,
     stopping: Arc<AtomicBool>,
     pipe: Option<PipeServer>,
@@ -92,7 +109,8 @@ impl AppState {
             generation: 0,
             revision: 0,
             policy_generation: 1,
-            status: None,
+            next_notice_id: 0,
+            pending_notices: VecDeque::new(),
             policy,
             stopping: Arc::new(AtomicBool::new(false)),
             pipe: None,
@@ -160,7 +178,12 @@ impl AppState {
         if self.history.step(&mut self.draft, undo) {
             self.generation = self.generation.wrapping_add(1);
             self.draft_changed(previous_locale, cx);
-            self.set_status(Text::ConfigHistory, Text::ReviewAndSave, false, cx);
+            self.notify(
+                NoticeLevel::Info,
+                Text::ConfigHistory,
+                Text::ReviewAndSave,
+                cx,
+            );
         }
     }
 
@@ -173,7 +196,7 @@ impl AppState {
             }
         }
         self.revision = self.revision.wrapping_add(1);
-        theme::sync_gpui_theme(&self.draft.core.theme, cx);
+        theme::sync_gpui_theme(&self.draft.core.theme, locale, cx);
         cx.notify();
     }
 
@@ -193,6 +216,51 @@ impl AppState {
         state.update(cx, |state, cx| state.set_status(title, text, error, cx));
     }
 
+    fn report_notice(
+        state: &Entity<Self>,
+        level: NoticeLevel,
+        title: Text,
+        text: impl Into<Message>,
+        cx: &mut App,
+    ) {
+        state.update(cx, |state, cx| state.notify(level, title, text, cx));
+    }
+
+    fn push_notice(&mut self, level: NoticeLevel, title: Text, text: Message) -> u64 {
+        self.next_notice_id = self.next_notice_id.wrapping_add(1);
+        let id = self.next_notice_id;
+        self.pending_notices.push_back(Notice {
+            id,
+            title,
+            text,
+            level,
+        });
+        while self.pending_notices.len() > MAX_PENDING_NOTICES {
+            self.pending_notices.pop_front();
+        }
+        id
+    }
+
+    fn push_status(&mut self, title: Text, text: Message, error: bool) -> u64 {
+        let level = if error {
+            NoticeLevel::Error
+        } else {
+            NoticeLevel::Success
+        };
+        self.push_notice(level, title, text)
+    }
+
+    pub(crate) fn notify(
+        &mut self,
+        level: NoticeLevel,
+        title: Text,
+        text: impl Into<Message>,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_notice(level, title, text.into());
+        cx.notify();
+    }
+
     fn set_status(
         &mut self,
         title: Text,
@@ -200,18 +268,31 @@ impl AppState {
         error: bool,
         cx: &mut Context<Self>,
     ) {
-        self.status = Some(Status {
-            title,
-            text: text.into(),
-            error,
-        });
+        self.push_status(title, text.into(), error);
         cx.notify();
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
-        if self.config_load_failed && !self.history.is_recovery(&self.draft) {
-            self.set_status(Text::SaveFailed, Text::FixConfigBeforeSave, true, cx);
-            return;
+    pub(crate) fn has_pending_notices(&self) -> bool {
+        !self.pending_notices.is_empty()
+    }
+
+    pub(crate) fn take_notices(&mut self) -> Vec<Notice> {
+        self.pending_notices.drain(..).collect()
+    }
+
+    fn save_blocked_notice(&self) -> Option<Notice> {
+        (self.config_load_failed && !self.history.is_recovery(&self.draft)).then_some(Notice {
+            id: 0,
+            title: Text::SaveFailed,
+            text: Text::FixConfigBeforeSave.into(),
+            level: NoticeLevel::Error,
+        })
+    }
+
+    fn save(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(notice) = self.save_blocked_notice() {
+            self.notify(notice.level, notice.title, notice.text, cx);
+            return false;
         }
         match self.draft.save() {
             Ok(warning) => {
@@ -225,12 +306,16 @@ impl AppState {
                     lifecycle::notify_resident(cx.entity(), cx);
                 }
                 if let Some(error) = warning {
-                    self.set_status(Text::BackupFailed, error, true, cx);
+                    self.notify(NoticeLevel::Warning, Text::BackupFailed, error, cx);
                 } else {
                     self.set_status(Text::Saved, Text::Applied, false, cx);
                 }
+                true
             }
-            Err(err) => self.set_status(Text::SaveFailed, err, true, cx),
+            Err(err) => {
+                self.set_status(Text::SaveFailed, err, true, cx);
+                false
+            }
         }
     }
 
@@ -239,7 +324,7 @@ impl AppState {
             Ok(loaded) => loaded,
             Err(message) => {
                 let err = message.get(self.draft.core.behavior.locale).to_string();
-                self.set_status(Text::ReloadFailed, message, true, cx);
+                self.notify(NoticeLevel::Error, Text::ReloadFailed, message, cx);
                 return Err(err);
             }
         };
@@ -253,14 +338,14 @@ impl AppState {
             self.replace_draft(loaded, cx);
         }
         self.refresh_folders(false, cx);
-        self.set_status(
+        self.notify(
+            NoticeLevel::Success,
             Text::Reloaded,
             if dirty {
                 Text::DraftKept
             } else {
                 Text::ExplorerMenuUpdated
             },
-            false,
             cx,
         );
         Ok(())
@@ -270,16 +355,12 @@ impl AppState {
         self.runtime_enabled = enabled;
         self.edit(|draft| draft.core.enabled = enabled, cx);
         self.publish_enablement();
-        self.set_status(
-            if enabled {
-                Text::AremEnabled
-            } else {
-                Text::AremPaused
-            },
-            Text::EnablementHint,
-            false,
-            cx,
-        );
+        let (level, title) = if enabled {
+            (NoticeLevel::Success, Text::AremEnabled)
+        } else {
+            (NoticeLevel::Info, Text::AremPaused)
+        };
+        self.notify(level, title, Text::EnablementHint, cx);
     }
 }
 
@@ -400,7 +481,7 @@ fn start_dispatch(
                     .collect::<Vec<_>>()
                     .join("\n")
             });
-            state.set_status(Text::ServicesUnavailable, message, true, cx);
+            state.notify(NoticeLevel::Error, Text::ServicesUnavailable, message, cx);
         }
     });
 
@@ -882,7 +963,13 @@ fn open_studio(state: &Entity<AppState>, preview_after_open: bool, cx: &mut App)
         return;
     }
     if let Err(err) = lifecycle::ensure_graphics(cx) {
-        AppState::report(state, Text::OpenStudioFailed, err.to_string(), true, cx);
+        AppState::report_notice(
+            state,
+            NoticeLevel::Error,
+            Text::OpenStudioFailed,
+            err.to_string(),
+            cx,
+        );
         return;
     }
     state.update(cx, |state, _| state.opening_studio = true);
@@ -922,7 +1009,12 @@ fn open_studio(state: &Entity<AppState>, preview_after_open: bool, cx: &mut App)
                     }
                     Err(err) => {
                         tracing::error!(%err, "Could not open Studio");
-                        state.set_status(Text::OpenStudioFailed, err.to_string(), true, cx);
+                        state.notify(
+                            NoticeLevel::Error,
+                            Text::OpenStudioFailed,
+                            err.to_string(),
+                            cx,
+                        );
                     }
                 }
             })
@@ -950,7 +1042,7 @@ fn sample_popup(state: &Entity<AppState>, cx: &mut App) {
                 && let Some(state) = weak.upgrade()
             {
                 let description = describe_activation(&activation, &sample);
-                AppState::report(&state, Text::PopOut, description, false, cx);
+                AppState::report_notice(&state, NoticeLevel::Info, Text::PopOut, description, cx);
             }
         },
         cx,
@@ -1123,7 +1215,11 @@ fn run_compat_server(listener: arem_win::pipe::PipeListener) {
     application.run(move |cx| {
         gpui_kit::init(cx);
         sync_component_locale(service.applied.core.behavior.locale);
-        theme::sync_gpui_theme(&service.applied.core.theme, cx);
+        theme::sync_gpui_theme(
+            &service.applied.core.theme,
+            service.applied.core.behavior.locale,
+            cx,
+        );
         let state = cx.new(|_| service);
         start_dispatch(&state, receiver, Vec::new(), cx);
         state.update(cx, |state, cx| state.refresh_folders(false, cx));
@@ -1289,6 +1385,66 @@ fn app_should_delegate_to_runtime(
         && settings.is_some_and(|settings| !settings.core.behavior.native_renderer.is_off())
 }
 
+/// Interactive launches bootstrap the lightweight resident runtime so opening
+/// or closing Arem Studio never owns `PIPE_NAME` or the Explorer menu service.
+fn app_should_bootstrap_runtime(
+    flags: ResidentFlags,
+    settings: Option<&Settings>,
+    runtime_exists: bool,
+) -> bool {
+    !flags.daemon
+        && !flags.editor
+        && !flags.standalone_studio
+        && !flags.compat_server
+        && !flags.in_process
+        && !flags.no_delegate
+        && runtime_exists
+        && settings.is_some_and(|settings| !settings.core.behavior.native_renderer.is_off())
+}
+
+fn wait_for_runtime_ready(pipe_name: &str, timeout: Duration, poll_interval: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if matches!(
+            arem_win::PipeClient::request(
+                pipe_name,
+                &IpcRequest::Ping { popup: None },
+                RUNTIME_PING_TIMEOUT_MS,
+            ),
+            Ok(IpcResponse::Pong { .. })
+        ) {
+            return true;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return false;
+        }
+        std::thread::sleep(poll_interval.min(deadline.saturating_duration_since(now)));
+    }
+}
+
+fn spawn_bootstrap_runtime(runtime: &std::path::Path) -> bool {
+    match std::process::Command::new(runtime)
+        .args(["--runtime", NO_DELEGATE_FLAG])
+        .spawn()
+    {
+        Ok(_) => {
+            if wait_for_runtime_ready(PIPE_NAME, RUNTIME_BOOT_TIMEOUT, RUNTIME_BOOT_POLL) {
+                true
+            } else {
+                tracing::warn!(
+                    "arem-runtime.exe did not answer in time; serving the resident in-process"
+                );
+                false
+            }
+        }
+        Err(error) => {
+            tracing::warn!(%error, "Could not start arem-runtime.exe; serving the resident in-process");
+            false
+        }
+    }
+}
+
 fn runtime_delegation_args(pid: u32) -> [String; 3] {
     [
         "--runtime".into(),
@@ -1446,7 +1602,7 @@ fn main() {
     let daemon = resident.daemon;
     let editor = resident.editor;
     let preview = resident.preview;
-    let standalone_studio = resident.standalone_studio;
+    let mut standalone_studio = resident.standalone_studio;
     let compat_server = resident.compat_server;
     let in_process = resident.in_process;
     let no_delegate = resident.no_delegate;
@@ -1462,6 +1618,9 @@ fn main() {
         }
         return;
     }
+    if daemon && !lifecycle::wait_for_previous() {
+        return;
+    }
     if daemon
         && !editor
         && !preview
@@ -1471,8 +1630,44 @@ fn main() {
     {
         return;
     }
-    if daemon && !lifecycle::wait_for_previous() {
-        return;
+
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let path = std::env::temp_dir().join("arem-panic.log");
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let _ = std::fs::write(&path, format!("{info}\n\n{backtrace}\n"));
+        default_hook(info);
+    }));
+
+    let runtime_path = std::env::current_exe()
+        .ok()
+        .map(|exe| exe.with_file_name("arem-runtime.exe"));
+    let runtime_exists = runtime_path.as_ref().is_some_and(|path| path.is_file());
+    let loaded = Settings::load();
+    let should_bootstrap =
+        app_should_bootstrap_runtime(resident, loaded.as_ref().ok(), runtime_exists);
+    let (settings, mut load_error): (Settings, Option<Message>) = match loaded {
+        Ok(settings) => (settings, None),
+        Err(err) => (Settings::default(), Some(err.into())),
+    };
+    let mut notify_resident = editor;
+    if should_bootstrap {
+        match PipeServer::try_bind(PIPE_NAME) {
+            Ok(Some(probe)) => {
+                drop(probe);
+                if let Some(runtime) = runtime_path.as_deref()
+                    && spawn_bootstrap_runtime(runtime)
+                {
+                    standalone_studio = true;
+                    notify_resident = true;
+                }
+            }
+            // Another resident already owns the pipe: forward to it below.
+            Ok(None) => {}
+            Err(error) => {
+                tracing::warn!(%error, "Could not probe the resident pipe; serving in-process");
+            }
+        }
     }
     // Reserve the service name before GPUI startup. A busy resident instance
     // can miss a short probe without authorizing a second tray or editor.
@@ -1495,21 +1690,8 @@ fn main() {
             Err(error) => Err(error),
         })
     };
-
-    let default_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        let path = std::env::temp_dir().join("arem-panic.log");
-        let backtrace = std::backtrace::Backtrace::force_capture();
-        let _ = std::fs::write(&path, format!("{info}\n\n{backtrace}\n"));
-        default_hook(info);
-    }));
-
-    let (settings, mut load_error): (Settings, Option<Message>) = match Settings::load() {
-        Ok(settings) => (settings, None),
-        Err(err) => (Settings::default(), Some(err.into())),
-    };
     let mut service = AppState::new(settings);
-    service.notify_resident = editor;
+    service.notify_resident = notify_resident;
     let services = listener.map(|listener| start_services(&mut service, listener));
     // The tray, taskbar and pipe own their message loops. A tray-only launch
     // can answer probes and bypass requests without a GPU or a GPUI executor.
@@ -1542,13 +1724,13 @@ fn main() {
         gpui_kit::init(cx);
         let locale = service.applied.core.behavior.locale;
         sync_component_locale(locale);
-        theme::sync_gpui_theme(&service.applied.core.theme, cx);
+        theme::sync_gpui_theme(&service.applied.core.theme, locale, cx);
         diagnostics::record_startup(platform, launched - platform, start.elapsed() - launched);
         let state = cx.new(|_| service);
         if let Some(err) = load_error {
             state.update(cx, |s, _| s.config_load_failed = true);
             tracing::warn!(error = %err.get(locale), "Using Nilesoft defaults");
-            AppState::report(&state, Text::ReadConfigFailed, err, true, cx);
+            AppState::report_notice(&state, NoticeLevel::Error, Text::ReadConfigFailed, err, cx);
         }
         let first = first.map(|event| {
             // GPUI startup may have outlasted Explorer's whole menu scan.

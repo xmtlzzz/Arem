@@ -82,7 +82,53 @@ impl Operation {
 }
 
 impl StudioView {
-    pub(super) fn native_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+    pub(super) fn organize_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let locale = self.locale(cx);
+        let tr = |cn: &'static str, en: &'static str| {
+            if locale == UiLocale::ZhCn { cn } else { en }
+        };
+        let sub_tabs = sub_tab_bar(
+            "organize-sub-tabs",
+            &[
+                (OrganizeSubTab::Apps, tr("应用开关", "Menu Apps")),
+                (OrganizeSubTab::Rules, tr("精细规则", "Native Rules")),
+                (
+                    OrganizeSubTab::QuickActions,
+                    tr("顶部快捷栏", "Quick Actions"),
+                ),
+                (OrganizeSubTab::Inspect, tr("实景检查", "Inspector")),
+            ],
+            self.organize_sub_tab,
+            |studio, next, window, cx| {
+                studio.organize_sub_tab = next;
+                if next == OrganizeSubTab::Apps && studio.applications.catalog.is_none() {
+                    studio.refresh_apps(cx);
+                }
+                studio.inspector.tab_changed();
+                studio.update_preview(true, window, cx);
+                studio.editor_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            },
+            cx,
+        );
+        let body = match self.organize_sub_tab {
+            OrganizeSubTab::Apps => self.applications_tab(window, cx),
+            OrganizeSubTab::Rules => self.native_rules_section(window, cx),
+            OrganizeSubTab::QuickActions => self.native_quick_actions_section(cx),
+            OrganizeSubTab::Inspect => self.inspector_tab(window, cx),
+        };
+        let body_epoch =
+            motion::change_epoch("organize-sub-tab-enter", self.organize_sub_tab, window, cx);
+        let body = motion::enter_on_epoch(
+            body,
+            "organize-sub-tab-body",
+            body_epoch,
+            motion::EnterFrom::Bottom,
+        );
+        div().flex().flex_col().gap_5().child(sub_tabs).child(body)
+    }
+
+    pub(super) fn native_quick_actions_section(&self, cx: &Context<Self>) -> Div {
         let palette = StudioPalette::new(cx);
         let locale = self.locale(cx);
         let t = |text: Text| text.get(locale);
@@ -125,7 +171,9 @@ impl StudioView {
         ];
 
         for (index, action) in config.quick_actions.iter().enumerate() {
-            let row = div()
+            let row_group: SharedString = format!("quick-row-{index}").into();
+            let mut row = div()
+                .group(row_group.clone())
                 .w_full()
                 .px_4()
                 .py(px(8.))
@@ -179,7 +227,13 @@ impl StudioView {
                             });
                         })),
                 );
-            let row = [
+            let mut arrows = div()
+                .flex()
+                .items_center()
+                .gap(px(1.))
+                .invisible()
+                .group_hover(row_group, |s| s.visible());
+            for (delta, icon, label, disabled) in [
                 (-1, IconName::ArrowUp, Text::MoveUp, index == 0),
                 (
                     1,
@@ -187,11 +241,9 @@ impl StudioView {
                     Text::MoveDown,
                     index + 1 == config.quick_actions.len(),
                 ),
-            ]
-            .into_iter()
-            .fold(row, |row, (delta, icon, label, disabled)| {
+            ] {
                 let id = if delta < 0 { "quick-up" } else { "quick-down" };
-                row.child(
+                arrows = arrows.child(
                     Button::new((id, index))
                         .small()
                         .compact()
@@ -204,8 +256,9 @@ impl StudioView {
                                 move_row(&mut settings.core.quick_actions, index, delta);
                             })
                         })),
-                )
-            });
+                );
+            }
+            row = row.child(arrows);
             quick_rows.push(row.into_any_element());
         }
         if config.quick_actions.is_empty() {
@@ -235,6 +288,23 @@ impl StudioView {
             quick_rows,
             cx,
         );
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .child(self.search_section(SearchTarget::NativeQuickActions, quick))
+    }
+
+    pub(super) fn native_rules_section(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let palette = StudioPalette::new(cx);
+        let locale = self.locale(cx);
+        let t = |text: Text| text.get(locale);
+        let config = &self.state.read(cx).draft.core;
 
         // 2. Native Menu Rules
         let selected = self
@@ -350,13 +420,46 @@ impl StudioView {
             );
         }
         if count == 0 {
-            list = list.child(setting_block(note(t(Text::AddRuleHint), cx)));
+            list = list.child(empty_state(
+                IconName::Layers,
+                t(Text::AddRuleHint),
+                None,
+                cx,
+            ));
         }
         let active = self.selected_native.filter(|index| *index < count);
+        let presets_open = self.native_presets_open;
+        let presets_toggle = {
+            let button = Button::new("toggle-native-presets")
+                .small()
+                .icon(IconName::Layers)
+                .label(if locale == UiLocale::ZhCn {
+                    "预设"
+                } else {
+                    "Presets"
+                })
+                .on_click(cx.listener(|studio, _, _, cx| {
+                    studio.native_presets_open = !studio.native_presets_open;
+                    cx.notify();
+                }));
+            if presets_open {
+                button.custom(
+                    ButtonCustomVariant::new(cx)
+                        .color(palette.accent_soft)
+                        .foreground(palette.accent)
+                        .hover(palette.hover)
+                        .active(palette.accent.opacity(0.22))
+                        .shadow(false),
+                )
+            } else {
+                button.ghost()
+            }
+        };
         let rules_header = div()
             .flex()
             .items_center()
             .gap(px(4.))
+            .child(presets_toggle)
             .child(
                 Button::new("add-native-rule")
                     .small()
@@ -378,110 +481,37 @@ impl StudioView {
                         }
                     })),
             );
+        let mut rule_rows = vec![
+            setting_block(self.check_panel(cx)).into_any_element(),
+            setting_row(
+                t(Text::ShowNativeItems),
+                None,
+                Switch::new("show-native-items")
+                    .small()
+                    .checked(config.behavior.show_native_items)
+                    .color(palette.accent)
+                    .accessibility_label(t(Text::ShowNativeItems))
+                    .on_change(cx.listener(|studio, checked: &bool, _, cx| {
+                        studio.edit(cx, |settings| {
+                            settings.core.behavior.show_native_items = *checked
+                        });
+                    })),
+                cx,
+            )
+            .into_any_element(),
+        ];
+        if presets_open {
+            rule_rows.push(native_presets_row(locale, cx));
+        }
+        rule_rows.push(
+            rule_list_viewport("native-rule-list", list, &self.native_list_scroll, px(240.))
+                .into_any_element(),
+        );
         let rules = setting_group_with_header(
             t(Text::NativeMenus),
             Some(t(Text::NativeMenusDesc).into()),
             rules_header,
-            vec![
-                setting_block(self.check_panel(cx)).into_any_element(),
-                setting_row(
-                    t(Text::ShowNativeItems),
-                    None,
-                    Switch::new("show-native-items")
-                        .small()
-                        .checked(config.behavior.show_native_items)
-                        .color(palette.accent)
-                        .accessibility_label(t(Text::ShowNativeItems))
-                        .on_change(cx.listener(|studio, checked: &bool, _, cx| {
-                            studio.edit(cx, |settings| {
-                                settings.core.behavior.show_native_items = *checked
-                            });
-                        })),
-                    cx,
-                )
-                .into_any_element(),
-                rule_list_viewport("native-rule-list", list, &self.native_list_scroll, px(240.))
-                    .into_any_element(),
-            ],
-            cx,
-        );
-
-        let presets = setting_group(
-            t(Text::RulePresets),
-            None,
-            vec![
-                setting_block(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .child(
-                            Button::new("preset-third-party")
-                                .small()
-                                .secondary()
-                                .label(if locale == UiLocale::ZhCn {
-                                    "按类别收纳第三方命令"
-                                } else {
-                                    "Group third-party commands by category"
-                                })
-                                .tooltip(if locale == UiLocale::ZhCn {
-                                    "仅收纳根菜单中的压缩、编辑器、传输与云盘、安全和开发工具。每组可单独修改或关闭。"
-                                } else {
-                                    "Group root commands for archives, editors, transfers and cloud, security and development. Edit or disable each group separately."
-                                })
-                                .on_click(cx.listener(|studio, _, _, cx| {
-                                    let mut first = None;
-                                    studio.edit(cx, |settings| first = third_party::apply(settings));
-                                    if let Some(index) = first {
-                                        // Inserting before manual rules can change the row at index 0.
-                                        studio.clear_fields();
-                                        studio.select_native(index, cx);
-                                    }
-                                })),
-                        )
-                        .child(
-                            Button::new("preset-less-common")
-                                .small()
-                                .secondary()
-                                .label(if locale == UiLocale::ZhCn {
-                                    "收纳低频系统命令"
-                                } else {
-                                    "Group less-used system commands"
-                                })
-                                .on_click(cx.listener(|studio, _, _, cx| {
-                                    let mut first = None;
-                                    studio.edit(cx, |settings| {
-                                        first = group_system_commands(&mut settings.core)
-                                    });
-                                    if let Some(index) = first {
-                                        studio.select_native(index, cx);
-                                    }
-                                })),
-                        )
-                        .child(preset_button(
-                            "preset-sharing",
-                            t(Text::HideSharingPreset),
-                            &["授予访问权限", "Give access to"],
-                            Operation::Hide,
-                            cx,
-                        ))
-                        .child(preset_button(
-                            "preset-restore",
-                            t(Text::HideVersionsPreset),
-                            &["还原以前的版本", "Restore previous versions"],
-                            Operation::Hide,
-                            cx,
-                        ))
-                        .child(preset_button(
-                            "preset-tools",
-                            t(Text::GroupToolsPreset),
-                            &["7-Zip", "Git Bash Here", "Git GUI Here"],
-                            Operation::Group,
-                            cx,
-                        )),
-                )
-                .into_any_element(),
-            ],
+            rule_rows,
             cx,
         );
 
@@ -489,12 +519,11 @@ impl StudioView {
             .flex()
             .flex_col()
             .gap_5()
-            .child(self.search_section(SearchTarget::NativeQuickActions, quick))
             .child(self.search_section(SearchTarget::NativeRules, rules));
         if let Some(rule) = selected {
             content = content.child(self.native_detail(&rule, window, cx));
         }
-        content.child(presets)
+        content
     }
 
     pub(super) fn select_native(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -793,6 +822,81 @@ impl StudioView {
             setting_block(op_col).into_any_element(),
         ]
     }
+}
+
+fn native_presets_row(locale: UiLocale, cx: &Context<StudioView>) -> AnyElement {
+    let t = |text: Text| text.get(locale);
+    setting_block(
+        div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(
+                Button::new("preset-third-party")
+                    .small()
+                    .secondary()
+                    .label(if locale == UiLocale::ZhCn {
+                        "按类别收纳第三方命令"
+                    } else {
+                        "Group third-party commands by category"
+                    })
+                    .tooltip(if locale == UiLocale::ZhCn {
+                        "仅收纳根菜单中的压缩、编辑器、传输与云盘、安全和开发工具。每组可单独修改或关闭。"
+                    } else {
+                        "Group root commands for archives, editors, transfers and cloud, security and development. Edit or disable each group separately."
+                    })
+                    .on_click(cx.listener(|studio, _, _, cx| {
+                        let mut first = None;
+                        studio.edit(cx, |settings| first = third_party::apply(settings));
+                        if let Some(index) = first {
+                            // Inserting before manual rules can change the row at index 0.
+                            studio.clear_fields();
+                            studio.select_native(index, cx);
+                        }
+                    })),
+            )
+            .child(
+                Button::new("preset-less-common")
+                    .small()
+                    .secondary()
+                    .label(if locale == UiLocale::ZhCn {
+                        "收纳低频系统命令"
+                    } else {
+                        "Group less-used system commands"
+                    })
+                    .on_click(cx.listener(|studio, _, _, cx| {
+                        let mut first = None;
+                        studio.edit(cx, |settings| {
+                            first = group_system_commands(&mut settings.core)
+                        });
+                        if let Some(index) = first {
+                            studio.select_native(index, cx);
+                        }
+                    })),
+            )
+            .child(preset_button(
+                "preset-sharing",
+                t(Text::HideSharingPreset),
+                &["授予访问权限", "Give access to"],
+                Operation::Hide,
+                cx,
+            ))
+            .child(preset_button(
+                "preset-restore",
+                t(Text::HideVersionsPreset),
+                &["还原以前的版本", "Restore previous versions"],
+                Operation::Hide,
+                cx,
+            ))
+            .child(preset_button(
+                "preset-tools",
+                t(Text::GroupToolsPreset),
+                &["7-Zip", "Git Bash Here", "Git GUI Here"],
+                Operation::Group,
+                cx,
+            )),
+    )
+    .into_any_element()
 }
 
 fn display_parent(path: Option<&[String]>) -> String {

@@ -1,5 +1,7 @@
 use super::*;
+use arem_core::MenuIconData;
 use arem_core::menu::apps::{HiddenMenus, Scope, is_new, key};
+use arem_win::registry::menu_catalog::MenuCatalogEntry;
 use std::collections::BTreeMap;
 
 #[derive(Default, Clone, Copy, PartialEq)]
@@ -12,7 +14,7 @@ enum Show {
 
 #[derive(Default)]
 pub(super) struct Panel {
-    pub(super) catalog: Option<Vec<(Scope, String)>>,
+    pub(super) catalog: Option<Vec<MenuCatalogEntry>>,
     busy: bool,
     scope: Scope,
     show: Show,
@@ -24,20 +26,32 @@ struct Row {
     captions: Vec<String>,
     seen: bool,
     icon: Option<arem_core::MenuIconData>,
+    icon_hint: Option<String>,
+}
+
+pub(super) struct AppSummaryRow {
+    pub(super) id: String,
+    pub(super) label: String,
+    pub(super) on: bool,
+    pub(super) icon: Option<MenuIconData>,
+    pub(super) icon_hint: Option<String>,
 }
 
 fn inventory(
     scope: Scope,
-    catalog: &[(Scope, String)],
+    catalog: &[MenuCatalogEntry],
     snapshot: Option<&MenuContext>,
     hidden: &HiddenMenus,
 ) -> BTreeMap<String, Row> {
     let mut rows = BTreeMap::<String, Row>::new();
-    for (s, title) in catalog {
-        if *s == scope {
-            let row = rows.entry(key(scope, title)).or_default();
-            if !row.captions.contains(title) {
-                row.captions.push(title.clone());
+    for entry in catalog {
+        if entry.scope == scope {
+            let row = rows.entry(key(scope, &entry.title)).or_default();
+            if !row.captions.contains(&entry.title) {
+                row.captions.push(entry.title.clone());
+            }
+            if row.icon_hint.is_none() {
+                row.icon_hint = entry.icon_hint.clone();
             }
         }
     }
@@ -98,6 +112,35 @@ fn name(id: &str, row: &Row) -> String {
 }
 
 impl StudioView {
+    pub(super) fn top_file_apps(&self, cx: &App, limit: usize) -> Vec<AppSummaryRow> {
+        let state = self.state.read(cx);
+        let hidden = &state.draft.core.behavior.hidden_menus;
+        let entries = inventory(
+            Scope::Files,
+            self.applications.catalog.as_deref().unwrap_or_default(),
+            self.inspector.snapshot.as_ref(),
+            hidden,
+        );
+        let blocked = hidden.entries(Scope::Files);
+        let mut entries: Vec<_> = entries.into_iter().collect();
+        entries.sort_by_cached_key(|(id, r)| (!r.seen, name(id, r).to_lowercase()));
+        entries
+            .into_iter()
+            .take(limit)
+            .map(|(id, row)| AppSummaryRow {
+                label: name(&id, &row),
+                on: !blocked.contains(&id),
+                icon: row.icon,
+                icon_hint: row.icon_hint,
+                id,
+            })
+            .collect()
+    }
+
+    pub(super) fn app_preview_items(&self, cx: &App, limit: usize) -> Vec<AppSummaryRow> {
+        self.top_file_apps(cx, limit)
+    }
+
     pub(super) fn refresh_apps(&mut self, cx: &mut Context<Self>) {
         if self.applications.busy {
             return;
@@ -139,6 +182,10 @@ impl StudioView {
     }
 
     pub(super) fn applications_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        if self.inspector.take_remote_dirty() {
+            self.accept_app_capture();
+            self.update_preview(true, window, cx);
+        }
         let locale = self.locale(cx);
         let t = |zh: &'static str, en: &'static str| if locale == UiLocale::ZhCn { zh } else { en };
         let p = StudioPalette::new(cx);
@@ -157,7 +204,7 @@ impl StudioView {
         );
         let snapshot = self.inspector.snapshot.as_ref();
         let state = self.state.read(cx);
-        let can_capture = state.pipe.is_some();
+        let can_capture = state.pipe.is_some() || state.notify_resident;
         let hidden = &state.draft.core.behavior.hidden_menus;
         let entries = inventory(
             scope,
@@ -168,7 +215,7 @@ impl StudioView {
         let total = entries.len();
         let blocked = hidden.entries(scope).clone();
         let allowed = total - blocked.len();
-        let armed = self.inspector.capture.is_some();
+        let armed = self.inspector.armed();
         let title = if locale == UiLocale::ZhCn {
             format!("{allowed} 项允许显示 · {} 项已隐藏", blocked.len())
         } else {
@@ -293,6 +340,8 @@ impl StudioView {
         let mut body = vec![controls.into_any_element()];
         let mut entries: Vec<_> = entries.into_iter().collect();
         entries.sort_by_cached_key(|(id, r)| (!r.seen, name(id, r).to_lowercase()));
+        let row_hover = motion::HoverTracker::new("apps-list-hover", window, cx);
+        let hovered_row = row_hover.hovered(cx);
         for (i, (id, row)) in entries.into_iter().enumerate() {
             let on = !blocked.contains(&id);
             let label = name(&id, &row);
@@ -305,27 +354,45 @@ impl StudioView {
             {
                 continue;
             }
-            let glyph = if let Some(icon) = row
+            let icon = row
                 .icon
                 .as_ref()
                 .and_then(|data| crate::icon_cache::native_icon(data, cx))
-            {
-                crate::icon_cache::menu_icon(icon).into_any_element()
+                .or_else(|| {
+                    row.icon_hint
+                        .as_deref()
+                        .and_then(|hint| crate::icon_cache::app_icon(hint, window, cx))
+                });
+            let glyph_content = if let Some(icon) = icon {
+                crate::icon_cache::app_icon_img(icon, 20.).into_any_element()
             } else {
                 Icon::new(match id.as_str() {
                     "app:Git" => IconName::GitBranch,
                     "app:VS Code" => IconName::Code,
                     "app:Notepad++" => IconName::FileText,
                     "app:7-Zip" | "app:WinRAR" | "app:Bandizip" => IconName::Archive,
-                    "app:百度网盘" | "app:OneDrive" | "app:夸克网盘" => IconName::Cloud,
+                    "app:百度网盘" | "app:OneDrive" | "app:夸克网盘" => IconName::Globe,
                     "app:火绒安全" => IconName::Shield,
                     _ if scope == Scope::New => IconName::File,
                     _ => IconName::AppWindow,
                 })
-                .small()
+                .size(px(16.))
                 .text_color(p.muted)
                 .into_any_element()
             };
+            let glyph = div()
+                .size(px(34.))
+                .rounded(px(9.))
+                .bg(p.surface_subtle)
+                .border_1()
+                .border_color(p.border)
+                .shadow(pill_shadow(p.is_dark))
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .child(glyph_content)
+                .into_any_element();
             let source = if row.seen {
                 t("实测", "Captured")
             } else if row.captions.is_empty() {
@@ -348,15 +415,26 @@ impl StudioView {
                         }
                     });
                 }));
+            let mut row_div = div()
+                .id(("apps-row", i))
+                .relative()
+                .px_4()
+                .py_2()
+                .min_h(px(42.))
+                .flex()
+                .items_center()
+                .gap_3()
+                .on_hover(row_hover.bind(i))
+                .active(move |style| style.bg(p.accent.opacity(0.16)));
+            if hovered_row == Some(i) {
+                row_div = row_div.child(motion::hover_layer(
+                    format!("apps-row-hover-{i}"),
+                    p.hover.opacity(0.85),
+                    px(0.),
+                ));
+            }
             body.push(
-                div()
-                    .px_4()
-                    .py_2()
-                    .min_h(px(48.))
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .hover(|d| d.bg(p.hover))
+                row_div
                     .child(glyph)
                     .child(
                         div()
@@ -368,6 +446,7 @@ impl StudioView {
                             .child(
                                 div()
                                     .text_sm()
+                                    .font_medium()
                                     .text_color(if on { p.text } else { p.muted })
                                     .child(label.clone()),
                             )
@@ -390,13 +469,18 @@ impl StudioView {
         }
         if body.len() == 1 {
             body.push(
-                setting_block(note(
-                    t(
-                        "没有匹配项。可切换筛选或读取一次实际右键菜单。",
-                        "No matches. Change filters or capture a real menu.",
+                empty_state(
+                    IconName::Search,
+                    t("没有匹配项", "No matches"),
+                    Some(
+                        t(
+                            "可切换筛选或读取一次实际右键菜单。",
+                            "Change filters or capture a real menu.",
+                        )
+                        .into(),
                     ),
                     cx,
-                ))
+                )
                 .into_any_element(),
             );
         }
@@ -407,12 +491,22 @@ impl StudioView {
 
 #[cfg(test)]
 mod tests {
-    use super::{MenuContext, NativeMenuItem, Scope, Settings, TargetKind, inventory};
+    use super::{
+        MenuCatalogEntry, MenuContext, NativeMenuItem, Scope, Settings, TargetKind, inventory,
+    };
     #[test]
     fn merge_verified_apps_and_keep_hidden_rows_recoverable() {
         let catalog = vec![
-            (Scope::Files, "Git Bash Here".into()),
-            (Scope::Background, "Other".into()),
+            MenuCatalogEntry {
+                scope: Scope::Files,
+                title: "Git Bash Here".into(),
+                icon_hint: Some(r"C:\Program Files\Git\git-bash.exe".into()),
+            },
+            MenuCatalogEntry {
+                scope: Scope::Background,
+                title: "Other".into(),
+                icon_hint: None,
+            },
         ];
         let ctx = MenuContext {
             targets: vec![TargetKind::Directory],
@@ -443,6 +537,10 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries["app:Git"].seen);
         assert_eq!(entries["app:Git"].captions.len(), 2);
+        assert_eq!(
+            entries["app:Git"].icon_hint.as_deref(),
+            Some(r"C:\Program Files\Git\git-bash.exe")
+        );
         assert!(!entries["title:uninstalled"].seen);
         assert_eq!(loaded.core.native_rules, settings.core.native_rules);
     }

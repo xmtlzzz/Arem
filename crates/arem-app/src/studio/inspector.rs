@@ -78,6 +78,10 @@ impl Inspector {
         self.capture.is_some() || self.remote.is_some()
     }
 
+    pub(super) fn take_remote_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.remote_dirty)
+    }
+
     /// Signals the polling thread and asks the resident runtime to drop any
     /// pending or completed snapshot immediately.
     pub(super) fn cancel_remote(&mut self) {
@@ -866,7 +870,9 @@ fn move_rule(
 
 impl StudioView {
     pub(super) fn inspecting(&self) -> bool {
-        self.tab == Tab::Inspect && self.inspector.snapshot.is_some()
+        self.tab == Tab::Organize
+            && self.organize_sub_tab == OrganizeSubTab::Inspect
+            && self.inspector.snapshot.is_some()
     }
 
     pub(super) fn reset_capture(&mut self, arm: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -921,11 +927,11 @@ impl StudioView {
             Ok(worker) => worker,
             Err(error) => {
                 self.inspector.remote = None;
-                AppState::report(
+                AppState::report_notice(
                     &self.state,
+                    NoticeLevel::Error,
                     Text::InspectorCaptureFailed,
                     error.to_string(),
-                    true,
                     cx,
                 );
                 return;
@@ -991,11 +997,11 @@ impl StudioView {
                     RemoteOutcome::Failed(error) => {
                         let _ = view.update(cx, |view, cx| {
                             view.inspector.remote = None;
-                            AppState::report(
+                            AppState::report_notice(
                                 &view.state,
+                                NoticeLevel::Error,
                                 Text::InspectorCaptureFailed,
                                 error,
-                                true,
                                 cx,
                             );
                         });
@@ -1097,37 +1103,43 @@ impl StudioView {
                 });
 
         if !has_menu {
-            let empty_body = setting_block(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(armed, |p| {
-                        p.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_2()
-                                .px_3()
-                                .py_2()
-                                .rounded(px(8.))
-                                .bg(palette.accent_soft)
-                                .border_1()
-                                .border_color(palette.accent.opacity(0.3))
-                                .text_xs()
-                                .font_medium()
-                                .text_color(palette.accent)
-                                .child(div().size(px(6.)).rounded_full().bg(palette.accent))
-                                .child(t(Text::CaptureWaiting)),
-                        )
-                    })
-                    .child(note(t(Text::InspectorHelp), cx)),
+            let mut rows: Vec<AnyElement> = Vec::new();
+            if armed {
+                rows.push(
+                    setting_block(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_3()
+                            .py_2()
+                            .rounded(px(9.))
+                            .bg(palette.accent_soft)
+                            .border_1()
+                            .border_color(palette.accent.opacity(0.3))
+                            .text_xs()
+                            .font_medium()
+                            .text_color(palette.accent)
+                            .child(div().size(px(6.)).rounded_full().bg(palette.accent))
+                            .child(t(Text::CaptureWaiting)),
+                    )
+                    .into_any_element(),
+                );
+            }
+            rows.push(
+                empty_state(
+                    IconName::Search,
+                    t(Text::InspectOriginal),
+                    Some(t(Text::InspectorHelp).into()),
+                    cx,
+                )
+                .into_any_element(),
             );
             return setting_group_with_header(
                 t(Text::InspectOriginal),
                 None,
                 header_controls,
-                vec![empty_body.into_any_element()],
+                rows,
                 cx,
             );
         }
@@ -1248,11 +1260,11 @@ impl StudioView {
                                 view.inspector.selected = Some(drag.index);
                                 view.inspect_add(rule, cx);
                             } else {
-                                AppState::report(
+                                AppState::report_notice(
                                     &view.state,
+                                    NoticeLevel::Error,
                                     Text::PlaceBefore,
                                     Text::InspectDrag,
-                                    true,
                                     cx,
                                 );
                             }
@@ -1294,7 +1306,12 @@ impl StudioView {
             list = list.child(entry);
         }
         let list = list.when(!any, |l| {
-            l.child(setting_block(note(t(Text::InspectNoMatch), cx)))
+            l.child(empty_state(
+                IconName::Search,
+                t(Text::InspectNoMatch),
+                None,
+                cx,
+            ))
         });
 
         let panel = setting_group_with_header(

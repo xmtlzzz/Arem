@@ -30,7 +30,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::i18n::{Message, Text};
 use crate::menu_view::{ContextMenuSurface, MenuModel, SubmenuEvent, SubmenuRequest, SurfaceMode};
 use crate::theme::ParsedTheme;
-use crate::{AppState, dispatch_action};
+use crate::{AppState, NoticeLevel, dispatch_action};
 use arem_runtime::settings::Settings;
 
 const SUBMENU_GAP: i32 = 4;
@@ -693,7 +693,13 @@ pub(crate) fn open_live(
                         if let Err(err) = task.await {
                             tracing::warn!(%title, %err, "Could not run the menu action");
                             cx.update(|cx| {
-                                AppState::report(&state, Text::CommandFailed, err, true, cx)
+                                AppState::report_notice(
+                                    &state,
+                                    NoticeLevel::Error,
+                                    Text::CommandFailed,
+                                    err,
+                                    cx,
+                                )
                             });
                         }
                     })
@@ -729,7 +735,15 @@ pub(crate) fn open_taskbar(
             let task = dispatch_action(&state, action, context, cx);
             cx.spawn(async move |cx| {
                 if let Err(err) = task.await {
-                    cx.update(|cx| AppState::report(&state, Text::CommandFailed, err, true, cx));
+                    cx.update(|cx| {
+                        AppState::report_notice(
+                            &state,
+                            NoticeLevel::Error,
+                            Text::CommandFailed,
+                            err,
+                            cx,
+                        )
+                    });
                 }
             })
             .detach();
@@ -770,7 +784,13 @@ fn open(
         if let Some(reply) = reply {
             reply.fallback("Arem graphics unavailable");
         }
-        AppState::report(state, Text::PopupFailed, error.to_string(), true, cx);
+        AppState::report_notice(
+            state,
+            NoticeLevel::Error,
+            Text::PopupFailed,
+            error.to_string(),
+            cx,
+        );
         return;
     }
     let deadline = reply
@@ -956,7 +976,7 @@ fn finish_root_window(
                     ));
                 }
                 tracing::warn!(error = %err.get(locale), "Could not open the popup");
-                AppState::report(&state, Text::PopupFailed, err, true, cx);
+                AppState::report_notice(&state, NoticeLevel::Error, Text::PopupFailed, err, cx);
             } else {
                 tracing::debug!(error = %err.get(locale), "Could not prewarm the popup");
             }
