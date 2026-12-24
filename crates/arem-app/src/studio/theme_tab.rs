@@ -2,6 +2,7 @@ use arem_core::{
     BackdropStyle, IconSourceKind, MenuIconData, MenuIconRef, MenuItemRule, ThemeConfig,
     ThemePreset,
 };
+use gpui_kit::component::color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState, SliderValue};
 
 use super::*;
@@ -17,6 +18,12 @@ const PRESETS: [(ThemePreset, Text); 5] = [
     (ThemePreset::NilesoftDark, Text::NilesoftDark),
     (ThemePreset::MidnightGlass, Text::MidnightGlass),
     (ThemePreset::Custom, Text::Custom),
+];
+const BASE_PRESETS: [(ThemePreset, Text); 4] = [
+    (ThemePreset::DarkFluent, Text::DarkFluent),
+    (ThemePreset::LightFluent, Text::LightFluent),
+    (ThemePreset::NilesoftDark, Text::NilesoftDark),
+    (ThemePreset::MidnightGlass, Text::MidnightGlass),
 ];
 const BACKDROPS: [(BackdropStyle, Text); 4] = [
     (BackdropStyle::Acrylic, Text::Acrylic),
@@ -48,10 +55,96 @@ enum FontSizeChoice {
     Px(u8),
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct CustomThemeSnapshot {
+    background: String,
+    foreground: String,
+    muted: String,
+    accent: String,
+    hover: String,
+    border: String,
+    backdrop: BackdropStyle,
+    rounded_corners: bool,
+    opacity: Option<f32>,
+    corner_radius: Option<f32>,
+    shadow: bool,
+}
+
+impl CustomThemeSnapshot {
+    fn from_settings(settings: &Settings) -> Self {
+        let theme = &settings.core.theme;
+        Self {
+            background: theme.background.clone(),
+            foreground: theme.foreground.clone(),
+            muted: theme.muted.clone(),
+            accent: theme.accent.clone(),
+            hover: theme.hover.clone(),
+            border: theme.border.clone(),
+            backdrop: theme.backdrop,
+            rounded_corners: theme.rounded_corners,
+            opacity: settings.appearance.opacity,
+            corner_radius: settings.appearance.corner_radius,
+            shadow: settings.appearance.shadow,
+        }
+    }
+
+    fn apply_to(&self, settings: &mut Settings) {
+        let theme = &mut settings.core.theme;
+        theme.preset = ThemePreset::Custom;
+        theme.background = self.background.clone();
+        theme.foreground = self.foreground.clone();
+        theme.muted = self.muted.clone();
+        theme.accent = self.accent.clone();
+        theme.hover = self.hover.clone();
+        theme.border = self.border.clone();
+        theme.backdrop = self.backdrop;
+        theme.rounded_corners = self.rounded_corners;
+        settings.appearance.opacity = self.opacity;
+        settings.appearance.corner_radius = self.corner_radius;
+        settings.appearance.shadow = self.shadow;
+    }
+
+    fn preview_theme(&self, appearance: &Appearance) -> ParsedTheme {
+        let mut preview_theme = ThemeConfig::from_preset(ThemePreset::Custom);
+        preview_theme.background = self.background.clone();
+        preview_theme.foreground = self.foreground.clone();
+        preview_theme.muted = self.muted.clone();
+        preview_theme.accent = self.accent.clone();
+        preview_theme.hover = self.hover.clone();
+        preview_theme.border = self.border.clone();
+        preview_theme.backdrop = self.backdrop;
+        preview_theme.rounded_corners = self.rounded_corners;
+        let mut preview_appearance = appearance.clone();
+        preview_appearance.opacity = self.opacity;
+        preview_appearance.corner_radius = self.corner_radius;
+        preview_appearance.shadow = self.shadow;
+        ParsedTheme::new(&preview_theme, &preview_appearance)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn apply_theme_preset(settings: &mut Settings, preset: ThemePreset) {
+    let mut unused = None;
+    apply_theme_preset_with_memory(settings, &mut unused, preset);
+}
+
+pub(super) fn apply_theme_preset_with_memory(
+    settings: &mut Settings,
+    saved_custom: &mut Option<CustomThemeSnapshot>,
+    preset: ThemePreset,
+) {
     if preset == ThemePreset::Custom {
-        settings.core.theme.preset = preset;
+        if settings.core.theme.preset != ThemePreset::Custom {
+            if let Some(snapshot) = saved_custom.as_ref() {
+                snapshot.apply_to(settings);
+            } else {
+                settings.core.theme.preset = ThemePreset::Custom;
+            }
+        }
         return;
+    }
+    if settings.core.theme.preset == ThemePreset::Custom {
+        *saved_custom = Some(CustomThemeSnapshot::from_settings(settings));
     }
     let follow_system_font_size = settings.core.theme.follow_system_font_size;
     let font_size = settings.core.theme.font_size;
@@ -66,6 +159,57 @@ pub(super) fn apply_theme_preset(settings: &mut Settings, preset: ThemePreset) {
         icon_variant: settings.appearance.icon_variant,
         ..Default::default()
     };
+}
+
+pub(super) fn apply_custom_base_preset(
+    settings: &mut Settings,
+    saved_custom: &mut Option<CustomThemeSnapshot>,
+    base: ThemePreset,
+) {
+    let template = ThemeConfig::from_preset(base);
+    let theme = &mut settings.core.theme;
+    theme.preset = ThemePreset::Custom;
+    theme.backdrop = template.backdrop;
+    theme.rounded_corners = template.rounded_corners;
+    theme.background = template.background;
+    theme.foreground = template.foreground;
+    theme.muted = template.muted;
+    theme.accent = template.accent;
+    theme.hover = template.hover;
+    theme.border = template.border;
+    settings.appearance.opacity = None;
+    settings.appearance.corner_radius = None;
+    settings.appearance.shadow = true;
+    *saved_custom = Some(CustomThemeSnapshot::from_settings(settings));
+}
+
+fn matching_base_preset(theme: &ThemeConfig) -> Option<ThemePreset> {
+    BASE_PRESETS.into_iter().map(|(p, _)| p).find(|&preset| {
+        let base = ThemeConfig::from_preset(preset);
+        theme.backdrop == base.backdrop
+            && theme.background.eq_ignore_ascii_case(&base.background)
+            && theme.foreground.eq_ignore_ascii_case(&base.foreground)
+            && theme.muted.eq_ignore_ascii_case(&base.muted)
+            && theme.accent.eq_ignore_ascii_case(&base.accent)
+            && theme.hover.eq_ignore_ascii_case(&base.hover)
+            && theme.border.eq_ignore_ascii_case(&base.border)
+    })
+}
+
+fn format_hex(color: Hsla) -> String {
+    let rgba = color.to_rgb();
+    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let (r, g, b, a) = (
+        channel(rgba.r),
+        channel(rgba.g),
+        channel(rgba.b),
+        channel(rgba.a),
+    );
+    if a < 255 {
+        format!("#{r:02X}{g:02X}{b:02X}{a:02X}")
+    } else {
+        format!("#{r:02X}{g:02X}{b:02X}")
+    }
 }
 
 fn apply_font_size_choice(settings: &mut Settings, choice: FontSizeChoice) {
@@ -95,10 +239,28 @@ fn format_points(px: f32) -> String {
 #[derive(Default)]
 pub(super) struct ThemeControls {
     sliders: HashMap<&'static str, (Entity<SliderState>, Subscription)>,
+    color_pickers: HashMap<&'static str, (Entity<ColorPickerState>, Subscription)>,
     audit: Option<(String, bool, PackAudit)>,
+    saved_custom: Option<CustomThemeSnapshot>,
 }
 
 impl ThemeControls {
+    pub(super) fn reset_widgets(&mut self) {
+        self.sliders.clear();
+        self.color_pickers.clear();
+        self.audit = None;
+    }
+
+    #[cfg(test)]
+    pub(super) fn color_picker_count(&self) -> usize {
+        self.color_pickers.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn color_picker(&self, key: &str) -> Option<&Entity<ColorPickerState>> {
+        self.color_pickers.get(key).map(|(picker, _)| picker)
+    }
+
     fn pack_audit(&mut self, appearance: &Appearance, dark: bool) -> PackAudit {
         let name = appearance.icon_pack.trim().to_owned();
         if name.is_empty() {
@@ -429,9 +591,59 @@ impl Color {
         }
         config.preset = ThemePreset::Custom;
     }
+
+    fn featured_colors(self) -> Vec<Hsla> {
+        let hexes: &[&str] = match self {
+            Self::Surface => &[
+                "#202020", "#18181B", "#151927", "#242424", "#1E1B2E", "#142220", "#FAFAFA",
+                "#F4F6FA", "#FBF8F3",
+            ],
+            Self::Accent => &[
+                "#60CDFF", "#0067C0", "#73A8FF", "#A9A0FF", "#69D5AA", "#E9A977", "#EE9AC2",
+                "#F97316",
+            ],
+            Self::Text => &[
+                "#F5F5F5", "#FFFFFF", "#EEF1FF", "#E5E7EB", "#202020", "#111827", "#1F2937",
+                "#334155",
+            ],
+            Self::Border => &[
+                "#454545", "#3F3F46", "#424A66", "#494949", "#52525B", "#DADADA", "#D4D4D8",
+                "#CBD5E1",
+            ],
+            Self::Muted => &[
+                "#AAAAAA", "#A9B3D5", "#A1A1AA", "#B0B0B0", "#595959", "#64748B", "#71717A",
+            ],
+            Self::Hover => &[
+                "#383838", "#2A3047", "#363636", "#27272A", "#312E48", "#ECECEC", "#E2E8F0",
+                "#F1F5F9",
+            ],
+        };
+        hexes.iter().filter_map(|hex| parse_hex(hex)).collect()
+    }
 }
 
 impl StudioView {
+    pub(super) fn select_theme_preset(&mut self, preset: ThemePreset, cx: &mut Context<Self>) {
+        let mut snapshot = self.theme_controls.saved_custom.clone();
+        self.edit(cx, |settings| {
+            apply_theme_preset_with_memory(settings, &mut snapshot, preset);
+        });
+        self.theme_controls.saved_custom = snapshot;
+        self.clear_fields();
+        self.theme_controls.reset_widgets();
+        cx.notify();
+    }
+
+    fn apply_custom_theme_base(&mut self, base: ThemePreset, cx: &mut Context<Self>) {
+        let mut snapshot = self.theme_controls.saved_custom.clone();
+        self.edit(cx, |settings| {
+            apply_custom_base_preset(settings, &mut snapshot, base);
+        });
+        self.theme_controls.saved_custom = snapshot;
+        self.clear_fields();
+        self.theme_controls.reset_widgets();
+        cx.notify();
+    }
     pub(super) fn theme_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
         let settings = self.state.read(cx).draft.clone();
         let locale = self.locale(cx);
@@ -491,7 +703,15 @@ impl StudioView {
                             let active = theme.preset == preset;
                             let hovered = preset_hovered == Some(index) && !active;
                             let sample = if preset == ThemePreset::Custom {
-                                parsed
+                                if active {
+                                    parsed
+                                } else {
+                                    self.theme_controls
+                                        .saved_custom
+                                        .as_ref()
+                                        .map(|saved| saved.preview_theme(&settings.appearance))
+                                        .unwrap_or(parsed)
+                                }
                             } else {
                                 ParsedTheme::new(
                                     &ThemeConfig::from_preset(preset),
@@ -546,10 +766,7 @@ impl StudioView {
                                 .active(move |style| style.bg(palette.accent.opacity(0.18)))
                                 .on_hover(preset_hover.bind(index))
                                 .on_click(cx.listener(move |studio, _, _, cx| {
-                                    studio
-                                        .edit(cx, |settings| apply_theme_preset(settings, preset));
-                                    studio.clear_fields();
-                                    studio.theme_controls = ThemeControls::default();
+                                    studio.select_theme_preset(preset, cx);
                                 }));
                             if hovered {
                                 card = card.child(motion::hover_layer(
@@ -653,6 +870,14 @@ impl StudioView {
                                         .gap_1()
                                         .px(px(2.))
                                         .child(label_element)
+                                        .when(!active && preset == ThemePreset::Custom, |row| {
+                                            row.child(
+                                                Icon::new(IconName::Palette)
+                                                    .size(px(13.))
+                                                    .text_color(palette.muted)
+                                                    .flex_shrink_0(),
+                                            )
+                                        })
                                         .when(active, |row| {
                                             row.child(motion::enter_slide_fade(
                                                 div()
@@ -855,30 +1080,6 @@ impl StudioView {
                 ),
         );
 
-        let mut sliders = div().flex().flex_col().gap_4();
-        for pair in [
-            [Metric::Opacity, Metric::Radius],
-            [Metric::Min, Metric::Max],
-        ] {
-            sliders = sliders.child(div().flex().gap_5().children(pair.map(|metric| {
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .child(self.theme_metric(metric, parsed, window, cx))
-            })));
-        }
-        sliders = sliders.child(
-            div()
-                .flex()
-                .gap_5()
-                .child(div().flex_1().min_w_0().child(self.theme_metric(
-                    Metric::Row,
-                    parsed,
-                    window,
-                    cx,
-                ))),
-        );
-
         let material = setting_group(
             t(Text::MaterialAndSize),
             Some(t(Text::MaterialAndSizeDesc).into()),
@@ -889,20 +1090,237 @@ impl StudioView {
             ],
             cx,
         );
-        let dimensions = setting_group(
-            tr("尺寸与布局", "Dimensions & Layout"),
+
+        let body = match self.theme_sub_tab {
+            ThemeSubTab::Appearance => {
+                let custom_epoch = motion::change_epoch(
+                    "custom-theme-panel",
+                    theme.preset == ThemePreset::Custom,
+                    window,
+                    cx,
+                );
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(self.search_section(SearchTarget::ThemePresets, presets))
+                    .when(theme.preset == ThemePreset::Custom, |col| {
+                        let panel = self.custom_theme_panel(&settings, parsed, window, cx);
+                        col.child(motion::enter_on_epoch(
+                            panel,
+                            "custom-theme-panel-enter",
+                            custom_epoch,
+                            motion::EnterFrom::Top,
+                        ))
+                    })
+                    .child(self.search_section(SearchTarget::ThemeMaterial, material))
+            }
+            ThemeSubTab::ColorsAndLayout => {
+                let mut sliders = div().flex().flex_col().gap_4();
+                for pair in [
+                    [Metric::Opacity, Metric::Radius],
+                    [Metric::Min, Metric::Max],
+                ] {
+                    sliders = sliders.child(div().flex().gap_5().children(pair.map(|metric| {
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.theme_metric(metric, parsed, window, cx))
+                    })));
+                }
+                sliders = sliders.child(div().flex().gap_5().child(
+                    div().flex_1().min_w_0().child(self.theme_metric(
+                        Metric::Row,
+                        parsed,
+                        window,
+                        cx,
+                    )),
+                ));
+                let dimensions = setting_group(
+                    tr("尺寸与布局", "Dimensions & Layout"),
+                    Some(
+                        tr(
+                            "调整菜单不透明度、圆角、宽度与行距",
+                            "Adjust menu opacity, corner radius, width and row spacing",
+                        )
+                        .into(),
+                    ),
+                    vec![setting_block(sliders).into_any_element()],
+                    cx,
+                );
+                let colors = self.menu_colors_group(theme, window, cx);
+                let behavior = self.menu_behavior_group(&settings, parsed, window, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(dimensions)
+                    .child(self.search_section(SearchTarget::ThemeColors, colors))
+                    .child(self.search_section(SearchTarget::ThemeBehavior, behavior))
+            }
+            ThemeSubTab::Icons => {
+                let icon_settings = self.icon_settings(&settings, parsed, window, cx);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_5()
+                    .child(self.search_section(SearchTarget::ThemeIcons, icon_settings))
+            }
+        };
+        let body_epoch =
+            motion::change_epoch("theme-sub-tab-enter", self.theme_sub_tab, window, cx);
+        let body = motion::enter_on_epoch(
+            body,
+            "theme-sub-tab-body",
+            body_epoch,
+            motion::EnterFrom::Bottom,
+        );
+        div().flex().flex_col().gap_5().child(sub_tabs).child(body)
+    }
+
+    fn custom_theme_panel(
+        &mut self,
+        settings: &Settings,
+        parsed: ParsedTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let locale = self.locale(cx);
+        let zh = locale == UiLocale::ZhCn;
+        let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+        let t = |text: Text| text.get(locale);
+        let palette = StudioPalette::new(cx);
+        let theme = &settings.core.theme;
+        let matched_base = matching_base_preset(theme);
+
+        let base_chips = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .children(
+                BASE_PRESETS
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, (base, label))| {
+                        let base_cfg = ThemeConfig::from_preset(base);
+                        let active = matched_base == Some(base);
+                        let bg_dot =
+                            parse_hex(&base_cfg.background).unwrap_or(palette.surface_subtle);
+                        let accent_dot = parse_hex(&base_cfg.accent).unwrap_or(palette.accent);
+                        let style = ButtonCustomVariant::new(cx)
+                            .color(if active {
+                                palette.accent_soft
+                            } else {
+                                palette.surface_subtle
+                            })
+                            .foreground(if active { palette.accent } else { palette.text })
+                            .hover(if active {
+                                palette.accent.opacity(0.18)
+                            } else {
+                                palette.hover
+                            })
+                            .active(palette.accent.opacity(0.24))
+                            .shadow(false);
+                        Button::new(("custom-theme-base", index))
+                            .small()
+                            .compact()
+                            .custom(style)
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(2.))
+                                            .child(
+                                                div()
+                                                    .size(px(9.))
+                                                    .rounded_full()
+                                                    .bg(bg_dot)
+                                                    .border_1()
+                                                    .border_color(palette.border),
+                                            )
+                                            .child(
+                                                div().size(px(9.)).rounded_full().bg(accent_dot),
+                                            ),
+                                    )
+                                    .child(t(label)),
+                            )
+                            .on_click(cx.listener(move |studio, _, _, cx| {
+                                studio.apply_custom_theme_base(base, cx);
+                            }))
+                    }),
+            );
+
+        let base_row = setting_row(
+            tr("配色基底", "Starting palette"),
             Some(
                 tr(
-                    "调整菜单不透明度、圆角、宽度与行距",
-                    "Adjust menu opacity, corner radius, width and row spacing",
+                    "选择任意预设作为起点，之后自由修改颜色与透明度",
+                    "Load any preset as a starting point, then customize freely",
                 )
                 .into(),
             ),
-            vec![setting_block(sliders).into_any_element()],
+            base_chips,
             cx,
         );
+        let accent_row = self.quick_accents_row(theme, cx);
+        let color_grid = self.color_picker_grid(theme, window, cx);
+        let quick_metrics = div()
+            .flex()
+            .flex_wrap()
+            .gap_5()
+            .child(div().flex_1().min_w(px(180.)).child(self.theme_metric(
+                Metric::Opacity,
+                parsed,
+                window,
+                cx,
+            )))
+            .child(div().flex_1().min_w(px(180.)).child(self.theme_metric(
+                Metric::Radius,
+                parsed,
+                window,
+                cx,
+            )));
+        let more_layout_btn = Button::new("custom-theme-more-layout")
+            .small()
+            .ghost()
+            .icon(IconName::Settings)
+            .label(tr("更多尺寸与交互", "More layout & behavior"))
+            .on_click(cx.listener(|studio, _, _, cx| {
+                studio.theme_sub_tab = ThemeSubTab::ColorsAndLayout;
+                studio.editor_scroll.set_offset(point(px(0.), px(0.)));
+                cx.notify();
+            }));
 
-        // 3. Menu Colors with live preview swatches
+        setting_group_with_header(
+            tr("自定义主题", "Custom Theme"),
+            Some(
+                tr(
+                    "点击色块可直接调色或输入十六进制色值，修改会实时反映在预览中",
+                    "Click any swatch to pick colors visually or enter hex values with live preview",
+                )
+                .into(),
+            ),
+            more_layout_btn,
+            vec![
+                base_row.into_any_element(),
+                accent_row.into_any_element(),
+                setting_block(color_grid).into_any_element(),
+                setting_block(quick_metrics).into_any_element(),
+            ],
+            cx,
+        )
+    }
+
+    fn quick_accents_row(&self, theme: &ThemeConfig, cx: &mut Context<Self>) -> Div {
+        let locale = self.locale(cx);
+        let t = |text: Text| text.get(locale);
+        let palette = StudioPalette::new(cx);
         let swatches = div()
             .flex()
             .flex_wrap()
@@ -923,16 +1341,31 @@ impl StudioView {
                     .tooltip(move |window, cx| {
                         gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx)
                     })
-                    .on_click(cx.listener(move |studio, _, _, cx| {
+                    .on_click(cx.listener(move |studio, _, window, cx| {
+                        let hex = hex.to_owned();
                         studio.edit(cx, |settings| {
-                            Color::Accent.write(&mut settings.core.theme, hex.into())
+                            Color::Accent.write(&mut settings.core.theme, hex.clone())
                         });
-                        studio.fields.remove("color-accent");
+                        if let Some(field) = studio.fields.get("color-accent") {
+                            field.input.update(cx, |input, cx| {
+                                input.set_value(hex, window, cx);
+                            });
+                        }
                     }))
             }));
 
-        let accent_row = setting_row(t(Text::QuickAccents), None, swatches, cx);
+        setting_row(t(Text::QuickAccents), None, swatches, cx)
+    }
 
+    fn color_picker_grid(
+        &mut self,
+        theme: &ThemeConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let locale = self.locale(cx);
+        let t = |text: Text| text.get(locale);
+        let palette = StudioPalette::new(cx);
         let mut color_grid = div().flex().flex_col().gap_3();
         for pair in [
             [Color::Surface, Color::Accent],
@@ -942,42 +1375,38 @@ impl StudioView {
             color_grid = color_grid.child(div().flex().gap_4().children(pair.map(|color| {
                 let (key, label, value) = color.properties(theme);
                 let parsed_color = parse_hex(value);
-                let swatch = div()
-                    .size(px(28.))
-                    .mb(px(1.))
-                    .rounded(px(6.))
-                    .flex_shrink_0()
-                    .border_1()
-                    .border_color(palette.border)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when_some(parsed_color, |box_el, swatch_color| box_el.bg(swatch_color))
-                    .when(parsed_color.is_none(), |box_el| {
-                        box_el
-                            .bg(palette.surface_subtle)
-                            .text_xs()
-                            .text_color(palette.warning)
-                            .child("?")
-                    });
+                let picker = self.color_picker_state(key, color, parsed_color, window, cx);
+                let picker_btn = ColorPicker::new(&picker)
+                    .featured_colors(color.featured_colors())
+                    .accessibility_label(t(label));
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().flex().items_end().gap_2().child(swatch).child(
-                        div().flex_1().min_w_0().child(self.form_input(
-                            FieldSpec::new(key, t(label), value).placeholder("#RRGGBB / #RRGGBBAA"),
-                            window,
-                            cx,
-                            move |studio, value, cx| {
-                                studio.edit(cx, |settings| {
-                                    color.write(&mut settings.core.theme, value)
-                                })
-                            },
-                        )),
-                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap_2()
+                            .child(div().flex_shrink_0().child(picker_btn))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    self.form_input(
+                                        FieldSpec::new(key, t(label), value)
+                                            .placeholder("#RRGGBB / #RRGGBBAA"),
+                                        window,
+                                        cx,
+                                        move |studio, value, cx| {
+                                            studio.edit(cx, |settings| {
+                                                color.write(&mut settings.core.theme, value)
+                                            })
+                                        },
+                                    ),
+                                ),
+                            ),
+                    )
                     .when(parsed_color.is_none(), |field| {
                         field.child(
                             div()
@@ -988,8 +1417,76 @@ impl StudioView {
                     })
             })));
         }
+        color_grid
+    }
 
-        let colors = setting_group(
+    fn color_picker_state(
+        &mut self,
+        key: &'static str,
+        color: Color,
+        parsed_color: Option<Hsla>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ColorPickerState> {
+        let (picker, _) = self
+            .theme_controls
+            .color_pickers
+            .entry(key)
+            .or_insert_with(|| {
+                let picker = cx.new(|cx| {
+                    let mut state = ColorPickerState::new(window, cx);
+                    if let Some(initial) = parsed_color {
+                        state = state.default_value(initial);
+                    }
+                    state
+                });
+                let subscription = cx.subscribe_in(
+                    &picker,
+                    window,
+                    move |studio, picker, event: &ColorPickerEvent, window, cx| {
+                        if let ColorPickerEvent::Change(Some(selected)) = event {
+                            let hex = format_hex(*selected);
+                            studio.continuous_edit(picker.entity_id(), cx, |studio, cx| {
+                                studio.edit(cx, |settings| {
+                                    color.write(&mut settings.core.theme, hex.clone())
+                                });
+                            });
+                            if let Some(field) = studio.fields.get(key) {
+                                field.input.update(cx, |input, cx| {
+                                    if !input.value().eq_ignore_ascii_case(&hex) {
+                                        input.set_value(hex, window, cx);
+                                    }
+                                });
+                            }
+                        }
+                    },
+                );
+                (picker, subscription)
+            });
+        let picker = picker.clone();
+        if let Some(expected) = parsed_color {
+            let expected_hex = format_hex(expected);
+            let current_hex = picker.read(cx).value().map(format_hex);
+            if current_hex.as_deref() != Some(expected_hex.as_str()) {
+                picker.update(cx, |state, cx| state.set_value(expected, window, cx));
+            }
+        } else if picker.read(cx).value().is_some() {
+            picker.update(cx, |state, cx| state.clear_value(window, cx));
+        }
+        picker
+    }
+
+    fn menu_colors_group(
+        &mut self,
+        theme: &ThemeConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let locale = self.locale(cx);
+        let t = |text: Text| text.get(locale);
+        let accent_row = self.quick_accents_row(theme, cx);
+        let color_grid = self.color_picker_grid(theme, window, cx);
+        setting_group(
             t(Text::MenuColors),
             Some(t(Text::MenuColorsDesc).into()),
             vec![
@@ -997,9 +1494,22 @@ impl StudioView {
                 setting_block(color_grid).into_any_element(),
             ],
             cx,
-        );
+        )
+    }
 
-        // 4. Menu Behavior
+    fn menu_behavior_group(
+        &mut self,
+        settings: &Settings,
+        parsed: ParsedTheme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let locale = self.locale(cx);
+        let t = |text: Text| text.get(locale);
+        let zh = locale == UiLocale::ZhCn;
+        let tr = |cn: &'static str, en: &'static str| if zh { cn } else { en };
+        let palette = StudioPalette::new(cx);
+
         let density = setting_row(
             tr("显示密度", "Display density"),
             Some(
@@ -1067,7 +1577,7 @@ impl StudioView {
                 .child(div().flex_1().min_w(px(180.)).child(delay))
                 .child(div().flex_1().min_w(px(180.)).child(row_gap)),
         );
-        let behavior = setting_group(
+        setting_group(
             t(Text::MenuBehavior),
             Some(t(Text::MenuBehaviorDesc).into()),
             vec![
@@ -1107,38 +1617,7 @@ impl StudioView {
                 .into_any_element(),
             ],
             cx,
-        );
-
-        let icon_settings = self.icon_settings(&settings, parsed, window, cx);
-        let body = match self.theme_sub_tab {
-            ThemeSubTab::Appearance => div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .child(self.search_section(SearchTarget::ThemePresets, presets))
-                .child(self.search_section(SearchTarget::ThemeMaterial, material)),
-            ThemeSubTab::ColorsAndLayout => div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .child(dimensions)
-                .child(self.search_section(SearchTarget::ThemeColors, colors))
-                .child(self.search_section(SearchTarget::ThemeBehavior, behavior)),
-            ThemeSubTab::Icons => div()
-                .flex()
-                .flex_col()
-                .gap_5()
-                .child(self.search_section(SearchTarget::ThemeIcons, icon_settings)),
-        };
-        let body_epoch =
-            motion::change_epoch("theme-sub-tab-enter", self.theme_sub_tab, window, cx);
-        let body = motion::enter_on_epoch(
-            body,
-            "theme-sub-tab-body",
-            body_epoch,
-            motion::EnterFrom::Bottom,
-        );
-        div().flex().flex_col().gap_5().child(sub_tabs).child(body)
+        )
     }
 
     fn icon_settings(
@@ -1544,8 +2023,12 @@ impl StudioView {
 
 #[cfg(test)]
 mod tests {
-    use super::{FontSizeChoice, apply_font_size_choice, apply_font_slider, apply_theme_preset};
-    use arem_core::{ThemePreset, UiLocale};
+    use super::{
+        FontSizeChoice, apply_custom_base_preset, apply_font_size_choice, apply_font_slider,
+        apply_theme_preset, apply_theme_preset_with_memory, format_hex, matching_base_preset,
+    };
+    use crate::theme::parse_hex;
+    use arem_core::{BackdropStyle, ThemePreset, UiLocale};
     use arem_runtime::settings::{IconVariant, Settings};
 
     #[test]
@@ -1565,6 +2048,76 @@ mod tests {
         assert_eq!(settings.appearance.icon_pack, "Ocean");
         assert_eq!(settings.appearance.icon_size, 18);
         assert_eq!(settings.appearance.icon_variant, IconVariant::Light);
+    }
+
+    #[test]
+    fn custom_theme_snapshot_round_trips_across_preset_switches() {
+        let mut settings = Settings::new_config(UiLocale::ZhCn);
+        let mut saved_custom = None;
+
+        // First switch into Custom keeps the current palette as an editable base.
+        apply_theme_preset_with_memory(&mut settings, &mut saved_custom, ThemePreset::Custom);
+        assert_eq!(settings.core.theme.preset, ThemePreset::Custom);
+
+        // Customize colors, backdrop, shadow, opacity, and corner radius.
+        settings.core.theme.background = "#1E1633".into();
+        settings.core.theme.accent = "#EE9AC2".into();
+        settings.core.theme.backdrop = BackdropStyle::Solid;
+        settings.appearance.opacity = Some(0.84);
+        settings.appearance.corner_radius = Some(4.0);
+        settings.appearance.shadow = false;
+
+        // Previewing a built-in preset snapshots the custom look instead of losing it.
+        apply_theme_preset_with_memory(&mut settings, &mut saved_custom, ThemePreset::LightFluent);
+        assert_eq!(settings.core.theme.preset, ThemePreset::LightFluent);
+        assert_eq!(settings.core.theme.background, "#FAFAFA");
+        assert!(saved_custom.is_some());
+
+        // Adjust font size while on the built-in preset, then return to Custom.
+        settings.core.theme.font_size = 16.0;
+        settings.appearance.icon_pack = "Ocean".into();
+        apply_theme_preset_with_memory(&mut settings, &mut saved_custom, ThemePreset::Custom);
+
+        assert_eq!(settings.core.theme.preset, ThemePreset::Custom);
+        assert_eq!(settings.core.theme.background, "#1E1633");
+        assert_eq!(settings.core.theme.accent, "#EE9AC2");
+        assert_eq!(settings.core.theme.backdrop, BackdropStyle::Solid);
+        assert_eq!(settings.appearance.opacity, Some(0.84));
+        assert_eq!(settings.appearance.corner_radius, Some(4.0));
+        assert!(!settings.appearance.shadow);
+        // Non-palette preferences made in the meantime stay intact.
+        assert_eq!(settings.core.theme.font_size, 16.0);
+        assert_eq!(settings.appearance.icon_pack, "Ocean");
+    }
+
+    #[test]
+    fn custom_base_preset_replaces_palette_while_staying_in_custom_mode() {
+        let mut settings = Settings::new_config(UiLocale::ZhCn);
+        let mut saved_custom = None;
+        settings.core.theme.font_size = 15.0;
+
+        apply_custom_base_preset(&mut settings, &mut saved_custom, ThemePreset::MidnightGlass);
+        assert_eq!(settings.core.theme.preset, ThemePreset::Custom);
+        assert_eq!(settings.core.theme.background, "#151927");
+        assert_eq!(settings.core.theme.accent, "#A9A0FF");
+        assert_eq!(settings.core.theme.font_size, 15.0);
+        assert_eq!(
+            matching_base_preset(&settings.core.theme),
+            Some(ThemePreset::MidnightGlass)
+        );
+        assert!(saved_custom.is_some());
+
+        settings.core.theme.accent = "#69D5AA".into();
+        assert_eq!(matching_base_preset(&settings.core.theme), None);
+    }
+
+    #[test]
+    fn format_hex_round_trips_opaque_and_translucent_colors() {
+        let opaque = parse_hex("#1e1633").expect("valid rgb");
+        assert_eq!(format_hex(opaque), "#1E1633");
+
+        let translucent = parse_hex("#60cdff80").expect("valid rgba");
+        assert_eq!(format_hex(translucent), "#60CDFF80");
     }
 
     #[test]

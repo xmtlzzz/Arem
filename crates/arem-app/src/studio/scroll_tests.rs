@@ -312,3 +312,187 @@ fn onboarding_steps_fit_default_window_without_vertical_scroll() {
         });
     assert!(passed.get());
 }
+
+#[test]
+#[ignore = "requires a Windows desktop and graphics device"]
+fn custom_theme_preset_reveals_visual_editor_and_restores_colors() {
+    use arem_core::ThemePreset;
+
+    let passed = Rc::new(std::cell::Cell::new(false));
+    let done = passed.clone();
+    gpui_kit::application()
+        .with_assets(crate::assets::AppAssets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let settings = Settings::default();
+            let state = cx.new(|_| AppState::new(settings));
+            let opening = gpui_kit::open_window(
+                WindowOptions {
+                    show: false,
+                    focus: false,
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                        None,
+                        size(px(1200.), px(800.)),
+                        cx,
+                    ))),
+                    ..Default::default()
+                },
+                cx,
+                move |window, cx| cx.new(|cx| StudioView::new(state, window, cx)),
+            );
+            cx.spawn(async move |cx| {
+                let opened = opening.await;
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let (handle, view) = opened.unwrap();
+                    let draw = |cx: &mut gpui_kit::AsyncApp| {
+                        handle
+                            .update(cx, |_, window, cx| {
+                                window.refresh();
+                                window.draw(cx).clear(cx);
+                            })
+                            .unwrap();
+                    };
+
+                    handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |v, cx| {
+                                v.onboarding.dismiss();
+                                v.tab = Tab::Theme;
+                                cx.notify();
+                            });
+                        })
+                        .unwrap();
+                    draw(cx);
+                    cx.update(|cx| {
+                        assert_eq!(
+                            view.read(cx).theme_controls.color_picker_count(),
+                            0,
+                            "built-in preset starts without inline color pickers"
+                        );
+                    });
+
+                    // Clicking Custom reveals all 6 visual color pickers and hex inputs right on Appearance.
+                    handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |v, cx| {
+                                v.select_theme_preset(ThemePreset::Custom, cx);
+                            });
+                        })
+                        .unwrap();
+                    draw(cx);
+                    let surface_picker = cx.update(|cx| {
+                        assert_eq!(view.read(cx).theme_controls.color_picker_count(), 6);
+                        for key in [
+                            "color-surface",
+                            "color-accent",
+                            "color-text",
+                            "color-border",
+                            "color-muted",
+                            "color-hover",
+                        ] {
+                            assert!(
+                                view.read(cx).fields.contains_key(key),
+                                "missing inline hex field {key}"
+                            );
+                        }
+                        view.read(cx)
+                            .theme_controls
+                            .color_picker("color-surface")
+                            .expect("surface picker")
+                            .clone()
+                    });
+
+                    // Opening the visual ColorPicker popover renders both Palette and HSLA tabs cleanly.
+                    handle
+                        .update(cx, |_, _, cx| {
+                            surface_picker.update(cx, |picker, cx| {
+                                picker.set_open(true, cx);
+                                picker.set_active_tab(0, cx);
+                            });
+                        })
+                        .unwrap();
+                    draw(cx);
+
+                    handle
+                        .update(cx, |_, _, cx| {
+                            surface_picker.update(cx, |picker, cx| {
+                                picker.set_active_tab(1, cx);
+                            });
+                        })
+                        .unwrap();
+                    draw(cx);
+
+                    // Selecting a color emits ColorPickerEvent::Change, updating draft and synced hex input.
+                    let chosen = crate::theme::parse_hex("#1E1633").unwrap();
+                    handle
+                        .update(cx, |_, window, cx| {
+                            surface_picker.update(cx, |picker, cx| {
+                                picker.select_color(chosen, window, cx);
+                            });
+                        })
+                        .unwrap();
+                    draw(cx);
+                    cx.update(|cx| {
+                        let studio = view.read(cx);
+                        assert_eq!(studio.state.read(cx).draft.core.theme.background, "#1E1633");
+                        assert_eq!(
+                            studio.fields["color-surface"]
+                                .input
+                                .read(cx)
+                                .value()
+                                .as_str(),
+                            "#1E1633"
+                        );
+                    });
+
+                    // Switching to LightFluent and back to Custom restores the saved custom style.
+                    handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |v, cx| {
+                                v.select_theme_preset(ThemePreset::LightFluent, cx);
+                            });
+                        })
+                        .unwrap();
+                    draw(cx);
+                    cx.update(|cx| {
+                        assert_eq!(
+                            view.read(cx).state.read(cx).draft.core.theme.background,
+                            "#FAFAFA"
+                        );
+                    });
+
+                    handle
+                        .update(cx, |_, _, cx| {
+                            view.update(cx, |v, cx| {
+                                v.select_theme_preset(ThemePreset::Custom, cx);
+                            });
+                        })
+                        .unwrap();
+                    draw(cx);
+                    cx.update(|cx| {
+                        let studio = view.read(cx);
+                        assert_eq!(studio.state.read(cx).draft.core.theme.background, "#1E1633");
+                        assert_eq!(
+                            studio.fields["color-surface"]
+                                .input
+                                .read(cx)
+                                .value()
+                                .as_str(),
+                            "#1E1633"
+                        );
+                    });
+                }));
+                if let Err(payload) = &result {
+                    if let Some(msg) = payload.downcast_ref::<String>() {
+                        eprintln!("custom theme render check failed: {msg}");
+                    } else if let Some(msg) = payload.downcast_ref::<&str>() {
+                        eprintln!("custom theme render check failed: {msg}");
+                    }
+                }
+                done.set(result.is_ok());
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+    assert!(passed.get());
+}

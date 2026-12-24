@@ -7,7 +7,6 @@ use gpui_kit::component::stepper::{Stepper, StepperItem};
 
 use super::motion;
 use super::system_tab::IntegrationAction;
-use super::theme_tab;
 use super::*;
 use crate::theme::parse_hex;
 
@@ -496,12 +495,7 @@ fn onboarding_preset_card(
         .active(move |style| style.bg(palette.accent.opacity(0.18)))
         .on_hover(hover_tracker.bind(index))
         .on_click(cx.listener(move |studio, _, _, cx| {
-            studio.edit(cx, |settings| {
-                theme_tab::apply_theme_preset(settings, value)
-            });
-            studio.clear_fields();
-            studio.theme_controls = ThemeControls::default();
-            cx.notify();
+            studio.select_theme_preset(value, cx);
         }));
     if hovered && !active {
         card = card.child(motion::hover_layer(

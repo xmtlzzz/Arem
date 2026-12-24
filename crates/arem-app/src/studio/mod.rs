@@ -408,7 +408,7 @@ impl StudioView {
                 view.item_list_scroll.scroll_to_item(0);
                 view.child_list_scroll.scroll_to_item(0);
                 view.native_list_scroll.scroll_to_item(0);
-                view.theme_controls = ThemeControls::default();
+                view.theme_controls.reset_widgets();
             }
             let captured = view.inspector.receive();
             if captured {
