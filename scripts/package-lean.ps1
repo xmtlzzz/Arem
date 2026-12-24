@@ -51,6 +51,12 @@ try {
     if ($Test) { & ./scripts/test-background.ps1 -Offline }
     $leanOut = if ($OutputDir) { $OutputDir } else { Join-Path $meta.target_directory 'dist-lean' }
     & ./scripts/package-windows.ps1 -Offline -OutputDir $leanOut
+    try {
+        $leanAcl = (& icacls.exe $leanOut 2>$null | Out-String)
+        if ($LASTEXITCODE -eq 0 -and $leanAcl -match 'Low Mandatory Level') {
+            Write-Warning ("'$leanOut' has Windows Low Integrity Level; binaries launched directly from it cannot write %APPDATA%\Arem. For local testing, pass -OutputDir or set CARGO_TARGET_DIR to a normal folder.")
+        }
+    } catch {}
 } finally {
     Pop-Location
     $env:CARGO_TARGET_DIR = $oldTarget

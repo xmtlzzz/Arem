@@ -74,7 +74,7 @@ $update.Backup
 .\Update-Arem.ps1 -InstallDir $dir -RollbackFrom $update.Backup
 ```
 
-完成更新或回退后，打开 Studio 检查预览，按需重新注册 Hook 并重启资源管理器。卸载时先禁用本路径的登录启动、注销 Hook、重启资源管理器并退出托盘，再执行 `.\Update-Arem.ps1 -InstallDir $dir -Uninstall`。脚本将清单内文件（含 `arem-runtime.exe`）移入同级备份目录，保留个人配置和其他文件。确认无误后可手动清理备份。如使用其他菜单扩展，请同时核对经典菜单设置。
+完成更新或回退后，打开 Studio 检查预览，按需重新注册 Hook 并重启资源管理器。卸载时先禁用本路径的登录启动、注销 Hook、重启资源管理器并退出托盘，再执行 `.\Update-Arem.ps1 -InstallDir $dir -Uninstall`。脚本将清单内文件（含 `arem-runtime.exe`）移入同级备份目录，保留个人配置和其他文件。确认无误后可手动清理备份。如使用其他菜单扩展，请同时核对经典菜单设置。若希望脚本在移除文件前自动执行一键清理（注销 Hook、移除 Arem 登录启动项、停止常驻进程并重启资源管理器），可加 `-ForceCleanup`；该参数会在同目录存在 `arem-runtime.exe` 时调用 `arem-runtime.exe --cleanup`。
 
 ## Quick start
 

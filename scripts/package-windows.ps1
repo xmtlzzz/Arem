@@ -124,6 +124,14 @@ try {
     if ($LASTEXITCODE) { throw 'Distribution build failed' }
 
     $out = Join-Path $metadata.target_directory 'dist'
+    # A sandboxed/Low-IL repository can make Cargo outputs inherit Low Mandatory
+    # Level. That only affects local execution; ZIP extraction strips the SACL.
+    try {
+        $outAcl = (& icacls.exe (Join-Path $out 'arem-app.exe') 2>$null | Out-String)
+        if ($LASTEXITCODE -eq 0 -and $outAcl -match 'Low Mandatory Level') {
+            Write-Warning ("Local binaries under '$out' inherited Windows Low Integrity Level. Launching them directly from '$out' blocks writes to %APPDATA%\Arem. The packaged ZIP is unaffected when extracted to a normal folder. For local testing, set `$env:CARGO_TARGET_DIR to a normal folder or use scripts/dev-studio.ps1.")
+        }
+    } catch {}
     $output = $out
     if ($OutputDir) {
         $output = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)

@@ -45,6 +45,16 @@ cargo build --locked --workspace
 
 去掉 `--preview-popup` 打开 Studio；`--runtime`（或兼容别名 `--daemon`）只启动托盘服务；`--edit` 单独启动编辑器。已有常驻实例时，Studio 和预览请求会交给该实例。`arem-app.exe --convert-nss <file.nss>` 与 `--check-config` 一样是离线 CLI（不启动 GUI、不执行命令、不改配置），把 `.nss` 尽力转换为 TOML 片段并输出警告。`arem-runtime.exe` 另外提供 `--stop-resident`、`--register-hook`、`--unregister-hook`、`--enable-classic-menu`、`--disable-classic-menu` 和 `--restart-explorer` 零图形栈维护命令，安装包与卸载器直接复用它们。完整命令表见[快速开始](getting-started.md)。
 
+在沙箱或 Low Integrity Level 工作区中开发时，不要把 `target-dir` 写进 `.cargo/config.toml`（会破坏沙箱内的 workspace 构建）。可用外部目标目录脚本把三个二进制构建到仓库外并保持同步：
+
+```powershell
+./scripts/dev-studio.ps1                 # 构建并启动 Studio
+./scripts/dev-studio.ps1 -PreviewPopup   # 构建并打开弹出预览
+./scripts/dev-studio.ps1 -BuildOnly      # 只构建 arem-app / arem-runtime / arem-hook
+```
+
+`-TargetDir` 指定目标目录（优先于 `CARGO_TARGET_DIR`，默认 `D:\build-cache\arem-target`，`D:\` 不存在时退回 `%LOCALAPPDATA%\Arem-build\target`）；`-Profile debug|release|dist` 切换构建配置；`-NoHook` 跳过 `arem-hook`；`-Offline` 使用缓存依赖。脚本会通过 `icacls` 检查产物是否仍带 `Low Mandatory Level` 并给出警告。
+
 ## 格式化、Clippy 与测试
 
 提交前在仓库根目录运行：
