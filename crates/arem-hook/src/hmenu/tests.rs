@@ -1244,3 +1244,33 @@ fn light_mode_applies_to_deferred_root_and_lazy_submenu_expansion() {
     assert!(items[1].checked);
     assert!(items[1].icon_rgba.is_some());
 }
+
+// Isolate the cost of reading a real, already populated HMENU. This excludes
+// Explorer enumeration, callbacks for owner-drawn icons and popup rendering.
+#[test]
+#[ignore = "release-mode Win32 menu capture benchmark"]
+fn measure_menu_capture() {
+    let owner = MenuOwner::new(w!("AremMenuCaptureBenchmark"));
+    let menu = Menu(unsafe { CreatePopupMenu() }.unwrap());
+    for i in 0..96 {
+        let title = format!("External command {i} (&X)\tCtrl+X\0");
+        let wide: Vec<_> = title.encode_utf16().collect();
+        unsafe { AppendMenuW(menu.0, MF_STRING, i + 1, PCWSTR(wide.as_ptr())).unwrap() };
+    }
+    let mut times = Vec::with_capacity(1000);
+    for i in 0..1050 {
+        let (items, stats, budget) = unsafe { capture_timed(menu.0, owner.hwnd, false) };
+        if i == 0 {
+            assert_eq!(items.len(), 96);
+            assert!(budget.valid_command(96));
+        }
+        if i >= 50 {
+            times.push(stats.total_us);
+        }
+    }
+    times.sort_unstable();
+    eprintln!(
+        "96-row HMENU, n=1000 p50={}us p95={}us",
+        times[499], times[949]
+    );
+}
