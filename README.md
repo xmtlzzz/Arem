@@ -6,7 +6,7 @@
 
 <p align="center"><strong>用 Rust 与 GPUI 打造的 Windows 11 轻量自定义右键菜单与可视化编辑器</strong></p>
 
-<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.8"><img src="https://img.shields.io/badge/release-v0.2.8-2ea44f?style=flat-square" height="20" alt="Release v0.2.8"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
+<p align="center"><a href="https://github.com/xmtlzzz/Arem/releases/tag/v0.2.9"><img src="https://img.shields.io/badge/release-v0.2.9-2ea44f?style=flat-square" height="20" alt="Release v0.2.9"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/platform-Windows%2011%20x64-0078D4?style=flat-square&logo=windows11&logoColor=white" height="20" alt="Windows 11 x64"></a> <a href="https://github.com/xmtlzzz/Arem"><img src="https://img.shields.io/badge/Rust-1.100.1%20%2B%20GPUI-CE422B?style=flat-square&logo=rust&logoColor=white" height="20" alt="Rust + GPUI"></a> <a href="https://github.com/xmtlzzz/Arem/actions/workflows/windows.yml"><img src="https://img.shields.io/github/actions/workflow/status/xmtlzzz/Arem/windows.yml?branch=main&style=flat-square&label=CI" height="20" alt="CI"></a> <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" height="20" alt="MIT License"></a></p>
 
 <p align="center">简体中文 · <a href="README.en.md">English</a> · <a href="https://xmtlzzz.github.io/Arem/">官网展示页</a></p>
 
@@ -16,7 +16,7 @@
 
 Arem 把 Windows 11 右键菜单变成可编排的工作台：把「在终端中打开」置顶，把低频系统命令收进子菜单，或只在选中某类文件时显示自己的工具。你不需要手写 `.nss` 配置，在 Studio 里所见即所得地改完、预览、保存即可。
 
-**v0.2.8** 鼠标移到「复制路径」等目录即可逐级展开。点击或按右方向键可直接进入，按 Esc 或左方向键逐层返回。在 Studio 测试弹窗中切换跟随设置、Win32 或 GPUI，不会修改实际右键菜单的渲染设置。修复申请前台焦点失败时菜单外侧阴影周期性闪烁的问题。两种渲染器共用圆角、阴影和透明度设置，同级目录复用窗口。
+**v0.2.9** Studio 外观选中「自定义」后直接展开可视化自定义主题面板，支持配色基底、6 项取色器弹窗（色板与 HSLA/透明度滑块）及自定义快照记忆；自定义菜单的「适用目标 → 自定义」就地展开多选目标标签。优化 Win32 菜单中文首帧字形预热、跨多屏 DPI 切换重排与多级浮层 Esc 行为，并加固安装包替换映射 DLL 时的回滚及静默更新路径校验。
 
 ## 为什么选择 Arem？
 
@@ -95,18 +95,18 @@ Arem 热启动首个计时样本为 567.01 ms，其中 487.90 ms 发生在 Shell
 ## 设计边界
 
 - Arem 使用**自己的 TOML 格式**，规则设计受 Nilesoft Shell 启发，**不能把 `.nss` 当作可直接运行的配置**；系统集成会提示重叠注册，但不会改动对方。v0.2.6 通过 `arem-app.exe --convert-nss <file.nss>` 离线 CLI 与 **系统集成 → 导入 → 从 .nss 转换** 提供尽力而为的 `.nss` → Arem TOML 迁移助手，列出结构化警告并支持一键撤销；结果需人工核对，不是完整兼容层。
-- Win32 原生渲染器自 v0.2.4 起在全新配置中默认启用（v0.2.5 / v0.2.6 / v0.2.8 延续，旧配置保持原设置），可在 Studio 切换「GPUI」「Win32 试用」或「Win32 原生」。原生档覆盖任意本地文件、单个文件夹、本地驱动器、文件夹/桌面空白处、本地多选、虚拟目录、UNC 网络路径、本地图标包（SVG/PNG/ICO，含明暗变体与资源预算）以及保留 Alpha 的 Acrylic / Mica / 透明主题与不透明度低于 1.0 背景，并实时响应 `WM_SETTINGCHANGE` 刷新系统字体；`enabled` 档仅活动屏幕阅读器（以及 `trial_local_files` 的非本地场景）仍自动交给 `--compat-server`。
+- Win32 原生渲染器自 v0.2.4 起在全新配置中默认启用（v0.2.5 / v0.2.6 / v0.2.8 / v0.2.9 延续，旧配置保持原设置），可在 Studio 切换「GPUI」「Win32 试用」或「Win32 原生」。原生档覆盖任意本地文件、单个文件夹、本地驱动器、文件夹/桌面空白处、本地多选、虚拟目录、UNC 网络路径、本地图标包（SVG/PNG/ICO，含明暗变体与资源预算）以及保留 Alpha 的 Acrylic / Mica / 透明主题与不透明度低于 1.0 背景，并实时响应 `WM_SETTINGCHANGE` 刷新系统字体；`enabled` 档仅活动屏幕阅读器（以及 `trial_local_files` 的非本地场景）仍自动交给 `--compat-server`。
 - 更新脚本不会定期联网，只在你手动运行时访问正式 Releases。
 - **Studio 内手动更新**　在 **系统集成 → 软件更新** 点击「检查更新」时才会访问 GitHub Releases；下载后本地校验 SHA-256、ECDSA P-256 更新签名与 PE 头。已安装版静默原地同步升级并自动重开 Studio，便携版则打开标准安装向导。没有后台轮询。
 
 ## 快速开始
 
-> v0.2.8 的安装器、EXE 和 DLL 未签 Windows Authenticode 证书；每个发布包均附带 `.sha256` 与 ECDSA P-256 更新签名（`.sha256.sig`）。运行前请[核对安装包或 ZIP 的 SHA-256 与签名](https://xmtlzzz.github.io/Arem/?lang=zh#verify)。
+> v0.2.9 的安装器、EXE 和 DLL 未签 Windows Authenticode 证书；每个发布包均附带 `.sha256` 与 ECDSA P-256 更新签名（`.sha256.sig`）。运行前请[核对安装包或 ZIP 的 SHA-256 与签名](https://xmtlzzz.github.io/Arem/?lang=zh#verify)。
 
 v0.2.4 起，Studio 与便携更新脚本在联网升级时会使用内置公钥自动验证带版本的包名和摘要签名，缺少或无效签名会中止安装。该更新签名与 Windows Authenticode 相互独立，详见[发布签名流程](docs/release-signing.md)。
 
-1. 从 [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.8) 下载 **`Arem-0.2.8-windows-x64-setup.exe`（推荐）** 并运行。向导默认注册右键菜单 Hook、启用经典菜单并设置登录启动；安装目录位于 `%LOCALAPPDATA%\Programs\Arem`，纯当前用户、不弹 UAC。
-   便携用户可下载 `Arem-0.2.8-windows-x64.zip`，解压到固定目录并保持 `arem-app.exe`、`arem-runtime.exe`、`arem_hook.dll` 同目录。
+1. 从 [Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.9) 下载 **`Arem-0.2.9-windows-x64-setup.exe`（推荐）** 并运行。向导默认注册右键菜单 Hook、启用经典菜单并设置登录启动；安装目录位于 `%LOCALAPPDATA%\Programs\Arem`，纯当前用户、不弹 UAC。
+   便携用户可下载 `Arem-0.2.9-windows-x64.zip`，解压到固定目录并保持 `arem-app.exe`、`arem-runtime.exe`、`arem_hook.dll` 同目录。
 2. 启动 Arem Studio，在 Studio 里预览布局、主题和命令，满意后保存。
 3. 打开 **系统集成** 确认 Hook 与经典菜单状态；安装包已自动完成注册。便携版请依次点击 **启用经典菜单** → **注册 Hook** → **启用 Arem**，完成文件操作后再 **重启资源管理器**。
 

@@ -4,7 +4,7 @@
   const zh = {
     /* Metadata */
     "meta.title": `Arem — 专为 Windows 11 打造的轻量右键菜单`,
-    "meta.description": `用 Arem 整理 Windows 11 右键菜单。v0.2.8 支持多级悬停展开，在 Studio 中可直接对比 Win32 与 GPUI 弹窗。`,
+    "meta.description": `用 Arem 整理 Windows 11 右键菜单。v0.2.9 新增 Studio 可视化自定义主题面板与取色器、就地自定义目标标签、中文首帧字形预热与跨屏 DPI 重排修复。`,
 
     /* Accessibility + controls */
     "a11y.skip": `跳到正文`,
@@ -45,7 +45,7 @@
     "trust.title": `如何核对下载文件？`,
     "trust.body": `<p>请从 GitHub Releases 下载，并取同名 <code>.sha256</code> 文件。在下载目录打开 PowerShell，对实际下载的文件执行以下命令。若结果与校验文件首列不同，请勿运行。</p>`,
     "trust.limit": `同源 SHA-256 校验文件完整性；v0.2.4 起 Studio 与便携升级器还会用内置公钥自动验证 ECDSA P-256 更新签名（与 Windows Authenticode 独立）。`,
-    "trust.unsigned": `v0.2.8 的安装器、应用和 DLL 未签 Windows Authenticode 证书，但附带 SHA-256 与 ECDSA P-256 更新签名（.sha256.sig）。`,
+    "trust.unsigned": `v0.2.9 的安装器、应用和 DLL 未签 Windows Authenticode 证书，但附带 SHA-256 与 ECDSA P-256 更新签名（.sha256.sig）。`,
     "trust.badge": `附 P-256 更新签名 ·`,
     "hero.lead": `把常用命令置顶，收起低频菜单。先预览，再保存，随时切回系统菜单。`,
     "hero.download": `下载 Windows 安装包 v{version}`,
@@ -301,7 +301,7 @@
     /* Architecture */
     "architecture.eyebrow": `#architecture / 结构决定轻量`,
     "architecture.title": `三个二进制，一套安静的系统。`,
-    "architecture.lead": `v0.2.8 全新安装默认走这套轻量 Win32 原生路径（已有旧配置保持原设置）。Studio 现采用五个空间（概览 / 自定义菜单 / 右键整理 / 外观主题 / 设置与集成），并带「概览」主页与 4 步 Onboarding 向导。原生档覆盖本地图标包（SVG/PNG/ICO）、虚拟目录、UNC 路径以及保留 Alpha 的 Acrylic / Mica / 透明背景，0 个图形 DLL；<code>enabled</code> 档仅活动屏幕阅读器回退兼容渲染。可随时在 Studio → 系统集成 → 菜单渲染器 切换，并在「文件菜单加速」图形化配置自定义优先（含 :folders 与 :multi）/ 快速菜单 / 轻量图标。`,
+    "architecture.lead": `v0.2.9 全新安装默认走这套轻量 Win32 原生路径（已有旧配置保持原设置）。Studio 现采用五个空间（概览 / 自定义菜单 / 右键整理 / 外观主题 / 设置与集成），并带「概览」主页与 4 步 Onboarding 向导。原生档覆盖本地图标包（SVG/PNG/ICO）、虚拟目录、UNC 路径以及保留 Alpha 的 Acrylic / Mica / 透明背景，0 个图形 DLL；<code>enabled</code> 档仅活动屏幕阅读器回退兼容渲染。可随时在 Studio → 系统集成 → 菜单渲染器 切换，并在「文件菜单加速」图形化配置自定义优先（含 :folders 与 :multi）/ 快速菜单 / 轻量图标。`,
     "architecture.card1.kicker": `运行时拆分`,
     "architecture.card1.title": `默认 Win32 常驻模式`,
     "architecture.card1.subtitle": `符合条件的本地菜单由托盘内统一 WarmHost 提供，预热主题/DPI/DWM 并实时响应 WM_SETTINGCHANGE 刷新系统菜单字体，空闲循环完全事件驱动、零 100ms 轮询。编辑与兼容渲染按需启动 GPUI。`,
@@ -503,7 +503,7 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     /* Releases */
     "releases.eyebrow": `#releases / 小步交付`,
     "releases.title": `短小、克制的更新日志。`,
-    "releases.lead": `八个正式版，每一步都在补齐速度、可逆性与可解释性。`,
+    "releases.lead": `九个正式版，每一步都在补齐速度、可逆性与可解释性。`,
     "releases.latest": `最新`,
     "releases.devBadge": `开发分支`,
     "releases.tag.dev": `main 分支`,
@@ -515,6 +515,10 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     "releases.025.security": `安全加固 · 当前用户命名管道 DACL · Hook 安装串行化与绑定 HMENU 的菜单快照 · <code>ShellCommand</code> <code>AREM_SEL_*</code> 环境变量 + 带引号的 <code>@sel.*_ps</code> / <code>@sel.*_cmd</code> 模板`,
     "releases.025.runtime": `运行时生命周期、WarmHost 与实机打磨 · <code>--compat-server</code> 同步 StopResident/ReloadConfig 且不重复安装任务栏 Hook · 事件驱动空闲循环、零 100ms 轮询 · 统一 WarmHost 预热主题/DPI/DWM，消除冷启动 #1 离群样本 · 实时响应 <code>WM_SETTINGCHANGE</code> 刷新系统菜单字体 · 内嵌 <code>arem-runtime.exe</code> 托盘图标资源`,
     "releases.025.explorer": `资源管理器与网络韧性 · STA COM 单元与唯一活动 <code>SHELLDLL_DefView</code> 匹配，支持多标签资源管理器 · ±4 px 指针抖动容差 · 空闲 5s 释放 COM 缓存并退避到 250ms 轮询 · UNC 同步图标提取保护`,
+    "releases.029.summary": `Studio 新增可视化自定义主题编辑器与取色器，优化多屏 DPI 重排、中文首帧字形预热与升级加固。`,
+    "releases.029.studio": `Studio 外观选中「自定义」后直接展开内联自定义主题面板，含配色基底、6 项可视化取色器弹窗（色板与 HSLA/透明度滑块）、不透明度/圆角滑块，并记住自定义配色快照；自定义菜单「适用目标 → 自定义」保持选中并就地展开多选目标标签。`,
+    "releases.029.menu": `Win32 菜单在后台宿主预热中文回退字形缩短冷开首帧显示耗时，跳过空闲命中测试并统一多级浮层 <code>Esc</code> 行为，修复跨显示器边界 <code>WM_DPICHANGED</code> 重排并保持选中命令可见。`,
+    "releases.029.installer": `安装包替换可执行文件前安全重命名已映射的 <code>arem_hook.dll</code> 并测试回滚；应用内静默更新严格核对当前用户安装路径与卸载程序配对。`,
     "releases.028.summary": `多级菜单支持悬停展开，Studio 可以直接对比两种渲染器。`,
     "releases.028.menus": `鼠标移到「复制路径」等目录即可逐级展开。点击或按右方向键可直接进入，按 Esc 或左方向键逐层返回。`,
     "releases.028.preview": `在 Studio 测试弹窗中切换跟随设置、Win32 或 GPUI，不会修改实际右键菜单的渲染设置。`,
@@ -583,7 +587,7 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     "faq.q1": `Arem 会修改 HKLM 或禁用其他 Shell 扩展吗？`,
     "faq.a1": `<p>不会。注册、经典菜单开关与虚拟文件夹关联都只写入 <code>HKCU</code>。Arem 从不修改 <code>HKLM</code>，也从不禁用第三方扩展。在第三方 COM 基准测试中，测试脚本只临时屏蔽 <code>HKCU</code> 下的条目，结束后立即恢复。</p>`,
     "faq.q2": `如何切换 GPUI 和 Win32？`,
-    "faq.a2": `<p>在 Studio 的「系统集成 → 菜单渲染器」选择并保存。v0.2.8 全新安装默认 <code>Win32 原生</code>（<code>enabled</code>），已有旧配置保持原设置不强切。Win32 原生覆盖本地文件、文件夹、驱动器、空白处、本地多选、虚拟目录、UNC 路径、本地图标包（SVG/PNG/ICO，含明暗变体与资源预算），以及保留 Alpha 的 Acrylic / Mica / 透明主题与不透明度低于 1.0 背景；<code>enabled</code> 档仅活动屏幕阅读器回退兼容渲染，<code>trial_local_files</code> 仍只覆盖较窄的本地场景。「文件菜单加速」（含 <code>:folders</code>、<code>:multi</code> 与自定义扩展名）可在同一标签页下方图形化配置，也可通过 Studio 搜索直达并自动展开。</p>`,
+    "faq.a2": `<p>在 Studio 的「系统集成 → 菜单渲染器」选择并保存。v0.2.9 全新安装默认 <code>Win32 原生</code>（<code>enabled</code>），已有旧配置保持原设置不强切。Win32 原生覆盖本地文件、文件夹、驱动器、空白处、本地多选、虚拟目录、UNC 路径、本地图标包（SVG/PNG/ICO，含明暗变体与资源预算），以及保留 Alpha 的 Acrylic / Mica / 透明主题与不透明度低于 1.0 背景；<code>enabled</code> 档仅活动屏幕阅读器回退兼容渲染，<code>trial_local_files</code> 仍只覆盖较窄的本地场景。「文件菜单加速」（含 <code>:folders</code>、<code>:multi</code> 与自定义扩展名）可在同一标签页下方图形化配置，也可通过 Studio 搜索直达并自动展开。</p>`,
     "faq.q3": `为什么完整菜单冷启动约 552 ms，而自定义优先只要 24.20 ms？`,
     "faq.a3": `<p>完整系统菜单的层 2 包含 Windows 自己初始化原生菜单与第三方 COM 扩展的成本，同机 Windows 经典本身就需要 546.58 ms，Arem v0.2.5 实测 552.41 ms（+5.83 ms）；热启动 Arem 176.12 ms、Windows 175.47 ms（+0.65 ms，P95 快 13.70 ms）、Nilesoft 222.00 ms；Nilesoft 冷启动 738.30 ms（Arem −185.89 ms）。只有显式启用 <code>custom_first_extensions</code>（并启用 Win32 原生渲染器）的自定义优先模式才达到冷 24.20 / 热 22.36 ms（20/20 有效、20/20 命中，冷/热各 10/10 ≤ 60 ms）：命中文件时它先只渲染匹配的自定义命令与「完整菜单」入口，跳过 Explorer 枚举第三方 COM 与构建完整系统菜单 / HMENU 的过程，所以首屏只需 20 多 ms；这不是“啥都不加”的默认速度，也不是完整菜单的速度。点击「完整菜单」或按 Shift 右键后才展开完整菜单，点击后的构建等待未计入；完整菜单本身从不宣称冷态低于 150 ms。可在 Studio → 系统集成 → 文件菜单加速 图形化配置。</p>`,
     "faq.q4": `Arem 能导入现有的 Nilesoft <code>.nss</code> 脚本吗？`,
@@ -600,8 +604,8 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     "faq.a9": `<p>资源管理器探测使用 STA COM 单元并匹配唯一活动的 <code>SHELLDLL_DefView</code>，多标签资源管理器也能定位正确标签页，并以 ±4 px 指针抖动容差适配高 DPI 点击。离开资源管理器 5s 后会释放空闲 COM 缓存，探测退避到 250ms；同步 UNC 图标提取保护可避免 SMB 卡顿。所有交互式 Win32 弹窗共用统一 WarmHost，预热当前主题、DPI 与 DWM 外观，消除 v0.2.4 的冷启动 #1 离群样本（115.28 ms → 25.83 ms，−77.6%），并在 <code>WM_SETTINGCHANGE</code> 时实时刷新系统菜单字体。空闲循环完全事件驱动、零 100ms 轮询；<code>--compat-server</code> 同步 StopResident/ReloadConfig 且不重复安装任务栏 Hook；<code>arem-runtime.exe</code> 内嵌托盘图标资源。</p>`,
     "faq.q10": `v0.2.6 有哪些变化？`,
     "faq.a10": `<p>v0.2.6 将 Win32 原生渲染器扩展到本地图标包（SVG/PNG/ICO，含明暗变体与资源预算）、虚拟目录、UNC 路径（零 SMB 阻塞）以及保留 Alpha 的 Acrylic / Mica / 透明主题与不透明度低于 1.0 背景，全部 0 个图形 DLL；<code>enabled</code> 档仅活动屏幕阅读器仍回退 <code>--compat-server</code>（<code>trial_local_files</code> 保持更窄的本地范围）。登录启动改为直接运行 <code>arem-runtime.exe --runtime</code>，对 <code>native_renderer = "off"</code> 带防循环回退委托，并无缝迁移旧 <code>arem-app.exe --runtime</code> 项。此外新增尽力而为的 Nilesoft <code>.nss</code> → Arem TOML 迁移助手（离线 <code>--convert-nss &lt;file.nss&gt;</code> CLI 与 Studio → 系统集成 → 导入 转换，附结构化警告与一键撤销）、可选 <code>:multi</code> 自定义优先 token（完整本地项校验与 Studio 勾选/搜索），以及由 <code>scripts/generate_manifests.py</code> 生成 Winget/Scoop 清单与 <code>docs/packaging.md</code> 指南。本页基准数字仍为 2026-12-20 / 2026-12-21 <strong>Arem v0.2.5</strong> 单机实测，未重标为 v0.2.6；v0.2.6 仍未签 Authenticode，附带 <code>.sha256</code> 与 ECDSA P-256 <code>.sha256.sig</code> 更新签名。</p>`,
-    "faq.q11": `v0.2.8 有哪些变化？`,
-    "faq.a11": `<p>鼠标移到「复制路径」等目录即可逐级展开。点击或按右方向键可直接进入，按 Esc 或左方向键逐层返回。在 Studio 测试弹窗中切换跟随设置、Win32 或 GPUI，不会修改实际右键菜单的渲染设置。修复申请前台焦点失败时菜单外侧阴影周期性闪烁的问题。两种渲染器共用圆角、阴影和透明度设置，同级目录复用窗口。</p>`,
+    "faq.q11": `v0.2.9 有哪些变化？`,
+    "faq.a11": `<p>Studio 外观选中「自定义」后立即展开内联可视化自定义主题面板，提供配色基底、6 项取色器弹窗（色板与 HSLA/透明度滑块）、不透明度/圆角滑块，并记住自定义配色快照；自定义菜单「适用目标 → 自定义」就地展开多选目标标签。Win32 菜单在后台预热中文回退字形、跳过空闲命中测试、统一多级浮层 <code>Esc</code> 行为，并修复跨多屏边界的 <code>WM_DPICHANGED</code> 重排与选中项可见性。安装包支持已映射 <code>arem_hook.dll</code> 的重命名回滚，静默更新也会校验安装路径与卸载程序配对。</p>`,
 
     /* CTA + footer */
     "cta.eyebrow": `准备好了就开始`,
@@ -639,7 +643,7 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
   const en = {
     /* Metadata */
     "meta.title": `Arem — A fast, visual context menu for Windows 11`,
-    "meta.description": `Organize your Windows 11 context menu with Arem. In v0.2.8, hover to expand nested menus and compare Win32 and GPUI popups in Studio.`,
+    "meta.description": `Organize your Windows 11 context menu with Arem. In v0.2.9, Studio adds an inline visual custom theme editor with color pickers, inline custom target chips, faster Chinese glyph prewarming, and multi-monitor DPI reflow fixes.`,
 
     /* Accessibility + controls */
     "a11y.skip": `Skip to content`,
@@ -680,7 +684,7 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     "trust.title": `How do I verify a download?`,
     "trust.body": `<p>Download from GitHub Releases along with the matching <code>.sha256</code> file. Run the appropriate PowerShell command in your download folder. Stop if the result differs from the first field of the checksum file.</p>`,
     "trust.limit": `A checksum from the same release checks file integrity; starting with v0.2.4, Studio and the portable updater also verify the ECDSA P-256 update signature against the built-in public key (separate from Windows Authenticode).`,
-    "trust.unsigned": `The installer, executables and DLL do not carry a Windows Authenticode certificate; each v0.2.8 package ships with SHA-256 and an ECDSA P-256 update signature (.sha256.sig).`,
+    "trust.unsigned": `The installer, executables and DLL do not carry a Windows Authenticode certificate; each v0.2.9 package ships with SHA-256 and an ECDSA P-256 update signature (.sha256.sig).`,
     "trust.badge": `P-256 update-signed ·`,
     "hero.lead": `Pin frequent commands, hide clutter and preview changes before saving. Switch back to the Windows menu anytime.`,
     "hero.download": `Download Installer v{version}`,
@@ -936,7 +940,7 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     /* Architecture */
     "architecture.eyebrow": `#architecture / lean by construction`,
     "architecture.title": `Three binaries. One quiet system.`,
-    "architecture.lead": `Fresh v0.2.8 installs default to this lightweight Win32 native path (existing configs keep their prior renderer). Studio now uses five spaces (Overview / Custom Menu / Organize Menu / Theme / Settings & Integration) with a Home dashboard and 4-step Onboarding Wizard. Native mode covers local icon packs (SVG/PNG/ICO), virtual folders, UNC paths and alpha-preserving Acrylic / Mica / Transparent backdrops with 0 GPU DLLs; under enabled, only active screen readers fall back to compatibility rendering. Switch anytime in Studio → System integration → Menu renderer, and configure custom-first (including :folders and :multi) / fast menu / light icons graphically under File Menu Acceleration.`,
+    "architecture.lead": `Fresh v0.2.9 installs default to this lightweight Win32 native path (existing configs keep their prior renderer). Studio now uses five spaces (Overview / Custom Menu / Organize Menu / Theme / Settings & Integration) with a Home dashboard and 4-step Onboarding Wizard. Native mode covers local icon packs (SVG/PNG/ICO), virtual folders, UNC paths and alpha-preserving Acrylic / Mica / Transparent backdrops with 0 GPU DLLs; under enabled, only active screen readers fall back to compatibility rendering. Switch anytime in Studio → System integration → Menu renderer, and configure custom-first (including :folders and :multi) / fast menu / light icons graphically under File Menu Acceleration.`,
     "architecture.card1.kicker": `Split runtime`,
     "architecture.card1.title": `Default Win32 tray mode`,
     "architecture.card1.subtitle": `Eligible local menus are served by the tray's unified WarmHost with theme/DPI/DWM prewarm and live WM_SETTINGCHANGE font refresh, using an event-driven idle loop with zero 100ms polling. GPUI opens for Studio and compatibility rendering.`,
@@ -1139,7 +1143,7 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     /* Releases */
     "releases.eyebrow": `#releases / shipping small`,
     "releases.title": `A short, deliberate changelog.`,
-    "releases.lead": `Eight releases, each tightening latency, reversibility and observability.`,
+    "releases.lead": `Nine releases, each tightening latency, reversibility and observability.`,
     "releases.latest": `Latest`,
     "releases.devBadge": `In Development`,
     "releases.tag.dev": `main branch`,
@@ -1151,6 +1155,10 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     "releases.025.security": `Security hardening · current-user named-pipe DACL · serialized hook install &amp; HMENU-bound menu snapshots · <code>ShellCommand</code> <code>AREM_SEL_*</code> env vars + quoted <code>@sel.*_ps</code> / <code>@sel.*_cmd</code> templates`,
     "releases.025.runtime": `Runtime lifecycle, WarmHost &amp; live polish · <code>--compat-server</code> StopResident/ReloadConfig sync without duplicate taskbar hook · event-driven idle loop with zero 100ms polling · unified WarmHost theme/DPI/DWM prewarm eliminates the Cold #1 outlier · live <code>WM_SETTINGCHANGE</code> system menu font refresh · embedded <code>arem-runtime.exe</code> tray icon resource`,
     "releases.025.explorer": `Explorer &amp; network resilience · STA COM apartment + unique active <code>SHELLDLL_DefView</code> matching for multi-tab Explorer · ±4 px pointer jitter tolerance · 5s idle COM cache release &amp; 250ms away polling · UNC synchronous icon extraction guard`,
+    "releases.029.summary": `Visual custom theme editor in Studio, multi-monitor DPI reflow, background Chinese glyph prewarming, and safer upgrades.`,
+    "releases.029.studio": `Selecting <strong>Custom</strong> under Studio Appearance immediately opens an inline visual custom theme editor with starting palette bases, six interactive color pickers (palette + HSLA/alpha sliders), opacity/radius sliders, and saved custom palette memory across preset switches; Custom Menu's <strong>Applies to → Custom</strong> keeps Custom selected and reveals target chips inline.`,
+    "releases.029.menu": `Win32 menus prewarm Chinese fallback glyphs on the background host before the first frame, skip idle hit testing, handle <code>Esc</code> consistently across flyouts, and reflow <code>WM_DPICHANGED</code> across monitor seams while keeping the selected command visible.`,
+    "releases.029.installer": `Installer renames a mapped <code>arem_hook.dll</code> before replacing executables with tested rollback, and silent per-user in-app updates require a matching install directory and uninstaller pair.`,
     "releases.028.summary": `Cascading submenus and renderer comparisons in Studio.`,
     "releases.028.menus": `Hover to expand nested menus. Click or press Right to enter, then press Esc or Left to go back one level.`,
     "releases.028.preview": `Choose Auto, Win32 or GPUI for a Studio test popup without changing the renderer for Explorer.`,
@@ -1219,7 +1227,7 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     "faq.q1": `Does Arem modify HKLM or disable other shell extensions?`,
     "faq.a1": `<p>No. Registration, the classic-menu toggle and virtual-folder associations are written under <code>HKCU</code> only. Arem never edits <code>HKLM</code> and never disables third-party extensions. While benchmarking third-party COM, the test harness temporarily blocks entries under <code>HKCU</code> and restores them afterwards.</p>`,
     "faq.q2": `How do I switch between GPUI and Win32?`,
-    "faq.a2": `<p>Open Studio → System integration → Menu renderer and save your choice. Fresh v0.2.8 installs default to <code>Win32 native</code> (<code>enabled</code>) without overriding existing configs. Win32 native covers local files, folders, drives, folder/desktop backgrounds, local multi-selection, virtual folders, UNC paths, local icon packs (SVG/PNG/ICO with light/dark variants and budgets) and alpha-preserving Acrylic / Mica / Transparent backdrops with opacity below 1.0; under <code>enabled</code>, only active screen readers fall back to compatibility rendering, while <code>trial_local_files</code> keeps its narrower local scope. File Menu Acceleration (including <code>:folders</code>, <code>:multi</code> and custom extensions) can be configured graphically in the section below on the same tab, or reached from Studio search.</p>`,
+    "faq.a2": `<p>Open Studio → System integration → Menu renderer and save your choice. Fresh v0.2.9 installs default to <code>Win32 native</code> (<code>enabled</code>) without overriding existing configs. Win32 native covers local files, folders, drives, folder/desktop backgrounds, local multi-selection, virtual folders, UNC paths, local icon packs (SVG/PNG/ICO with light/dark variants and budgets) and alpha-preserving Acrylic / Mica / Transparent backdrops with opacity below 1.0; under <code>enabled</code>, only active screen readers fall back to compatibility rendering, while <code>trial_local_files</code> keeps its narrower local scope. File Menu Acceleration (including <code>:folders</code>, <code>:multi</code> and custom extensions) can be configured graphically in the section below on the same tab, or reached from Studio search.</p>`,
     "faq.q3": `Why is full-menu cold about 552 ms while custom-first takes 24.20 ms?`,
     "faq.a3": `<p>Full-menu Layer 2 includes Windows building its own native menu and loading third-party COM handlers, which already costs 546.58 ms for Windows classic on the same PC; Arem v0.2.5 measured 552.41 ms (+5.83 ms). Warm: Arem 176.12 ms, Windows 175.47 ms (+0.65 ms, P95 13.70 ms faster), Nilesoft 222.00 ms. Nilesoft cold was 738.30 ms (Arem −185.89 ms). Only opt-in <code>custom_first_extensions</code> (with the Win32 native renderer enabled) reaches 24.20 / 22.36 ms cold/warm (20/20 valid, 20/20 hits, 10/10 ≤ 60 ms each): on a matching file it first draws only the matched custom commands and the Full menu entry, skipping Explorer's third-party COM enumeration and full system-menu / HMENU construction, which is why the first screen takes 20-odd ms. This is neither the default out-of-the-box speed nor the full-menu speed. The full system menu is requested only after clicking Full menu or Shift+right-click, and that build wait is excluded. Full menus never claim sub-150 ms cold. Configure it graphically in Studio → System integration → File Menu Acceleration.</p>`,
     "faq.q4": `Can Arem import existing Nilesoft <code>.nss</code> scripts?`,
@@ -1236,8 +1244,8 @@ action = { type = "shell_command", script = "Write-Output @sel.path_ps", shell =
     "faq.a9": `<p>The Explorer probe uses an STA COM apartment and matches the unique active <code>SHELLDLL_DefView</code>, so multi-tab Explorer windows resolve the right tab, with ±4 px pointer jitter tolerance for high-DPI clicks. Idle COM caches are released after 5s away from Explorer and probing backs off to 250ms; a synchronous UNC icon extraction guard prevents SMB stalls. All interactive Win32 popups share a unified WarmHost that prewarms active theme, DPI and DWM appearance, eliminating v0.2.4's Cold #1 outlier (115.28 ms → 25.83 ms, −77.6%), while <code>WM_SETTINGCHANGE</code> refreshes the system menu font live. The idle loop is event-driven with zero 100ms polling, <code>--compat-server</code> syncs StopResident/ReloadConfig without a duplicate taskbar hook, and <code>arem-runtime.exe</code> embeds its tray icon resource.</p>`,
     "faq.q10": `What changed in v0.2.6?`,
     "faq.a10": `<p>v0.2.6 extends the Win32 native renderer to local icon packs (SVG/PNG/ICO with light/dark variants and budgets), virtual folders, UNC paths (zero SMB blocking) and alpha-preserving Acrylic / Mica / Transparent backdrops with opacity below 1.0 — all with 0 GPU DLLs. Under <code>enabled</code>, only active screen readers still fall back to <code>--compat-server</code> (<code>trial_local_files</code> keeps its narrower local scope). Login startup now runs <code>arem-runtime.exe --runtime</code> directly with loop-proof fallback delegation for <code>native_renderer = "off"</code> and seamless migration of legacy <code>arem-app.exe --runtime</code> entries. It also adds the best-effort Nilesoft <code>.nss</code> → Arem TOML migration helper (offline <code>--convert-nss &lt;file.nss&gt;</code> CLI and Studio → System Integration → Import conversion with structured warnings and one-click undo), the opt-in <code>:multi</code> custom-first token with full local-item validation and Studio toggle/search, and Winget/Scoop manifest generation via <code>scripts/generate_manifests.py</code> plus the <code>docs/packaging.md</code> guide. Benchmark numbers on this page remain the 2026-12-20 / 2026-12-21 <strong>Arem v0.2.5</strong> single-machine measurements, not relabeled v0.2.6; v0.2.6 packages are still Authenticode-unsigned and ship <code>.sha256</code> plus ECDSA P-256 <code>.sha256.sig</code> update signatures.</p>`,
-    "faq.q11": `What changed in v0.2.8?`,
-    "faq.a11": `<p>Hover to expand nested menus. Click or press Right to enter, then press Esc or Left to go back one level. Choose Auto, Win32 or GPUI for a Studio test popup without changing the renderer for Explorer. Fixed pulsing shadows when Windows denies foreground activation. Both renderers share corner, shadow and opacity settings and reuse windows for sibling menus.</p>`,
+    "faq.q11": `What changed in v0.2.9?`,
+    "faq.a11": `<p>Selecting Custom under Studio Appearance now opens an inline visual custom theme editor with starting palette bases, six interactive color pickers (palette + HSLA/alpha sliders), opacity/radius sliders, and saved custom palette memory across preset switches; Custom Menu's Applies to → Custom shows target chips inline. Win32 menus prewarm Chinese fallback glyphs on the background host before the first frame, skip idle hit testing, handle <code>Esc</code> consistently across flyouts, and reflow <code>WM_DPICHANGED</code> across monitor seams while keeping the selected command visible. The installer also renames a mapped <code>arem_hook.dll</code> with tested rollback, and silent updates verify the matching per-user install path and uninstaller pair.</p>`,
 
     /* CTA + footer */
     "cta.eyebrow": `Ready when you are`,

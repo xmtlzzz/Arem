@@ -4,11 +4,11 @@ Arem 面向 **Windows 11 x64**。第一次使用建议先打开 Studio 预览，
 
 Studio 采用 **5 个空间**布局（`概览 / Overview`、`自定义菜单 / Custom Menu`、`右键整理 / Organize Menu`、`外观主题 / Theme`、`设置与集成 / Settings & Integration`），首次启动提供内置的单屏 **4 步 Onboarding 向导（向导 / Setup Guide）**：固定页眉页脚、实时预览、弹簧进度条、方向切换过渡，并支持 `Esc`、`←`、`→`、`Enter` 键盘导航。向导可跳过，也可稍后从设置重新打开。
 
-> 便携版的升级、回退与登录启动细节见 [PORTABLE.md](PORTABLE.md)。最新版本见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.8)。
+> 便携版的升级、回退与登录启动细节见 [PORTABLE.md](PORTABLE.md)。最新版本见 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.9)。
 
-## 1. 安装包安装（推荐，v0.2.8）
+## 1. 安装包安装（推荐，v0.2.9）
 
-1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.8) 下载 `Arem-0.2.8-windows-x64-setup.exe` 和对应的 `.sha256` / `.sha256.sig`，先核对哈希与签名。`v0.2.8` 未签 Windows Authenticode 证书，仍使用 ECDSA P-256 更新签名与 SHA-256 校验。
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.9) 下载 `Arem-0.2.9-windows-x64-setup.exe` 和对应的 `.sha256` / `.sha256.sig`，先核对哈希与签名。`v0.2.9` 未签 Windows Authenticode 证书，仍使用 ECDSA P-256 更新签名与 SHA-256 校验。
 2. 双击安装包。向导为**纯当前用户安装**（`PrivilegesRequired=lowest`），不会弹出 UAC；默认目录是 `%LOCALAPPDATA%\Programs\Arem`。
 3. 保持默认勾选 **注册右键菜单 Hook 并启用经典菜单** 与 **登录 Windows 时自动启动**；桌面快捷方式默认不勾选，可按需选择。
 4. 安装完成后可直接启动 Arem Studio。安装向导还会提供「立即重启资源管理器」选项，首次安装时建议勾选以立刻加载扩展；首次打开 Studio 时会显示内置的 4 步 Onboarding 向导。
@@ -17,9 +17,9 @@ Studio 采用 **5 个空间**布局（`概览 / Overview`、`自定义菜单 / C
 
 **Studio 内手动更新**：打开 **系统集成 → 软件更新**，点击「检查更新」才会访问 GitHub Releases。发现新版本后，Arem 下载安装包并在本地严格校验 SHA-256、ECDSA P-256 更新签名与 PE 头；已安装版通过静默模式原地同步升级，完成后自动重新打开新版 Studio，便携版则打开标准安装向导让你确认目录。Arem 不会在启动、切页或托盘运行时自动联网。
 
-## 2. 便携版安装（v0.2.8，可选）
+## 2. 便携版安装（v0.2.9，可选）
 
-1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.8) 下载 `Arem-0.2.8-windows-x64.zip` 和对应的 `.zip.sha256` / `.zip.sha256.sig`。
+1. 从 [GitHub Releases](https://github.com/xmtlzzz/Arem/releases/tag/v0.2.9) 下载 `Arem-0.2.9-windows-x64.zip` 和对应的 `.zip.sha256` / `.zip.sha256.sig`。
 2. 解压到固定目录，例如 `D:\Apps\Arem`。不要直接在压缩包里运行，也不要把不同构建的文件混在一起。
 3. 让下面三个文件保持同目录。`Update-Arem.ps1` 会按 `SHA256SUMS.txt` 联合核对它们及全部清单文件。
 
@@ -116,7 +116,7 @@ cargo build --locked --workspace
 
 ## 5. 菜单渲染器：GPUI / Win32 试用 / Win32 原生
 
-> **自 v0.2.4 起**在找不到配置文件时默认选择 Win32 原生，v0.2.5、v0.2.6 与 v0.2.8 延续该默认。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。手动删除配置文件后，下次加载会使用新默认值。在 Studio 选择恢复默认设置也会将草稿切换至 Win32 原生，保存后生效。
+> **自 v0.2.4 起**在找不到配置文件时默认选择 Win32 原生，v0.2.5、v0.2.6、v0.2.8 与 v0.2.9 延续该默认。已有配置沿用原设置，省略 `native_renderer` 的旧文件继续使用 GPUI。手动删除配置文件后，下次加载会使用新默认值。在 Studio 选择恢复默认设置也会将草稿切换至 Win32 原生，保存后生效。
 
 在 **系统集成 → 菜单渲染器** 可在三档之间切换，保存后在同一个常驻实例中生效：
 
