@@ -899,8 +899,11 @@ impl RuntimeHost for RuntimeHostImpl {
         )
     }
 
-    fn prewarm_native_popup(&self, theme: &arem_core::ThemeConfig) {
-        arem_win::native_menu::prewarm_popup_host_with_theme(theme);
+    fn prewarm_native_popup(&self, settings: &Settings) {
+        arem_win::native_menu::prewarm_popup_host_for_locale(
+            &settings.core.theme,
+            settings.core.behavior.locale,
+        );
     }
 
     fn execute_custom(&self, pending: PendingCustomAction) {

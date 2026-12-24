@@ -101,13 +101,13 @@ impl RuntimeHost for FakeHost {
         (self.native)(bridge, context, reply, receiver)
     }
 
-    fn prewarm_native_popup(&self, theme: &arem_core::ThemeConfig) {
+    fn prewarm_native_popup(&self, settings: &Settings) {
         self.counts.prewarm.fetch_add(1, Ordering::Relaxed);
         self.counts
             .prewarm_themes
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(theme.clone());
+            .push(settings.core.theme.clone());
     }
 
     fn execute_custom(&self, _pending: PendingCustomAction) {

@@ -58,7 +58,7 @@ pub trait RuntimeHost: Send + Sync {
         load: &mut BranchLoader<'_>,
     ) -> NativeTrialRun;
     /// Starts the reusable Win32 popup host ahead of the first context menu.
-    fn prewarm_native_popup(&self, theme: &arem_core::ThemeConfig);
+    fn prewarm_native_popup(&self, settings: &Settings);
     fn execute_custom(&self, pending: PendingCustomAction);
     /// Applies a validated settings snapshot to the tray, taskbar listener and
     /// language/enablement state. Never called for a failed reload.
@@ -305,7 +305,7 @@ impl RuntimeService {
             && !self.inspector.is_armed()
             && popup_prewarm_config_eligible(&settings, false)
         {
-            self.host.prewarm_native_popup(&settings.core.theme);
+            self.host.prewarm_native_popup(&settings);
         }
     }
 
@@ -377,7 +377,7 @@ impl RuntimeService {
             && popup_prewarm_config_eligible(&settings, false)
             && !self.stopping.load(Ordering::Acquire)
         {
-            self.host.prewarm_native_popup(&settings.core.theme);
+            self.host.prewarm_native_popup(&settings);
         }
         response
     }

@@ -55,7 +55,10 @@ pub(super) use warm_host::WarmOpenRequest;
 #[cfg(test)]
 pub(super) use warm_host::WarmPopupHost;
 use warm_host::{WarmCommand, WarmEnqueueResult, warm_popup_host_sender};
-pub use warm_host::{prewarm_popup_host, prewarm_popup_host_with_theme, shutdown_warm_popup_host};
+pub use warm_host::{
+    prewarm_popup_host, prewarm_popup_host_for_locale, prewarm_popup_host_with_theme,
+    shutdown_warm_popup_host,
+};
 use wndproc::popup_wnd_proc;
 
 impl PopupWindowAppearance {

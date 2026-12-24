@@ -842,6 +842,20 @@ impl NativeMenuRenderer {
         self.ensure_fonts(dpi.max(96), font_size)
     }
 
+    /// Realize Chinese fallback glyphs once on the background host while
+    /// Explorer is still collecting items. No popup surface is needed.
+    pub(super) fn prewarm_chinese_text(&self) {
+        let Some(fonts) = &self.fonts else { return };
+        let dc = unsafe { CreateCompatibleDC(None) };
+        if dc.is_invalid() {
+            return;
+        }
+        if let Some(_guard) = SelectedGdiObject::select(dc, fonts.normal.handle()) {
+            measure_text_px(dc, "菜单");
+        }
+        let _ = unsafe { DeleteDC(dc) };
+    }
+
     #[cfg(test)]
     pub(super) fn reset_frame_counters(&mut self) {
         self.render_calls = 0;

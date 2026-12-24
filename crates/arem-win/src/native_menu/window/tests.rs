@@ -212,6 +212,7 @@ fn prewarm_fonts_prepares_font_cache_without_allocating_surface() {
     assert!(host.renderer.surface().is_none());
     assert_eq!(host.renderer.font_cache_key(), None);
     host.prewarm_fonts(144, 14.0).expect("prewarm fonts");
+    host.renderer.prewarm_chinese_text();
     assert_eq!(host.renderer.font_cache_key(), Some((144, 140)));
     assert!(
         host.renderer.surface().is_none(),
@@ -518,4 +519,39 @@ fn ime_association_restores_reused_hwnd_before_next_searchable_menu() {
         assert_eq!(state.borrow().restore_calls, 1);
     }
     assert_eq!(state.borrow().restore_calls, 2);
+}
+
+#[test]
+#[ignore = "measure with one fresh process per sample"]
+fn measure_first_native_frame() {
+    enable_per_monitor_dpi_v2();
+    let theme = ThemeConfig::from_preset(ThemePreset::DarkFluent);
+    let mut view = test_view(28);
+    for (i, row) in view.items.iter_mut().enumerate() {
+        if let MenuViewItem::Action(r) = row {
+            r.title = format!("菜单命令 文件 Copy {i}");
+        }
+    }
+    let state = NativeMenuState::new(
+        view,
+        NativeMenuPalette::from_theme(&theme),
+        Some((1600., 1200.)),
+    );
+    let mut host = WarmPopupHost::new();
+    let start = Instant::now();
+    host.prewarm_with_theme(&theme).unwrap();
+    if std::env::var("AREM_TEST_PRIME").as_deref() == Ok("1") {
+        host.renderer.prewarm_chinese_text();
+    }
+    let prep = start.elapsed();
+    let dpi = host.renderer.font_cache_key().unwrap().0;
+    let start = Instant::now();
+    host.renderer.render(&state, dpi).unwrap();
+    let frame = start.elapsed();
+    eprintln!(
+        "first_frame_us prep={} frame={}",
+        prep.as_micros(),
+        frame.as_micros()
+    );
+    drop(host);
 }

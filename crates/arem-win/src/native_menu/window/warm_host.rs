@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-use arem_core::{MenuView, ThemeConfig};
+use arem_core::{MenuView, ThemeConfig, UiLocale};
 use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -265,7 +265,12 @@ pub fn prewarm_popup_host() {
 /// Starts the warm host thread ahead of the first interactive popup and preconfigures its
 /// hidden window, fonts, and appearance for the active [`ThemeConfig`].
 pub fn prewarm_popup_host_with_theme(theme: &ThemeConfig) {
-    let _ = warm_popup_host_sender_with(Some(theme));
+    prewarm_popup_host_for_locale(theme, UiLocale::default());
+}
+
+/// Include the configured language when preparing the first frame.
+pub fn prewarm_popup_host_for_locale(theme: &ThemeConfig, locale: UiLocale) {
+    let _ = warm_popup_host_sender_with(Some((theme, locale)));
 }
 
 /// Returns the warm host sender, spawning `"arem-native-popup-host"` on first use.
@@ -274,7 +279,7 @@ pub(super) fn warm_popup_host_sender() -> Option<mpsc::Sender<WarmCommand>> {
 }
 
 fn warm_popup_host_sender_with(
-    prewarm_theme: Option<&ThemeConfig>,
+    prewarm_theme: Option<(&ThemeConfig, UiLocale)>,
 ) -> Option<mpsc::Sender<WarmCommand>> {
     let mut slot = WARM_POPUP_HOST
         .lock()
@@ -286,7 +291,7 @@ fn warm_popup_host_sender_with(
         return Some(handle.sender.clone());
     }
     let (sender, receiver) = mpsc::channel();
-    let prewarm_theme = prewarm_theme.cloned();
+    let prewarm_theme = prewarm_theme.map(|(theme, locale)| (theme.clone(), locale));
     let join = std::thread::Builder::new()
         .name("arem-native-popup-host".into())
         .spawn(move || run_warm_popup_host(receiver, prewarm_theme))
@@ -298,16 +303,29 @@ fn warm_popup_host_sender_with(
     Some(sender)
 }
 
-fn run_warm_popup_host(receiver: mpsc::Receiver<WarmCommand>, prewarm_theme: Option<ThemeConfig>) {
+fn run_warm_popup_host(
+    receiver: mpsc::Receiver<WarmCommand>,
+    prewarm_theme: Option<(ThemeConfig, UiLocale)>,
+) {
     enable_per_monitor_dpi_v2();
     let mut host = WarmPopupHost::new();
-    if let Some(theme) = prewarm_theme
-        && let Err(error) = host.prewarm_with_theme(&theme)
-    {
-        tracing::debug!(%error, "Could not prewarm the warm native popup host");
+    let mut queued = None;
+    if let Some((theme, locale)) = prewarm_theme {
+        if let Err(error) = host.prewarm_with_theme(&theme) {
+            tracing::debug!(%error, "Could not prewarm the warm native popup host");
+        } else if locale == UiLocale::ZhCn {
+            // Never put optional font work ahead of an already queued popup.
+            queued = receiver.try_recv().ok();
+            if queued.is_none() {
+                host.renderer.prewarm_chinese_text();
+            }
+        }
     }
     loop {
-        let command = match host.wait_for_command(&receiver, LARGE_SURFACE_IDLE_TIMEOUT) {
+        let command = match queued.take().map_or_else(
+            || host.wait_for_command(&receiver, LARGE_SURFACE_IDLE_TIMEOUT),
+            Ok,
+        ) {
             Ok(command) => command,
             // Timeout already released the oversized DIB; the next iteration blocks in `recv()`.
             Err(mpsc::RecvTimeoutError::Timeout) => continue,
