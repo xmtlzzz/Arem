@@ -89,7 +89,7 @@ def group_key(sample: Any) -> GroupKey:
     if not isinstance(sample, dict):
         return (DEFAULT_SCENE, MISSING, MISSING, MISSING, "")
     mode = sample.get("file_mode")
-    mode = mode if mode in ("Fast", "Light") else ""
+    mode = mode if mode in ("Fast", "Light", "CustomFirst") else ""
     return (
         safe_label(sample.get("scene"), DEFAULT_SCENE),
         safe_label(sample.get("product"), MISSING),
@@ -125,6 +125,8 @@ def load_samples(source: str, index: int) -> list[Any]:
         fail(f"input {index}: invalid JSON at line {exc.lineno}, column {exc.colno}")
     if not isinstance(payload, dict) or not isinstance(payload.get("samples"), list):
         fail(f"input {index}: expected a JSON object with a 'samples' array")
+    if payload.get("complete") is False:
+        fail(f"input {index}: interrupted benchmark, use a complete capture")
     return payload["samples"]
 
 

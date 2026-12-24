@@ -19,6 +19,8 @@
       -StandardOnly and cannot be combined with -BaselineDistDir). Png/Zip/Exe create a single
       temporary sample: embedded valid 1x1 PNG, tiny ZIP with a plain TXT entry, or a copy of this
       build's runtime as sample.exe that is never executed.
+    - -FileMode CustomFirst uses 220 ms pointer dwell for all products and opts Arem into
+      custom-first for the selected extension. Use popup_height_px to distinguish full menus.
     - Optional runtime --menu-timings line "AremShellPhasesUs 123 456 789 1011" (microseconds)
       populates shell_selection_ms / shell_setup_ms / shell_wait_query_ms / shell_query_to_probe_ms
       and click_to_shell_init_ms (release -> this extension's Initialize estimate) per sample.
@@ -41,7 +43,7 @@ param(
     [string] $BaselineDistDir = '',
     [ValidateSet('File', 'Folder', 'Background', 'Png', 'Zip', 'Exe')]
     [string] $Scene = 'File',
-    [ValidateSet('Normal', 'Fast', 'Light')]
+    [ValidateSet('Normal', 'Fast', 'Light', 'CustomFirst')]
     [string] $FileMode = 'Normal',
     [switch] $AremOnly,
     [switch] $StandardOnly,
@@ -58,8 +60,8 @@ if ($AremOnly -and -not $StandardOnly) {
 if ($ProfileModules -and (-not $StandardOnly -or -not $AremOnly)) {
     throw '-ProfileModules is only valid together with -StandardOnly -AremOnly.'
 }
-if ($PSBoundParameters.ContainsKey('FileMode') -and (-not $StandardOnly -or -not $AremOnly)) {
-    throw '-FileMode is only valid together with -StandardOnly -AremOnly.'
+if ($FileMode -in @('Fast','Light') -and (-not $StandardOnly -or -not $AremOnly)) {
+    throw 'Fast and Light modes are only valid together with -StandardOnly -AremOnly.'
 }
 if ($AremOnly -and $PSBoundParameters.ContainsKey('BaselineDistDir')) {
     throw '-AremOnly cannot be combined with -BaselineDistDir.'
@@ -84,10 +86,15 @@ if ($PSBoundParameters.ContainsKey('FileMode') -and $script:scene -notin @('File
     throw '-FileMode is only valid with -Scene File, Png, Zip, or Exe.'
 }
 $script:fileMode = switch ($FileMode.ToLowerInvariant()) {
+    'customfirst' { 'CustomFirst' }
     'fast' { 'Fast' }
     'light' { 'Light' }
     default { 'Normal' }
 }
+if ($script:fileMode -eq 'CustomFirst' -and -not $StandardOnly) {
+    throw 'CustomFirst requires -StandardOnly.'
+}
+$script:hoverMs = if ($script:fileMode -eq 'CustomFirst') { 220 } else { 35 }
 $script:profileModules = [bool]$ProfileModules
 $script:compareMode = [bool]($script:standardOnly -and $PSBoundParameters.ContainsKey('BaselineDistDir'))
 if ($script:compareMode -and [string]::IsNullOrWhiteSpace($BaselineDistDir)) {
@@ -506,7 +513,11 @@ function Write-TrialConfig([string] $Renderer = 'trial_local_files') {
             'Exe' { 'exe' }
             default { 'txt' }
         }
-        $fileModeKey = if ($script:fileMode -eq 'Fast') { 'fast_menu_extensions' } else { 'light_icon_extensions' }
+        $fileModeKey = switch ($script:fileMode) {
+            'CustomFirst' { 'custom_first_extensions' }
+            'Fast' { 'fast_menu_extensions' }
+            default { 'light_icon_extensions' }
+        }
         $behaviorText += "`n$fileModeKey = [`"$fileExt`"]"
     }
     $patched = [regex]::Replace($cleaned, '(?m)^\[behavior\][ \t]*\r?$', $behaviorText, 1)
@@ -522,7 +533,7 @@ function Write-TrialConfig([string] $Renderer = 'trial_local_files') {
 function Start-FreshRuntime {
     Stop-AremForMode
     Write-TrialConfig $script:rendererMode
-    $proc = Start-Process -FilePath $runtimeExe -ArgumentList '--runtime' -PassThru
+    $proc = Start-Process -FilePath $runtimeExe -ArgumentList '--runtime' -WindowStyle Hidden -PassThru
     if ($script:standardOnly) { $script:startedRuntimePids.Add($proc.Id) | Out-Null }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     while ($sw.ElapsedMilliseconds -lt 5000) {
@@ -757,7 +768,7 @@ function Invoke-MeasureRightClick([IntPtr] $Hwnd, [int] $X, [int] $Y, [string] $
     if ($root.ToInt64() -ne $Hwnd.ToInt64()) {
         throw "test item covered before right-click (target=$($Hwnd.ToInt64()), root=$($root.ToInt64()))."
     }
-    [A02Native]::MeasureRightClick($Hwnd, $X, $Y, $Expected, $TimeoutMs)
+    [A02Native]::MeasureRightClick($Hwnd, $X, $Y, $Expected, $TimeoutMs, $script:hoverMs)
 }
 
 function Open-IsolatedExplorer {
@@ -810,6 +821,16 @@ function Open-IsolatedExplorer {
         $selectContext = if ($script:scene -eq 'Background') { 'Checking background point' } elseif ($script:scene -eq 'Folder') { 'Selecting AremBenchFolder' } else { "Selecting $benchSampleName" }
         if ($script:standardOnly) { Assert-ForegroundTarget $hwnd $selectContext }
         $root = [A02Native]::RootAt($pt.X, $pt.Y)
+        if ($script:standardOnly -and $root.ToInt64() -ne $hwnd.ToInt64()) {
+            # A restore animation may briefly leave the previous foreground
+            # window at the hit point even though Explorer already has focus.
+            for ($attempt = 0; $attempt -lt 12; $attempt++) {
+                Start-Sleep -Milliseconds 50
+                if ([A02Native]::GetForegroundWindow() -ne $hwnd) { break }
+                $root = [A02Native]::RootAt($pt.X, $pt.Y)
+                if ($root -eq $hwnd) { break }
+            }
+        }
         if ($root.ToInt64() -ne $hwnd.ToInt64()) {
             throw "test item covered before left-click (target=$($hwnd.ToInt64()), root=$($root.ToInt64()))."
         }
@@ -1070,6 +1091,7 @@ function Record-Sample(
         valid             = $valid
         invalid_reason    = $reason
         popup_class       = [string]$Obs.PopupClass
+        popup_height_px   = $Obs.PopupHeight
         window_hit_ms     = if ($Obs.WindowHitMs -ge 0) { [math]::Round($Obs.WindowHitMs, 2) } else { $null }
         pixel_change_ms   = if ($Obs.PixelChangeMs -ge 0) { [math]::Round($Obs.PixelChangeMs, 2) } else { $null }
         owner_thread_cpu_ms = $ownerThreadCpuMs
@@ -1107,6 +1129,9 @@ function Run-OneCold([string] $Group, [string] $Product, [int] $Iter, [ref] $Aud
         $rtProc = Start-FreshRuntime
     } else {
         Stop-AremForMode
+    }
+    if ($rtProc -and $script:standardOnly) {
+        $memoryAudit["idle_$Product$($script:activeBuildLabel)_$Iter"] = Get-RuntimeSnapshot $rtProc.Id
     }
     $script:activeExp = Open-IsolatedExplorer
     $thirdPartyBefore = $null
@@ -1326,6 +1351,8 @@ try {
             run_id = $RunId
             captured_utc = [DateTime]::UtcNow.ToString('o')
             mode = 'standard_only'
+            hover_ms = $script:hoverMs
+            memory_audit = $memoryAudit
             scene = $script:scene
             file_mode = $script:fileMode
             native_renderer = 'enabled'
@@ -1578,6 +1605,15 @@ try {
         (Fmt $summaryCells['no_third_party_com|cold_explorer_cold_tray|nilesoft'].pixel_change_ms.p50))
     $runCompleted = $true
 } finally {
+    # Preserve interrupted runs separately so partial data cannot be mistaken for
+    # a complete three-way comparison. Never let reporting prevent restoration.
+    if ($script:standardOnly -and -not $runCompleted -and $samples.Count -gt 0) {
+        try {
+            $partial = [ordered]@{ complete = $false; run_id = $RunId; samples = @($samples); module_audits = $moduleAudits }
+            $partialPath = Join-Path $outAbs "d01-incomplete-$runTempSuffix.json"
+            [IO.File]::WriteAllText($partialPath, ($partial | ConvertTo-Json -Depth 10), [Text.UTF8Encoding]::new($false))
+        } catch { Write-Warning "Could not save interrupted samples: $_" }
+    }
     $cleanupErrors = [System.Collections.Generic.List[string]]::new()
     if ($null -ne $script:activeExp) {
         if ($script:standardOnly) {

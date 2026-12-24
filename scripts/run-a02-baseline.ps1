@@ -118,6 +118,7 @@ public static class A02Native {
     [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
     [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
     [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT position);
     [DllImport("user32.dll")] public static extern bool PostMessageW(IntPtr hWnd, uint msg, IntPtr wParam, IntPtr lParam);
     [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
     [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hWnd, uint gaFlags);
@@ -383,11 +384,16 @@ public static class A02Native {
         public double ExplorerCpuMs = -1;
         public long ClickUpUnixUs;
         public uint PopupPid;
+        public int PopupHeight;
         public string PopupClass;
         public string PopupTitle;
     }
 
     public static SampleObservation MeasureRightClick(IntPtr owner, int clickX, int clickY, string expectedProduct, int timeoutMs) {
+        return MeasureRightClick(owner, clickX, clickY, expectedProduct, timeoutMs, 35);
+    }
+
+    public static SampleObservation MeasureRightClick(IntPtr owner, int clickX, int clickY, string expectedProduct, int timeoutMs, int hoverMs) {
         var res = new SampleObservation {
             Valid = false,
             InvalidReason = "",
@@ -406,7 +412,7 @@ public static class A02Native {
         int sampleY = clickY + 72;
 
         SetCursorPos(clickX, clickY);
-        Thread.Sleep(35);
+        Thread.Sleep(hoverMs);
 
         if (GetForegroundWindow() != owner) {
             SetForegroundWindow(owner);
@@ -433,6 +439,12 @@ public static class A02Native {
             ownerThreadHandle = OpenOwnerThreadHandle(ownerThreadId);
             explorerProcessHandle = OpenOwnerProcessHandle(ownerPid);
 
+            POINT pointer;
+            if (GetForegroundWindow() != owner || !GetCursorPos(out pointer)
+                || pointer.X != clickX || pointer.Y != clickY || RootAt(clickX, clickY) != owner) {
+                res.InvalidReason = "target_changed_before_click";
+                return res;
+            }
             var down = new INPUT[1];
             down[0].type = INPUT_MOUSE;
             down[0].u.mi.dwFlags = MOUSEEVENTF_RIGHTDOWN;
@@ -498,6 +510,8 @@ public static class A02Native {
                                 res.ExplorerCpuMs = CpuDeltaMs(explorerStartTicks, explorerEndTicks);
                             }
                         }
+                        RECT measured;
+                        if (GetWindowRect(popup, out measured)) res.PopupHeight = measured.Bottom - measured.Top;
                         res.PopupPid = popupPid;
                         res.PopupClass = pClass;
                         res.PopupTitle = pTitle;
@@ -548,6 +562,8 @@ public static class A02Native {
 
         // Dismiss popup cleanly and verify dismissal
         Thread.Sleep(30);
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground != owner && foreground != popup && GetPid(foreground) != ownerPid) return res;
         SendEscape();
         var dismissSw = Stopwatch.StartNew();
         while (dismissSw.ElapsedMilliseconds < 1200) {
@@ -559,6 +575,8 @@ public static class A02Native {
             if (FindAnyPopup(owner, ownerPid, out dc, out dt, out dr) == IntPtr.Zero) {
                 break;
             }
+            foreground = GetForegroundWindow();
+            if (foreground != owner && foreground != popup && GetPid(foreground) != ownerPid) break;
             if (dismissSw.ElapsedMilliseconds == 400 || dismissSw.ElapsedMilliseconds == 800) {
                 SendEscape();
             }

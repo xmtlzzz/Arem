@@ -98,6 +98,23 @@ class SummaryTest(unittest.TestCase):
         self.assertNotIn('preloaded', out)
         self.assertNotIn('Correlation only', out)
 
+    def test_custom_first_has_its_own_median(self):
+        out, normal = run([
+            {'valid': True, 'file_mode': 'Normal', 'pixel_change_ms': 200},
+            {'valid': True, 'file_mode': 'CustomFirst', 'pixel_change_ms': 20},
+        ])
+        self.assertEqual(normal[0][6], '200.000')
+        self.assertIn('| File (CustomFirst) |', out)
+
+    def test_rejects_interrupted_capture(self):
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name('summarize-d01.py')), '-'],
+            input=json.dumps({'complete': False, 'samples': [{'valid': True}]}),
+            capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('interrupted benchmark', result.stderr)
+
     def test_third_party_stats(self):
         base = {'scene': 'File', 'file_mode': 'Fast', 'product': 'arem_runtime',
                 'build_label': 'b1', 'state': 'cold', 'valid': True}
