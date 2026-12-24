@@ -31,7 +31,7 @@ use windows_core::{BOOL, w};
 use crate::WinError;
 use crate::window::{
     PopupPlacement, PopupWindowAppearance, apply_popup_window_appearance, clamp_popup_rect,
-    monitor_work_area, request_popup_foreground,
+    monitor_work_area, place_in_work_area, request_popup_foreground,
 };
 
 use super::icon_pack::NativeIconPack;
@@ -817,25 +817,28 @@ impl NativePopupWindow {
     /// construction, updating the logical work area/layout and returning the corrected
     /// physical placement on the anchor monitor.
     fn apply_window_dpi_layout(&mut self, win_dpi: u32) -> (i32, i32, i32, i32) {
-        self.dpi = win_dpi;
-        self.rendered_dpi = None;
-        let scale = dpi_scale(win_dpi);
-        let (work_px, _) = monitor_work_area(POINT {
-            x: self.anchor.x,
-            y: self.anchor.y,
-        });
-        let work_width = work_px.right.saturating_sub(work_px.left).max(1);
-        let work_height = work_px.bottom.saturating_sub(work_px.top).max(1);
+        let work = monitor_work_area(self.anchor).0;
+        self.layout_on_monitor(win_dpi, self.anchor, work)
+    }
+
+    fn layout_on_monitor(&mut self, dpi: u32, point: POINT, work: RECT) -> (i32, i32, i32, i32) {
+        let scale = dpi_scale(dpi);
+        let old_size = self.state.layout().size;
+        let old_scroll = self.state.scroll_offset();
         self.state.set_work_area(Some((
-            work_width as f32 / scale,
-            work_height as f32 / scale,
+            work.right.saturating_sub(work.left).max(1) as f32 / scale,
+            work.bottom.saturating_sub(work.top).max(1) as f32 / scale,
         )));
-        let (logical_w, logical_h) = self.state.layout().size;
-        let width = scale_px(logical_w, win_dpi).max(1).min(work_width);
-        let height = scale_px(logical_h, win_dpi).max(1).min(work_height);
-        let x = self.anchor.x.clamp(work_px.left, work_px.right - width);
-        let y = self.anchor.y.clamp(work_px.top, work_px.bottom - height);
-        (x, y, width, height)
+        let (width, height) = self.state.layout().size;
+        if self.dpi != dpi
+            || old_size != (width, height)
+            || (self.state.scroll_offset() - old_scroll).abs() > 0.01
+        {
+            self.rendered_dpi = None;
+        }
+        self.dpi = dpi;
+        let p = place_in_work_area(point, width, height, work, scale);
+        (p.x, p.y, p.width, p.height)
     }
 
     fn reconcile_window_dpi(&mut self, hwnd: HWND, win_dpi: u32) -> Result<(), WinError> {

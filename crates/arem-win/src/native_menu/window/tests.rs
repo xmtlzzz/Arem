@@ -555,3 +555,63 @@ fn measure_first_native_frame() {
     );
     drop(host);
 }
+
+#[test]
+fn dpi_reflow_clamps_across_seams_and_keeps_selected_command_visible() {
+    let mut popup = NativePopupWindow::new(
+        test_view(128),
+        &ThemeConfig::from_preset(ThemePreset::DarkFluent),
+        (10, 10),
+        NativePopupOptions {
+            offscreen: true,
+            ..Default::default()
+        },
+        NativeMenuRenderer::new(),
+        0,
+    );
+    let _ = popup.state.on_key(MenuKey::End);
+    let selection = popup.state.selection();
+    let Some(ActiveSelection::Item(index)) = selection else {
+        panic!("missing selection")
+    };
+    for (dpi, (left, top, right, bottom)) in [
+        (96, (0, 0, 1920, 1040)),
+        (120, (-1600, -100, 0, 760)),
+        (144, (1920, -1080, 4480, 320)),
+        (192, (-1920, -1200, 0, -40)),
+        (96, (0, 0, 1920, 1040)),
+    ] {
+        let work = RECT {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        for point in [
+            POINT {
+                x: right - 1,
+                y: bottom - 1,
+            },
+            POINT {
+                x: left - 8,
+                y: top - 4,
+            },
+        ] {
+            let (x, y, w, h) = popup.layout_on_monitor(dpi, point, work);
+            assert!(x >= left && y >= top && x + w <= right && y + h <= bottom);
+            assert_eq!(popup.state.selection(), selection);
+            let layout = popup.state.layout();
+            let items = popup.state.visible_items();
+            let row_y = layout.item_y(items, index) - popup.state.scroll_offset();
+            assert!(
+                row_y >= -0.5
+                    && row_y + layout.row_advance(&items[index])
+                        <= layout.content_rect.height + 0.5,
+                "dpi={dpi} y={row_y} viewport={}",
+                layout.content_rect.height
+            );
+            popup.ensure_initial_frame().unwrap();
+            assert_eq!(popup.rendered_dpi, Some(dpi));
+        }
+    }
+}

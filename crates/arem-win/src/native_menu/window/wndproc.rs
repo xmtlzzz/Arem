@@ -19,9 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_core::BOOL;
 
-use crate::window::monitor_work_area;
+use crate::window::{monitor_work_area, suggested_work_area};
 
-use super::super::layout::{dpi_scale, scale_px};
+use super::super::layout::dpi_scale;
 use super::super::render::{
     invalidate_system_menu_font_cache, should_refresh_menu_font_on_setting_change,
 };
@@ -592,53 +592,40 @@ impl NativePopupWindow {
                 None
             }
             WM_DPICHANGED => {
-                self.cancel_hover(hwnd);
                 let new_dpi = (wp.0 & 0xFFFF) as u32;
                 if new_dpi >= 96 {
-                    let previous_dpi = self.dpi;
-                    let previous_layout_size = self.state.layout().size;
-                    self.dpi = new_dpi;
+                    self.cancel_hover(hwnd);
                     let suggested = unsafe { (lp.0 as *const RECT).as_ref() }.copied();
-                    let anchor = suggested
-                        .map(|r| POINT {
-                            x: r.left,
-                            y: r.top,
-                        })
-                        .unwrap_or(self.anchor);
-                    self.anchor = anchor;
-                    let (work_px, _) = monitor_work_area(anchor);
-                    let scale = dpi_scale(self.dpi);
-                    let work_logical = (
-                        (work_px.right - work_px.left).max(1) as f32 / scale,
-                        (work_px.bottom - work_px.top).max(1) as f32 / scale,
-                    );
-                    self.state.set_work_area(Some(work_logical));
-                    let (lw, lh) = self.state.layout().size;
-                    let layout_changed = self.state.layout().size != previous_layout_size;
-                    let pw = scale_px(lw, self.dpi).max(1);
-                    let ph = scale_px(lh, self.dpi).max(1);
-                    let _ = unsafe {
-                        SetWindowPos(
-                            hwnd,
-                            Some(HWND_TOPMOST),
-                            anchor.x,
-                            anchor.y,
-                            pw,
-                            ph,
-                            SWP_NOACTIVATE | SWP_NOZORDER,
-                        )
+                    let (point, work) = match suggested {
+                        Some(r) if r.right > r.left && r.bottom > r.top => (
+                            POINT {
+                                x: r.left,
+                                y: r.top,
+                            },
+                            suggested_work_area(r),
+                        ),
+                        _ => (self.anchor, monitor_work_area(self.anchor).0),
                     };
-                    self.state
-                        .palette()
-                        .popup_appearance()
-                        .clip_shadowless(hwnd.0 as isize);
-                    if new_dpi != previous_dpi
-                        || layout_changed
-                        || self.rendered_dpi != Some(new_dpi)
-                    {
-                        self.rendered_dpi = None;
-                        let _ = self.render_frame();
+                    let (x, y, width, height) = self.layout_on_monitor(new_dpi, point, work);
+                    self.anchor = POINT { x, y };
+                    if !self.offscreen {
+                        let _ = unsafe {
+                            SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                x,
+                                y,
+                                width,
+                                height,
+                                SWP_NOACTIVATE | SWP_NOZORDER,
+                            )
+                        };
+                        self.state
+                            .palette()
+                            .popup_appearance()
+                            .clip_shadowless(hwnd.0 as isize);
                     }
+                    let _ = self.ensure_initial_frame();
                     let _ = unsafe { InvalidateRect(Some(hwnd), None, false) };
                 }
                 Some(LRESULT(0))

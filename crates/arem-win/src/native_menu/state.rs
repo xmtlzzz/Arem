@@ -303,6 +303,7 @@ impl NativeMenuState {
     pub fn set_work_area(&mut self, work_logical: Option<(f32, f32)>) {
         self.work_logical = work_logical;
         self.recompute_layout();
+        self.ensure_selection_visible();
     }
 
     /// Active slice of items currently displayed (filtered matches or current submenu level).

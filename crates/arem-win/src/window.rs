@@ -18,7 +18,8 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromRect,
 };
 use windows::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -329,7 +330,16 @@ pub fn clamp_popup_rect(
 }
 
 pub(crate) fn monitor_work_area(point: POINT) -> (RECT, f32) {
-    let monitor = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) };
+    work_area_for_monitor(unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST) })
+}
+
+/// The suggested DPI rectangle can straddle a seam. Pick the monitor with
+/// the largest intersection instead of the one under its upper-left pixel.
+pub(crate) fn suggested_work_area(rect: RECT) -> RECT {
+    work_area_for_monitor(unsafe { MonitorFromRect(&rect, MONITOR_DEFAULTTONEAREST) }).0
+}
+
+fn work_area_for_monitor(monitor: HMONITOR) -> (RECT, f32) {
     let mut info = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..MONITORINFO::default()
@@ -362,20 +372,24 @@ pub(crate) fn monitor_work_area(point: POINT) -> (RECT, f32) {
     (info.rcWork, scale)
 }
 
-fn place_in_work_area(
+pub(crate) fn place_in_work_area(
     point: POINT,
     width: f32,
     height: f32,
     work: RECT,
     scale: f32,
 ) -> PopupPlacement {
-    let max_width = work.right.saturating_sub(work.left);
-    let max_height = work.bottom.saturating_sub(work.top);
+    let max_width = work.right.saturating_sub(work.left).max(1);
+    let max_height = work.bottom.saturating_sub(work.top).max(1);
     let width = ((width * scale).round() as i32).clamp(1, max_width);
     let height = ((height * scale).round() as i32).clamp(1, max_height);
     PopupPlacement {
-        x: point.x.clamp(work.left, work.right - width),
-        y: point.y.clamp(work.top, work.bottom - height),
+        x: point
+            .x
+            .clamp(work.left, work.left.saturating_add(max_width - width)),
+        y: point
+            .y
+            .clamp(work.top, work.top.saturating_add(max_height - height)),
         width,
         height,
         scale_factor: scale,
