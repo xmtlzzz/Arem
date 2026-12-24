@@ -48,29 +48,19 @@ Arem turns the Windows 11 context menu into a workspace you can compose: pin **O
 - **Debug “why didn’t my rule apply?”** — capture one real menu, inspect hit order, which Hide rule shadowed it, and the exact reason a rule missed. Drag an item before a sibling to reorder it.
 - **Add your own taskbar entry** — enable `Ctrl + right-click` under **System Integration → Empty taskbar space**, then add commands with `targets = ["taskbar"]`. No Explorer restart required.
 
-## Benchmarks (v0.2.5 · 2026-12-20)
+## Benchmarks (v0.2.8 · 2026-12-24)
 
-Single-machine three-way measurements of the official Arem v0.2.5 portable package on 2026-12-20: Windows 11 Build 26200, AMD Ryzen 7 9700X (8 cores / 16 threads), NVIDIA GeForce RTX 5070, 3840×2160 @ 160 Hz; scene: one local `TXT` file with active third-party shell extensions; Win32 native renderer enabled (`native_renderer = "enabled"`); 10 cold and 10 warm alternating runs per product for the full system menu (60/60 valid), plus 10 cold and 10 warm runs for opt-in custom-first (20/20 valid, 20/20 hits), 80 valid samples total. Controls: Windows 11 classic menu and Nilesoft Shell 1.9.18. Metric: P50 from right-button release to a pixel change in the menu area (custom-first includes a **220 ms hover dwell** before right-click), P50 = mean of sorted samples 5 and 6, P95 = nearest-rank (max at n=10); no significance test, single-machine results only.
+One local TXT file on Windows 11 with the classic menu and third-party extensions enabled. Each cell shows P50 / P95 in milliseconds from right-button release to the first pixel change. With 10 samples per cell, P95 is the maximum.
 
-| Scenario (same-machine P50) | Arem v0.2.5 | Windows 11 classic | Nilesoft Shell 1.9.18 |
-| --- | ---: | ---: | ---: |
-| Full system menu · cold | **552.41 ms** | 546.58 ms | 738.30 ms |
-| Full system menu · warm | **176.12 ms** | 175.47 ms | 222.00 ms |
-| Custom-first lightweight first screen · cold (opt-in; 220 ms dwell) | **24.20 ms** | 483.62 ms* | 706.57 ms* |
-| Custom-first lightweight first screen · warm | **22.36 ms** | 160.04 ms* | 197.15 ms* |
-| Background idle residency (before first click) | Full menu **2.16 MiB / 180 handles**; custom-first **2.23–2.27 MiB / 185 handles** | Inside Explorer | Inside Explorer |
+| Full menu | Cold | Warm |
+|---|---:|---:|
+| Arem 0.2.8 | 546.34 / 597.85 | 172.76 / 567.01 |
+| Windows 11 | 535.59 / 574.90 | 173.90 / 193.61 |
+| Nilesoft 1.9.18 | 728.74 / 782.05 | 210.41 / 238.11 |
 
-\* 2026-12-21 supplementary session (same machine, same single-TXT scene, 220 ms pointer dwell before right-click, n=10 cold / n=10 warm per product, 40/40 valid): Windows classic and Nilesoft have no custom-first mode, so these cells measure their **standard menu first screen**. Arem's custom-first first screen shows only lightweight custom commands and the Full menu entry; the content differs, so only first-screen appearance speed is compared. See section 0.4.1 of the performance report.
+The first timed warm Arem sample took 567.01 ms, including 487.90 ms between Shell query and service probe. A separate 30-run warm series measured 175.42 / 180.41 ms. See [full results and samples](docs/performance.md).
 
-- **Full menu vs native**: cold is **+5.83 ms** (+1.1%, P95 598.03 vs 562.05 ms) — effectively tied, and the ~552 ms cold total is still dominated by Explorer and third-party shell extensions. Warm is **+0.65 ms** (+0.4%), but warm P95 is **177.59 ms** versus classic 191.29 ms (**13.70 ms lower**). Against Nilesoft, Arem is **185.89 ms (−25.2%)** faster cold and **45.88 ms (−20.7%)** faster warm, with lower Explorer CPU (warm 148.44 vs 171.88 / 210.94 ms).
-- **Custom-first is an explicitly configured path (neither default out-of-the-box speed nor full-menu speed)**: enable the Win32 native renderer (fresh v0.2.5 installs default to `enabled`) and explicitly set `custom_first_extensions` (for example `["txt"]`, or tick it in Studio → System integration → File Menu Acceleration). After a **220 ms** pointer dwell on a matching file, the first screen renders only the matched custom commands and the localized **Full menu / 完整菜单** entry, skipping Explorer's third-party COM enumeration and full system-menu / HMENU construction — hence only about 20–24 ms for that lightweight screen. The full system menu is requested only after clicking that entry or Shift+right-click, and the post-click build wait is excluded from 24.20 / 22.36 ms; users who rely on system commands pay one extra click. Cold P50 is 32.4% below v0.2.4, and the warm max of **49.76 ms** is disclosed and retained (10/10 under 60 ms in both states). The 2026-12-20 main round collected no Windows classic or Nilesoft fast-first-screen data; a 2026-12-21 follow-up measured their standard menu first screen in the same scene (see section 0.4.1 of the performance report), but neither has a custom-first mode, so it is still **not an equivalent feature comparison**.
-- **Internal stages and Cold #1 tail eliminated**: full-menu probe-to-visible P50 was **26.05 / 15.35 ms** cold/warm (v0.2.4: 32.48 / 18.37 ms); cold capture 10.04 ms (icons 9.66 ms), display 14.87 ms; warm capture 10.64 ms, display 3.75 ms. After WarmHost theme/DPI/DWM prewarm, v0.2.4's cold sample #1 outlier `internal_total_ms = 115.28 ms` (display 83.78 ms) fell to **25.83 ms** (display 15.31 ms, **−77.6%**); slow samples stay in the raw data and are never removed.
-- **Background idle residency and v0.2.4 comparison**: median of 10 private-memory/handle readings before the first click, Arem runtime process only, **0 graphics DLLs** in every idle state. Custom-first away from Explorer measured **2.23–2.27 MiB / 185 handles**, about 25% / 55 handles below v0.2.4's 3.01 MiB / 240 handles; full-menu idle was 2.16 MiB / 180 handles (v0.2.4: 2.02 MiB / 195 handles). Post-close runtime was 4.88 / 5.53 MiB for the full menu and 3.62 / 3.92 MiB for custom-first.
-- **Limits and claims**: we do **not** claim full system menu cold `< 150 ms` (552.41 ms measured; stock Windows classic already takes 546.58 ms on the same machine); only opt-in `custom_first_extensions` reaches 24.20 / 22.36 ms. Fresh configurations default to `native_renderer = "enabled"` since v0.2.4, and v0.2.5 / v0.2.6 / v0.2.7 keep that default while existing configurations keep their prior values. The full v0.2.4 (2026-12-19) measurements and D-01 (v0.2.2) archive remain in the [performance report](docs/performance.md).
-
-![v0.2.5 latency: full system menu, custom-first and WarmHost Cold #1 improvement](docs/images/benchmark-v025-latency.svg)
-
-![v0.2.5 internal stages, background idle residency, post-close memory and binary footprint](docs/images/benchmark-v025-residency.svg)
+With Custom First enabled for TXT and a 220 ms hover before the click, median cold / warm times were 30.16 / 20.97 ms. This measures only the initial custom commands and Full menu entry. Opening the full menu takes additional time.
 
 ### Configuring File Menu Acceleration in Studio
 
