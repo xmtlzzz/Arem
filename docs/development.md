@@ -134,6 +134,10 @@ python scripts/summarize-d01.py target/full/d01-standard-only.json target/custom
 
 安装脚本固定 `PrivilegesRequired=lowest`、`DefaultDirName={autopf}\Arem` 和 `x64compatible`，全程只写 HKCU；升级前调用 `--stop-resident`，卸载时调用 `--stop-resident` 与 `--unregister-hook`，并默认保留 `%APPDATA%\Arem`。中英双语向导依赖仓库自带的 `installer/ChineseSimplified.isl`（UTF-8 BOM），不依赖 GitHub Actions 上未安装的第三方语言包。
 
+Studio 只有在当前目录与 HKCU 中 Arem 的 Inno 安装路径一致，且目录里有同号的 `uninsNNN.exe` 和 `.dat` 时才会静默升级。其余情况打开交互式向导，避免从复制出来的目录静默更新另一份安装。
+
+升级时先把旧的 `arem_hook.dll` 在原目录改名，再安装新 DLL 和可执行文件。若宿主禁止改名，安装器会在写入程序文件之前停止。安装取消时尝试恢复旧 DLL。仍加载旧 DLL 的文件管理器会在下次启动时使用新文件。安装完成后仍被占用的旧 DLL 以 `.arem-retired-<SHA256>` 标记，后续安装成功或卸载时仅清理摘要匹配且可删除的旧文件。
+
 无需安装 Inno Setup 也可运行契约检查：
 
 ```powershell
@@ -141,7 +145,7 @@ python scripts/summarize-d01.py target/full/d01-standard-only.json target/custom
 ./scripts/test-installer.ps1 -CompileSmoke
 ```
 
-前者检查 PowerShell AST、`.iss` 安全约束、任务/生命周期、双语自定义消息、ISL BOM 与版本号对齐；`-CompileSmoke` 在本机存在 `ISCC.exe` 时用临时 staging 做一次真实编译。
+前者检查 PowerShell AST、`.iss` 安全约束、任务/生命周期、双语自定义消息、ISL BOM 与版本号对齐；`-CompileSmoke` 在本机存在 `ISCC.exe` 时编译正式安装脚本和隔离测试包。后者在临时目录中覆盖三种情况，包括旧 DLL 已加载、文件禁止改名，以及安装中途失败后还原 DLL。测试包不注册菜单、创建快捷方式或写入卸载记录。
 
 发布后的 Winget / Scoop 清单生成、提交流程以及 Windows Authenticode 签名在发布流程中的位置见[打包与分发](packaging.md)；现有 ECDSA 更新签名与维护者核对步骤见[发布签名](release-signing.md)。
 

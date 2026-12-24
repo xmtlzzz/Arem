@@ -194,6 +194,15 @@ pub fn query_hook_status() -> HookRegistrationStatus {
     }
 }
 
+/// The per-user destination Inno Setup will reuse for a silent upgrade.
+/// Arem's installer AppId is the same GUID as its shell extension CLSID.
+pub fn arem_install_directory() -> Option<PathBuf> {
+    let key = format!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\{AREM_COM_CLSID}_is1");
+    let value = read_existing_string(&key, w!("Inno Setup: App Path"))?;
+    let path = PathBuf::from(OsString::from_wide(&value));
+    path.is_absolute().then_some(path)
+}
+
 /// Compares two Windows paths without requiring either one to exist on disk.
 /// Canonicalizes paths on disk (and the longest existing ancestor of planned
 /// paths) so Windows junctions and symlinks resolve to the same target. Falls

@@ -634,14 +634,23 @@ pub fn launch_args(mode: InstallMode, pid: u32) -> Vec<String> {
 pub fn detect_install_mode() -> InstallMode {
     std::env::current_exe()
         .ok()
-        .map_or(InstallMode::Portable, |exe| detect_install_mode_for(&exe))
+        .map_or(InstallMode::Portable, |exe| {
+            detect_install_mode_for(
+                &exe,
+                arem_win::registry::arem_install_directory().as_deref(),
+            )
+        })
 }
 
-fn detect_install_mode_for(exe: &Path) -> InstallMode {
+fn detect_install_mode_for(exe: &Path, installed_dir: Option<&Path>) -> InstallMode {
     let Some(directory) = exe.parent() else {
         return InstallMode::Portable;
     };
-    if has_inno_uninstaller(directory) {
+    // A copied installation can still contain a complete uninstaller. Only
+    // use /SILENT if Setup would actually update this running copy.
+    if installed_dir.is_some_and(|path| arem_win::registry::same_windows_path(path, directory))
+        && has_inno_uninstaller(directory)
+    {
         InstallMode::Installed
     } else {
         InstallMode::Portable
@@ -652,9 +661,11 @@ fn has_inno_uninstaller(directory: &Path) -> bool {
     let Ok(entries) = fs::read_dir(directory) else {
         return false;
     };
-    entries
-        .flatten()
-        .any(|entry| is_inno_uninstaller_name(&entry.file_name().to_string_lossy()))
+    entries.flatten().any(|entry| {
+        is_inno_uninstaller_name(&entry.file_name().to_string_lossy())
+            && entry.path().is_file()
+            && entry.path().with_extension("dat").is_file()
+    })
 }
 
 fn is_inno_uninstaller_name(name: &str) -> bool {
@@ -1537,9 +1548,19 @@ mod tests {
         fs::create_dir_all(&directory).unwrap();
         let exe = directory.join("arem-app.exe");
         fs::write(&exe, b"MZ").unwrap();
-        assert_eq!(detect_install_mode_for(&exe), InstallMode::Portable);
+        let mode = || detect_install_mode_for(&exe, Some(&directory));
+        assert_eq!(mode(), InstallMode::Portable);
         fs::write(directory.join("unins000.exe"), b"MZ").unwrap();
-        assert_eq!(detect_install_mode_for(&exe), InstallMode::Installed);
+        assert_eq!(mode(), InstallMode::Portable);
+        fs::write(directory.join("unins001.dat"), b"data").unwrap();
+        assert_eq!(mode(), InstallMode::Portable);
+        fs::write(directory.join("unins000.dat"), b"data").unwrap();
+        assert_eq!(mode(), InstallMode::Installed);
+        assert_eq!(detect_install_mode_for(&exe, None), InstallMode::Portable);
+        assert_eq!(
+            detect_install_mode_for(&exe, directory.parent()),
+            InstallMode::Portable
+        );
         let _ = fs::remove_dir_all(&directory);
     }
 
